@@ -17,6 +17,7 @@ use crate::state::State;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     General,
+    Prompts,
     Appearance,
     Projects,
     Notifications,
@@ -26,8 +27,9 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::General,
+        Page::Prompts,
         Page::Appearance,
         Page::Projects,
         Page::Extensions,
@@ -39,6 +41,7 @@ impl Page {
     pub fn label(self) -> &'static str {
         match self {
             Page::General => "General",
+            Page::Prompts => "Prompts",
             Page::Appearance => "Appearance",
             Page::Projects => "Projects",
             Page::Extensions => "Extensions",
@@ -51,6 +54,7 @@ impl Page {
     fn glyph(self) -> &'static rune::Icon {
         match self {
             Page::General => &rune_theme_opencode::icons::SETTINGS_GEAR,
+            Page::Prompts => &rune_theme_opencode::icons::BUBBLE_5,
             Page::Appearance => &rune_theme_opencode::icons::APPEARANCE,
             Page::Projects => &rune_theme_opencode::icons::FOLDER,
             Page::Extensions => &rune_theme_opencode::icons::EXTENSIONS,
@@ -150,6 +154,24 @@ pub struct Prefs {
     pub panel_blur: f32,
     /// A background image, animated image or video, by path. `None` draws the colour ground.
     pub background_media: Option<String>,
+    /// The terminal panel's width when it sits at the side.
+    pub terminal_width: f32,
+    /// The terminal panel's height when it sits at the bottom.
+    pub terminal_height: f32,
+    /// Terminal character size in points (independent of whole-window zoom).
+    pub terminal_font_size: f32,
+    /// `--system-prompt` replacement (empty = pi default).
+    pub system_prompt_override: String,
+    /// Extra `--append-system-prompt` after the built-in client guide.
+    pub system_prompt_append: String,
+    /// Interface sans family (CSS list; empty = theme default).
+    pub ui_font: String,
+    /// Code/mono family (CSS list; empty = theme default).
+    pub code_font: String,
+    /// Terminal mono family (CSS list; empty = code font).
+    pub terminal_font: String,
+    /// Whole-window zoom factor (text, controls, borders and motion scale together).
+    pub ui_zoom: f32,
     /// The session column's own surface: the theme's, or one colour over it.
     pub session_surface: Surface,
     /// That colour, `#rrggbb`, when `session_surface` is `Solid`.
@@ -635,6 +657,15 @@ impl Default for Prefs {
             notice_seconds: 5.0,
             language: crate::i18n::Language::English,
             terminal: TerminalPlacement::Side,
+            terminal_width: 420.0,
+            terminal_height: 264.5,
+            terminal_font_size: 13.0,
+            system_prompt_override: String::new(),
+            system_prompt_append: String::new(),
+            ui_font: String::new(),
+            code_font: String::new(),
+            terminal_font: String::new(),
+            ui_zoom: 1.0,
             background: Background::Theme,
             background_hex: "#202024".to_owned(),
             background_to_hex: "#0b0b0d".to_owned(),
@@ -773,6 +804,27 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         background_dim,
         panel_alpha,
         panel_blur,
+        terminal_width: value
+            .get("terminal_width")
+            .and_then(serde_json::Value::as_f64)
+            .map(|width| width.clamp(240.0, 720.0) as f32)
+            .unwrap_or(380.0),
+        system_prompt_override: value.get("system_prompt_override").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+        system_prompt_append: value.get("system_prompt_append").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+        terminal_font_size: value
+            .get("terminal_font_size")
+            .and_then(serde_json::Value::as_f64)
+            .map(|v| (v as f32).clamp(9.0, 24.0))
+            .unwrap_or(13.0),
+        terminal_height: value
+            .get("terminal_height")
+            .and_then(serde_json::Value::as_f64)
+            .map(|h| (h as f32).clamp(164.5, 800.0))
+            .unwrap_or(264.5),
+        ui_font: value.get("ui_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+        code_font: value.get("code_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+        terminal_font: value.get("terminal_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+        ui_zoom: value.get("ui_zoom").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.6, 2.0)).unwrap_or(1.0),
         session_surface: value
             .get("session_surface")
             .and_then(serde_json::Value::as_str)
@@ -815,6 +867,15 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "panel_alpha": prefs.panel_alpha,
         "panel_blur": prefs.panel_blur,
         "background_media": prefs.background_media,
+        "terminal_width": prefs.terminal_width,
+        "terminal_height": prefs.terminal_height,
+        "terminal_font_size": prefs.terminal_font_size,
+        "system_prompt_override": prefs.system_prompt_override,
+        "system_prompt_append": prefs.system_prompt_append,
+        "ui_font": prefs.ui_font,
+        "code_font": prefs.code_font,
+        "terminal_font": prefs.terminal_font,
+        "ui_zoom": prefs.ui_zoom,
         "session_surface": prefs.session_surface.id(),
         "session_hex": prefs.session_hex,
     }))
@@ -893,6 +954,7 @@ pub fn view(state: &State, p: &Pal, win: [f32; 2]) -> El {
         .gap(22.0)
         .children(match page {
             Page::General => Some(general(state, p)),
+            Page::Prompts => Some(crate::prompts::view(state, p)),
             Page::Appearance => Some(appearance(state, p)),
             Page::Projects => Some(projects(state, p)),
             Page::Extensions => Some(extensions(state, p)),
@@ -932,7 +994,7 @@ pub fn open_pages(state: &mut State, tx: &mut Tx) {
 }
 
 /// A section: its title over its card.
-fn section(p: &Pal, title: &str, card: El) -> El {
+pub(crate) fn section(p: &Pal, title: &str, card: El) -> El {
     col()
         .w_full()
         .gap(10.0)
@@ -941,7 +1003,7 @@ fn section(p: &Pal, title: &str, card: El) -> El {
 }
 
 /// A `settings-list` card: `layer-1`, 8 pt corners, 20 in from each side, rows split by hairlines.
-fn list(p: &Pal, key: &str, rows: Vec<El>) -> El {
+pub(crate) fn list(p: &Pal, key: &str, rows: Vec<El>) -> El {
     // The card follows the panel's transparency, so a page inside a glass panel is glass too.
     let fill = p.layer1.alpha(CARD_ALPHA.with(std::cell::Cell::get));
     let n = rows.len();
@@ -958,7 +1020,7 @@ fn list(p: &Pal, key: &str, rows: Vec<El>) -> El {
 }
 
 /// One settings row: title + description on the left, the control on the right.
-fn setting(p: &Pal, key: &str, title: &str, description: &str, control: El) -> El {
+pub(crate) fn setting(p: &Pal, key: &str, title: &str, description: &str, control: El) -> El {
     row()
         .key(format!("setting-{key}"))
         .w_full()
@@ -1155,6 +1217,25 @@ fn general(state: &State, p: &Pal) -> El {
         .child(section(p, &crate::i18n::t("Startup"), list(p, "startup", startup_rows)))
 }
 
+/// CSS family lists for `(sans, mono)`: a chosen name goes first, then the theme's own stack.
+pub fn font_families(prefs: &Prefs) -> (String, String) {
+    let chain = |first: &str, rest: &str| {
+        if first.trim().is_empty() { rest.to_owned() } else { format!("{}, {rest}", first.trim()) }
+    };
+    let sans = chain(&prefs.ui_font, "Inter, system-ui, sans-serif");
+    let mono = chain(
+        &prefs.terminal_font,
+        &chain(&prefs.code_font, "JetBrains Mono, Sarasa Mono SC, monospace"),
+    );
+    (sans, mono)
+}
+
+/// Live font switch (`opencode-rune` does the same via `Tx::set_font_families`).
+pub fn apply_fonts(tx: &mut rune::Tx, prefs: &Prefs) {
+    let (sans, mono) = font_families(prefs);
+    tx.set_font_families(sans, mono);
+}
+
 fn appearance(state: &State, p: &Pal) -> El {
     let theme = state.prefs.theme;
     let mut chips = row().key("theme-chips").gap(4.0).center_y();
@@ -1205,6 +1286,43 @@ fn appearance(state: &State, p: &Pal) -> El {
             backgrounds,
         ),
     ];
+    let font_button = |key: &'static str, kind: crate::font_picker::FontKind, current: &str| {
+        let label = if current.is_empty() { "Default".to_owned() } else { current.to_owned() };
+        chip(p, key, &format!("{label} ▾"), true, move |s, _tx| crate::font_picker::open(s, kind))
+    };
+    rows.push(setting(p, "ui-font", &crate::i18n::t("Interface font"), &crate::i18n::t("Customises the font used across the interface."),
+        font_button("ui-font", crate::font_picker::FontKind::Ui, &state.prefs.ui_font)));
+    rows.push(setting(p, "code-font", &crate::i18n::t("Code font"), &crate::i18n::t("Customises the font used for code blocks and tool output."),
+        font_button("code-font", crate::font_picker::FontKind::Code, &state.prefs.code_font)));
+    rows.push(setting(p, "terminal-font", &crate::i18n::t("Terminal font"), &crate::i18n::t("Customises the font used by the terminal panel."),
+        font_button("terminal-font", crate::font_picker::FontKind::Terminal, &state.prefs.terminal_font)));
+    let kit = opencode_ui::palette::kit(p);
+    let size = state.prefs.terminal_font_size;
+    rows.push(setting(
+        p,
+        "terminal-font-size",
+        &crate::i18n::t("Terminal font size"),
+        &crate::i18n::t("Sets the character size of the terminal without scaling the rest of the app."),
+        rune_kit::Slider::new("terminal-font-size", size)
+            .range(9.0..=24.0)
+            .step(1.0)
+            .width(220.0)
+            .value_text(format!("{size:.0} pt"))
+            .on_change(move |s: &mut State, v, _committed| {
+                s.prefs.terminal_font_size = v;
+                crate::settings::save_prefs(s);
+            })
+            .build(&kit),
+    ));
+    let mut zoom_chips = row().key("ui-zoom").gap(4.0).center_y();
+    for (label, value) in [("80%", 0.8f32), ("90%", 0.9), ("100%", 1.0), ("110%", 1.1), ("125%", 1.25), ("150%", 1.5)] {
+        zoom_chips = zoom_chips.child(chip(p, &format!("zoom-{value}"), label, (state.prefs.ui_zoom - value).abs() < 0.01, move |s, _tx| {
+            s.prefs.ui_zoom = value;
+            crate::settings::save_prefs(s);
+            s.touch_chrome();
+        }));
+    }
+    rows.push(setting(p, "ui-zoom", &crate::i18n::t("Zoom"), &crate::i18n::t("Scales text and controls throughout the app."), zoom_chips));
     if matches!(state.prefs.background, Background::Starfield | Background::Warp) {
         let kit = opencode_ui::palette::kit(p);
         let hue = state.prefs.star_hue;
@@ -1594,13 +1712,29 @@ fn extensions(state: &State, p: &Pal) -> El {
     let mut files: Vec<String> = Vec::new();
     for command in &state.commands {
         match command.source.as_deref() {
-            Some("skill") => skills.push(setting(
-                p,
-                &format!("skill-{}", command.name),
-                &format!("/{}", command.name),
-                command.description.as_deref().unwrap_or(""),
-                text(crate::i18n::t("Skill")).font(opencode_ui::style::UI_SMALL).color(p.faint),
-            )),
+            Some("skill") => {
+                let target = command
+                    .source_info
+                    .as_ref()
+                    .and_then(|info| info.get("path"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&command.name)
+                    .to_owned();
+                let toggle_target = target.clone();
+                let enabled = !state.disabled_skills.contains(&target);
+                skills.push(setting(
+                    p,
+                    &format!("skill-{}", command.name),
+                    &format!("/{}", command.name),
+                    command.description.as_deref().unwrap_or(""),
+                    switch(p, &format!("skill-switch-{}", command.name), enabled, move |s| {
+                        let on = !s.disabled_skills.contains(&toggle_target);
+                        if on { s.disabled_skills.insert(toggle_target.clone()); } else { s.disabled_skills.remove(&toggle_target); }
+                        let _ = crate::toggle::set_resource_enabled("skills", &toggle_target, !on);
+                        crate::toggle::reload_pi(s);
+                    }),
+                ));
+            },
             Some("extension") => {
                 let path = command
                     .source_info
@@ -1617,20 +1751,22 @@ fn extensions(state: &State, p: &Pal) -> El {
     }
     let mut extension_rows = Vec::new();
     for file in &files {
-        let path = std::path::PathBuf::from(file);
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| file.clone());
-        let reveal = path.clone();
+        let name = crate::mcp::extension_name(file);
         extension_rows.push(setting(
             p,
             &format!("extension-{name}"),
             &name,
             file,
-            action(p, &format!("reveal-extension-{name}"), &crate::i18n::t("Reveal"), move |_s, tx| {
-                let _ = tx.reveal_path(&reveal);
-            }),
+            {
+                let toggle_target = file.clone();
+                let enabled = !state.disabled_extensions.contains(&toggle_target);
+                switch(p, &format!("ext-switch-{name}"), enabled, move |s| {
+                    let on = !s.disabled_extensions.contains(&toggle_target);
+                    if on { s.disabled_extensions.insert(toggle_target.clone()); } else { s.disabled_extensions.remove(&toggle_target); }
+                    let _ = crate::toggle::set_resource_enabled("extensions", &toggle_target, !on);
+                    crate::toggle::reload_pi(s);
+                })
+            },
         ));
     }
 
@@ -1651,24 +1787,36 @@ fn extensions(state: &State, p: &Pal) -> El {
             }
         }
     }
-    let mcp_rows: Vec<El> = if servers.is_empty() {
+    let configured = crate::mcp::load(state.cwd.as_deref(), &servers);
+    let mcp_rows: Vec<El> = if configured.is_empty() {
         vec![setting(
             p,
             "mcp-none",
-            &crate::i18n::t("No MCP server has been used in this session yet."),
-            &crate::i18n::t("A server appears here once a tool from it has run."),
+            &crate::i18n::t("No MCP server configured."),
+            &crate::i18n::t("Add servers to ~/.pi/agent/mcp.json or the project's .pi/mcp.json."),
             text("MCP").font(opencode_ui::style::UI_SMALL).color(p.faint),
         )]
     } else {
-        servers
+        configured
             .iter()
             .map(|server| {
                 setting(
                     p,
-                    &format!("mcp-{server}"),
-                    server,
-                    "mcp__",
-                    text(crate::i18n::t("MCP")).font(opencode_ui::style::UI_SMALL).color(p.muted),
+                    &format!("mcp-{}", server.name),
+                    &server.name,
+                    &server.summary,
+                    {
+                        let cwd = state.cwd.clone();
+                        let name = server.name.clone();
+                        let on = server.enabled;
+                        row().key(format!("mcp-ctl-{}", server.name)).gap(8.0).center_y().children([
+                            text(crate::i18n::t(server.origin.label())).font(opencode_ui::style::UI_SMALL).color(p.muted),
+                            switch(p, &format!("mcp-switch-{}", server.name), on, move |s| {
+                                let _ = crate::toggle::set_mcp_enabled(cwd.as_deref(), &name, !on);
+                                crate::toggle::reload_pi(s);
+                            }),
+                        ])
+                    },
                 )
             })
             .collect()
@@ -1891,6 +2039,15 @@ mod tests {
             background_media: Some("/tmp/wall.mp4".to_owned()),
             session_surface: Surface::Solid,
             session_hex: "#101820".to_owned(),
+            terminal_width: 420.0,
+            terminal_height: 264.5,
+            terminal_font_size: 13.0,
+            system_prompt_override: String::new(),
+            system_prompt_append: String::new(),
+            ui_font: String::new(),
+            code_font: String::new(),
+            terminal_font: String::new(),
+            ui_zoom: 1.0,
         };
         save(&dir, &saved).unwrap();
         assert_eq!(load(&dir), saved);

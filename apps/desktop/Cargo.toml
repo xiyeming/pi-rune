@@ -21,6 +21,7 @@ rune-theme-opencode = { workspace = true }
 # OpenCode's own design system and dialog code (MIT, sibling checkout): the dialog is not
 # re-implemented here, it is their `dialog_card`/`sized_modal` with pi's content in it.
 opencode-ui = { path = "../../../opencode-rune/crates/opencode-ui" }
+terminal = { path = "../../../opencode-rune/crates/terminal" }
 # The timeline itself, unpatched: `TimelineHost` is the whole seam (docs/reuse.md).
 session-view = { path = "../../../opencode-rune/crates/session-view" }
 opencode-kit = { path = "../../../opencode-rune/crates/opencode-kit" }
@@ -29,11 +30,13 @@ opencode-kit = { path = "../../../opencode-rune/crates/opencode-kit" }
 # colour to fade into), so this client sets it to zero while the panels are translucent.
 rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", features = ["panel"] }
 # Feature shim, see the workspace manifest.
+fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 rustls = { workspace = true }
 pi-protocol = { workspace = true }
 pi-supervisor = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
+portable-pty = "0.9.0"
 
 [lints]
 workspace = true

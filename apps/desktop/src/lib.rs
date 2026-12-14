@@ -13,16 +13,22 @@ pub mod attach;
 pub mod background;
 pub mod dialog;
 pub mod files;
+pub mod font_picker;
 pub mod host;
 pub mod i18n;
 pub mod keys;
+pub mod mcp;
 pub mod menu;
 pub mod palette;
 pub mod session_menu;
 pub mod settings;
 pub mod pi;
+pub mod pty;
+pub mod term;
+pub mod toggle;
 pub mod project_ui;
 pub mod projects;
+pub mod prompts;
 pub mod sessions;
 pub mod state;
 pub mod view;
@@ -62,6 +68,8 @@ fn setup(state: &mut State, waker: Waker) {
     state.session_sort = sessions::load_sort(&projects::config_dir());
     state.prefs = settings::load(&projects::config_dir());
     settings::apply_knobs(state);
+    state.prompts = crate::prompts::Drafts::from_prefs(&state.prefs);
+    toggle::load_disabled(state);
     // The ground is a file path: load it now that a waker exists, and ignore one that has gone.
     if let Some(path) = state.prefs.background_media.clone() {
         let path = PathBuf::from(path);

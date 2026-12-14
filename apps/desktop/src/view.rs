@@ -25,6 +25,8 @@ use crate::state::State;
 
 /// Desktop's shell inset (`--shell-inline-inset`, 8 pt) and the panel's corner radius.
 const SHELL_INSET: f32 = 8.0;
+/// The conversation column never shrinks below this while the terminal grows.
+const MIN_SESSION_W: f32 = 440.0;
 const PANEL_RADIUS: f32 = 10.0;
 
 thread_local! {
@@ -33,7 +35,7 @@ thread_local! {
 }
 
 /// The active palette. `pal` memoizes per appearance, so this is a cached `Arc` clone.
-fn palette() -> std::sync::Arc<Pal> {
+pub(crate) fn palette() -> std::sync::Arc<Pal> {
     pal(DARK.with(Cell::get))
 }
 
@@ -53,6 +55,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // window takes the timeline's wide paddings away (`session_view::style::set_narrow`, which
     // the reference's own host calls before building them).
     let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
+    // Whole-window zoom like Chromium's setZoomFactor (opencode-rune `shell/view/mod.rs`):
+    // composited with the OS accessibility text scale so every size, border and icon follows.
+    let text_scale = cx.system_text_scale();
+    cx.zoom((state.prefs.ui_zoom * text_scale).clamp(0.6, 2.0));
     let narrow = win[0] < NARROW_W;
     session_view::style::set_narrow(narrow);
     if NARROW_SEEN.with(|seen| seen.replace(Some(narrow))) != Some(narrow) {
@@ -187,6 +193,68 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     // Wide: the list is the shell's first column. Narrow: it is a drawer over the session
     // column, and the panel takes the whole width.
+    let panel = if state.terminal_open
+        && state.prefs.terminal == crate::settings::TerminalPlacement::Bottom
+    {
+        // Drag the top edge of the bottom terminal to change its height; the grab strip
+        // overlaps the 8 pt gap (negative top margin) so the visible gap stays 8 pt.
+        let max_h = (win[1] - 240.0 - 2.0 * SHELL_INSET).max(164.5);
+        let term_h = state.prefs.terminal_height.clamp(164.5, max_h);
+        col()
+            .w_full()
+            .h_full()
+            .gap(SHELL_INSET)
+            .child(panel.grow(1.0).shrink().min_w(0.0))
+            .child(
+                col()
+                    .key("terminal-slot-bottom")
+                    .w_full()
+                    .h(term_h + SHELL_INSET)
+                    .pb(SHELL_INSET)
+                    .child(
+                        rune::el()
+                            .key("terminal-splitter-h")
+                            .w_full()
+                            .h(8.0)
+                            .mt(-8.0)
+                            .hover(p.accent.alpha(0.45))
+                            .hit()
+                            .on_drag(|s: &mut State, drag, _tx| match drag.phase {
+                                rune::Phase::Down => {
+                                    s.terminal_drag_start_h = Some(s.prefs.terminal_height);
+                                }
+                                rune::Phase::Move => {
+                                    if let Some(start) = s.terminal_drag_start_h {
+                                        let max = 800.0f32;
+                                        s.prefs.terminal_height =
+                                            (start - drag.dy).round().clamp(164.5, max);
+                                        s.touch_chrome();
+                                    }
+                                }
+                                rune::Phase::Up => {
+                                    s.terminal_drag_start_h = None;
+                                    crate::settings::save_prefs(s);
+                                }
+                            }),
+                    )
+                    .child(
+                        col()
+                            .w_full()
+                            .grow(1.0)
+                            .shrink()
+                            .children(crate::term::panel(state, p, win)),
+                    ),
+            )
+    } else {
+        panel
+    };
+    // The splitter is a normal 6 pt strip beside the side panel: an absolute overlay positions
+    // against the window, not this row, and dragging it did nothing. Drag right -> narrower.
+    // Clamp on every frame, not only inside the drag handler: opening the terminal with a saved
+    // width, or shrinking the window, must not squeeze the conversation column below MIN_SESSION_W.
+    let aside_w = if aside { SIDEBAR_W } else { 0.0 };
+    let term_room = (win[0] - aside_w - MIN_SESSION_W - 3.0 * SHELL_INSET).clamp(200.0, 720.0);
+    let term_w = state.prefs.terminal_width.clamp(200.0, term_room);
     let shell = row()
         .key("shell")
         .w_full()
@@ -195,7 +263,53 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         // the window is the same 8 pt that separates them from each other.
         .gap(SHELL_INSET)
         .children(aside.then(|| sidebar(state, p)))
-        .child(panel.grow(1.0).shrink().min_w(0.0));
+        .child(panel.grow(1.0).shrink().min_w(0.0))
+        .children(
+            (state.terminal_open
+                && state.prefs.terminal == crate::settings::TerminalPlacement::Side)
+                .then(|| {
+                    row()
+                        .key("terminal-slot-side")
+                        // Overlap the grab strip into the gap so the visible gap between the
+                        // session column and the terminal is the same 8 pt as between sidebar
+                        // and session column (it used to be 8 + 8 = 16 pt).
+                        .w(term_w)
+                        .h_full()
+                        .child(
+                            rune::el()
+                                .key("terminal-splitter")
+                                .w(8.0)
+                                .ml(-8.0)
+                                .h_full()
+                                .hover(p.accent.alpha(0.45))
+                                .hit()
+                                .on_drag(move |s: &mut State, drag, _tx| match drag.phase {
+                                    rune::Phase::Down => {
+                                        s.terminal_drag_start = Some(term_w);
+                                    }
+                                    rune::Phase::Move => {
+                                        if let Some(start) = s.terminal_drag_start {
+                                            s.prefs.terminal_width =
+                                                (start - drag.dx).round().clamp(200.0, term_room);
+                                            s.touch_chrome();
+                                        }
+                                    }
+                                    rune::Phase::Up => {
+                                        s.terminal_drag_start = None;
+                                        crate::settings::save_prefs(s);
+                                    }
+                                }),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .h_full()
+                                .children(crate::term::panel(state, p, win)),
+                        )
+                }),
+        );
 
     // Two keys, both load-bearing: `window` is what the reference's own overlays measure
     // themselves against (`rune::memo::layout_with("window", …)` — the toast stack lifts clear of
@@ -248,6 +362,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = session_view::pickers::view::layer(state, p).into_iter().fold(root, El::child);
     // ⌘K's box sits under pi's own requests: a request is the task, the palette is a detour.
     let root = crate::palette::layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::font_picker::layer(state, cx).into_iter().fold(root, El::child);
     // The client's own confirmation card, over everything but the notices.
     let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
     // The narrow drawer, over the session column and under the menus.
@@ -373,12 +488,14 @@ fn sidebar(state: &State, p: &Pal) -> El {
                 .radius(6.0)
                 // A row is a tint on the panel, not a card of its own: with the panel translucent,
                 // an opaque fill would punch a hole in the glass.
+                // Tints, not slabs: `row_active`/`hover` are near-white in the dark theme, and at
+                // the panel's alpha they washed the whole row out.
                 .fill(if open {
-                    crate::settings::surface(&state.prefs, p.row_active)
+                    p.row_active.alpha(state.prefs.panel_alpha * 0.55)
                 } else {
                     rune::Color::TRANSPARENT
                 })
-                .hover(crate::settings::surface(&state.prefs, p.hover))
+                .hover(p.hover.alpha(state.prefs.panel_alpha * 0.35))
                 // A row truncates, so the whole title stays a hover away — and the path, which is
                 // what tells two same-named sessions apart.
                 .help(format!("{}\n{}", session.title, session.path.display()))

@@ -13,7 +13,66 @@ use crate::state::State;
 /// Two of them today: Ctrl+O adds a project, and the rest is the palette's (⌘K / ⇧⌘P). Capture
 /// phase matters for both — the composer holds focus almost all the time, and a text field would
 /// otherwise swallow the chord.
+/// A Ctrl+Shift+<letter> chord, in any of the shapes the platform delivers it: as `Key::Command`
+/// (with ctrl or cmd held) or as the shifted `Key::Text`.
+///
+/// The user's desktop keeps its own Ctrl+K / Cmd+Shift+P style shortcuts, so the client's two are
+/// plain **Ctrl+Shift+P** (palette) and **Ctrl+Shift+T** (terminal).
+pub fn ctrl_shift(ev: &KeyEvent, c: char) -> bool {
+    if !ev.mods.shift {
+        return false;
+    }
+    match &ev.key {
+        Key::Command(key) => key.eq_ignore_ascii_case(&c) && (ev.mods.ctrl || ev.mods.cmd),
+        Key::Text(text) => ev.mods.ctrl && text.eq_ignore_ascii_case(&c.to_string()),
+        _ => false,
+    }
+}
+
+/// What a key sends to the shell, when the terminal has the keyboard.
+fn terminal_bytes(ev: &KeyEvent) -> Option<Vec<u8>> {
+    let seq: &[u8] = match &ev.key {
+        Key::Text(text) if !ev.mods.ctrl && !ev.mods.cmd => return Some(text.clone().into_bytes()),
+        Key::Enter => b"\r",
+        Key::Backspace => b"\x7f",
+        Key::Tab => b"\t",
+        Key::Up => b"\x1b[A",
+        Key::Down => b"\x1b[B",
+        Key::Right => b"\x1b[C",
+        Key::Left => b"\x1b[D",
+        Key::Home => b"\x1b[H",
+        Key::End => b"\x1b[F",
+        Key::Command(c) if ev.mods.ctrl => {
+            let byte = (*c as u8) & 0x1f;
+            return Some(vec![byte]);
+        }
+        _ => return None,
+    };
+    Some(seq.to_vec())
+}
+
 pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Ctrl+Shift+T: the terminal panel. Works even with a request up: it is the client's, not the
+    // conversation's.
+    if ctrl_shift(ev, 't') {
+        crate::term::toggle(state);
+        return true;
+    }
+    // The terminal owns the keyboard while it is focused: Escape gives it back, everything a
+    // shell understands goes to the PTY, and the rest is swallowed so the composer never sees it.
+    if state.terminal_open && state.terminal_focused {
+        if ev.key == Key::Escape {
+            state.terminal_focused = false;
+            state.touch_chrome();
+            return true;
+        }
+        if let Some(bytes) = terminal_bytes(ev)
+            && let Some(term) = state.terminal.as_ref()
+        {
+            let _ = term.write_bytes(&bytes);
+        }
+        return true;
+    }
     if ev.is_command('o') {
         // With a pi request waiting, the request is the task; a folder dialog on top of it is two
         // modals deep.
@@ -63,6 +122,9 @@ pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 
     // The palette, when it is open, owns the arrows and Escape: it sits above everything but a
     // pi request, and ⌘K never opens one over a request.
+    if let Some(handled) = crate::font_picker::keys(state, ev, _tx) {
+        return handled;
+    }
     if let Some(handled) = crate::palette::keys(state, ev, _tx) {
         return handled;
     }
@@ -188,5 +250,39 @@ fn rich_keys(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
             Some(true)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::state::State;
+
+    fn key(key: Key) -> KeyEvent {
+        KeyEvent { key, mods: rune::Mods::default() }
+    }
+
+    #[test]
+    fn a_focused_terminal_receives_typing_enter_and_arrows_and_escape_gives_it_back() {
+        let mut state = State::default();
+        state.terminal = crate::term::Terminal::start(None, 60, 12, std::sync::Arc::new(|| {}) as rune::Waker).ok();
+        assert!(state.terminal.is_some(), "a shell");
+        state.terminal_open = true;
+        state.terminal_focused = true;
+        let mut tx = Tx::default();
+
+        assert_eq!(terminal_bytes(&key(Key::Text("ls".into()))), Some(b"ls".to_vec()));
+        assert_eq!(terminal_bytes(&key(Key::Enter)), Some(b"\r".to_vec()));
+        assert_eq!(terminal_bytes(&key(Key::Backspace)), Some(b"\x7f".to_vec()));
+        assert_eq!(terminal_bytes(&key(Key::Up)), Some(b"\x1b[A".to_vec()));
+        let ctrl_c = KeyEvent { key: Key::Command('c'), mods: rune::Mods { ctrl: true, ..rune::Mods::default() } };
+        assert_eq!(terminal_bytes(&ctrl_c), Some(vec![0x03]));
+
+        assert!(on_capture(&mut state, &key(Key::Escape), &mut tx), "Escape is taken");
+        assert!(!state.terminal_focused, "and hands the keyboard back");
+
+        // Unfocused, typing is no longer the terminal's.
+        assert!(!on_capture(&mut state, &key(Key::Text("x".into())), &mut tx));
     }
 }

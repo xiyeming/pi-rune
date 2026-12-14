@@ -94,22 +94,28 @@ Deliberate boundaries:
 
 ## Roadmap
 
-Done (M0–M2): protocol, supervision, timeline/composer via the reference, dialogs/docks, session
+Done (M0–M3): protocol, supervision, timeline/composer via the reference, dialogs/docks, session
 list (filter/sort/drag/menu), projects + welcome page, palette, i18n (en/zh), settings screen,
 theming, panel glass and background presets/media, extension UI surfaces.
 
+Recently landed:
+
+- **Terminal panel** — a real PTY + VT surface placed side or bottom, with drag-to-resize width/height,
+  per-cell colours and cursor, paste, and immediate echo driven by the frame waker.
+- **MCP / extensions / skills toggles** — reads global and project config (project wins), writes pi's
+  own files and calls `/reload` for instant effect.
+- **Prompt files** — edits global `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` and the project's
+  `.pi/` files directly, with atomic writes and hot reload.
+- **Fonts & zoom** — system font scan with a searchable picker (UI / code / terminal), independent
+  terminal font size, and whole-window zoom (`cx.zoom`).
+
 Next:
 
-- **Terminal panel** — a real PTY + VT surface inside the session column, placed side or bottom
-  (`Terminal placement` is already a preference). Reference: opencode-rune `crates/terminal`.
-- **Files & Git panel** — workspace tree, `git status` changes, diffs (via `opencode-code-view`),
-  branch switch.
+- **Files & Git panel** — workspace tree, `git status` changes, diffs (via `opencode-code-view`), branch switch.
 - **Session tree** — `get_tree` / `get_fork_messages` with fork from any user message.
-- **MCP / extensions management** — enable/disable by editing pi's settings, with verification.
-- **Backgrounds, deeper** — shader-grade fluid noise, constellation lines, waves, cyber grid;
-  per-preset intensity.
-- **Multi-process tabs** — one `pi` child per project, hibernating when idle, so switching is instant.
-- **Fonts & zoom** — UI/code/terminal font slots and app zoom, once Rune exposes setters for them.
+- **Backgrounds, advanced** — shader fluid noise, constellation links, waves, cyber grid; per-preset intensity.
+- **Multi-process tabs** — one `pi` child per project, idle sleep, instant switching.
+- **Engineering** — zero-rebuild terminal drag (`Live`), `LICENSE`, CI, `pi-client` → `pi-rune` config migration.
 
 ## Docs
 

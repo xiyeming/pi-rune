@@ -78,6 +78,11 @@ impl ComposerHost for State {
 
     /// Keys in the composer: the `/` and `@` menus take the four that move and accept a row.
     fn composer_on_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        // A key reaching the composer means it has the keyboard again.
+        if self.terminal_focused {
+            self.terminal_focused = false;
+            self.touch_chrome();
+        }
         crate::menu::on_key(self, ev, tx)
     }
 

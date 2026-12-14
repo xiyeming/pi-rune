@@ -13,6 +13,7 @@ use rune::{Tx, Waker};
 use crate::apply;
 use crate::state::State;
 
+
 /// Starts pi in `dir` (defaulting to the process working directory) and asks for its state.
 pub fn start(state: &mut State, waker: Waker, dir: Option<PathBuf>) {
     let wake = {
@@ -32,6 +33,7 @@ pub fn start(state: &mut State, waker: Waker, dir: Option<PathBuf>) {
         .collect();
     if let Some(cwd) = &cwd {
         state.cwd = Some(cwd.to_string_lossy().into_owned());
+        state.prompts.ensure(state.cwd.as_deref());
         state.files = crate::files::index(cwd);
         adopt_project(state, cwd);
         // The project's sessions come with it: the same rescan the sidebar uses (hidden ones out,
@@ -201,6 +203,12 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     let mut changed = session_view::poll(state, seconds, tx);
     changed |= clock_driven;
+    // The terminal's VT advances only when its shell produced bytes: feed them, and repaint.
+    if let Some(term) = state.terminal.as_ref()
+        && term.tick()
+    {
+        changed = true;
+    }
 
     let Some(supervisor) = state.supervisor.as_mut() else {
         return changed;

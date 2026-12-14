@@ -43,6 +43,7 @@ pub enum Action {
     ExportSession,
     AddProject,
     Home,
+    Terminal,
 }
 
 /// One row: what it reads as, and what it does.
@@ -222,15 +223,9 @@ pub fn toggle(state: &mut State) {
 /// Capture phase, because a text field owns ⌘K-adjacent chords otherwise: the composer has focus
 /// almost all the time, and a shortcut that only works when nothing is focused is not a shortcut.
 pub fn on_key_capture(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    // ⇧⌘P is the chord that survives: ⌘K is taken by a system-wide launcher on at least one
-    // machine this ships to, and a shortcut the window never receives is not a shortcut. Both
-    // stay bound, because where ⌘K is free it is the shorter one.
-    let chord = if ev.is_command('p') {
-        ev.mods.shift
-    } else {
-        ev.is_command('k')
-    };
-    if !chord {
+    // Ctrl+Shift+P. ⌘K and the system's own chord were taken by the desktop on the machine this
+    // ships to, and a shortcut the window never receives is not a shortcut.
+    if !crate::keys::ctrl_shift(ev, 'p') {
         return false;
     }
     // A pi request owns the window while it is up: answering it comes first.
@@ -308,6 +303,7 @@ pub fn run(state: &mut State, tx: &mut Tx) {
         }
         Action::AttachFiles => crate::host::open_files(tx),
         Action::AttachFolder => crate::host::open_folder(tx),
+        Action::Terminal => crate::term::toggle(state),
         Action::Home => crate::project_ui::ask_close(state),
         Action::AddProject => crate::project_ui::add_project(tx),
         Action::ImportSession => crate::host::import_sessions(tx),
@@ -609,32 +605,30 @@ mod tests {
     }
 
     #[test]
-    fn cmd_k_toggles_but_never_over_a_pi_request() {
+    fn ctrl_shift_p_toggles_but_never_over_a_pi_request() {
         let mut state = state_with("", &[]);
         let mut tx = Tx::default();
         state.palette = None;
-        let cmd_k = KeyEvent { key: Key::Command('k'), mods: rune::Mods { ctrl: true, ..rune::Mods::default() } };
-        assert!(on_key_capture(&mut state, &cmd_k, &mut tx));
-        assert!(state.palette.is_some());
-        assert!(on_key_capture(&mut state, &cmd_k, &mut tx));
-        assert!(state.palette.is_none());
-
-        // ⇧⌘P is the same switch, for machines where ⌘K belongs to the system launcher. A bare
-        // ⌘P is a different key and stays free.
-        let shift_cmd_p = KeyEvent {
+        let chord = KeyEvent {
+            key: Key::Text("P".into()),
+            mods: rune::Mods { ctrl: true, shift: true, ..rune::Mods::default() },
+        };
+        let command_p = KeyEvent {
             key: Key::Command('p'),
             mods: rune::Mods { ctrl: true, shift: true, ..rune::Mods::default() },
         };
-        let bare_cmd_p = KeyEvent {
-            key: Key::Command('p'),
+        assert!(on_key_capture(&mut state, &chord, &mut tx), "Ctrl+Shift+P as text");
+        assert!(state.palette.is_some());
+        assert!(on_key_capture(&mut state, &command_p, &mut tx), "and as Command");
+        assert!(state.palette.is_none());
+        // Bare Ctrl+K no longer toggles: it belongs to the desktop.
+        let ctrl_k = KeyEvent {
+            key: Key::Command('k'),
             mods: rune::Mods { ctrl: true, ..rune::Mods::default() },
         };
-        assert!(!on_key_capture(&mut state, &bare_cmd_p, &mut tx));
-        assert!(on_key_capture(&mut state, &shift_cmd_p, &mut tx));
-        assert!(state.palette.is_some());
-        close(&mut state);
+        assert!(!on_key_capture(&mut state, &ctrl_k, &mut tx));
 
-        // With a request waiting, ⌘K stays out of the way.
+        // With a request waiting, the chord stays out of the way.
         state.dialog = Some(crate::state::Dialog {
             request: pi_protocol::ui::UiRequest::from_value(&serde_json::json!({
                 "type": "extension_ui_request", "id": "k1", "method": "confirm", "title": "Allow?"
@@ -644,8 +638,7 @@ mod tests {
             typing: false,
             rich: None,
         });
-        assert!(!on_key_capture(&mut state, &cmd_k, &mut tx));
+        assert!(!on_key_capture(&mut state, &command_p, &mut tx));
         assert!(state.palette.is_none());
-        assert!(!on_key_capture(&mut state, &shift_cmd_p, &mut tx), "a request comes first");
     }
 }

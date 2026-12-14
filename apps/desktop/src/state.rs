@@ -185,9 +185,20 @@ pub struct State {
     pub clock: f64,
     /// The client's own preferences (`settings.json`): the theme, and whether to reopen the last
     /// project on launch.
+    pub prompts: crate::prompts::Drafts,
     pub prefs: crate::settings::Prefs,
     /// The settings screen, when it is open, and which page it shows.
     pub settings_page: Option<crate::settings::Page>,
+    /// The terminal panel: a local shell in the reference's VT engine.
+    pub terminal: Option<crate::term::Terminal>,
+    /// The terminal panel is shown.
+    pub terminal_open: bool,
+    /// Where the width drag on the terminal's splitter started.
+    pub terminal_drag_start: Option<f32>,
+    pub terminal_drag_start_h: Option<f32>,
+    /// The terminal has the keyboard (a press inside the panel takes it; a key reaching the
+    /// composer hands it back).
+    pub terminal_focused: bool,
     /// The ground's image or video, when one is chosen (`Prefs.background_media`).
     pub background_media: Option<crate::background::Media>,
     /// How the sidebar orders sessions (persisted in `session-sort.json`).
@@ -210,6 +221,9 @@ pub struct State {
     /// The highlighted row in whichever composer menu is open.
     pub menu_index: usize,
     /// ⌘K's box (client actions and pi's commands), when it is open.
+    pub disabled_skills: std::collections::HashSet<String>,
+    pub disabled_extensions: std::collections::HashSet<String>,
+    pub font_picker: Option<crate::font_picker::FontPicker>,
     pub palette: Option<crate::palette::Palette>,
     /// The reference's popup menus (in-window `menu-v2` surfaces): a session row's context menu
     /// is one. It brings row metrics, keyboard traversal and outside-press dismissal with it.
@@ -290,8 +304,14 @@ impl Default for State {
             knobs: rune_knobs::Knobs::default(),
             clock: 0.0,
             cwd: None,
+            prompts: crate::prompts::Drafts::default(),
             prefs: crate::settings::Prefs::default(),
             background_media: None,
+            terminal: None,
+            terminal_open: false,
+            terminal_focused: false,
+            terminal_drag_start: None,
+            terminal_drag_start_h: None,
             settings_page: None,
             session_sort: crate::sessions::Sort::default(),
             sessions_dirty: false,
@@ -302,6 +322,9 @@ impl Default for State {
             files: Vec::new(),
             menu_index: 0,
             add_menu_open: false,
+            disabled_skills: std::collections::HashSet::new(),
+            disabled_extensions: std::collections::HashSet::new(),
+            font_picker: None,
             palette: None,
             popup: opencode_ui::popup::Popup::new(),
             projects: crate::projects::Projects::default(),
