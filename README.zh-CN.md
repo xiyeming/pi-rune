@@ -1,4 +1,4 @@
-# pi-client
+# pi-rune
 
 [English](README.md) | **简体中文**
 
@@ -8,7 +8,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 
 界面基于 OpenCode Desktop 的 Rune 参考实现构建：`session-view`（会话时间线、输入框、模型选择器）、`opencode-ui`（调色板、对话框、弹层、通知、控件）、`opencode-kit`（模型类型）与 `rune-theme-opencode`（图标）都以 **path 依赖**复用，而不是重写一份。
 
-![pi-client 主界面](docs/screenshots/main.png)
+![pi-rune 主界面](docs/screenshots/main.png)
 
 ## 功能
 
