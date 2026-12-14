@@ -1,0 +1,910 @@
+//! pi client: a native Rune window over `pi --mode rpc`.
+//!
+//! * [`state`] — the transcript model and its invariants.
+//! * [`apply`] — wire record → state, pure and unit-tested.
+//! * [`pi`] — the child process wiring (`setup` starts it, `poll` drains it).
+//! * [`view`] — the window.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod apply;
+pub mod attach;
+pub mod background;
+pub mod dialog;
+pub mod files;
+pub mod host;
+pub mod i18n;
+pub mod keys;
+pub mod menu;
+pub mod palette;
+pub mod session_menu;
+pub mod settings;
+pub mod pi;
+pub mod project_ui;
+pub mod projects;
+pub mod sessions;
+pub mod state;
+pub mod view;
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use rune::{App, AppSpec, Waker};
+
+/// Whether this run is a tooling run (`--snap`, `--tree`, `--scene`, …).
+///
+/// A still is a still: spawning a real `pi` for one makes the picture depend on the machine's
+/// session files, and makes every snapshot wait for a child process. The binary sets this from
+/// its own argv, which is the only place that knows.
+pub static TOOLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn tooling() -> bool {
+    TOOLING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A `--scene home` still: no project, so the welcome page is what gets drawn. The tooling branch
+/// normally borrows the process's cwd as the project so every shell scene has one.
+pub static FORCE_HOME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+use crate::state::State;
+
+// Rune's `AppSpec` hooks are plain `fn` pointers, so the launch directory travels through a
+// thread-local set before `init` runs.
+thread_local! {
+    static START_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+fn setup(state: &mut State, waker: Waker) {
+    // The project list is the client's, so it is read before pi starts: the start directory is the
+    // `--dir` argument when given, else the project that was open last, else the process's cwd.
+    state.projects = projects::load(&projects::config_dir());
+    state.session_sort = sessions::load_sort(&projects::config_dir());
+    state.prefs = settings::load(&projects::config_dir());
+    settings::apply_knobs(state);
+    // The ground is a file path: load it now that a waker exists, and ignore one that has gone.
+    if let Some(path) = state.prefs.background_media.clone() {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            state.pi_waker = Some(waker.clone());
+            background::load(state, &path);
+        } else {
+            state.prefs.background_media = None;
+        }
+    }
+    eprintln!("pi-client: prefs {:?} from {:?}", state.prefs, projects::config_dir());
+    if !state.prefs.open_last_project {
+        // "Start on the home page every time": the remembered project is not reopened.
+        state.projects.active = None;
+    }
+    let asked = START_DIR.with_borrow(|dir| dir.clone());
+    let remembered = state
+        .projects
+        .active
+        .clone()
+        .filter(|path| path.is_dir());
+    if tooling() {
+        // The shell, without the child: a scene draws what it authored.
+        let dir = if FORCE_HOME.load(std::sync::atomic::Ordering::Relaxed) {
+            None
+        } else {
+            asked.or(remembered).or_else(|| std::env::current_dir().ok())
+        };
+        // No scan either: the scene authored the list, and a still that reads this machine's
+        // session directory is a still of this machine, not of the UI.
+        if let Some(dir) = dir {
+            state.cwd = Some(dir.to_string_lossy().into_owned());
+            state.projects.active = Some(dir);
+        }
+        state.pi_waker = Some(waker);
+        state.identity_loaded = true;
+        state.touch_chrome();
+        return;
+    }
+    match asked.or(remembered) {
+        Some(dir) => pi::start(state, waker, Some(dir)),
+        // No project yet: no child process either. The window opens on the welcome page, which is
+        // where a folder is chosen — silently adopting the process's cwd hid that decision.
+        None => {
+            state.pi_waker = Some(waker);
+            state.cwd = None;
+            state.identity_loaded = true;
+            state.touch_chrome();
+        }
+    }
+}
+
+/// Opens the window. `dir` is the workspace pi runs in (defaults to the current directory).
+pub fn run(dir: Option<PathBuf>) {
+    START_DIR.with_borrow_mut(|slot| *slot = dir);
+
+    let mut spec = AppSpec::new("pi", (900.0, 720.0), State::default, view::view);
+    spec.min_size = Some((560.0, 420.0));
+    spec.scenes = &[
+        ("demo", demo_scene),
+        ("dialog-confirm", dialog_confirm),
+        ("dialog-select", dialog_select),
+        ("dialog-input", dialog_input),
+        ("queue", queue_scene),
+        ("attachments", attachments_scene),
+        ("add-menu", add_menu_scene),
+        ("slash-menu", slash_menu_scene),
+        ("shell-mode", shell_mode_scene),
+        ("pills", pills_scene),
+        ("levels", levels_scene),
+        ("turn-error", turn_error_scene),
+        ("turn-stopped", turn_stopped_scene),
+        ("turn-retry", turn_retry_scene),
+        ("dock-confirm", dock_confirm_scene),
+        ("dock-select", dock_select_scene),
+        ("dock-options", dock_options_scene),
+        ("dock-typing", dock_typing_scene),
+        ("ask-single", |s| rich_scene(s, "single", false)),
+        ("ask-multi", |s| rich_scene(s, "multi", false)),
+        ("ask-single-input", |s| rich_scene(s, "single", true)),
+        ("ask-multi-input", |s| rich_scene(s, "multi", true)),
+        ("ask-text", |s| rich_scene(s, "text", true)),
+        ("ask-long", ask_long_scene),
+        ("image-message", |s| image_message_scene(s, IMAGE_PNG)),
+        ("compaction", compaction_scene),
+        ("palette", palette_scene),
+        ("notice", notice_scene),
+        ("home", |_s| {}),
+        ("projects", projects_scene),
+        ("close-confirm", |s| {
+            projects_scene(s);
+            crate::project_ui::ask_close(s);
+        }),
+        // The extension half of the UI: status chip, widget above the composer, notice, title.
+        ("extension-ui", |s| {
+            demo_scene(s);
+            s.statuses.insert("demo".into(), "demo: working".into());
+            s.widgets.insert(
+                "demo".into(),
+                crate::state::Widget {
+                    lines: vec!["── demo widget ──".into(), "line one".into(), "line two".into()],
+                    placement: pi_protocol::ui::WidgetPlacement::AboveEditor,
+                },
+            );
+            s.window_title = Some("pi - named by an extension".into());
+            s.touch_chrome();
+        }),
+        ("settings", |s| {
+            projects_scene(s);
+            s.settings_page = Some(crate::settings::Page::General);
+        }),
+        ("settings-appearance", |s| {
+            projects_scene(s);
+            s.settings_page = Some(crate::settings::Page::Appearance);
+        }),
+        ("settings-shortcuts", |s| {
+            projects_scene(s);
+            s.settings_page = Some(crate::settings::Page::Shortcuts);
+        }),
+        ("settings-projects", |s| {
+            projects_scene(s);
+            s.settings_page = Some(crate::settings::Page::Projects);
+        }),
+        ("settings-notifications", |s| {
+            projects_scene(s);
+            s.settings_page = Some(crate::settings::Page::Notifications);
+        }),
+        ("settings-extensions", |s| {
+            projects_scene(s);
+            s.commands = vec![
+                command("skill:pi-subagents", "Delegate work to Pi subagents"),
+                command("review", "Review the working tree"),
+            ];
+            s.commands[0].source = Some("skill".into());
+            s.commands[1].source = Some("extension".into());
+            s.commands[1].source_info = Some(serde_json::json!({
+                "path": "/home/u/.pi/agent/extensions/review.ts"
+            }));
+            s.settings_page = Some(crate::settings::Page::Extensions);
+        }),
+        ("settings-about", |s| {
+            projects_scene(s);
+            s.settings_page = Some(crate::settings::Page::About);
+        }),
+        ("project-menu", |s| {
+            projects_scene(s);
+            let mut tx = rune::Tx::default();
+            crate::project_ui::open_menu(s, &mut tx);
+        }),
+        ("project-remove", |s| {
+            projects_scene(s);
+            if let Some(project) = s.projects.active_project() {
+                s.confirm = Some(crate::state::Confirm {
+                    title: "Remove from list?".to_owned(),
+                    subject: project.name.clone(),
+                    detail: project.path.display().to_string(),
+                    note: "The directory and its sessions stay on disk.".to_owned(),
+                    ok: "Remove".to_owned(),
+                    danger: true,
+                    action: crate::state::ConfirmAction::ForgetProject(project.path.clone()),
+                });
+            }
+        }),
+        // The dragged row faded, its landing line drawn.
+        // The aside collapsed: the header's toggle is the way back.
+        ("sidebar-collapsed", |s| {
+            demo_scene(s);
+            s.sidebar_collapsed = true;
+        }),
+        ("session-drag", |s| {
+            demo_scene(s);
+            s.sessions = (0..6)
+                .map(|at| crate::sessions::Session {
+                    path: std::path::PathBuf::from(format!("/home/u/.pi/agent/sessions/--a--/{at}.jsonl")),
+                    id: format!("d{at}"),
+                    name: None,
+                    title: format!("session {at}"),
+                    created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+                })
+                .collect();
+            s.session_drag = Some(crate::state::SessionDrag { from: 0, to: 3 });
+            s.touch_chrome();
+        }),
+        ("session-delete", |s| {
+            demo_scene(s);
+            s.confirm = Some(crate::state::Confirm {
+                title: "Delete this session for good?".to_owned(),
+                subject: "用 ask_user 让我单选".to_owned(),
+                detail: "/home/u/.pi/agent/sessions/--home-u-app--/1_a.jsonl".to_owned(),
+                note: "The .jsonl file is deleted. This cannot be undone.".to_owned(),
+                ok: "Delete".to_owned(),
+                danger: true,
+                action: crate::state::ConfirmAction::DeleteSession(std::path::PathBuf::from(
+                    "/home/u/.pi/agent/sessions/--home-u-app--/1_a.jsonl",
+                )),
+            });
+        }),
+        // Snap it narrow: `--scene drawer --size 560x760`.
+        ("drawer", |s| {
+            demo_scene(s);
+            s.sidebar_open = true;
+        }),
+        ("session-menu", session_menu_scene),
+        ("rename", rename_scene),
+    ];
+    spec.setup = Some(setup);
+    spec.poll = Some(pi::poll);
+    spec.on_key = Some(keys::on_key);
+    App::new(spec)
+        .init(State::default)
+        // ⌘K has to beat the composer to the key: the input box holds focus almost all the time.
+        .on_key_capture(keys::on_capture)
+        .on_close(pi::shutdown)
+        .run();
+}
+
+/// Checks the whole non-visual path against the installed `pi`: spawn, `get_state`, `get_messages`,
+/// `get_commands`, through the same reducer the window uses. Returns a one-line summary.
+///
+/// This exists so a broken install, a changed protocol, or a regression in `apply` is one command
+/// away from a clear answer — `pi-client --selftest` — instead of a blank window.
+pub fn selftest(dir: Option<PathBuf>) -> Result<String, String> {
+    use pi_supervisor::{Config, Supervisor};
+
+    let cwd = dir.or_else(|| std::env::current_dir().ok());
+    let mut supervisor = Supervisor::spawn(
+        Config {
+            program: "pi".into(),
+            args: vec!["--mode".into(), "rpc".into()],
+            cwd,
+            env: Vec::new(),
+        },
+        || {},
+    );
+
+    let outcome = selftest_probe(&mut supervisor);
+    // Every path, including the timeout and the early error returns, must stop the child: a
+    // diagnostic command that leaks a `pi` process would be worse than no diagnostic.
+    supervisor.shutdown();
+    outcome
+}
+
+fn selftest_probe(supervisor: &mut pi_supervisor::Supervisor) -> Result<String, String> {
+    use std::time::{Duration, Instant};
+
+    use pi_protocol::Command;
+    use pi_supervisor::Status;
+
+    supervisor.send("state", &Command::GetState);
+    supervisor.send("messages", &Command::GetMessages);
+    supervisor.send("commands", &Command::GetCommands);
+
+    let mut state = State::default();
+    state.history_pending = true;
+    let mut answered = 0u8;
+    let mut commands = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(20);
+
+    while Instant::now() < deadline {
+        supervisor.poll(Instant::now());
+        for note in supervisor.drain_notes() {
+            if let pi_supervisor::Note::Exited { code } = note {
+                let tail = supervisor.stderr_tail().join(" / ");
+                return Err(format!("pi exited ({code:?}) during selftest: {tail}"));
+            }
+        }
+        for record in supervisor.drain() {
+            if let pi_protocol::record::Record::Response(response) = &record {
+                if response.command == "get_commands" {
+                    commands = response
+                        .parsed::<pi_protocol::response::Commands>()
+                        .map(|c| c.commands.len())
+                        .unwrap_or(0);
+                }
+                if response.success {
+                    answered += 1;
+                }
+            }
+            apply::apply(&mut state, record);
+        }
+        if answered >= 3 {
+            let model = state.identity.model.clone().unwrap_or_else(|| "no model".into());
+            let id = state.identity.session_id.clone().unwrap_or_else(|| "no session".into());
+            return Ok(format!(
+                "ok: {model} · session {id} · {} messages · {commands} commands",
+                state.transcript.messages.len()
+            ));
+        }
+        if matches!(supervisor.status(), Status::Retrying { .. }) {
+            return Err("pi could not be started; is it on PATH?".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Err("timed out waiting for pi to answer get_state/get_messages/get_commands".into())
+}
+
+/// A recorded-looking session for `--snap --scene demo`: the layout with content, no child process.
+fn demo_scene(state: &mut State) {
+    use crate::state::Identity;
+    use opencode_kit::model::{
+        Assistant, Message, OptTimestamp, Part, Parts, ProseText, ToolPayload, ToolStatus,
+    };
+
+    state.identity = Identity {
+        session_id: Some("demo".into()),
+        session_file: None,
+        session_name: None,
+        model: Some("Kimi K2.8 Preview · Kimi Code".into()),
+        thinking: Some("high".into()),
+        context_percent: Some(31.0),
+        cost: Some(0.42),
+    };
+    state.identity_loaded = true;
+    state.settled = true;
+    state.transcript.session = state.session_id.clone();
+    seed_models(state);
+    // The sidebar lists real sessions of a real workspace; a scene uses the one it runs in.
+    if let Ok(cwd) = std::env::current_dir() {
+        state.sessions = crate::sessions::scan(&cwd);
+        state.cwd = Some(cwd.to_string_lossy().into_owned());
+        state.identity.session_file = state
+            .sessions
+            .first()
+            .map(|s| s.path.to_string_lossy().into_owned());
+    }
+
+    state.transcript.messages.push(Message::User {
+        id: "demo-u1".into(),
+        text: ProseText::settled("Why does the reconnect fire twice?"),
+    });
+    state.transcript.messages.push(Message::Assistant(Assistant {
+        id: "demo-a1".into(),
+        created: 1_700_000_000_000,
+        completed: OptTimestamp::some(1_700_000_004_000),
+        parts: Parts::from_vec(vec![
+            Part::Reasoning {
+                text: opencode_kit::model::ReasoningText::settled(
+                    "Two retries race: the socket's onclose and the health check.",
+                ),
+                started: 1_700_000_000_000,
+                completed: OptTimestamp::some(1_700_000_000_500),
+            },
+            Part::Text {
+                text: ProseText::settled(
+                    "Both handlers call `reconnect()`: the socket's `onclose` and the health \
+                     check. A short blip schedules two attempts a few milliseconds apart.",
+                ),
+            },
+            Part::tool(
+                "demo-call-1",
+                "bash",
+                ToolStatus::Completed,
+                Vec::new(),
+                ToolPayload::new(
+                    "bash",
+                    serde_json::json!({"command": "rg -n reconnect net/backoff.ts"}),
+                    serde_json::json!({
+                        "output": "12:export function reconnect() {\n28:  scheduleReconnect()",
+                        "metadata": {"isError": false},
+                    }),
+                ),
+            ),
+            Part::Text {
+                text: ProseText::settled(
+                    "Keep one pending attempt and let later callers join it.",
+                ),
+            },
+        ]),
+        cost: 0.0093,
+        ..Assistant::default()
+    }));
+    if let Some(Message::Assistant(assistant)) = state.transcript.messages.last_mut() {
+        assistant.set_tokens(Some(opencode_kit::model::Tokens {
+            input: 1_240,
+            output: 340,
+            cache_read: 12_800,
+            cache_write: 96,
+            reasoning: 120,
+        }));
+    }
+    state.touch_rows();
+}
+
+/// A running turn with prompts queued behind it: the composer's strip.
+fn queue_scene(state: &mut State) {
+    demo_scene(state);
+    state.streaming = true;
+    state.set_queue(pi_protocol::event::QueueUpdate {
+        steering: vec!["stop and check the logs first".into()],
+        follow_up: vec!["then summarise what changed".into(), "and open a PR".into()],
+    });
+    state.touch_chrome();
+}
+
+/// The picker's catalog, as `get_available_models` fills it: OpenCode's `Model` per pi model.
+fn seed_models(state: &mut State) {
+    use opencode_kit::model::{Model, ModelGroupName};
+    let catalog = &mut *state.pickers.catalog;
+    catalog.set_models(vec![
+        Model::new(
+            "magpie",
+            "kimi/kimi-for-coding",
+            ModelGroupName::new("magpie"),
+            "Kimi K2.8 Preview · Kimi Code",
+        ),
+        Model::new("anthropic", "claude-opus-5-5", ModelGroupName::new("anthropic"), "Claude Opus 5.5"),
+        Model::new("anthropic", "claude-sonnet-5", ModelGroupName::new("anthropic"), "Claude Sonnet 5"),
+    ]);
+    catalog.set_provider_order(vec!["magpie".into(), "anthropic".into()]);
+    state.current_model = Some(opencode_kit::model::ModelRef {
+        id: "kimi/kimi-for-coding".into(),
+        provider: "magpie".into(),
+        variant: String::new(),
+    });
+}
+
+/// The `+` menu open above the composer.
+fn add_menu_scene(state: &mut State) {
+    demo_scene(state);
+    state.add_menu_open = true;
+    state.touch_chrome();
+}
+
+/// A composer holding an `@` path pill and a `/` command pill.
+fn pills_scene(state: &mut State) {
+    demo_scene(state);
+    state.files = vec!["apps/desktop/src/apply.rs".into(), "apps/desktop/src/menu.rs".into()];
+    state.composer = rune::TextEdit::new("check @app");
+    crate::menu::accept_text(state, 0);
+    state.composer.insert("then ");
+    let end = state.composer.text.len();
+    state.composer.replace_with_pill(end..end, "command:subagents", "/subagents");
+    state.pill_values.insert("command:subagents".into(), "/subagents".into());
+}
+
+/// A turn pi refused: the 429 quota error, drawn as the timeline's error card.
+fn turn_error_scene(state: &mut State) {
+    demo_scene(state);
+    state.transcript.messages.push(opencode_kit::model::Message::User {
+        id: "u-refused".into(),
+        text: opencode_kit::model::ProseText::settled("你好"),
+    });
+    let mut assistant = opencode_kit::model::Assistant {
+        id: "a-refused".into(),
+        created: 1_700_000_100_000,
+        completed: opencode_kit::model::OptTimestamp::some(1_700_000_101_000),
+        ..opencode_kit::model::Assistant::default()
+    };
+    assistant.set_error(Some(
+        "429: {\"code\":\"insufficient_quota\",\"message\":\"Kimi Code: You've reached your weekly (7-day) usage limit.\"}".into(),
+    ));
+    state.transcript.messages.push(opencode_kit::model::Message::Assistant(assistant));
+    state.touch_rows();
+}
+
+/// pi's `confirm` inside the composer's place (the dock face, not a modal).
+fn dock_confirm_scene(state: &mut State) {
+    demo_scene(state);
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"dock-1","method":"confirm",
+        "title":"Allow running `cargo test`?",
+        "message":"This runs the whole workspace suite."
+    }));
+}
+
+/// pi's `select` inside the composer's place.
+fn dock_select_scene(state: &mut State) {
+    demo_scene(state);
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"dock-2","method":"select",
+        "title":"Which branch?",
+        "options":["main","feat/dock","fix/jitter"]
+    }));
+}
+
+/// A 32×32 PNG, base64, standing in for a pasted screenshot.
+const IMAGE_PNG: &str = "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";
+
+/// A user prompt that carried a picture: the timeline draws it from the message's attachment
+/// store, decoded by `session_view`'s media store.
+fn image_message_scene(state: &mut State, png: &str) {
+    demo_scene(state);
+    let id = state.next_id();
+    let bytes = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(png).unwrap_or_default()
+    };
+    opencode_kit::model::set_user_files(
+        &id,
+        vec![opencode_kit::model::Attachment {
+            mime: "image/png".into(),
+            name: "pasted.png".into(),
+            bytes: std::sync::Arc::from(bytes),
+            media: None,
+        }],
+    );
+    state.transcript.messages.push(opencode_kit::model::Message::User {
+        id,
+        text: opencode_kit::model::ProseText::settled("这张截图里的间距怎么调整？"),
+    });
+    state.touch_rows();
+}
+
+/// Options that are whole sentences (what a model actually writes): each row wraps, and the list
+/// scrolls instead of truncating a choice the user cannot read.
+fn ask_long_scene(state: &mut State) {
+    demo_scene(state);
+    let payload = serde_json::json!({
+        "kind": "single",
+        "question": "这次你希望我先处理哪类工作？请选择一个方向，我会按你的选择继续。",
+        "note": "",
+        "options": [
+            "先审查现状 — 只阅读和梳理当前项目，重点检查目录结构、核心实现、配置与潜在风险，最后列出发现的问题和建议，不改代码。",
+            "实现一个小功能 — 先确认需求和现有实现方式，再补齐必要的代码、类型或说明，并运行相关检查；我会尽量控制改动范围。",
+            "排查并修复问题 — 从报错现象或异常行为入手，结合源码、配置和日志定位原因，再做最小范围的修复与回归验证；适合已有明确故障时。",
+            "优化代码质量 — 在不改变外部行为的前提下，改善可读性、结构、性能或重复逻辑，并补充必要的测试和验证；适合功能已经稳定时。",
+            "补齐测试和文档 — 优先检查现有测试覆盖和使用说明，针对关键流程补充测试、示例或操作文档，让功能更容易验证和使用。"
+        ],
+        "allow_input": false
+    });
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"rich-long","method":"editor",
+        "title":"pi:ui:v1",
+        "prefill": payload.to_string()
+    }));
+}
+
+/// The rich question convention: `single` / `multi` / `text`, each optionally with a field.
+fn rich_scene(state: &mut State, kind: &str, allow_input: bool) {
+    demo_scene(state);
+    let payload = serde_json::json!({
+        "kind": kind,
+        "question": "采用哪种实施方式？",
+        "note": "选择之后我会按这个方案推进。",
+        "options": [
+            "A — 快速开始，优先验证核心流程。",
+            "B — 平衡推进，兼顾速度与质量。",
+            "C — 稳妥实施，充分检查细节和风险。",
+        ],
+        "allow_input": allow_input,
+        "input_label": "补充说明",
+    });
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":format!("rich-{kind}"),"method":"editor",
+        "title":"pi:ui:v1",
+        "prefill": payload.to_string()
+    }));
+}
+
+/// A question whose options carry descriptions and an "Other…" row: the model's `A/B/C + 描述 +
+/// 补充描述` shape, answered by picking a row or by typing.
+fn dock_options_scene(state: &mut State) {
+    demo_scene(state);
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"dock-3","method":"select",
+        "title":"请选择一个选项（每个选项后附有说明）",
+        "options":[
+            "A — 方案 A：快速开始，优先验证核心流程。",
+            "B — 方案 B：稳步推进，兼顾完整性与风险。",
+            "C — 方案 C：稳妥实施，充分检查细节和风险。",
+            "Other… — 以上都不合适，我来说明"
+        ]
+    }));
+}
+
+/// The same question after "Other…": one field, in place of the rows.
+fn dock_typing_scene(state: &mut State) {
+    dock_options_scene(state);
+    if let Some(dialog) = state.dialog.as_mut() {
+        dialog.typing = true;
+    }
+}
+
+/// A compaction row, settled with its summary.
+fn compaction_scene(state: &mut State) {
+    demo_scene(state);
+    let mut compaction = opencode_kit::model::Compaction {
+        id: "c1".into(),
+        status: opencode_kit::model::CompactionStatus::Completed,
+        manual: false,
+        summary: "Earlier turns discussed the reconnect jitter; the fix is one backoff guard.".into(),
+        tokens: Some(opencode_kit::model::Tokens { input: 32_000, output: 1_200, cache_read: 0, cache_write: 0, reasoning: 0 }),
+        native: false,
+        error: None,
+        created: 1_700_000_000_000,
+    };
+    compaction.status = opencode_kit::model::CompactionStatus::Completed;
+    state.transcript.messages.push(opencode_kit::model::Message::Compaction(compaction));
+    state.touch_rows();
+}
+
+/// The project switcher: the chip in the sidebar head and its menu.
+fn projects_scene(state: &mut State) {
+    demo_scene(state);
+    let mut list = crate::projects::Projects::default();
+    list.touch(std::path::Path::new("/home/u/src/acme-api"), "acme-api".into());
+    list.touch(std::path::Path::new("/home/u/src/acme-web"), "acme-web".into());
+    list.touch(std::path::Path::new("/home/u/src/pi-rune"), "pi-rune".into());
+    list.active = Some(std::path::PathBuf::from("/home/u/src/pi-rune"));
+    state.projects = list;
+    state.touch_chrome();
+}
+
+/// A notice: the reference's toast card, with the file one press away.
+fn notice_scene(state: &mut State) {
+    demo_scene(state);
+    state.note_written(
+        "Exported session",
+        std::path::Path::new("/home/u/Downloads/给个mock-权限提问.html"),
+    );
+    // The stack animates in; a still wants it settled.
+    state.clock = 1.0;
+    opencode_ui::toast::poll(state, 1.0, &mut rune::Tx::default());
+}
+
+/// ⌘K's box, typed into far enough to show the ranking.
+fn palette_scene(state: &mut State) {
+    demo_scene(state);
+    state.commands = vec![
+        command("compact", "Compact the conversation into a summary"),
+        command("review", "Review the working tree as a code reviewer"),
+        command("model", "Switch the model (alias or provider/id)"),
+        command("skill:pi-subagents", "Delegate work to Pi subagents after the operator asks"),
+        command("dock-confirm", "Ask a confirm question (permission-style dock)"),
+    ];
+    state.palette = Some(crate::palette::Palette {
+        query: rune::TextEdit::new("m"),
+        index: 0,
+    });
+    state.touch_chrome();
+}
+
+/// A session row's menu, on a row that is not the open session.
+fn session_menu_scene(state: &mut State) {
+    demo_scene(state);
+    state.sessions = vec![
+        crate::sessions::Session {
+            path: std::path::PathBuf::from("/home/u/.pi/agent/sessions/--home-u-app--/1_a.jsonl"),
+            id: "a".into(),
+            name: None,
+            title: "仔细分析 @opencode-rune 的会话渲染".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            updated: std::time::SystemTime::now(),
+        },
+        crate::sessions::Session {
+            path: std::path::PathBuf::from("/home/u/.pi/agent/sessions/--home-u-app--/2_b.jsonl"),
+            id: "b".into(),
+            name: None,
+            title: "exit".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            updated: std::time::SystemTime::now(),
+        },
+    ];
+    crate::session_menu::open(
+        state,
+        state.sessions[1].path.clone(),
+        "b".into(),
+        state.sessions[1].title.clone(),
+        [360.0, 300.0],
+        &mut rune::Tx::default(),
+    );
+    state.touch_chrome();
+}
+
+/// The rename card, on the session that is open (the only one pi will rename).
+fn rename_scene(state: &mut State) {
+    session_menu_scene(state);
+    let open = state.sessions[0].path.to_string_lossy().into_owned();
+    state.identity.session_file = Some(open);
+    crate::session_menu::run(
+        state,
+        crate::session_menu::Action::Rename,
+        &state.sessions[0].path.clone(),
+        "a",
+        "仔细分析 @opencode-rune 的会话渲染",
+        &mut rune::Tx::default(),
+    );
+    state.touch_chrome();
+}
+
+fn command(name: &str, description: &str) -> pi_protocol::response::CommandInfo {
+    pi_protocol::response::CommandInfo {
+        name: name.to_owned(),
+        description: Some(description.to_owned()),
+        source: Some("extension".into()),
+        source_info: None,
+    }
+}
+
+/// A turn the user stopped: the timeline's Interrupted row.
+fn turn_stopped_scene(state: &mut State) {
+    demo_scene(state);
+    state.transcript.messages.push(opencode_kit::model::Message::User {
+        id: "u-stop".into(),
+        text: opencode_kit::model::ProseText::settled("改写这段代码"),
+    });
+    let mut assistant = opencode_kit::model::Assistant {
+        id: "a-stop".into(),
+        created: 1_700_000_200_000,
+        completed: opencode_kit::model::OptTimestamp::some(1_700_000_201_000),
+        ..opencode_kit::model::Assistant::default()
+    };
+    assistant.set_failure(Some(opencode_kit::model::StepError {
+        kind: "aborted".into(),
+        message: "stopped by the user".into(),
+        status: None,
+        retry_after_ms: None,
+        body: None,
+    }));
+    state.transcript.messages.push(opencode_kit::model::Message::Assistant(assistant));
+    state.touch_rows();
+}
+
+/// A turn waiting to retry a 529.
+fn turn_retry_scene(state: &mut State) {
+    demo_scene(state);
+    state.transcript.messages.push(opencode_kit::model::Message::User {
+        id: "u-retry".into(),
+        text: opencode_kit::model::ProseText::settled("继续"),
+    });
+    let mut assistant = opencode_kit::model::Assistant {
+        id: "a-retry".into(),
+        created: 1_700_000_300_000,
+        ..opencode_kit::model::Assistant::default()
+    };
+    assistant.set_retry(Some(opencode_kit::model::Retry {
+        attempt: 2,
+        at: 1_700_000_300_000 + 4_000,
+        message: "529 overloaded".into(),
+    }));
+    state.transcript.messages.push(opencode_kit::model::Message::Assistant(assistant));
+    state.streaming = true;
+    state.touch_rows();
+}
+
+/// The thinking-level chip, with its menu open.
+fn levels_scene(state: &mut State) {
+    demo_scene(state);
+    state.thinking_levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    state.identity.thinking = Some("high".into());
+    state.level_menu_open = true;
+}
+
+/// Shell mode: `!` turns the composer into a command line (mono face, down-arrow send).
+fn shell_mode_scene(state: &mut State) {
+    demo_scene(state);
+    state.composer = rune::TextEdit::new("!cargo test -q");
+}
+
+/// The `/` menu with pi's three command sources.
+fn slash_menu_scene(state: &mut State) {
+    demo_scene(state);
+    state.commands = vec![
+        cmd("subagents", "Administer subagents: inspect metadata and update models", "extension"),
+        cmd("subagents-guide", "Show a packaged subagents guide topic", "extension"),
+        cmd("skill:omarchy-make-game", "Build a browser game or interactive 3D toy as a single HTML file", "skill"),
+        cmd("skill:omarchy-make-plugin", "Make a new plugin for the Omarchy shell, following the theme", "skill"),
+        cmd("skill:orchestration", "Run work in separate Orca worker agents and get their results back", "skill"),
+        cmd(
+            "skill:pi-subagents",
+            "Delegate work to Pi subagents after the operator asks for it: one child,\nparallel or scripted workflows, async runs, resume/steer/stop\n",
+            "skill",
+        ),
+        cmd("fix-tests", "Fix failing tests", "prompt"),
+        cmd("review", "Review the current diff", "prompt"),
+    ];
+    state.composer = rune::TextEdit::new("/");
+    state.menu_index = 0;
+}
+
+fn cmd(name: &str, description: &str, source: &str) -> pi_protocol::response::CommandInfo {
+    pi_protocol::response::CommandInfo {
+        name: name.into(),
+        description: Some(description.into()),
+        source: Some(source.into()),
+        source_info: None,
+    }
+}
+
+/// Two pasted screenshots waiting on a prompt.
+fn attachments_scene(state: &mut State) {
+    demo_scene(state);
+    for (name, kb) in [("pasted-shot.png", 240usize), ("design-ref.png", 96)] {
+        crate::attach::push(
+            state,
+            opencode_kit::model::Attachment {
+                name: name.into(),
+                mime: "image/png".into(),
+                bytes: std::sync::Arc::from(vec![0u8; kb * 1024]),
+                media: None,
+            },
+        );
+    }
+    state.composer = rune::TextEdit::new("what is wrong with this layout?");
+}
+
+/// A confirmation exactly as pi's `confirm` request draws it.
+fn dialog_confirm(state: &mut State) {
+    demo_scene(state);
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"scene-confirm","method":"confirm",
+        "title":"Allow running `cargo test`?",
+        "message":"This runs 87 tests in the workspace and may take a minute."
+    }));
+}
+
+/// A `select` request: the large list card.
+fn dialog_select(state: &mut State) {
+    demo_scene(state);
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"scene-select","method":"select",
+        "title":"Which branch should the worktree start from?",
+        "options":["main","feat/dialog","fix/reconnect-jitter","release/2.1"]
+    }));
+}
+
+/// An `input` request: a text field in the normal card.
+fn dialog_input(state: &mut State) {
+    demo_scene(state);
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"scene-input","method":"input",
+        "title":"Name this worktree",
+        "placeholder":"feat/dialog"
+    }));
+    if let Some(dialog) = state.dialog.as_mut() {
+        dialog.answer = rune::TextEdit::new("feat/dialog");
+        dialog.answer.focused = true;
+    }
+}
+
+fn ask(state: &mut State, value: serde_json::Value) {
+    if let Some(request) = pi_protocol::ui::UiRequest::from_value(&value) {
+        let rich = crate::dialog::RichAsk::parse(&request);
+        state.dialog = Some(crate::state::Dialog {
+            request,
+            answer: rune::TextEdit::default(),
+            typing: false,
+            rich,
+        });
+        state.touch_chrome();
+    }
+}

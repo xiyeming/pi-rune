@@ -1,0 +1,1133 @@
+//! The window: the shell's frame, the session column (header + timeline + composer), and the
+//! overlays that sit above it.
+//!
+//! Nothing here re-implements a component that `session_view` or `opencode_ui` already own:
+//!
+//! * **frame** — Desktop's shell: `bg_deep` ground, an 8 pt inset, and the panel as a `bg_base`
+//!   card with the raised elevation and 10 pt corners (`shell/view/mod.rs`).
+//! * **session column** — `timeline_area` (sticky header, timeline, jump-to-latest) followed by
+//!   the composer dock, exactly the sibling order the desktop uses so composer keystrokes never
+//!   touch the timeline's region.
+//! * **composer** — `session_view::composer::composer`: the real box with its attachment chips,
+//!   scrollable editor, toolbar and send/stop glyph, and the picker's model chip inside it.
+//! * **pickers** — `pickers::view::layer`, OpenCode's own model dialog.
+
+use std::cell::Cell;
+
+use opencode_ui::palette::{kit, pal, Pal};
+use opencode_ui::style::UI;
+use opencode_ui::widgets::{button, LABEL};
+use rune::{Cx, El, Tx, col, el, row, text};
+use rune_kit::ButtonVariant;
+
+use crate::pi;
+use crate::state::State;
+
+/// Desktop's shell inset (`--shell-inline-inset`, 8 pt) and the panel's corner radius.
+const SHELL_INSET: f32 = 8.0;
+const PANEL_RADIUS: f32 = 10.0;
+
+thread_local! {
+    /// The appearance this frame is drawing, so `'static` callbacks can ask for the palette.
+    static DARK: Cell<bool> = const { Cell::new(true) };
+}
+
+/// The active palette. `pal` memoizes per appearance, so this is a cached `Arc` clone.
+fn palette() -> std::sync::Arc<Pal> {
+    pal(DARK.with(Cell::get))
+}
+
+// The last width class built, so a resize logs once instead of every frame.
+thread_local! {
+    static NARROW_SEEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Below this the session list goes behind a drawer: 240 pt of aside on a 600 pt window is a
+/// sidebar with a conversation behind it.
+pub const NARROW_W: f32 = 720.0;
+
+pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    // The theme pref decides the palette: System follows the desktop, Dark/Light override it.
+    let dark = state.prefs.theme.dark(cx.system_dark());
+    // The window in points, and the one fact the reused views need to know about it: a narrow
+    // window takes the timeline's wide paddings away (`session_view::style::set_narrow`, which
+    // the reference's own host calls before building them).
+    let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
+    let narrow = win[0] < NARROW_W;
+    session_view::style::set_narrow(narrow);
+    if NARROW_SEEN.with(|seen| seen.replace(Some(narrow))) != Some(narrow) {
+        // One line per change, on the log the supervisor already writes: a layout that flips at a
+        // width boundary must be checkable without a debugger.
+        eprintln!("pi-client: window {:.0}×{:.0} pt, narrow={narrow}", win[0], win[1]);
+    }
+    DARK.with(|slot| slot.set(dark));
+    // Every string built this frame goes through the catalog in the chosen language.
+    crate::i18n::apply(&state.prefs);
+    let pal_arc = palette();
+    let p: &Pal = &pal_arc;
+
+    // The session column: the timeline area (with its sticky header and jump-to-latest pill) above
+    // the composer dock. `timeline_area` keeps the header as an overlay with `HEADER_H` clearance,
+    // so the timeline scrolls under it.
+    // The aside is in flow only in a wide window that has not collapsed it; otherwise the list
+    // lives behind a drawer and the header carries the way in.
+    let aside = !narrow && !state.sidebar_collapsed;
+    let header = header(state, p, narrow, aside);
+    // The timeline paints its stage with the palette's own `bg_base`; give it the session
+    // column's surface instead, at the panel's alpha, so the column is one surface.
+    let (ground_top, ground_bottom) = crate::settings::ground(&state.prefs, p.bg_deep, state.clock);
+    // The timeline's fades sit at the **bottom** of the column (above the composer), so the
+    // composite they blend into is the ground *there* — using the top stop left the fade a shade
+    // brighter than the gradient behind it, which read as a line.
+    let session_pal = crate::settings::session_palette(p, &state.prefs, ground_bottom);
+    // The composer is glass like the panels: the same translucent palette and the same backdrop
+    // blur, so it reads as part of the column rather than as a lighter card laid on it.
+    let composer_blur = if state.prefs.panel_alpha >= 0.999 {
+        0.0
+    } else {
+        state.prefs.panel_blur.clamp(0.0, crate::settings::PANEL_BLUR_MAX)
+    };
+    let session = session_view::timeline_area(
+        state,
+        &session_pal,
+        &state.session_id,
+        Some(&state.transcript),
+        Vec::new(),
+        Some(header),
+    );
+
+    // `composer_dock_with` puts the composer in its own full-width, centred column: the composer
+    // caps at `dock_w` (696 + 12 either side), so centring is what keeps it on the session column's
+    // axis instead of hugging its left edge.
+    let dock = col()
+        .key("composer-dock")
+        .w_full()
+        .px(12.0)
+        .pb(12.0)
+        .gap(8.0)
+        .child(col().key("queue-room").w_full().center().child(queue_strip(state, p)))
+        .children(widget_block(state, p, pi_protocol::ui::WidgetPlacement::AboveEditor))
+        .child(
+            col()
+                .key("composer-body")
+                .w_full()
+                .center()
+                .child(
+                    col()
+                        .key("composer-stack")
+                        // Exactly the composer's own width, so a menu child starts at the
+                        // composer's left edge rather than the session column's.
+                        .w_full()
+                        .max_w(opencode_ui::style::dock_w())
+                        .gap(6.0)
+                        .children(crate::menu::view(state, p))
+                        // A docked request replaces the composer (`composer_face`), so answering it
+                        // never covers the conversation.
+                        // The composer draws with the same palette as the column: its field and
+                        // chips are theme surfaces, and an opaque one would sit on the glass like
+                        // a sticker.
+                        .child(
+                            {
+                                let composer = session_view::composer::request_dock(state, &session_pal)
+                                    .unwrap_or_else(|| session_view::composer::composer(state, &session_pal));
+                                if composer_blur > 0.5 {
+                                    composer.backdrop_blur(composer_blur)
+                                } else {
+                                    composer
+                                }
+                            },
+                        ),
+                ),
+        )
+        .children(widget_block(state, p, pi_protocol::ui::WidgetPlacement::BelowEditor));
+
+    // Settings takes the session column, not the window: the swimlane keeps its sessions beside
+    // it, as the reference's panel-sized settings screen does.
+    let panel_body = if state.settings_page.is_some() {
+        crate::settings::view(state, p, win)
+    } else {
+        col()
+            .key("session-column")
+            .w_full()
+            .h_full()
+            .child(session.grow(1.0).shrink().min_h(0.0))
+            .child(dock)
+    };
+    let base = crate::settings::session_base(&state.prefs, p.bg_base);
+    let (surface, blur) = crate::settings::panel_look(&state.prefs, base);
+    let mut panel = col()
+        .key("panel-frame")
+        .w_full()
+        .h_full()
+        .radius(PANEL_RADIUS)
+        .fill(surface)
+        .clip_soft(PANEL_RADIUS);
+    if blur > 0.0 {
+        panel = panel.backdrop_blur(blur);
+    }
+    let panel = panel.child(panel_body);
+
+    // The swimlane: the session list beside the session column, both on the shell's card. Desktop
+    // puts the list in its own 240 pt aside (`SIDEBAR_W`) and the padding between them is the card's.
+    // No project yet: the window is the welcome page, which is where one is chosen. A composer
+    // with nothing behind it would be a prompt that goes nowhere.
+    if state.projects.active.is_none() && state.supervisor.is_none() {
+        let home = welcome(state, p);
+        let root = col()
+            .key("window")
+            .role("window")
+            .w_full()
+            .h_full()
+            .fill(p.bg_deep)
+            .child(home);
+        let root = opencode_ui::toast::view(state, p).into_iter().fold(root, El::child);
+        let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
+        return opencode_ui::popup::view(state, p).into_iter().fold(root, El::child);
+    }
+
+    // Wide: the list is the shell's first column. Narrow: it is a drawer over the session
+    // column, and the panel takes the whole width.
+    let shell = row()
+        .key("shell")
+        .w_full()
+        .h_full()
+        // Two cards side by side, not one card with a seam: the inset that separates them from
+        // the window is the same 8 pt that separates them from each other.
+        .gap(SHELL_INSET)
+        .children(aside.then(|| sidebar(state, p)))
+        .child(panel.grow(1.0).shrink().min_w(0.0));
+
+    // Two keys, both load-bearing: `window` is what the reference's own overlays measure
+    // themselves against (`rune::memo::layout_with("window", …)` — the toast stack lifts clear of
+    // the composer with it), and `root` is the inset the shell is drawn inside.
+    // The window's ground: the theme's deep colour, a chosen colour, or that colour breathing.
+    let mut root = col()
+        .key("window")
+        .role("window")
+        .w_full()
+        .h_full()
+        // CSS convention: 0 is bottom-to-top, PI top-to-bottom. The preference is in degrees.
+        .linear_gradient(
+            state.prefs.background_angle.to_radians(),
+            [(0.0, ground_top), (1.0, ground_bottom)],
+        );
+    // A bright ground under translucent panels lifts their text toward the background: dim the
+    // backdrop (not the panels) so contrast holds, and let the preference decide how much. The
+    // dim goes **under** the effect layers: dust and light sit on the dimmed ground, not behind
+    // its black wash, or a starfield is dimmed out of existence.
+    let dim = state.prefs.background_dim.clamp(0.0, crate::settings::BACKGROUND_DIM_MAX);
+    if dim > 0.001 {
+        root = root.child(
+            rune::el()
+                .key("background-dim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(rune::Color::BLACK.alpha(dim)),
+        );
+    }
+    // Effect presets paint their own layers over that ground.
+    for layer in crate::settings::effect_layers(state, p, win) {
+        root = root.child(layer);
+    }
+    // An image or video replaces the colour ground (the gradient stays underneath, so a decode
+    // that is still running shows the colour rather than a hole).
+    root = root.children(crate::background::element(state));
+    let root = root
+        .child(
+            col()
+                .key("root")
+                .w_full()
+                .h_full()
+                .padding(SHELL_INSET)
+                .child(shell),
+        );
+
+    // Overlays, in the desktop's order: timeline-owned modals, then the picker, then pi's dialog.
+    let root = session_view::overlays(state, p, cx).into_iter().fold(root, El::child);
+    let root = session_view::pickers::view::layer(state, p).into_iter().fold(root, El::child);
+    // ⌘K's box sits under pi's own requests: a request is the task, the palette is a detour.
+    let root = crate::palette::layer(state, cx).into_iter().fold(root, El::child);
+    // The client's own confirmation card, over everything but the notices.
+    let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
+    // The narrow drawer, over the session column and under the menus.
+    let root = crate::view::drawer(state, p, !aside).into_iter().fold(root, El::child);
+    // Notices: the reference's bottom-right toast stack, last so it sits over everything.
+    let root = opencode_ui::toast::view(state, p).into_iter().fold(root, El::child);
+    // Context menus are popup surfaces, drawn above the window by the reference's own system.
+    let root = opencode_ui::popup::view(state, p).into_iter().fold(root, El::child);
+    let root = crate::session_menu::rename_layer(state, cx).into_iter().fold(root, El::child);
+    match crate::dialog::layer(state, cx) {
+        Some(children) => root.child(
+            col()
+                .key("pi-dialog-overlay")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .children(children),
+        ),
+        None => root,
+    }
+}
+
+/// The session list (`SIDEBAR_W` 240), newest first.
+///
+/// Rows are 28 tall with 8 pt insets and 6 pt corners (`sidebar/rows.rs`); the open session's row
+/// carries `p.row_active`, everything else `p.hover` under the pointer.
+pub const SIDEBAR_W: f32 = 240.0;
+
+/// A session row's height plus the list's gap: what one row of drag travel means.
+const ROW_PITCH: f32 = 30.0;
+
+/// The one glyph a session's badge shows.
+fn initial(title: &str) -> String {
+    title
+        .chars()
+        .find(|ch| !ch.is_whitespace())
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "·".to_owned())
+}
+
+/// One of the sidebar's own rows: a leading 16 pt glyph, then whatever the caller adds. The
+/// reference's menu rows (`menu-v2`) are the same shape — 30 pt, `px(8)`, `radius 6`, a hover
+/// fill, no frame.
+fn nav_row(p: &Pal, key: &'static str, glyph: &'static rune::Icon) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .radius(6.0)
+        .center_y()
+        .hover(p.hover)
+        .hit()
+        .child(rune::icon(glyph, 16.0).color(p.icon_muted))
+}
+
+/// The sessions the filter keeps, in list order.
+pub fn filtered_sessions(state: &State) -> Vec<&crate::sessions::Session> {
+    let needle = state.session_filter.text.trim().to_lowercase();
+    state
+        .sessions
+        .iter()
+        .filter(|session| {
+            needle.is_empty() || session.title.to_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+fn sidebar(state: &State, p: &Pal) -> El {
+    // `sessions` is the content; the bar belongs to the reference's scroller, kept visible so
+    // "are there more?" is answerable without a wheel.
+    let mut list = col().key("sessions").w_full().gap(2.0);
+    let sessions = filtered_sessions(state);
+    if sessions.is_empty() && !state.session_filter.text.trim().is_empty() {
+        list = list.child(
+            text("No session matches")
+                .font(UI)
+                .color(p.faint)
+                .wrap()
+                .w_full()
+                .padding(8.0),
+        );
+    }
+    if state.sessions.is_empty() {
+        list = list.child(
+            text("No sessions yet")
+                .font(UI)
+                .color(p.faint)
+                .wrap()
+                .w_full()
+                .padding(8.0),
+        );
+    }
+    for (index, session) in sessions.iter().enumerate() {
+        let open = state.identity.session_file.as_deref() == Some(session.path.to_string_lossy().as_ref());
+        let path = session.path.clone();
+        // Where the drag would land, drawn where it would land.
+        if let Some(drag) = state.session_drag.as_ref()
+            && drag.to == index
+            && drag.from != index
+        {
+            list = list.child(
+                el().key("session-drop-line").w_full().h(2.0).radius(1.0).fill(p.accent),
+            );
+        }
+        let dragged = state
+            .session_drag
+            .as_ref()
+            .is_some_and(|drag| drag.from == index && drag.to != index);
+        list = list.child(
+            row()
+                .opacity(if dragged { 0.45 } else { 1.0 })
+                .key(format!("session-{}", session.id))
+                .role("option")
+                .label(session.title.clone())
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                // A row is a tint on the panel, not a card of its own: with the panel translucent,
+                // an opaque fill would punch a hole in the glass.
+                .fill(if open {
+                    crate::settings::surface(&state.prefs, p.row_active)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(crate::settings::surface(&state.prefs, p.hover))
+                // A row truncates, so the whole title stays a hover away — and the path, which is
+                // what tells two same-named sessions apart.
+                .help(format!("{}\n{}", session.title, session.path.display()))
+                // The reference's recent-tab row: a 16 pt badge, a medium-weight title that fades
+                // at its end, and a quiet trailing stamp.
+                .child(
+                    row()
+                        .key("badge")
+                        .size(18.0, 18.0)
+                        .radius(5.0)
+                        .fill(p.layer2)
+                        .center()
+                        .child(
+                            text(initial(&session.title))
+                                .font(opencode_ui::style::UI_SMALL)
+                                .color(p.muted),
+                        ),
+                )
+                .child(
+                    text(session.title.clone())
+                        .font(if open { opencode_ui::style::UI_MED } else { UI })
+                        .color(if open { p.text } else { p.muted })
+                        .truncate_fade()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(text(relative(session.updated)).font(LABEL).color(p.faint))
+                .on_press({
+                    let path = path.clone();
+                    move |s: &mut State| {
+                        pi::switch_session(s, &path);
+                        // A drawer that stayed open would cover the session it just opened.
+                        if s.sidebar_open {
+                            s.sidebar_open = false;
+                            s.touch_chrome();
+                        }
+                    }
+                })
+                // Dragging a row reorders the list; the order is the client's and is remembered.
+                // `dy` is window points, so a row's pitch turns it into a row delta.
+                .on_drag(move |s: &mut State, drag, _tx| {
+                    let pitch = ROW_PITCH;
+                    match drag.phase {
+                        rune::Phase::Down => {
+                            s.session_drag = Some(crate::state::SessionDrag { from: index, to: index });
+                            s.touch_chrome();
+                        }
+                        rune::Phase::Move => {
+                            let Some(active) = s.session_drag.clone() else {
+                                return;
+                            };
+                            let rows = (drag.dy / pitch).round() as isize;
+                            let to = (active.from as isize + rows)
+                                .clamp(0, s.sessions.len().saturating_sub(1) as isize)
+                                as usize;
+                            if active.to != to {
+                                s.session_drag = Some(crate::state::SessionDrag { from: active.from, to });
+                                s.touch_chrome();
+                            }
+                        }
+                        rune::Phase::Up => {
+                            let Some(active) = s.session_drag.take() else {
+                                return;
+                            };
+                            s.touch_chrome();
+                            if !drag.cancelled() {
+                                crate::pi::reorder_session(s, active.from, active.to);
+                            }
+                        }
+                    }
+                })
+                // Right-click is the row's own menu: renaming or exporting is a per-session
+                // action, and adding a second clickable area to every row would cost the list its
+                // single obvious gesture.
+                .on_secondary_press({
+                    let path = path.clone();
+                    let id = session.id.clone();
+                    let title = session.title.clone();
+                    move |s: &mut State, press, tx| {
+                        crate::session_menu::open(
+                            s,
+                            path.clone(),
+                            id.clone(),
+                            title.clone(),
+                            [press.x, press.y],
+                            tx,
+                        )
+                    }
+                }),
+        );
+    }
+
+    let (surface, blur) = crate::settings::panel_look(&state.prefs, p.bg_base);
+    let mut card = col()
+        .key("sidebar")
+        .w(SIDEBAR_W)
+        .h_full()
+        // A card like the session column: all four corners and a hairline, not a bare column that
+        // runs off the bottom edge of the window.
+        .radius(PANEL_RADIUS)
+        .fill(surface)
+        .border(1.0, p.border)
+        .clip_soft(PANEL_RADIUS);
+    if blur > 0.0 {
+        card = card.backdrop_blur(blur);
+    }
+    card
+        .padding(8.0)
+        .gap(8.0)
+        .child(
+            // The project is the list's heading: switching it switches the sessions under it. The
+            // count is a badge, not a column of digits, and the collapse button ends the row so
+            // both stay glued to the same edge.
+            row()
+                .key("sidebar-header")
+                .w_full()
+                .h(28.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    crate::project_ui::chip(state, p)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(session_sort_button(state, p))
+                .child(sidebar_toggle(state, p, false)),
+        )
+        // The sidebar's own nav, in the reference's row grammar: 30 pt, `px(8)`, a 16 pt leading
+        // glyph, the label beside it, a hover fill — no boxes. A bordered button in a list reads
+        // as a form control; here these rows are the same kind of thing as the sessions below.
+        .child(
+            col()
+                .key("sidebar-nav")
+                .w_full()
+                .gap(2.0)
+                .child(nav_row(p, "session-filter", &rune_theme_opencode::icons::MAGNIFYING_GLASS).child(
+                    opencode_ui::style::field(&state.session_filter, UI)
+                        .key("session-filter-field")
+                        .label(crate::i18n::t("Filter sessions…"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .color(p.text)
+                        .caret(p.text, p.selection)
+                        .selection_style(p.field_selection)
+                        .placeholder(crate::i18n::t("Filter sessions…"), p.faint)
+                        .on_edit_opt(|s: &mut State| Some(&mut s.session_filter)),
+                ))
+                .child(
+                    nav_row(p, "new-session", &rune_theme_opencode::icons::NEW_SESSION)
+                        .child(text(crate::i18n::t("New session")).font(UI).color(p.muted))
+                        .on_press(|s: &mut State, _tx: &mut Tx| crate::pi::new_session(s)),
+                )
+                .child(
+                    nav_row(p, "import-session", &rune_theme_opencode::icons::ARROW_DOWN_TO_LINE)
+                        .child(text(crate::i18n::t("Import session…")).font(UI).color(p.muted))
+                        .on_press(|_s: &mut State, tx: &mut Tx| crate::host::import_sessions(tx)),
+                ),
+        )
+        // The reference's scroller with an overlay thumb (`Bar::ScrollView`): a gutter bar takes
+        // 8 pt off the rows' right edge, so a list would read as 8 in on the left and 16 on the
+        // right.
+        .child(
+            opencode_ui::scroller::scroller("sessions-scroll")
+                .bar(opencode_ui::scroller::Bar::ScrollView)
+                .always_visible()
+                .build::<State>(
+                    p,
+                    col().key("sessions-viewport").w_full().grow(1.0).shrink().min_h(0.0),
+                    list,
+                ),
+        )
+        // Settings sits at the list's foot, as a rail's own entry does.
+        .child(
+            row()
+                .key("sidebar-settings")
+                .role("button")
+                .label(crate::i18n::t("Settings"))
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .radius(6.0)
+                .center_y()
+                .hover(p.hover)
+                .hit()
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    crate::settings::open(s, crate::settings::Page::General)
+                })
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 16.0).color(p.icon_muted),
+                )
+                .child(text(crate::i18n::t("Settings")).font(UI).color(p.muted)),
+        )
+}
+
+/// "now", "5m", "3h", "2d" — the sidebar's trailing stamp.
+fn relative(at: std::time::SystemTime) -> String {
+    let Ok(age) = std::time::SystemTime::now().duration_since(at) else {
+        return String::new();
+    };
+    let minutes = age.as_secs() / 60;
+    match minutes {
+        0 => "now".into(),
+        1..=59 => format!("{minutes}m"),
+        60..=1439 => format!("{}h", minutes / 60),
+        _ => format!("{}d", minutes / 1440),
+    }
+}
+
+/// The session header that sits over the timeline: identity, live state, and the model pi reports.
+///
+/// `timeline_area` pins this inside a 48 pt band (`--session-header-height`) with the panel's top
+/// corners, so it has to be exactly header-shaped: one row, 48 tall, 16 in from the sides.
+/// The welcome page: what this window is, and the three ways to start.
+pub fn welcome(state: &State, p: &Pal) -> El {
+    // The recent list: a row per project with its folder, name, path and a quiet arrow — the
+    // same row grammar as the sidebar, so the home page reads as part of the same app.
+    let mut recent = col().key("welcome-recent").w_full().gap(2.0);
+    for project in &state.projects.list {
+        let path = project.path.clone();
+        recent = recent.child(
+            row()
+                .key(format!("welcome-project-{}", project.name))
+                .role("button")
+                .label(format!("Open {}", project.name))
+                .w_full()
+                .h(44.0)
+                .px(12.0)
+                .gap(12.0)
+                .radius(10.0)
+                .center_y()
+                .hover(p.hover)
+                .hit()
+                .on_press(move |s: &mut State| crate::pi::switch_project(s, &path))
+                .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 18.0).color(p.icon_muted))
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(project.name.clone())
+                                .font(opencode_ui::style::UI_MED)
+                                .color(p.text)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(project.path.to_string_lossy().into_owned())
+                                .font(opencode_ui::style::UI_SMALL)
+                                .color(p.faint)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        ),
+                )
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::CHEVRON_RIGHT, 14.0)
+                        .color(p.icon_faint),
+                ),
+        );
+    }
+
+    // The reference's own button, so its height, radius and contrast colour are the ones every
+    // other button in the window has.
+    let kit = opencode_ui::palette::kit(p);
+    let open = opencode_ui::widgets::button("Open project…", rune_kit::ButtonVariant::Contrast)
+        .on_press(|_s: &mut State, tx: &mut Tx| crate::project_ui::add_project(tx))
+        .build(&kit)
+        .key("welcome-add");
+    let actions = row()
+        .key("welcome-actions")
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(open)
+        .child(
+            text("Ctrl+O")
+                .font(opencode_ui::style::UI_SMALL)
+                .color(p.faint)
+                .px(6.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(p.layer2),
+        )
+        .child(el().grow(1.0));
+
+    // A mark, then the name, then one line of what the window is for.
+    let mark = text("π")
+        .font(rune::TextStyle::new(26.0, 600.0))
+        .color(p.accent);
+    let head = col()
+        .key("welcome-head")
+        .w_full()
+        .gap(10.0)
+        .child(
+            row()
+                .key("welcome-mark")
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(mark)
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(text("pi").font(opencode_ui::style::UI_MED).color(p.text))
+                        .child(
+                            text("A native client for pi")
+                                .font(opencode_ui::style::UI_SMALL)
+                                .color(p.muted),
+                        ),
+                ),
+        )
+        .child(
+            text("Open a folder to start. pi works in that folder, and its sessions are listed under it.")
+                .font(UI)
+                .color(p.muted)
+                .wrap(),
+        );
+
+    let body = col()
+        .key("welcome-card")
+        .w_full()
+        .max_w(560.0)
+        .padding(28.0)
+        .radius(16.0)
+        .fill(p.bg_base)
+        .border(1.0, p.border)
+        .box_shadow(opencode_ui::palette::Pal::ring_out(p.ring))
+        .gap(20.0)
+        .child(head)
+        .child(actions);
+
+    let body = if state.projects.list.is_empty() {
+        body.child(
+            text("No recent projects yet.")
+                .key("welcome-empty")
+                .font(opencode_ui::style::UI_SMALL)
+                .color(p.faint),
+        )
+    } else {
+        body
+            .child(
+                text("RECENT")
+                    .key("welcome-recent-head")
+                    .font(LABEL)
+                    .color(p.faint),
+            )
+            .child(recent)
+    };
+
+    col()
+        .key("welcome")
+        .w_full()
+        .h_full()
+        .items_center()
+        .center()
+        .padding(24.0)
+        .child(body)
+}
+
+/// The session list as a drawer: absolute, 240 wide, over the panel, dismissed by the button,
+/// Escape, or a press outside it.
+pub fn drawer(state: &State, p: &Pal, narrow: bool) -> Option<El> {
+    if !narrow || !state.sidebar_open {
+        return None;
+    }
+    Some(
+        col()
+            .key("sidebar-drawer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            // The scrim, not the sheet, is what closes the drawer: a press that lands on a row
+            // belongs to the row.
+            .child(
+                el()
+                    .key("sidebar-scrim")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .fill(p.scrim)
+                    .on_press(|s: &mut State| {
+                        s.sidebar_open = false;
+                        s.touch_chrome();
+                    }),
+            )
+            .child(
+                col()
+                    .key("sidebar-sheet")
+                    .absolute(SHELL_INSET, SHELL_INSET)
+                    .w(SIDEBAR_W)
+                    .h_full()
+                    .child(sidebar(state, p).box_shadow(opencode_ui::palette::Pal::ring_out(p.ring))),
+            ),
+    )
+}
+
+fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
+    let live = state.streaming;
+    let status = state.supervisor.as_ref().map(|s| s.status().clone());
+    // Green means "it works"; the word for it was noise. A failure is the only state that earns
+    // text, because it is the only one that asks something of the user.
+    let healthy = matches!(status, Some(pi_supervisor::Status::Running));
+    // While a turn is streaming the dot breathes: a 1.2 s sine on its opacity, read off the frame
+    // clock. The timeline's Working indicator already keeps frames coming while streaming, so the
+    // pulse costs no extra wakeups; a still frame catches it at whatever phase the clock holds.
+    let breath = if live && healthy { breath(state.clock) } else { 1.0 };
+    let dot = el()
+        .key("dot")
+        .size(7.0, 7.0)
+        .radius(3.5)
+        .opacity(breath)
+        .fill(if !healthy {
+            p.danger
+        } else if live {
+            p.accent
+        } else {
+            p.success
+        });
+    let trouble: Option<(&str, bool)> = match &status {
+        Some(pi_supervisor::Status::Running) => None,
+        Some(pi_supervisor::Status::Starting) => Some(("starting", false)),
+        Some(pi_supervisor::Status::Retrying { .. }) => Some(("reconnecting…", false)),
+        Some(pi_supervisor::Status::Exited { .. }) => Some(("disconnected", true)),
+        Some(pi_supervisor::Status::Stopped) => Some(("stopped", true)),
+        None => Some(("not running", true)),
+    };
+
+    // The header names the session only when it has a name: the window is already pi, so a bare
+    // "pi" beside the dot said nothing. An extension's `setTitle` outranks it: that is the name
+    // the agent itself chose for this window.
+    let title = state
+        .window_title
+        .clone()
+        .or_else(|| state.identity.session_name.clone());
+    let queued = state.queue.len();
+    let hidden = state.evicted;
+
+    let mut head = row().key("header").w_full().h(48.0).px(16.0).gap(10.0).center_y();
+    // Without an aside the header carries the way back to the list — and, in a narrow window, the
+    // project it lists.
+    if !aside {
+        // Whatever hid the aside — a narrow window or a collapse — the same button that collapsed
+        // it sits here, so the click that closed it is the click that opens it.
+        head = head
+            .child(sidebar_toggle(state, p, narrow))
+            .child(crate::project_ui::chip(state, p).shrink().min_w(0.0));
+    }
+    head = head.child(dot);
+    if narrow {
+        // Two facts only: which session, and how much context it has used.
+        head = head
+            .children(title.map(|title| {
+                text(title)
+                    .font(opencode_ui::style::UI_MED)
+                    .color(p.text)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+            }))
+            .children(trouble.map(|trouble| trouble_bits(p, trouble)))
+            .child(if queued > 0 {
+                text(format!("{queued} queued")).font(UI).color(p.muted)
+            } else {
+                el().size(0.0, 0.0)
+            })
+            .child(status_chips(state, p))
+            .child(context_meter(state, p));
+    } else {
+        head = head
+            .children(title.map(|title| {
+                text(title)
+                    .font(opencode_ui::style::UI_MED)
+                    .color(p.text)
+                    .truncate()
+            }))
+            .children(trouble.map(|trouble| trouble_bits(p, trouble)))
+            .child(el().grow(1.0))
+            .child(context_meter(state, p))
+            .child(status_chips(state, p))
+            .child(if queued > 0 {
+                text(format!("{queued} queued")).font(UI).color(p.muted)
+            } else {
+                el().size(0.0, 0.0)
+            })
+            .child(if hidden > 0 {
+                text(format!("{hidden} older hidden")).font(UI).color(p.faint)
+            } else {
+                el().size(0.0, 0.0)
+            });
+    }
+    head
+}
+
+/// `ctx.ui.setWidget` text, above or below the composer. pi draws these as plain lines in the
+/// terminal; here they are a quiet mono card in the same column as everything else the composer
+/// carries (`dock_w`), so a widget never widens the session column.
+fn widget_block(
+    state: &State,
+    p: &Pal,
+    placement: pi_protocol::ui::WidgetPlacement,
+) -> Option<El> {
+    let mut lines: Vec<&String> = Vec::new();
+    for widget in state.widgets.values() {
+        if widget.placement == placement {
+            lines.extend(widget.lines.iter());
+        }
+    }
+    if lines.is_empty() {
+        // Nothing to show: add no element at all, so an extension that never sets a widget does
+        // not shift the composer (and the notice stack above it) by a dock gap.
+        return None;
+    }
+    let mut block = col()
+        .key(match placement {
+            pi_protocol::ui::WidgetPlacement::AboveEditor => "widget-above",
+            pi_protocol::ui::WidgetPlacement::BelowEditor => "widget-below",
+        })
+        .w_full()
+        .center()
+        .max_w(opencode_ui::style::dock_w())
+        .padding(8.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(p.layer2);
+    for line in lines {
+        // A widget is someone's text: tabs and alignment matter, so mono and no wrapping.
+        block = block.child(
+            text(line.clone())
+                .font(opencode_ui::style::CODE)
+                .color(p.muted)
+                .truncate(),
+        );
+    }
+    Some(block)
+}
+
+/// Extension status entries (`ctx.ui.setStatus`), as one quiet line at the header's end.
+fn status_chips(state: &State, p: &Pal) -> El {
+    if state.statuses.is_empty() {
+        return el().size(0.0, 0.0);
+    }
+    let joined = state.statuses.values().cloned().collect::<Vec<_>>().join(" · ");
+    text(joined)
+        .key("statuses")
+        .font(opencode_ui::style::UI_SMALL)
+        .color(p.muted)
+        .truncate()
+        .max_w(220.0)
+}
+
+/// The working dot's opacity at `clock` seconds: a 1.2 s sine between 0.35 and 1.
+pub fn breath(clock: f64) -> f32 {
+    let phase = (clock * std::f64::consts::TAU / 1.2).sin() as f32;
+    0.35 + 0.65 * (phase * 0.5 + 0.5)
+}
+
+/// What the header says when pi is not running, and the way back: a restart is the user's call,
+/// not something to wait out.
+fn trouble_bits(p: &Pal, trouble: (&'static str, bool)) -> El {
+    let (what, dead) = trouble;
+    let mut row = row().key("trouble").gap(8.0).center_y().child(
+        text(format!("· {what}"))
+            .font(UI)
+            .color(if dead { p.danger } else { p.muted }),
+    );
+    if dead {
+        row = row.child(
+            text("Restart")
+                .key("restart")
+                .role("button")
+                .font(UI)
+                .color(p.text)
+                .px(6.0)
+                .py(2.0)
+                .radius(6.0)
+                .border(1.0, p.border)
+                .hover(p.hover)
+                .hit()
+                .on_press(|s: &mut State| crate::pi::restart(s)),
+        );
+    }
+    row
+}
+
+/// The sort button: the label of the current key, so the list says how it is ordered without
+/// opening anything; the menu behind it picks key and direction.
+fn session_sort_button(state: &State, p: &Pal) -> El {
+    let sort = state.session_sort;
+    let (key, arrow) = if sort.key == crate::sessions::SortKey::Custom {
+        (crate::i18n::t("Custom"), "")
+    } else {
+        let label = crate::i18n::t(sort.key.label());
+        (label, if sort.ascending { "↑" } else { "↓" })
+    };
+    // Three bars, each shorter than the one above: the sort glyph, drawn rather than looked up
+    // (the icon set has no `sort-desc`).
+    let bars = col()
+        .key("sort-glyph")
+        .w(14.0)
+        .gap(2.5)
+        .child(el().w(14.0).h(1.5).radius(0.75).fill(p.icon_muted))
+        .child(el().w(9.5).h(1.5).radius(0.75).fill(p.icon_muted))
+        .child(el().w(5.0).h(1.5).radius(0.75).fill(p.icon_muted));
+    el()
+        .key("session-sort")
+        .role("button")
+        .label(format!("{}: {key} {arrow}", crate::i18n::t("Sort sessions by")))
+        .help(format!("{} — {key} {arrow}", crate::i18n::t("Sort sessions by")))
+        .h(22.0)
+        .px(6.0)
+        .radius(6.0)
+        .center_y()
+        .gap(5.0)
+        .hover(p.hover)
+        .hit()
+        .on_press(|s: &mut State, tx: &mut Tx| crate::session_menu::open_sort_menu(s, tx))
+        .child(bars)
+        .children((!arrow.is_empty()).then(|| {
+            text(arrow.to_owned()).font(LABEL).color(p.muted)
+        }))
+}
+
+/// The reference's sidebar toggle (`sidebar-toggle.tsx`): a 28 pt square with the `LAYOUT_LEFT`
+/// glyph, filled when the list is open and outlined when it is closed. It is the same control in
+/// the aside's header and in the head of a window without an aside, so the click that closes the
+/// list is the click that opens it again.
+fn sidebar_toggle(state: &State, p: &Pal, narrow: bool) -> El {
+    let open = if narrow { state.sidebar_open } else { !state.sidebar_collapsed };
+    let glyph = if open {
+        &rune_theme_opencode::icons::LAYOUT_LEFT_FULL
+    } else {
+        &rune_theme_opencode::icons::LAYOUT_LEFT
+    };
+    el()
+        .key("sidebar-toggle")
+        .role("button")
+        .label(if open { "Collapse the session list" } else { "Show the session list" })
+        .help(if open { "Collapse the session list" } else { "Show the session list" })
+        .size(28.0, 28.0)
+        .radius(6.0)
+        .center()
+        .hover(p.hover)
+        .hit()
+        .on_press(move |s: &mut State| {
+            if narrow {
+                s.sidebar_open = !s.sidebar_open;
+            } else {
+                s.sidebar_collapsed = !s.sidebar_collapsed;
+                if s.sidebar_collapsed {
+                    s.sidebar_open = false;
+                }
+            }
+            s.touch_chrome();
+        })
+        .child(rune::icon(glyph, 16.0).color(p.icon_muted))
+}
+
+fn context_meter(state: &State, p: &Pal) -> El {
+    let Some(percent) = state.identity.context_percent else {
+        return el().size(0.0, 0.0);
+    };
+    let filled = (percent as f32 / 100.0).clamp(0.0, 1.0);
+    let ink = if percent >= 80.0 { p.warning } else { p.muted };
+    let cost = state
+        .identity
+        .cost
+        .filter(|cost| *cost > 0.0)
+        .map(|cost| format!(" · ${cost:.2}"))
+        .unwrap_or_default();
+
+    row()
+        .key("context-meter")
+        .role("meter")
+        .label(format!("Context {percent:.0}%"))
+        .gap(6.0)
+        .center_y()
+        .child(
+            el()
+                .w(40.0)
+                .h(3.0)
+                .radius(1.5)
+                .fill(p.border)
+                .child(el().w(40.0 * filled).h(3.0).radius(1.5).fill(ink)),
+        )
+        .child(text(format!("{percent:.0}%{cost}")).font(UI).color(ink))
+}
+
+/// Prompts pi has queued behind the running turn.
+///
+/// pi exposes no per-item removal, so the strip is read-only with one action: Clear, which asks pi
+/// to drop them and restores their text into the composer. Rows follow the queue panel's metrics
+/// (`32 pt`, `6 pt` corners, `2 pt` apart).
+fn queue_strip(state: &State, p: &Pal) -> El {
+    if state.queue.is_empty() {
+        return el().h(0.0);
+    }
+    let k = kit(p);
+    let counts = match (state.queue.steering.len(), state.queue.follow_up.len()) {
+        (steering, 0) => format!("{steering} steering"),
+        (0, follow) => format!("{follow} follow-up"),
+        (steering, follow) => format!("{steering} steering · {follow} follow-up"),
+    };
+
+    let mut list = col().key("queue").w_full().gap(2.0).child(
+        row()
+            .key("queue-header")
+            .w_full()
+            .h(24.0)
+            .gap(6.0)
+            .center_y()
+            .child(text(counts).font(LABEL).color(p.muted))
+            .child(el().grow(1.0))
+            .child(
+                button("Clear", ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| pi::clear_queue(s))
+                    .build(&k)
+                    .key("queue-clear"),
+            ),
+    );
+
+    for (index, item) in state.queue.steering.iter().enumerate() {
+        list = list.child(queue_row(p, format!("queue-s-{index}"), "steering", item));
+    }
+    for (index, item) in state.queue.follow_up.iter().enumerate() {
+        list = list.child(queue_row(p, format!("queue-f-{index}"), "follow-up", item));
+    }
+    list
+}
+
+fn queue_row(p: &Pal, key: String, tag: &'static str, text_of_item: &str) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(32.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(p.layer2)
+        .child(text(text_of_item.to_owned()).font(UI).color(p.text).truncate().grow(1.0).shrink().min_w(0.0))
+        .child(text(tag).font(LABEL).color(p.faint))
+}
+

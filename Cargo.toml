@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = ["crates/pi-protocol", "crates/pi-supervisor", "crates/pi-adapter", "apps/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.99"
+
+[workspace.dependencies]
+pi-protocol = { path = "crates/pi-protocol" }
+pi-adapter = { path = "crates/pi-adapter" }
+pi-supervisor = { path = "crates/pi-supervisor" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+base64 = "0.22"
+# Feature shim: opencode-rune's own lockfile unifies `rustls/ring` through its app crate; a client
+# that depends on its crates directly must ask for it, or `net-trust` fails to build.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+
+# Rune, pinned to the same `dev` revision opencode-rune uses, so a vendored fork of `session-view`
+# (M0.5) compiles unchanged. Bump both together; run `cargo run -p xtask -- check-pins` after.
+# `native-file-dialog` is *not* in Rune's default features: without it `Tx::open_files` answers
+# `Err` and the `+` button looks dead (docs/pitfalls.md #28).
+rune = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", default-features = true, features = ["native-file-dialog"] }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+# Rune's own icon set — the sidebar toggle is the reference's `LAYOUT_LEFT` / `LAYOUT_LEFT_FULL`
+# pair, from the same pinned revision, already in the lockfile through `opencode-ui`.
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+
+# Cargo does not inherit `[patch.crates-io]` from a dependency, so these live here too and must
+# use the same URL *and* rev as `rune`. Everything else Rune forks is a path dependency inside its
+# own checkout and needs no entry.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+todo = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+
+# Rune and session-view are large. Debug builds here trade debuggability for iteration speed:
+# no DWARF (link time and target size dominate otherwise: a full debug build reached 36 GB), and
+# dependencies at -O1 so the timeline's layout and text shaping are usable interactively.
+[profile.dev]
+debug = 0
+strip = "debuginfo"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.dev.package.rune]
+opt-level = 2

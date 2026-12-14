@@ -1,0 +1,22 @@
+[package]
+name = "pi-adapter"
+description = "Maps pi's persisted messages onto opencode-kit's model so session-view can render them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pi-protocol = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# Sibling checkout of opencode-rune at the commit CI pins (see docs/reuse.md). Path dependencies
+# outside our workspace resolve *their* `workspace = true` fields against their own root, so no
+# vendoring is needed.
+opencode-kit = { path = "../../../opencode-rune/crates/opencode-kit" }
+# Feature shim (see the workspace manifest): `net-trust`, reached through `opencode-kit`, wants
+# `rustls/ring`, which opencode-rune's own lockfile happened to unify. Naming it here does that.
+rustls = { workspace = true }
+
+[lints]
+workspace = true

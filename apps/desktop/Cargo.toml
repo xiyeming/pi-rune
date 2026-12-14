@@ -1,0 +1,39 @@
+[package]
+name = "pi-client-desktop"
+description = "pi client: a native GUI over `pi --mode rpc`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pi_client_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pi-client"
+path = "src/main.rs"
+
+[dependencies]
+rune = { workspace = true }
+rune-kit = { workspace = true }
+rune-theme-opencode = { workspace = true }
+# OpenCode's own design system and dialog code (MIT, sibling checkout): the dialog is not
+# re-implemented here, it is their `dialog_card`/`sized_modal` with pi's content in it.
+opencode-ui = { path = "../../../opencode-rune/crates/opencode-ui" }
+# The timeline itself, unpatched: `TimelineHost` is the whole seam (docs/reuse.md).
+session-view = { path = "../../../opencode-rune/crates/session-view" }
+opencode-kit = { path = "../../../opencode-rune/crates/opencode-kit" }
+# `panel`: knobs read their *set* value instead of their default. The timeline's composer fade is
+# a knob (`COMPOSER_FADE`), and a glass panel cannot blend into it (a translucent panel has no one
+# colour to fade into), so this client sets it to zero while the panels are translucent.
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", features = ["panel"] }
+# Feature shim, see the workspace manifest.
+rustls = { workspace = true }
+pi-protocol = { workspace = true }
+pi-supervisor = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+
+[lints]
+workspace = true

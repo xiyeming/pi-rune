@@ -1,0 +1,985 @@
+# 踩坑记录（集成 Rune / session-view / pi）
+
+每条都是**实际撞上并修掉**的：现象 → 根因 → 修法 → 守卫。文档里不写"应该注意"，只写发生过的事。
+内存类问题单独在 [memory.md](memory.md)，复用决策在 [reuse.md](reuse.md)。
+
+---
+
+## 构建
+
+### 1. `rust-version = "1.85"` 让 `rune-image` 编译不过
+- **现象**：`cargo check` 报 `no method named loop_count found for GifDecoder/WebPDecoder/ApngDecoder`，全在 `rune-image` 里。
+- **根因**：Cargo 1.99 做 MSRV 感知解析，声明的 1.85 让它挑了 `image 0.25.9`；Rune 的实现要 `0.25.10` 的 API。
+- **修法**：工作区 `rust-version = "1.99"`（Rune 自己的 `rust-toolchain.toml` 就是 1.99.1）。
+- **守卫**：`rust-toolchain.toml` 固定 `channel = "1.99.1"`。
+
+### 2. `[patch.crates-io]` 不会被依赖继承
+- **现象**：`rune` 编译时 `winit`/`naga`/`wgpu-hal`/`parley_engine`/`sctk-adwaita` 与 Rune 期望的 rev 不一致。
+- **根因**：Cargo 的 patch 只在**自己的**根 `Cargo.toml` 生效，不会从 git 依赖继承。
+- **修法**：五个 fork 全部写进本仓库根 `Cargo.toml`，**URL 与 rev 与 `rune` 完全一致**。
+
+### 3. 默认 debug profile 把磁盘吃穿
+- **现象**：接入 `session-view` 后 `target/` 到 **36 GB**，一次测试链接超过 15 分钟，磁盘从 99G 空闲掉到 50G。
+- **根因**：Rune + session-view 的 DWARF 巨大。
+- **修法**：`[profile.dev] debug = 0`、`strip = "debuginfo"`，依赖 `opt-level = 1`、`rune` `-O2`。冷编译 5 分 25 秒，之后测试秒级。
+- **守卫**：无（属于构建配置）；顺手清了 8.4 GB incremental 缓存。
+
+---
+
+## Rune 元素 API
+
+### 4. `virtual_rows` 必须配 `.growth(GrowthSpec)`
+- **现象**：运行期 panic：``.virtualize(..) at "#0/timeline/#0" needs `.growth(GrowthSpec)` on the same element``。
+- **修法**：同一个元素上同时 `.growth(GrowthSpec::default()).virtual_rows(..)`。
+
+### 5. `Arc<Pal>` 的临时值活不过一次 deref 强转
+- **现象**：`let p: &Pal = &pal(dark);` 报"temporary value dropped while borrowed"。
+- **根因**：`pal()` 返回 `Arc<Pal>`，`&Arc<Pal>` → `&Pal` 是一次 deref 强制转换，不享受临时值延长。
+- **修法**：先 `let pal_arc = pal(dark);` 再 `let p: &Pal = &pal_arc;`。
+
+### 6. `'static` 回调不能捕获 `&Pal`
+- **现象**：`virtual_rows` 的 build 闭包要求 `'static`，捕获 `p` 直接编译失败。
+- **修法**：`thread_local! { static DARK: Cell<bool> }`，view 每帧写入明暗，闭包内 `pal(DARK.get())`（`pal` 本身按外观记忆化，取到的是缓存的 `Arc`）。
+
+### 7. `El::selected` 不存在
+- **现象**：侧栏选中态写 `.selected(open)` 编译失败。
+- **修法**：用 `fill(if open { p.row_active } else { .. })` 表达选中，`role("option") + label` 表达无障碍语义。
+
+### 8. `Button::on_press` 的闭包签名不能写 `|s, _|`
+- **现象**：`.on_press(|s: &mut State, _| ...)` 报 `IntoPressHandler` 未实现。
+- **修法**：写成 `Fn(&mut S)` 或 `Fn(&mut S, &mut Tx)` 的完整形式，不省略参数类型。
+
+---
+
+## 时间线（session-view）
+
+### 9. 每帧必须跑 `session_view::poll`
+- **现象**：流式回复在界面上**永远是空的**；headless 里只看到表头。
+- **根因**：逐字 drip（`line_reveal`）、Working 扫光、折叠弹簧、投影、图片解码全在 `session_view::poll(s, now, tx)` 里推进。少了它，时间线就是静止图。
+- **修法**：`pi::poll` 第一件事 `state.clock = seconds; changed |= session_view::poll(state, seconds, tx);`。
+
+### 10. headless `Runtime` 不会跑 AppSpec 的 `poll`
+- **现象**：测试里渲染出来只有壳，正文空缺。
+- **修法**：测试用 `rt.update(|s, tx| { pi::poll(s, clock, tx); });` 手动泵帧，`clock` 递增让 drip 排空。
+
+### 11. 内联代码被 bidi isolate 包裹
+- **现象**：`contains("Two files: main.rs and lib.rs.")` 失败，实际文本是 `Two files: ⁦main.rs⁩ and ⁦lib.rs⁩.`
+- **根因**：时间线给行内 code 加了 `U+2066`/`U+2069`（LRI/PDI），RTL 下才能正确排序。
+- **修法**：测试助手剥掉 `U+2066..=U+2069` 再断言（`texts()`）。
+
+### 12. `session_id` 三方必须一致
+- **现象**：spike 首次渲染全空。
+- **根因**：`prepare_page` 用的 session 名、`active_session_id()`、`transcript(session)` 三者不一致 → 时间线找不到 transcript。
+- **修法**：`State.session_id` 单一来源；`transcript_version/transcript` 都按它比较。
+
+### 13. `Assistant::completed` 不设，回复永远在"Working"
+- **根因**：`Transcript::busy()` 看最后一条 assistant 的 `completed`。
+- **修法**：`message_end` 时 `assistant.completed = OptTimestamp::some(timestamp)`。
+
+### 14. `contentIndex` 是 part 下标，不是到达顺序
+- **现象**：工具行和正文错位；index 1 的工具调用挡住 index 2 的文本。
+- **根因**：pi 会跳过客户端未映射的块（图片等），下标有空洞。
+- **修法**：`State::pad_parts` 用空 `Part::Text` 补齐到目标下标，再 `parts.set/update`。
+
+### 15. 流式每个字都会重新投影
+- **现象**：长回复时每帧整段重投影（后来用测试锁住的性能坑）。
+- **根因**：所有变更都 `bump_structural_rev`，而投影的键就是它。
+- **修法**：拆 `touch_text`（只 bump 视图版本）与 `touch_rows`（结构变更才 bump `structural_rev`）。
+- **守卫**：`text_changes_do_not_restructure_the_projection`。
+
+---
+
+## pi 协议
+
+### 16. `get_messages` 的整段历史被复制两次
+- **修法**：`Response::parsed` 改为对 `&Value` 反序列化；新增 `into_parsed` 供"用完即弃"的路径移交所有权。
+
+### 17. 流式中发 prompt 会被拒绝
+- **现象**：运行中直接 `prompt` 失败。
+- **修法**：`state.streaming` 时改发 `steer`（pi 要求显式 `streamingBehavior` 或走 `steer`）。
+
+### 18. Esc 的顺序：先 `clear_queue`，再 `abort`
+- **根因**：pi 的 abort 会**继续投递**队列里剩下的消息；顺序反了会把用户的话发出去。
+- **修法**：`clear_queue` 的响应带回被丢的文本 → 追加到草稿（不覆盖已输入内容）→ 再 `abort`。
+- **守卫**：`a_cleared_queue_gives_its_words_back_and_stops_the_run`。
+
+### 19. 对话框必须回 `cancelled`
+- **根因**：pi 会**阻塞**发起请求的扩展，直到同 id 的响应到达；不回就挂到它自己的 timeout。
+- **修法**：`pending_cancels` 队列，poll 里逐个写 `cancelled`；重启时清空（旧 id 对新进程无意义）。
+- **守卫**：`a_refused_second_dialog_is_queued_for_cancellation`。
+
+### 20. 会话文件目录名要**先去掉开头分隔符**
+- **现象**：侧栏永远"没有会话"。
+- **根因**：pi 的规则是"移除开头分隔符，再把 `/`、`\`、`:` 换成 `-`"；我少做了第一步，得到 `---home-…--`。
+- **守卫**：`the_directory_name_encodes_the_workspace`。
+
+### 21. edition 2024 里 `std::env::set_var` 是 `unsafe`
+- **现象**：测试里改 `HOME` 编译失败，因为工作区 `unsafe_code = "forbid"`。
+- **修法**：`scan_in(root, cwd)` / `dir_in(root, cwd)` 接受显式 root，测试用临时目录，不碰进程环境。
+
+---
+
+## 组件对齐
+
+### 22. `compact_option_row` 只是行壳
+- **现象**：`select` 对话框里选项列表空白。
+- **根因**：它只设置 `role="option"`、高度、内缩与 hover 填充；**文字是调用方的子元素**。
+- **修法**：`.child(text(label).font(UI).color(p.text).grow(1.0))`。
+
+### 23. `Fit::Fixed` 卡片里 body 必须 `grow`
+- **现象**：列表对话框的页脚浮在标题下方，而不是贴底。
+- **修法**：层间 body 用 `.grow(1.0).shrink().min_h(0.0)`，卡片高度固定时才有"剩余空间"。
+
+### 24. `Title`/`Subtitle` 卡片忘了用 `col()`
+- **现象**：附件 chip 的名字和"PNG · 240 KB"挤在同一行、被裁掉。
+- **根因**：`el()` 默认是 Flex **Row**；参考的 `card_frame` 是 `col()` + 8pt gap。
+- **修法**：`col().w(160).padding(8).gap(6)`，副标题再包一层 `row()` 保证基线居中。
+
+### 25. 透明盒子不吃指针事件 → 按钮"点了没反应"
+- **现象**：输入框工具栏的 `+` 按下去毫无反应，看不出报错。
+- **根因**：`el()` 默认不参与命中测试；没有 `.fill()`（透明）就没有命中区域，press 落到它身后的 composer 上。
+- **修法**：`.hit()` 显式接管指针。
+- **守卫**：`the_add_button_is_clickable_and_takes_its_press`（点击后断言处理器的副作用真的发生了）。
+
+### 26. Send 紧贴模型 chip 而不是在右端
+- **现象**：工具栏渲染成 `[+] [模型 chip] [↑]`，发送键被挤在 chip 右边。
+- **根因**：`session_view` 的工具栏是 `items ++ trailing`（`composer/view.rs:380-388`），而 Desktop 的 `composer_toolbar_items` **在自己列表末尾塞了一个会撑开的 spacer**（`toolbar.rs:346`）。少了它，trailing 紧贴 items。
+- **修法**：`composer_toolbar_items` 末尾 `push(spacer().key("room").h(28.0).min_w(0.0).grow(1.0))`。
+- **守卫**：`the_send_button_sits_at_the_toolbar_s_right_edge`。
+
+### 27. 输入框没有居中
+- **现象**：composer 有 `max_w(dock_w)`，但贴着会话列左边，右侧一大片空白。
+- **根因**：`max_w` 只封顶，不居中；Desktop 在 dock 里再套一层 `col().w_full().center()`（`composer/dock.rs:498`、`532`）。
+- **修法**：`composer-dock` 里给 composer 包一层 `col().key("composer-body").w_full().center()`；队列条同理包 `queue-room`。
+- **守卫**：`the_composer_is_centred_in_the_session_column`（比较左右空隙 < 2pt）。
+
+### 28. `+` 点了完全没反应 —— 文件对话框是**非默认特性**
+- **现象**：处理器的副作用确实执行了（测试可见），但系统对话框不出现，也没有报错。
+- **根因**：`rune` 的文件对话框后端在 `native-file-dialog` 特性后面（rfd / NSOpenPanel / IFileDialog / XDG portal），**它不在 `default` 里**。没有这个特性时 `Tx::open_files` 回 `Err`，而我们的回调只处理了 `Ok`。
+- **修法**：workspace 的 `rune` 依赖加 `features = ["native-file-dialog"]`；回调里对 `Err` 也要有反馈。
+- **守卫**：`the_add_button_is_clickable_and_takes_its_press`（处理器）、人工验证对话框。
+
+### 29. 只能加图片 —— pi 没有路径通道，但"附加文件"要有别的承载
+- **现象**：`+` 只筛图片。
+- **根因**：pi 的 `prompt` 只接受 `images`（base64 字节），没有文件引用字段；RPC 模式还会**拒绝 `@file` 参数展开**。
+- **修法**：分两类承载 —— 图片走 `prompt.images`（字节），其它文件/文件夹走 `PathAttachment` 芯片（`composer_path_attachments`，参考实现自带的渲染），发送时以 `@<相对路径>` 行附在 prompt 文本后，由 agent 用自己的工具去读。
+- **守卫**：`attach::tests::a_non_image_file_is_not_attached`（旧语义）、`push_path` 路径去重；菜单行为靠 `menu`/`files` 的测试覆盖。
+
+### 30. `clippy::unnecessary_fold` 说用 `any()`，但这里要跑完整个迭代
+- **现象**：多选粘贴时只处理了第一个成功的文件。
+- **根因**：`any` 短路；`push_path` 有副作用（每个都要尝试，重复由它自己拒绝）。
+- **修法**：显式 `for` 循环 + `took` 标志，并写明为什么不短路。
+
+### 31. `Tx::popup_menu` 在 Linux 上永远不弹
+- **现象**：启用 `native-file-dialog` 后 `+` 仍然毫无反应。
+- **根因**：`rune::popup_menu_supported()` **只在 macOS 与 Win32 为 true**（`popup_menu/{macos,win32}.rs`），Linux 走 `SUPPORTED = false` 的兜底主机，`popup_menu` 立刻回调 `None`。Desktop 为此做了应用内菜单（`add_menu::shell()`），而不是依赖原生菜单。
+- **修法**：`+` 改用应用内菜单（`state.add_menu_open` + `menu.rs`），与 `/`、`@` 共用同一套行渲染与 ↑↓/Enter/Esc。
+- **守卫**：`the_add_menu_opens_from_the_button_and_lists_both_actions`。
+
+### 32. 弹出菜单飘在列中间，而不是贴着输入框左边缘
+- **现象**：`/`、`@`、`+` 的列表水平居中于会话列，看着像另一个对话框。
+- **根因**：菜单是 `composer-body`（整列宽、`center()`）的子元素，居中对齐作用在了菜单上；composer 自己是 `max_w(dock_w)`，两者宽度不同源。
+- **修法**：分两步。① 菜单不再占布局：`El::anchored_fit("composer", Side::Top, Align::Start, 6.0)` 让它成为贴着 composer 左上角的**浮层**（`position_absolute`），时间线因此不再被顶短。② 新增 `composer-stack` 列，宽 `max_w(dock_w)`（**就是 composer 的宽**），保证锚点与菜单同源。
+- **守卫**：`the_send_button_sits_at_the_toolbar_s_right_edge` 顺带验证 stack 宽度（它曾因 stack 收缩到内容宽而失败）；浮层效果靠 `--snap --scene add-menu` 目视 + 时间线高度不变（glyphs 从 157 回到 380）。
+
+### 33. 从文本推导的菜单，Esc 关不掉
+- **现象**：`/`、`@` 菜单按 Esc 消失一帧，下一帧又回来了。
+- **根因**：菜单是**从 composer 文本推导**的（单行以 `/` 开头 / 末词以 `@` 开头）。Esc 没有改变文本，所以推导结果依旧是"开着"。这不是 bug 而是设计副作用：好处是 IME/粘贴/撤销都不会失步，代价是要显式记住"这次关在哪个文本上"。
+- **修法**：`state.menu_dismissed: Option<String>` 记录关闭时的**完整文本**；`open()` 只在当前文本与它不同时才返回菜单。任何输入因此自动重新打开，不需要额外清标志。
+- **守卫**：`escape_dismisses_a_text_menu_until_the_draft_changes`。
+
+### 34. `!` 的 shell 模式与 prompt 是两条发送路径
+- **现象**：`!cargo test` 被当成普通 prompt 发给模型。
+- **根因**：参考实现的 shell 模式（`composer_shell_mode`）在发送时切换命令；pi 侧对应的是 `bash` 命令（输出进上下文），不是 `prompt`。
+- **修法**：`ComposerHost::composer_shell_mode()` 看首字符 `!`（composer 自动换 mono 字体与向下箭头图标）；`pi::command_for` 把 `!xxx` 变成 `Command::Bash`，并抽成纯函数便于测试。
+- **守卫**：`a_bang_runs_a_shell_command_instead_of_prompting`、`a_bare_bang_is_not_a_command`。
+
+### 35. 选中 `/`、`@` 之后变成纯文本，参考是**原子 pill**
+- **现象**：从菜单里选一个文件后，输入框里是朴素文本 `@Cargo.lock`；参考实现显示的是一个圆角 chip，Backspace 一次删掉整块，光标进不去。
+- **根因**：我只改写了 `TextEdit.text`，没有写入 `Mark::Pill`。参考的 mentions 用 `TextEdit::replace_with_pill(at..caret, id, label)`（`features/mentions/src/lib.rs:571`）。
+- **修法**：`menu::accept_text` 用 `replace_with_pill` 插入原子：
+  - 路径 → id `path:<path>`、label 为路径文本；**不再**额外加 `PathAttachment` 卡片（参考里只有 `+` 附件才出卡片），pill 在发送时展开成 `@<path>`；
+  - 命令 → id `command:<name>`、label `/name`，同样在发送时展开。
+  `state.pill_values`（id → wire 文本）承担展开；`pi::expand_pills` 按 pill 区间替换文本，`attach::path_mentions` 跳过已被 pill 覆盖的路径（否则会重复发送）。
+- **守卫**：`accepting_a_mention_inserts_an_atomic_pill`、`accepting_a_command_makes_it_a_pill_of_the_whole_line`、`a_mention_pill_expands_to_its_path_on_the_wire`（断言正文恰好是 `@src/main.rs`，只出现一次）。
+
+### 36. 关掉 `/` 菜单后，再输入 `/` 呼不出来
+- **现象**：Esc 关掉命令列表，清空输入框，再打 `/` —— 列表再也不出现。
+- **根因**：#33 的修法把"关闭"记成了**当时的文本**，判断用"文本是否仍然相等"。于是"删掉再打回同样的字符"命中了同一个键，菜单被永久关闭。
+- **修法**：记号从"某个文本"改成**布尔 + 上一次看到的文本**：`settle_dismissal` 每帧比较"当前文本 ≠ 上次看到"，不等就清掉关闭标志。判据从「相等」变成「未变化」，任何编辑（包括回到同样的字符）都会重新打开。
+- **守卫**：`closing_and_retyping_the_same_command_reopens_the_menu`（就是这个 bug 的复现）、`escape_dismisses_a_text_menu_until_the_draft_changes`。
+
+### 37. 菜单里长命令名把描述挤到下一行、行间重叠
+- **现象**：`/skill:omarchy-make-plugin` 这类长名让描述文字画在了**上一行**的位置，行的基线互相压住（用户截图里 `/skill:pi-subagents` 的 label 被上一条的描述盖住）。
+- **根因**：label 只写了 `.shrink()`，没写 `.truncate()`/`.min_w(0)`。行高是固定的 `h(32)`，被挤压的 label 于是**换行**撑出盒子，把同一 `center_y()` 行里的描述顶到错误位置。
+- **修法**：label 与描述都改成"单行截断"——`.truncate()` + `.shrink()` + `.min_w(0.0)`，描述继续 `.grow(1)` 吃掉剩余宽度。参考实现的 `compact_option_row` 行高 32 也依赖调用方单行绘制。
+- **守卫**：`a_long_command_name_keeps_its_row_one_line`（断言每个 `menu-N` 元素高度仍是 32，而不是被换行撑高）。
+
+### 38. 描述里带换行 → 行内多行排版，压住邻居（#37 没修完的那一半）
+- **现象**：修好长名换行后，`/skill:pi-subagents` 一行的描述仍然画到上一行上。
+- **根因**：**数据本身带换行**。pi 的 `get_commands` 里这条描述是
+  `"Delegate work to Pi subagents after the operator asks for it: one child,\nparallel or scripted workflows, …\n"`。
+  `.truncate()` 只做**单行截断**，`\n` 依然会被排版成多行，于是元素比 32pt 的行高更高，溢出压到邻居。
+- **修法**：`menu::one_line()` 在构造 `Item` 时把任意空白串压成一个空格并去首尾空白；label 与 note 都过一遍。行高因此由内容保证，而不是靠布局兜住。
+- **守卫**：`a_description_with_line_breaks_is_flattened`（用 pi 的真实字符串）、`a_long_command_name_keeps_its_row_one_line`（断言 `menu-N` 高度仍是 32）。
+- **教训**：上一轮我只盯着"布局参数"，没验证**真实数据**。修布局要用真实数据回归——这也是为什么把这条 pi 的原文直接抄进了测试与静帧场景。
+
+### 39. 时间线页脚永远是空的 —— 两个 hook 没实现
+- **现象**：一轮回答结束后，参考实现有一条 `12.4k tokens · $0.03` 的页脚，我们什么都没有。
+- **根因**：两层。
+  ① `Assistant.tokens` / `cost` 从未写入——`usage` 就在 `message_end.message.usage` 与 `message_update.usage` 里，没人读。
+  ② 即使写了，`session_view` 也只在 `TimelineHost::message_footer_version() != 0` 时才调用 `message_footer()` 绘制（默认 0 的含义是"没有插件注册页脚"），所以空页脚看起来像功能缺失，实际是钩子没人实现。
+- **修法**：`apply` 里把 usage 解析成 `Tokens` 并用 `Assistant::set_tokens()`、`cost`；宿主导出 `message_footer()`（`1,580 tokens · $0.0093`，12/16 faint）与 `message_footer_version()`（用 `transcript.structural_rev()`，这样一轮结束时才重建，流式时不重建）。
+- **守卫**：`a_finished_step_carries_its_tokens_and_cost`、`the_header_shows_context_and_cost_from_session_stats`。
+
+### 40. `get_session_stats` 从没被请求，context 数字是死代码
+- **现象**：`identity.context_percent` 存了但 header 不显示——因为它永远是 `None`。
+- **根因**：`stats` 的响应分支写好了，请求却没发出去。
+- **修法**：`AgentStart` 与 `AgentSettled` 时各请求一次（`request_stats`），header 画细条 + 百分比 + 花费；≥80% 转 warning 色。
+- **守卫**：同上。
+
+### 41. `Model::variants` 的类型没有导出，effort chip 没法走参考的路
+- **现象**：想把 pi 的 thinking level 发布成模型 variants，让 `pickers::view::triggers` 自动长出 effort chip。
+- **根因**：`Model::with_variants` 是 `pub`，但它要的 `ModelVariants` 在**私有模块** `model::catalog` 里、没有 re-export（`Model.variants` 字段虽然是 pub，也构造不出非空值）。于是"塞 variants 进 catalog"这条路在 crate 外不可达。
+- **修法**：不改上游，自己画同一个控件——`menu::Open::Levels` + `host::level_chip`：chip 紧挨模型 chip，点开出 pi 的 `get_available_thinking_levels` 列表，选中发 `set_thinking_level`，`thinking_level_changed` 收敛；当前项在行尾标 `current`。
+- **守卫**：`the_level_menu_lists_pi_levels_and_marks_the_current_one`；静帧 `--scene levels`。
+- **备注**：如果以后给 `opencode-kit` 提 issue 导出 `ModelVariants`，可以退回"发布 variants"的做法，控件与交互不变。
+
+### 42. 模型拒答时界面一片空白 —— 错误没进 transcript
+- **现象**：发「你好」后用户气泡出现，助手侧什么都没有——看起来像客户端坏了。
+- **根因**：pi 在 provider 失败时发的是
+  `{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429: {\"code\":\"insufficient_quota\",…}"}`。
+  `content` 是空数组，所以投影出来 0 行；而 `errorMessage` 我根本没读。时间线的 `RowContent::Error` 只认 `Assistant::error()`（`AssistantCold.error`），于是整轮渲染成空白。
+- **修法**：`apply::step_error()` 把 `stopReason == "error"` / `errorMessage` 映射到 `Assistant::set_error()`，时间线自带的错误卡就出现了（红色 ⊘ + 文案）。
+- **守卫**：`a_refused_step_carries_its_error_instead_of_rendering_nothing`；静帧 `--scene turn-error`。
+- **注意**：这类"**空内容 + 有原因**"的响应还有几个变体（aborted、retry、`execution.failed`），它们的行类型（Interrupted / 重试 / 失败横幅）还没接，见 README 的 Next。
+
+### 43. 中断与重试同样是"空内容 + 有原因"，行类型不同
+- **现象**：用户按停止后那一轮什么都不显示；模型 529 自动重试时也没有任何提示。
+- **根因**：三种情况 `content` 都是空数组，只是原因不同，而时间线画法不同：
+  - 拒绝（`stopReason: "error"`）→ 红色 ⊘ 错误卡，读 `Assistant::error()`；
+  - 停止（`stopReason: "aborted"`）→ `Interrupted` 行，读 `Assistant::failure()` 的 **kind**，且 `session_view::timeline::interrupted()` 只认 kind 里含 `abort`/`interrupt`；
+  - 重试（`auto_retry_start/end`）→ `Working  Attempt N · retrying · <原因>`，读 `Assistant::retry()`。
+- **修法**：`apply::step_outcome()` 一次分出 (refusal, interruption)，`set_error` / `set_failure(StepError{kind:"aborted"})` 分别写入；`AutoRetryStart` → `set_retry(Some(Retry{attempt, at: now+delayMs, message}))`，`AutoRetryEnd` → 清 retry，失败则把 `finalError` 落成错误卡。`with_last_assistant` 负责把重试挂到最新那一轮（重试事件可能不在 `message_start` 之间）。
+- **守卫**：`a_stopped_step_is_an_interruption_not_an_error`、`a_scheduled_retry_shows_on_the_step_and_clears_when_it_succeeds`、`a_retry_that_gives_up_becomes_the_error`；静帧 `--scene turn-stopped` / `turn-retry` / `turn-error`。
+
+### 44. 压缩不是"通知"，是 transcript 里的一种消息
+- **现象**：会话被压缩后时间线没有任何痕迹，用户不知道上下文被替换了。
+- **根因**：`compaction_start/end` 被我当成无关事件忽略了。参考实现把它做成 `Message::Compaction`，由投影画成一条 `Compacted` 分隔线（以及运行中的那一行）。
+- **修法**：`compaction_start` push `Message::Compaction{status: Running, manual: reason=="manual"}` 并记下 id；`compaction_end` 用同一个 id 定位并把 `status`/`summary`/`tokens`（结果里的 usage）/`error` 写回去。**用 id 而不是下标**——压缩期间别的消息可能插进来。
+- **守卫**：`a_compaction_becomes_a_message_that_settles_with_its_summary`、`a_failed_compaction_keeps_its_reason`；静帧 `--scene compaction`。
+
+### 45. 用按钮就能回答的请求，不该用模态抢走整个窗口
+- **现象**：pi 的 `confirm`/`select` 弹成模态卡片，遮住对话，还要点两次。
+- **根因**：我只实现了"对话框"一种形态。参考实现把**能用按钮回答**的请求画在 composer 的位置（`session-permission-dock`、question dock），只有需要打字的（`input`/`editor`）才用卡片。
+- **修法**：`ComposerHost::composer_face()` 返回 dock 的版面，composer 自己在原处渲染它（`request_dock`）；`dialog::docked()` 判定哪些请求走 dock，`dialog::layer()` 对这些返回 `None`（不出模态）；Escape 在 `keys` 里先答 dock 再走 `pi::escape`。
+- **守卫**：`a_confirm_request_takes_the_composer_s_place_instead_of_a_modal`、`an_input_request_still_opens_a_modal`；静帧 `--scene dock-confirm` / `dock-select`。
+- **连带**：两个旧测试（断言 `role="dialog"`/`role="option"`）随之更新——**行为变了，断言也要跟着变**，否则测试会奖励错误的行为。
+
+### 46. dock 的选项画成并排按钮，而且方向键漏到时间线上
+- **现象**：CI 里 `select` 的三个选项并排挤在 dock 里（长选项直接溢出），同时时间线的行突然出现一圈圈蓝色描边（"全选高亮"）。
+- **根因**：
+  ① 我把选项当成按钮平铺，而参考的 question dock 是**竖排列表**（`compact_option_row` 的行：32 高、px 8、圆角 6、hover 填充、`role="option"`）；
+  ② dock 打开时**没人接管 ↑↓/Enter/Esc**，按键落到时间线，Rune 的焦点导航把焦点带进工具组的 `focus_group`，于是组内每一行都画了焦点环（`p.v2.border_focus`）。
+- **修法**：`dialog::face` 的 select 分支改成 `col` 列表（每行 `role="option"` + `label` + 右侧序号 + `.help()` 完整文本），超过 240pt 自行滚动；`keys::dock_keys()` 在 dock 存在时独占 ↑↓（移动高亮）、Enter（作答/允许）、Esc（取消），并把手记的 `menu_index` 在请求到达时归零。
+- **守卫**：`a_select_dialog_lists_every_option_as_an_option_row`（断言 `role="option"` 列表）；静帧 `--scene dock-select`。
+- **教训**：**某个浮层打开时，按键必须由它独占**，否则既有语义错误（Enter 没作答），也有视觉副作用（焦点跑到别处）。这跟 #33/#36 是同一类问题：谁拥有键盘，要显式写下来。
+
+### 47. 关掉客户端后，`pi` 子进程赖着不走
+- **现象**：`pkill pi-client` 之后 `pi --mode rpc` 还在（SIGTERM 也不退，最后只能 `kill -9`）。
+- **根因**：pi 的文档说"关 stdin 即有序关闭，但要**等 pending work 完成**"。如果此刻有扩展正卡在 `ctx.ui.select(...)` 等回答，那就是 pending work —— 客户端死了、回答永远不会来，pi 就一直等。**窗口被 SIGTERM 杀掉时 Drop 也不会跑**，连 `kill` 的机会都没有。
+- **修法**：`App::on_close(pi::shutdown)`：先把挂着的请求答成 `cancelled`、清空待发的 cancel 队列，再关 stdin。SIGTERM/kill 仍绕不过（那是进程层面），所以文档里写清楚：**用窗口关闭，不要 `pkill`**；已经卡住的子进程要 `kill -9`。
+- **守卫**：人工（关窗口后 `pgrep -af "mode rpc"` 应为空）。
+- **教训**：把"进程退出"当成一个状态机看：**先结束所有等待中的协议交互，再关管道**。反过来做，对端会等一个永远不会到的回答。
+
+### 48. 模型给的"选项 + 补充输入"怎么落地（协议没有这个形态）
+- **现象**：让模型用 `ask_user` 问"选项 A/B/C 加描述、并且让我补充"，工具调用直接失败，模型只好把选项写成正文。
+- **根因**两层：
+  ① 我给的 `ask_user` schema 只声明了 `question`/`options`，模型多加的 `note`/`allow_other` 无法表达（pi 会按 schema 校验参数）。
+  ② pi 的 RPC UI 只有 `select`（纯选项，**没有 custom 标志**）与 `input`（纯文本），"挑一个或自己写"在协议里没有对应消息。
+- **修法**（客户端侧，全部在 dock 内完成，不增加往返）：
+  - `split_option("A — 方案 A：…")` → 左标签、右灰描述，行内两段，而不是一条被截断的长串；
+  - `is_other()` 识别 `Other… / Other... / Custom… / 其他 / 自定义`（含 `— 描述` 变体）；
+  - 选中它 → `start_typing()`，**同一个 dock** 变成输入框（`[Back] [Continue]`），`Back` 回到列表、`Continue` 把输入文本作为 `select` 的 value 返回；
+  - fixture 的 `ask_user` schema 补上 `note`（问题下的提示）与 `allow_other`（自动追加 `Other…` 行），模型终于能表达这个意图。
+- **守卫**：`an_option_splits_into_a_label_and_its_description`、`the_other_row_is_recognised_in_every_shape_a_model_writes`、`taking_other_switches_the_dock_to_a_field`、`back_returns_to_the_list_without_answering`；静帧 `--scene dock-options` / `dock-typing`。
+- **备注**：这是**约定**不是协议——等 pi 的 `select` 加上 `custom: true`（或新增 `multiSelect`），客户端读标志即可，`Other…` 约定保留为兼容路径。
+
+### 49. 单选 / 多选 / 选项+输入 / 纯输入，四种形态怎么在只有 select/input 的协议上表达
+- **现象**：模型想"给我 A/B/C 选，还要我补充说明"，工具调用直接失败，它只好把选项写成正文。
+- **根因**：pi 的 RPC UI 只有 `select`（单选、无 custom）、`input`（单行）、`editor`（多行）、`confirm`；**没有多选，也没有"选一个或自己写"**。硬塞进 `select` 的 options 表达不了多选，`title` 里塞 JSON 又会破坏标题显示。
+- **修法**：定义一条**客户端约定** `pi:ui:v1`，用 `editor`（唯一载荷自由的形态）承载 JSON：
+  ```json
+  {"kind":"single|multi|text","question":"…","note":"…",
+   "options":["A — 描述", {"label":"B","description":"…"}],
+   "allow_input":true,"input_label":"补充说明"}
+  ```
+  回答同样走 `editor` 的 value（JSON）：`{"kind":"multi","selected":["A","C"],"text":"…"}`。
+  两个字段（`kind` × `allow_input`）就覆盖你要的五种形态：
+
+  | 形态 | kind | allow_input |
+  |---|---|---|
+  | 单选 | `single` | false |
+  | 多选 | `multi` | false |
+  | 单选 + 输入 | `single` | true |
+  | 多选 + 输入 | `multi` | true |
+  | 不选 + 输入 | `text` | — |
+
+  客户端：`RichAsk::parse` 认标题，dock 画成列表（多选方框 `☐/☑`、单选圆点 `○/●`、右侧灰描述）+ 可选字段 + `[Cancel] [Continue]`；`↑↓` 移动、`Space` 勾选、`Enter` 提交、`Esc` 取消。普通 `editor` 仍走模态。
+- **守卫**：`a_rich_question_is_unpacked_from_an_editor`、`single_replaces_the_choice_and_multi_toggles_it`、`the_answer_carries_the_ticks_and_the_field_as_json`、`a_rich_multi_question_docks_with_rows_and_a_field`；静帧 `--scene ask-single|ask-multi|ask-single-input|ask-multi-input|ask-text`。
+- **为什么用 `editor` 而不是 `custom()`**：`ctx.ui.custom()` 在 RPC 模式返回 `undefined`（TUI 专用），而 `editor` 是协议里唯一"载荷随便放"的方法。等 pi 上游加上 `multiSelect`/`custom` 标志，这条约定可以退成兼容路径。
+
+### 50. 选项与描述之间空一大截 —— spacer 放错了位置
+- **现象**：`○ A ................ 第一个选项，适用于方案 A`，中间一片空白。
+- **根因**：行内顺序是 `标签 → grow(1) 弹簧 → 描述 → 序号`。弹簧在描述**前面**，把描述推到行的右端，中间自然出现空洞。
+- **修法**：顺序改成 `标签 → 描述 → grow(1) 弹簧 → 序号`：描述紧跟标签（行内 gap 8 分隔），富余宽度留在最后。列表（`select`）与富问题（`pi:ui:v1`）两处都改。
+- **守卫**：`a_description_sits_beside_its_label_not_at_the_far_edge`——给描述元素一个 key，断言它的 x 落在外层行的**左半部**。这类"位置"问题只能这么测，断言文本存在是测不出来的。
+- **教训**：`grow` 的作用是"吃掉剩余空间"，所以它必须放在**你想让后面的东西靠右**的位置。放在中间，等于把中间撑开。
+
+### 51. 选项是一整句话时看不到完整信息
+- **现象**：模型把选项写成一整句话（"先审查现状 — 只阅读和梳理当前项目，重点检查目录结构…"），列表里被截成 `先审查...`，用户根本不知道自己在选什么。
+- **根因**：三处都按"短标签"设计：行高固定 32、`truncate()`、标签与描述左右并排。任何一个遇到句子都会裁掉内容；并排时两者还会互相挤压成细条。
+- **修法**（对齐参考的 question dock：长内容不裁，容器滚动）：
+  - 行高 `h(32)` → `min_h(32)` + `py(4)`，行随文本长高；
+  - 标签与描述从"左右并排"改成"**上下叠放**"：`col` 里先 `row(序号/圆点 + 标签)`，再描述（`.pl(20)` 缩进对齐到标签文字起点）；
+  - 标记（单选圆点）挂在**标签那一行**的 row 里，两行的行不会让圆点浮在中间；
+  - 问题标题也 `wrap()`；列表保持 `max_h` + 滚动，塞不下就滚。
+- **守卫**：`a_sentence_option_wraps_instead_of_being_clipped`（断言行高 > 40，即真的换行了）、`a_description_sits_beside_its_label_not_at_the_far_edge`（描述在行的左半部）；静帧 `--scene ask-long`。
+- **教训**：列表里"看得见全部"优先于"行高整齐"。参考实现的权限 dock 对资源、输入都用 `wrap()`，只有需要扫读的**候选名**才截断——判断标准是"这一行是让你**扫**还是让你**读**"。
+
+### 52. dock 里输入的文字，怎么保证模型能看到
+- **问题**：dock 的补充说明框写的东西，最终会不会进 AI 的上下文？
+- **链路**（四段，缺一段就丢）：
+  1. 输入框 → `dialog.answer`（`on_edit_opt` 路由，缺了它**打字根本进不了 state**——这是之前修过的真 bug）；
+  2. `Continue` → `take_answer(Answer::Submit)` → `RichAsk::answer()` 组 JSON `{"kind","selected","text"}`；
+  3. `UiResponse::Value(json)` → 写到 pi 的 stdin `extension_ui_response`；
+  4. 扩展把 JSON 的 `text` 写进**工具结果的 `content`** → 工具结果进对话 → 模型下一轮读到。
+- **关键点**：第 4 段是**扩展的责任**，客户端管不了。约定只保证"字符串原样送达扩展"；扩展若只回 `selected` 而丢掉 `text`，模型就看不到。fixture 的做法是把两者都写进 `content`（`The user chose: …; said: test test 1`）。
+- **顺带补的约束**：`Continue` 在"既没勾选也没输入"时置灰（`ready()`），避免发出空回答让模型去猜。
+- **守卫**：`the_typed_text_reaches_the_extension_through_the_wire_reply`（字段内容原样出现在 wire reply 的 JSON 里）、`the_answer_carries_the_ticks_and_the_field_as_json`。
+
+### 53. 粘图后对话里只有 `[image]`
+- **现象**：发图后用户气泡显示字面量 `[image]`，图片本身不出现。
+- **根因**：两层都错。① `content_text` 把图片块映射成占位字符串 `"[image]"`；② 时间线画用户图片**不读消息正文**，它读 `opencode_kit::model::user_files(message_id)` —— 一个按消息 id 索引的附件店，`session_view` 直接从 `Attachment.bytes` 解码（`images/mod.rs::image_sized` 内联路径）。
+- **修法**：
+  - `apply::user_images()` 把 pi 的 `{type:"image", data(base64), mimeType}` 解成 `Attachment { mime, name, bytes, media: None }`；
+  - 用户消息落地时 `model::set_user_files(&id, images)`，**id 必须是 `Message::User` 用的同一个**（这是唯一的关联键）；
+  - `content_text` 不再产出 `[image]`（图片不是文字）；纯图片的 prompt 也要能成立（`text.is_empty() && images.is_empty()` 才丢弃）；
+  - `history()` 走同一套，历史消息里的图也会显示。
+- **守卫**：`a_pasted_image_reaches_the_timeline_attachment_store`、`an_image_only_prompt_is_still_a_message`；静帧 `--scene image-message`（32×32 的占位 PNG 真的画在气泡上方）。
+- **备注**：`user_files` 是进程级 store，随消息 id 增长；我们的行数预算（`MAX_MESSAGES`）同时把它的键压住。
+
+### 54. dock 的排版：描述比标签还粗、字段标签重复、行贴着
+- **现象**：选项的描述与标签同字号同字重，读起来是一坨；字段上"补充说明"出现两次（标签 + placeholder）；两行选项之间只有 2pt。
+- **根因**：描述借用了 `LABEL`（13/16·**530**·faint）——那是**标签**的字面；行间距按"单行 32pt"设的 2pt；字段同时渲染了外层标签与 placeholder。
+- **修法**：描述改用 `OPTION_NOTE`（**12/18·440**·muted，比标签小一档、是 prose 不是 label）；行间距 2→4；字段有外层标签时 `placeholder = None`。
+- **守卫**：视觉（`--scene ask-long` / `ask-multi-input`）。这类"层级不对"没法断言数值，但要记住原则：**同一行里，描述必须比它描述的标签弱一档**（字号或字重，二者其一）。
+
+### 55. dock 里的提示与输入框，该跟谁对齐
+- **问题**：选项行有"标记列"（方框/圆点 14 + 8 间距），选项文字因此比 dock 的左内边距再缩进 30pt；而补充说明的标签与输入框贴在 dock 内边距上，两者差了 30pt，看起来"错位"。
+- **判断**：**按文字列对齐，不按盒子对齐**。眼睛沿文字的左边缘扫；一行里既然有标记列，那个标记不是文字，所以"盒子对齐"（都为 12）解决不了观感问题。
+- **做法**：定一个常量 `ROW_TEXT_INSET = px(8) + mark(14) + gap(8) = 30`，把**所有位于行外的散文**（问题下的 note、字段的标签、字段本身）都 `.pl(ROW_TEXT_INSET)`；问题标题作为一级标题留在 dock 的内边距上（唯一不缩进的一行，形成层级）。
+- **参考实现的对应**：它的 `custom`（Other 字段）是选项卡片列的**兄弟节点**，共享同一卡片度量；我们这里是"裸行 + 标记列"，所以对齐点落在文字列而不是卡片边。
+- **守卫**：视觉（`--scene ask-multi-input` / `ask-long`）。原则写下来比数值更重要：**同一层级里，所有文字共享一个左边缘；标题比它管的内容高一级。**
+
+### 56. "输入框丢了"——其实请求里没有 allow_input
+- **现象**：某些问题弹出后只有选项，没有补充说明框；用户以为客户端坏了。
+- **核实方式**：翻会话文件里那次 `ask_user` 的 arguments —— 模型传了 `kind/note/options/question`，**没有 `allow_input`**。客户端按 payload 渲染，本来就没有字段。
+- **责任归属**：**默认值属于"提问方"（工具契约），不属于渲染方**。客户端的原则是"请求说什么就画什么"；如果它擅自给每个问题加一个输入框，扩展拿到的 `text` 会莫名其妙（有的扩展会忽略，有的会当成答案的一部分）。
+- **修法**：fixture 的 `ask_user` 把 `allow_input` 默认设为 **true**（`params.allow_input !== false`），要隐藏必须显式传 `false`；`kind: "text"` 无论如何都渲染字段。
+- **守卫**：`an_ordinary_editor_is_not_the_convention`、`a_rich_question_is_unpacked_from_an_editor`（payload 字段 → `RichAsk` 的映射），以及静帧 `ask-multi-input` / `ask-single`（有/无字段两种形态）。
+- **教训**：UI 缺一块时，先看**请求本身**（会话日志里的工具参数），再怀疑渲染。这一次渲染是对的。
+
+### 57. dock 的三处对齐：标题不跟选项同列、按钮贴左、序号出现两次
+- **现象**：① 标题比选项文字靠左 30pt；② `[Cancel][Continue]` 贴在左下；③ 普通 `select` 里每行 `1 main … 1`，序号出现两次。
+- **根因**：① 标题留在 dock 内边距，而选项有"标记列"，文字被缩进；② 底栏用 `child(cancel).child(primary)`，没有 `spacer`，自然靠左（参考的底栏是 `spacer + cancel + primary`）；③ 我把序号搬进"标签行"当列标记时，忘了删掉行尾那个旧的。
+- **修法**：
+  - 标题 `.pl(ROW_TEXT_INSET)`；**普通 select 还要再加列表自身的 `px(6)`**，否则差 6pt（这类"多源内边距"的错位最难看出来）；
+  - 底栏统一 `row().child(el().grow(1.0)).child(cancel).child(primary…)`；
+  - 序号只留一处（标签行内，`.w(14.0)` 固定宽，保证所有标签同列）。
+- **守卫**：视觉（`--scene dock-select` / `ask-multi-input` / `dock-confirm`）。教训：**"同列"要算上中间容器的内边距**；只按最外层 padding 对齐一定会差那几 pt。
+
+### 58. 标题浮在选项文字列上，而它该压在标记列上；以及 `text()` 上的 `.pl` 不生效
+- **现象**：标题比"圆圈/序号"那一列靠右 30pt，看起来像缩进错了。
+- **判断**：标题命名的是**整个列表**，一个列表的左边缘是它的**标记列**（圆圈、方框、序号），不是标记后面的文字。所以标题压标记列，标题下的散文（note、选项文字、字段标签、字段）再进一列。
+- **踩到的坑**：给 `text()` 写 `.pl(8.0)` **不会移动它的盒子**——文字节点的 padding 不参与布局。必须包一层 `row().pl(..)` 再放文字。这个错会静默通过：视觉上"差不多"，只有断言坐标才抓得住。
+- **修法**：定死两个常量 `ROW_MARK_INSET = 8`（标记列）与 `ROW_TEXT_INSET = 30`（文字列 = 8 + 标记 14 + 间距 8）；标题用前者包 `row()`，其余散文用后者；序号给一个 14pt 固定宽的行，数字贴左边。
+- **守卫**：`a_dock_title_starts_over_the_marks_not_over_their_text`——给标题和每个标记都挂 key，断言 **`presented()` 的 x 相差 < 1pt**（两种 dock 都测）。这是这类"差几 pt"问题唯一能自动化的测法。
+
+### 59. question 的描述被放进了选项的文字列
+- **现象**：标题在标记列（8），note 却在文字列（30），看起来是"标题的说明"跑到列表里去了。
+- **判断**：**note 属于标题，不属于列表**。它修饰的是"问题"，所以跟标题同列；列表的文字列只放选项自己的文字与字段。
+- **最终三列关系**：
+  | 列 | 缩进 | 放什么 |
+  |---|---|---|
+  | 标记列 | `ROW_MARK_INSET` 8 | 标题、标题的 note、圆圈/方框/序号 |
+  | 文字列 | `ROW_TEXT_INSET` 30 | 选项标签、选项描述、字段标签、字段 |
+  | 右边缘 | — | 底栏按钮（`grow` 弹簧在前） |
+- **守卫**：`a_question_note_sits_in_the_title_s_column`（title.x 与 note.x 差 < 1pt），以及 `a_dock_title_starts_over_the_marks_not_over_their_text`。
+
+### 60. pi 没有内置"每个工具都要批准"——权限是扩展，且 `!` 绕开它
+- **事实**（`docs/security.md`）：pi 默认不逐次批准工具调用；**权限门是扩展**用 `on("tool_call")` + `ctx.ui.select/confirm` 实现的。`--approve/--no-approve` 只管**项目信任**（是否加载工作区里的扩展/设置），不是工具批准。
+- **验证过的触发路径**（不花 token，直接对着真 pi 的 RPC 跑）：
+  ```
+  printf '%s\n' '{"id":"1","type":"prompt","message":"/dock-confirm"}' | pi --mode rpc -e test/fixtures/dock-demo.ts
+  → {"method":"confirm","title":"Allow running `cargo test`?", ...}
+  ```
+  这就是权限申请在 RPC 上的**全部**形态：一条 `extension_ui_request`，阻塞扩展直到同 `id` 回复。
+  `/dock-select` 给出 gate 常用的 `select` 形态（`["Yes","No"]`）。
+- **真 gate 要模型**：`tool_call` 只对**模型的**工具调用触发；`!` shell 命令走 `user_bash` 事件，**不经过** `tool_call`，所以 fixture 里的 `rm -rf`/`sudo` 门拦不住 `!` 输入。
+- **别踩**：`pi` 不认 `--dir`（那是**客户端**的参数），RPC 会话的工作目录就是进程的 cwd。
+
+### 61. `pkill -x pi` 会杀掉宿主自己（调试客户端时的自杀式清理）
+- **现象**：清理旧会话时跑 `pgrep -x pi | while read p; do kill "$p"; done`，终端立刻 `Command aborted`，**当前对话的 pi 会话一起消失**——父进程正是进程名为 `pi` 的那个。
+- **根因**：客户端起的子进程也叫 `pi`，而承载开发对话的 pi 也**叫这个名字**。按名字匹配等于把宿主也算进去。
+- **修法**：只碰客户端自己的**进程组**。启动时 `setsid`，之后 `kill -TERM -<client_pid>`；或只杀子进程 `pkill -P <client_pid>`。**永远不要** `pkill -x pi`、`pkill -f "pi --mode rpc"`（后者还会匹配到你自己这条命令行，同样自杀）。
+- **检查是否误伤**：`ps -o args= -p <pid>` 先看清是 `pi --resume`（宿主的）还是 `pi --mode rpc`（客户端的子进程）。
+
+### 62. 全局快捷键要 `on_key_capture`，而且它不是 `AppSpec` 的字段
+- **现象**：把 ⌘K 写进 `spec.on_key`，输入框有焦点时按下去毫无反应。
+- **根因**：两层。① Rune 的键盘路由是 **capture → 焦点控件 → `on_key`**，而 composer 几乎总是持有焦点；② Rune 的 `AppSpec` **没有** `on_key_capture` 字段，它挂在 `App` 上（`App::new(spec).on_key_capture(f)`），照着 spec 猜会直接编译失败。
+- **修法**：`App::new(spec).init(..).on_key_capture(palette::on_key_capture)`；hook 里对 ⌘K 返回 `true` 吃掉，其余返回 `false` 原样下发。判定用 `ev.is_command('k')`（Cmd，非 macOS 上是 Ctrl），别自己拼 `mods.ctrl`。
+- **别忘**：pi 的请求（`state.dialog`）在场时不接管——请求是任务，palette 是绕路。
+
+### 63. `Fit::Fixed` 让 6 行的 palette 占了 600pt 空白
+- **现象**：⌘K 打开后卡片固定在 600 高，下面一大片空。
+- **根因**：`sized_modal(.., DialogSize::Large, Fit::Fixed, ..)` 取的是 `size.height()` 的**上限**，不是内容高度；`Large` 的上限是 `min(win_h-96, 600)`。
+- **修法**：palette 用 `Fit::Content`（`Large` 宽度保留，高度随内容），列表自己 `.max_h(360)` 且**不要** `grow(1)`——内容自适应 + 子元素 `grow` 是循环约束，Rune 会按上限兜底。
+- **守卫**：`the_palette_hugs_its_rows_and_shares_its_input_box_column` 断言卡片高度 < 480（8 行）、宽度 > 600。
+
+### 64. 宽松的子序列匹配会让每条长描述命中每个查询
+- **现象**：查 `chat` 时 "Attach folder…" 也留在结果里。
+- **根因**：逐字子序列匹配在长描述上是**几乎总成立**的——"attach folder directory path" 里按顺序能凑出 c-h-a-t，一个词取一个字母。
+- **修法**：给匹配跨度设上限 `span > query.len() * 3 + 8` 就判为不匹配；再加上前缀命中加分、词首加分、连续命中加分。
+- **守卫**：`hidden_keywords_answer_words_that_are_not_on_screen`（`chat` 只应命中 New session 的隐藏关键词）。
+
+### 65. ⌘K 在某些系统上根本收不到：给同一功能留一条指针路径
+- **现象**：用户报"⌘K 无法验证，和系统快捷键重复了"。
+- **判断**：不是实现错，是**按键被系统吃掉**。一个窗口收不到的快捷键不是快捷键。
+- **修法**：① ⇧⌘P 也绑定（`ev.is_command('p') && ev.mods.shift`），⌘K 保留作别名；② **更要紧的是给一条不依赖键盘的入口**——`+` 菜单里加 "Command palette…"（note 写 `⇧⌘P`），`palette::open` 直接调用。凡是"只有快捷键能到"的界面，都补一个可点入口。
+- **守卫**：`cmd_k_toggles_but_never_over_a_pi_request`（⌘K、⇧⌘P、裸 ⌘P 三者行为分开断言）、`the_add_menu_opens_from_the_button_and_lists_both_actions`（含新行）。
+
+### 66. pi 的 `set_session_name`/`export_html` 只作用于**当前**会话
+- **事实**（`docs/rpc-commands.md`）：两条命令都没有 session 参数，改的是 pi 已打开的那个。
+- **后果（第一版做错了）**：我把这两行**按"是否当前会话"隐藏**，结果 40 行里 39 行只有一个 Open——用户直接指出"应该常驻"。
+- **正确做法**："是否打开"决定的是**怎么做**，不是**能不能做**：见 #68。
+- **坑**：菜单会在开改名卡时先关掉，卡里若回头问"我是哪一行"就问不到了。**id 必须在 `Rename` 里带着**。守卫：`renaming_updates_the_row_without_waiting_for_a_rescan`（第一次跑就抓到侧栏标题没更新）。
+- **未做**：删除。pi 没有 RPC 删除会话，直接删 `~/.jsonl` 是 pi 可能还开着的文件的破坏性操作——要做得单独带确认与回收站。
+
+### 67. 右键菜单不是弹窗：用 `opencode_ui::popup`，别手搓卡片
+- **现象**：第一版把会话行右键做成了**屏幕居中的 modal 卡片**（有标题、有 scrim、要按 Esc）。用户一眼看出不对："不应该是弹窗，应该是右键菜单样式"。
+- **判断**：右键的语义是**在指针处、就地、非模态**——不遮背景、不抢全窗焦点、点别处即关。这些不是样式细节，是**交互契约**。
+- **关键发现**：参考实现里**已经有整套菜单系统** `opencode_ui::popup`（`menu-v2`）：`Menu`/`Item`（`note`/`checked`/`danger`/`shortcut`/`submenu`）、`open_drawn` + `PopupAnchor::Point(x, y)`、`key`、`view`、`poll`、`PopupHost`（4 个方法）。手搓的东西全都在里面，而且行高/边界翻转/子菜单朝向都是参考的数值。
+- **落地**：`impl PopupHost for State`（`popup`/`popup_mut` 给 `Popup<State>`，`knobs`/`clock` 本来就有）；右键 `on_secondary_press(|s, press, tx| …)` 拿 **`PointerPress { x, y }`（已是窗口点）**；`popup::view` 叠进 view、`popup::key` 进 keys、`popup::poll` 进每帧。
+- **别再犯**：`Tx::popup_menu` 只在 macOS/Windows 有效，Linux 上必须 `open_drawn`（这与 pitfalls #11 同源）。
+- **守卫**：`the_menu_opens_at_the_pointer_with_one_row_each`——开在 `[120, 240]`、`popup.is_open()` 为真、Esc 吃掉并关闭。
+
+### 68. 功能常驻：能力差异不能变成"这一行没有这一项"
+- **现象**：右键菜单里 Rename/Export 只在当前会话那行出现，用户："为什么必须打开会话才有，应该常驻"。
+- **判断**：菜单里**缺一项**会让整块功能看起来不存在（40 行里 39 行都缺）。缺的应该是"这一步要走多远"，不是入口本身。
+- **修法**（按 pi 的真实能力分三种）：
+  | 会话状态 | Rename | Export |
+  |---|---|---|
+  | pi 已加载（当前） | `set_session_name`（RPC，pi 内存与文件同步） | `export_html`（RPC） |
+  | 未加载 | **追加一条 `session_info` 条目**（`docs/session-format.md` 的格式，最后一条生效；`parentId` 取文件末尾条目的 id） | 先 `switch_session`，`get_state` 报告落位后再导出（`pending_export`） |
+- **两个必要的配套**：
+  1. `sessions::read_head` 必须**读名字**（最后一条 `session_info`）并优先于首条用户消息，否则改名后侧栏还是旧标题——pi 自己的 picker 也是这个规则。
+  2. 尾部只读 64 KiB 找 `parentId`：长会话的第一千字节对最后一个条目一无所知。
+- **时间戳/ID**：pi 写 RFC3339 与 8 位十六进制 id；没有时间库就自己算（`civil_from_days`），别写 `0` 或空串——格式一旦不对，pi 加载时整条丢弃，名字"改了又没改"。
+- **守卫**：`every_row_offers_the_same_actions_closed_or_open`、`renaming_a_closed_session_appends_one_entry_and_needs_no_switch`（追加后 `read_head` 读出名字）、`exporting_a_closed_session_waits_for_it_to_be_loaded`。
+
+### 69. 导出要问"存哪"，导入没有 RPC——但文件格式就是接口
+- **导出路径**：`export_html` 带 `outputPath`，所以先弹**另存对话框**（`Tx::save_file`，`file_name` 用会话名 slug + `.html`，`filters = [("HTML", ["html"])]`），选完再发命令。会话名当文件名：`slug()` 只留字母数字，其余压成一个 `-`，中文保留。
+- **未加载的会话导出**要两步：先选路径 → 记 `PendingExport { session, output }` → `switch_session` → `get_state` 报出落位后才导出。**顺序不能反**：路径不确定之前不能切会话。
+- **导入**：`/import` 是 **TUI 内建**命令，`get_commands` 不含内建、RPC 也没有 import。但会话就是**有文档格式的文件**，`switch_session` 收路径——所以客户端导入 = ①校验首行 `type=="session"` 且有 `id`；②按 pi 的命名 `<header timestamp 扁平成 - >_<id>.jsonl` 复制进目录（同 id 已存在就不再复制）；③重扫列表；④`switch_session`。
+  - **已实测**：把一份 `.jsonl` 复制进 sessions 目录后对真 pi 发 `switch_session`，返回 `success:true`（它只会警告找不到原来的模型）。
+  - **与 pi 的一处故意偏离**：pi 的 `/import` 保留会话原本的 `cwd`；客户端一次只显示一个工作区，按其 `cwd` 归档等于"导入完什么也没发生"。所以文件落在**当前工作区**目录，header 里的 `cwd` 原样不动（那是会话自己的记录，不是我们该改的），并在 cwd 不一致时给一行提示。
+- **守卫**：`importing_copies_the_file_and_keeps_its_id`（命名、id、二次导入不复制）、`an_imported_session_lands_in_the_workspace_the_client_reads`（重扫能看到，标题取首条用户消息）、`a_file_that_is_not_a_session_is_refused`、`the_export_file_name_is_the_session_name_as_a_slug`。
+
+### 70. 复用参考的 toast 之前，先给它 `window` 和 `composer` 两个 key
+- **现象**：接上 `opencode_ui::toast` 后样式对了，但卡片**压在输入框上**，`ComposerClearance::Session` 像是没生效。
+- **根因**：`toast_bottom()` 用 `rune::memo::layout_with("window", …)` 和 `("composer", …)` 读上一帧布局，**读不到就直接 `return base`**（48pt）——静默退回，不报错。我的根节点叫 `root`，参考的根叫 `window`（`apps/desktop/src/shell/view/mod.rs:564`），于是永久走 base。
+- **修法**：根改成 `col().key("window").role("window")`，里面再套一层 `key("root").padding(8)` 给 shell；三个浮层（dialog/palette/session_menu）量尺寸改用 `cx.layout_size("window")`（它们现在才是真正的窗口尺寸，之前被 8pt inset 缩过）。
+- **守卫**：`a_notice_sits_above_the_composer_rather_than_over_it`——断言 toast 的底边 ≤ `composer-dock` 的顶边。注意**要跑第二帧**：第一帧还没有上一帧的布局 memo。
+- **顺带**：参考 toast 自带按钮机制（`ToastButton`/`ToastAction`），"导出的文件一键打开"不用自己造——`Notice::Open(path)` 走 `tx.open_path`，`Notice::Reveal(path)` 走 `tx.reveal_path`（`crates/rune/src/open_path.rs`，不是文件对话框）。
+
+### 71. 窄窗不是"缩一下"，是"换一个布局"——并且要告诉被复用的视图
+- **现象**：窗口拉窄后，240pt 侧栏吃掉 40% 宽度，会话列被挤成一条；而且时间线的左右内边距还是宽窗的。
+- **关键发现**：参考的宿主每帧调 `session_view::style::set_narrow(narrow)`（`shell/view/mod.rs:188`），被复用的视图据此切内边距/抽屉/表格形态。**我没调用过**，所以时间线永远按宽窗画。
+- **修法**：
+  - `narrow = window_w < 720`（`cx.layout_size("window")`）；
+  - 每帧 `session_view::style::set_narrow(narrow)`，**在构建视图之前**；
+  - 窄窗：侧栏不再进流（`children((!narrow).then(...))`），改为**抽屉**：全窗 `sidebar-drawer`（内含 scrim 负责"点外面关闭"）+ 240pt 的 `sidebar-sheet`；
+  - 表头在窄窗只留两个事实（哪个会话、上下文用量），`Sessions ▸` 按钮作为入口；模型名/连接词让位——圆点已经在说连接了；
+  - Escape 顺序：**先关抽屉**，再关通知，最后才是中断这一轮。
+- **坑**：抽屉的 `on_press` 不能挂在整块上——那会把点击列表行也当成"点外面"。scrim 单独一层，行归行。
+- **坑 2**：表头里 `text(...).truncate()` 不加 `grow/shrink/min_w` 会被挤成一个字（截图里就是 `p`）。窄窗的标题必须 `.grow(1.0).shrink().min_w(0.0)`。
+- **守卫**：`a_narrow_window_gives_the_list_a_drawer_and_the_conversation_the_width`（600pt 时 panel 宽 > 560、抽屉 sheet 240、列表在抽屉里）、`a_wide_window_keeps_the_list_in_flow_and_no_drawer`。静帧：`--scene drawer --size 560x760`。
+
+### 72. "没有任何变化"——先量窗口，再看断点
+- **现象**：做完窄窗改造后用户说"为什么没有任何变化"。
+- **实测**：`hyprctl clients -j` → 窗口 **1261×1390 px**，scale 1.4 → **900×720 pt**。断点是 **720 pt**，所以根本没进窄窗分支。**这一轮的所有改动都在断点后面，宽窗下本来就一模一样。**
+- **教训**：
+  1. **改动落在断点后面时，宽窗必须也有可见改进**，否则用户无法判断你是不是白干。这轮补了侧栏"Filter sessions…"。
+  2. 布局分支要**能自证**：加一行日志 `pi-client: window 900×720 pt, narrow=false`，只在分类变化时打一次（`thread_local! + Cell`），下次"没变化"十秒就能定位。
+  3. 平铺窗口管理器下 `hyprctl dispatch resizeactive` 不生效（本机 Hyprland 走 Lua dispatch），验收窄窗布局只能靠 `--snap --size 560x760` 静帧——**静态验收也要能跑**，不能只依赖现场拖动。
+
+### 73. 首启不该"默默认领 cwd"；欢迎页要能被静帧验收
+- **现象**：用户要"没有项目时给一个欢迎页"。而原来的 `start()` 每次启动都把进程 cwd 记成项目，于是**永远有项目**，欢迎页不可能出现。
+- **修法**：`setup` 分三支——`--dir` > 上次项目（目录仍在）> **都没有 → 不起 pi 子进程**，窗口就是欢迎页（Add project… / 最近项目列表）。选了目录才 `switch_project` → 起进程。
+- **静帧验收的坑**：`--scene` 在 `setup` **之前**执行，`setup` 会把 `projects` 从配置里读回来并覆盖场景清空的结果，所以"欢迎页场景"永远显示成 shell。正确做法：**用空配置目录跑一次无场景静帧**
+  ```sh
+  XDG_CONFIG_HOME=/tmp/empty-cfg ./target/debug/pi-client --snap /tmp/welcome.png
+  ```
+  这也是 `XDG_CONFIG_HOME` 值得在客户端里支持的原因（配置目录可注入 = 可测试）。
+- **测试的连带影响**：默认 `State` 没有项目 → 大量"shell 布局"测试会看到欢迎页而失败。helpers 里让 `runtime()` / `runtime_at()` 默认带上一个项目，只有 `runtime_home()` 例外——**默认值要落在"绝大多数测试关心的地方"**。
+- **守卫**：`with_no_project_the_window_is_the_welcome_page`、`the_welcome_page_lists_the_projects_to_reopen`、`the_sidebar_offers_a_new_and_an_import_without_a_menu`。
+
+### 74. "删除"要分成两件事，而且必须说清哪一个不可逆
+- **背景**：会话列表来自目录扫描（`~/.pi/agent/sessions/--<cwd>--`），所以"从列表移除"如果只改内存，下次扫描就回来了——必须有**持久化的隐藏集合**。
+- **两种删除，两套语义**：
+  | 动作 | 落盘 | 可逆 |
+  |---|---|---|
+  | `Remove from list` | `~/.config/pi-client/hidden-sessions.json` 里记一条 | **可逆**（Undo 按钮，`Notice::Unhide`） |
+  | `Delete for good…` | `std::fs::remove_file` 删 `.jsonl` | 不可逆 |
+- **文案就是契约**：前者写 `the file stays`，后者写 `deletes the .jsonl` + 卡片里 *"This cannot be undone."*；按钮字分别是 `Remove` / `Delete`（Danger 红）。
+- **不许删当前会话**：pi 正开着那个文件往里追加，删了要么失败要么让 pi 写进已删除的 inode。所以当前行的菜单里**根本没有** Delete 这一项（不是禁用，是不出现）。
+- **卡片要统一**：原来的 `project_removal` 卡片泛化成 `state.confirm: Confirm { title, subject, detail, note, ok, danger, action }`，三种动作（忘项目/隐藏会话/删会话）共用一张卡——**一个确认组件，三种决定**，比三张各写一遍更不容易走样。
+- **守卫**：`removing_a_session_from_the_list_asks_and_keeps_the_file`、`deleting_a_session_for_good_says_it_cannot_be_undone`、以及 `session_menu` 里"当前会话没有 Delete 项"的行集断言。
+
+### 75. 列表滚动要能"看得出能滚"
+- 会话列表本来就是 Rune 的滚动视口（滚轮/触控板可用），但 `Bar::Native`（`scrollbar.css`）**只在指针悬停时**露出 4pt 药丸，静帧和远看都是"没有滚动条"。
+- 换成 `opencode_ui::scroller` + `.always_visible()` + `.stable_gutter()`：gutter 常驻，行宽不因内容多少而变；overflows 时条常显。
+- 静帧里看不到条是正常的（悬停语义）；验收看 `--tree` 里 `sessions-scroll-scroll-area` 在不在，以及最后一行是否被裁切。
+
+### 76. 健康状态不该用文字说；只有失败才值得开口
+- **要求**：右上角不显示模型名；连接成功是**绿点**、不写字；**失败才显示文字**并支持**手动重启**。
+- **做法**：
+  - 表头删掉模型名（composer 的模型 chip 已经有，重复一次只是噪声）；
+  - `dot` 三色：失败 `p.danger` / 运行中 `p.accent` / 正常 `p.success`；
+  - 文案只在 `trouble` 时出现：`starting` / `reconnecting…` / `disconnected` / `stopped` / `not running`；
+  - 死亡的两种（`disconnected`/`stopped`/`None`）额外给一个 `Restart` 按钮 → `pi::restart`：
+    `shutdown` → 清状态 → 用**保存的 waker** 重新 `start`（没有 waker，新子进程的 reader 线程唤不醒窗口）。
+- **不可用场景**：`--scene` 在 `setup` 之前跑，而 `setup` 会起 pi，所以"死亡表头"的静帧不可能成立（两个场景字形数一模一样就是证据）。这类状态只能靠**测试**断言（`State` 没有 supervisor 就是死态），别指望静帧。
+- **守卫**：`the_header_names_no_model_and_a_healthy_dot_says_it_alone`、`a_dead_agent_says_so_and_offers_a_restart`。
+
+### 77. 复制这种"没有可见结果"的动作，必须有回报
+- **现象**：右键 `Copy path` 之后界面毫无变化，用户不知道是复制成功了还是点空了。
+- **修法**：`tx.copy()` 之外再 `note_said("Path copied", <the path>)`——通知里把**复制了什么**也写出来，这样连"复制对了吗"都不用再问。
+- **规则**：凡是"用户看不见结果"的动作（复制、导出、隐藏、重命名）都要有一条回执。
+
+### 78. 静帧不该起 pi：`--scene` 在 `setup` 之前跑，`setup` 会把它抹掉
+- **现象**：写了个"拖动预览"场景，静帧里却是本机真实的 15 个会话。
+- **根因**（`rune/src/app/run.rs::try_into_parts`）：scene 函数在 `init` **之后、`setup` 之前**执行，而 `setup` 里 `pi::start` 会 `scan` 本机会话目录并覆盖 `state.sessions` / `projects`。所以**凡是依赖 setup 所碰状态的场景都不成立**。
+- **修法**：`main` 先看自己的 argv 里有没有 `--snap/--tree/--scene/--script/--video/--first-pixels`，置 `TOOLING: AtomicBool`；`setup` 在 tooling 下**既不起 pi、也不扫目录**，只把 cwd/project 填上。场景于是原样保留。
+- **顺带好处**：每次 `--snap` 不再拉起一个真的 pi 子进程——静帧快、稳定、且只反映这一台机器上的 UI，不反映它的会话目录。
+- **规则**：**静帧的输入必须由场景自己决定**，不能掺环境状态，否则截图不可复现。
+
+### 79. 拖拽排序：顺序要自己记，因为列表是目录扫描
+- **事实**：会话没有"顺序"这个存储——它们是 `~/.pi/agent/sessions/--<cwd>--/*.jsonl`，扫描按 mtime 排。
+- **做法**：把顺序单独存 `~/.config/pi-client/session-order.json`（path 数组）；`refresh_sessions` 先按隐藏集合过滤，再用 `apply_order` 排序——**已记录的在前面按记录顺序，没记录过的跟在后面保持"最新在前"**。
+- **手势**：`El::on_drag` 的 `Drag { phase, dy }`（`dy` 是**窗口点**）。行高 28 + gap 2 = 30pt 的**步距**把 `dy` 换成行数：`to = from + round(dy / 30)`，钳在 `0..len-1`；`Phase::Up` 且 `!drag.cancelled()` 才落盘。
+- **反馈**：被拖的行 `opacity 0.45`，落点画一条 2pt 的 accent 细线（`session-drop-line`）——**先看见落哪，再松手**。
+- **守卫**：`a_manual_order_outlives_the_scan`、`a_session_the_order_has_never_seen_lands_after_the_ones_it_has`、`moving_a_row_onto_itself_changes_nothing`、`a_drag_previews_where_the_row_would_land`（细线在目标行上方 2pt）。
+
+### 80. 表头不留占位标题
+- 表头原来在会话没名字时显示 `pi`——窗口本身就是 pi，这个字什么也没说。现在**只显示真实会话名**（`identity.session_name`），没有就一个绿点加用量。
+- 守卫：`the_header_shows_no_placeholder_title`（无名时整屏没有一行恰好是 `pi`；有名时照常显示）。
+
+### 81. 收起侧栏的按钮不能跟着侧栏一起消失
+- **要求**：收起侧栏后 icon 仍要在，再点能打开。
+- **做法**：把"有侧栏"和"没侧栏"当成同一个二态——`aside = !narrow && !state.sidebar_collapsed`。只要 `!aside`（窄窗或已收起），表头就出现 `Sessions ▸`，抽屉复用窄窗那套（scrim + sheet）；点 `Sessions ▸` 的 drawer 打开后，点条会话顺手把它关掉——**抽屉留在原地会盖住刚打开的会话**。
+- **顺带**：`!aside` 时表头同时带上项目 chip（不只是窄窗），否则收起后"这是哪个项目"就无从看起了。
+- **守卫**：`the_aside_collapses_to_a_header_button_and_comes_back_as_a_drawer`（收起后 sidebar 不在、toggle 在、抽屉待命；点开后 drawer 在）。
+
+### 82. 计数和入口：小东西也有布局
+- **会话数**从"一列灰色数字"改成**徽标**（`px 6 · py 2 · radius 6 · fill(p.layer2)`），并和 `«` 收起按钮同排右对齐——顺序断言 `chip.x < count.x < collapse.x`，三者同一行。
+- **进入首页**：项目菜单第一项 `Home`（note "no project open"），⇧⌘P 也有；动作是 `pi::go_home`：**不忘记任何项目**，只是 `shutdown` 子进程 + `projects.active = None` + 清空会话列 → 欢迎页；运行中拒绝（"Esc the running turn first"）。
+- **注意**：`go_home` 会把 `active = null` 写进 `projects.json`，所以"上次项目"不会在下次启动把它拉回来——这正是"我离开首页"的意思。
+
+### 83. 收起侧栏：一个图标，两处出现；侧栏是一张四角带边框的卡
+- **用户指出的三处**：① 收起逻辑不对（我用了 `Sessions ▸` 文字，位置和形态每次都变）；② 侧栏**底部没有圆角和边框**；③ 要参考 Claude 的折叠与 opencode-rune 的样式。
+- **参考的做法**（`apps/desktop/src/shell/view/sidebar/peek_chrome.rs::toggle_button`）：一个 28pt 方形按钮，图标是 Rune 自带的 `LAYOUT_LEFT`（未开）/ `LAYOUT_LEFT_FULL`（已开，左栏填色），`radius 6`、`hover(p.hover)`。**同一个控件**在侧栏展开时位于侧栏头右侧，收起后位于会话列头的首位——点它关，也是点它开。
+- **拿到了图标**：`rune-theme-opencode = { git = ".../rune", rev = d1bc809… }`（与 rune 同 rev，本来就在 lockfile 里，经 `opencode-ui` 引入），`rune::icon(&ICONS::LAYOUT_LEFT_FULL, 16.0).color(p.icon_muted)`。
+- **侧栏是卡片**：`radius(PANEL_RADIUS) · fill(p.bg_base) · border(1.0, p.border) · clip_soft(PANEL_RADIUS)`。之前它裸在 `bg_deep` 上，所以底部是直角、也没有描边——**卡片要有四条边**，`h_full` 不会替你圆底角。
+- **陷阱**：用 `s.index(起点)` / `s.index(终点)` 做整段替换时，若终点在起点**之前**，`s[:start] + new + s[end:]` 会把中间整段复制一遍——编译期才发现重复定义。改大段前先确认两个锚点的先后。
+- **守卫**：`the_aside_collapses_to_a_header_button_and_comes_back_as_a_drawer`（收起后 `sidebar-toggle` 仍在、`sidebar` 不在；再开是抽屉）、`the_session_count_is_a_badge_beside_the_collapse_button`。
+
+### 84. 两张卡片并排要有间距——`gap` 不会从 `padding` 继承
+- **现象**：给侧栏加了圆角和描边后，两张卡片**贴在一起**，看上去像一张卡中间画了条缝。
+- **根因**：shell 的 `row()` 没有 `gap`；窗口的 8pt `SHELL_INSET` 只把整排卡片和窗边隔开，**不管卡片之间**。
+- **修法**：`row().key("shell").gap(SHELL_INSET)`——把窗边那道 8pt 复用成卡间距，于是"卡 / 8pt / 卡 / 8pt / 窗边"处处一致。
+- **守卫**：`the_aside_and_the_session_column_are_separated_by_a_gap`（断言 `panel.x - (sidebar.x + sidebar.w) == 8 ± 0.5`）。这类"间距/对齐"用**坐标差**断言，别截图肉眼看。
+
+### 85. 滚动条槽位会吃掉右边距——列表左右不对称
+- **现象**：会话行左边距 8pt、右边距 16pt，看着"两边不一样"。
+- **实测**（dump 布局）：`sidebar` 240，padding 8 → 内容 16..240；`sessions-scroll-scroll-area` 16..240，但**行** 16..232 —— 少的 8pt 正是 `stable_gutter()` 预留的滚动条槽。
+- **修法**：`Bar::ScrollView`（**overlay** 拇指，浮在内容上、不占宽度）+ 去掉 `stable_gutter()`。行于是稳定 8/8。
+- **取舍**：`Bar::Native` 的槽位只在溢出时出现，但一出现右边就多 8pt；要"永远对称"就选 overlay。
+- **守卫**：`a_session_row_keeps_equal_margins_inside_the_aside`（`row.x - aside.x == aside.right - row.right`，±0.5）。
+
+### 86. 会话行照参考的 recent-tab-row 来
+- 参考 `shell/view/sidebar/rows.rs::recent_tab_row`：28pt 单行、`px(8)`、`radius 6`、**16pt 前置徽标**、`UI_MED` 标题 + 尾部渐隐（`truncate_fade`）、当前项用更实的底色与 `p.text`。
+- 我的落地：18pt 圆角徽标（`layer2` 底 + 标题首字，`UI_SMALL`）、当前会话标题 `UI_MED` + `p.text`，其余 `UI` + `p.muted`，`truncate_fade()`，时间仍在尾部 `LABEL/faint`。
+- **徽标取首字**要跳过空白并大小写归一；空标题给 `·`，不要留 0 宽的方块。
+- **守卫**：`a_session_row_carries_a_badge_and_a_medium_title`（行高 ≥28、首字在、标题在）。
+
+### 87. 侧栏自己的动作要做成"导航行"，不是带边框的按钮
+- **体感问题**：`[+ New session] [Import…]` 是两个带描边的按钮，`Filter sessions…` 是带框输入框——压在会话列表上方，**看起来像表单**，和下面同一种"行"的语言割裂。
+- **参考的语法**（`menu-v2` 行 / Claude 的侧栏）：一行 = **16pt 前置图标 + 标签**，30pt 高、`px(8)`、`radius 6`，平时透明、悬停才铺 `p.hover`，**没有边框**；搜索是同一行里的输入框（`MAGNIFYING_GLASS` + 占位文字）。
+- **落地**：`nav_row(p, key, glyph)` 生成骨架，调用方接 `.child(text(..))` 和 `.on_press(..)`；三个入口（Filter / New session / Import session…）竖排同宽同左缘：
+  ```
+  🔍 Filter sessions…
+  ✎  New session
+  ↓  Import session…
+  ```
+- **图标**：`rune_theme_opencode::icons::{MAGNIFYING_GLASS, NEW_SESSION, ARROW_DOWN_TO_LINE}`，16pt、`p.icon_muted`。
+- **守卫**：`the_sidebar_offers_a_new_and_an_import_without_a_menu` 改成断言**纵向堆叠**：`filter.y < new.y < import.y`、左缘相同、宽度相同（原来是同一行左右排）。
+
+### 88. "新建会话点了没反应"：`new_session` 要和查询**串行**，不能并发
+- **现象**：点侧栏 `New session` 毫无变化。
+- **根因**（用真 pi 的管道复现，顺序一目了然）：
+  ```
+  发出: {"id":"n1","type":"new_session"} {"id":"s1","type":"get_state"} {"id":"m1","type":"get_messages"}
+  回来: s1(旧会话 id) → m1(旧消息) → n1(success)
+  ```
+  pi **先把查询答了，最后才建新会话**。所以我在发 `new_session` 后立刻发 `get_state/get_messages`，读回来的还是**旧会话**，客户端把旧 transcript 又装了一遍——看起来什么都没发生。
+  正确顺序：单独发 `new_session` → 等它的 `response` → 再发 `GetState`/`GetMessages`（实测 `get_messages` 此时为 `[]`，`sessionId` 已换新）。
+- **顺带修的两处**：
+  1. 不在点击时 `reset_session`，而是**等 `new` 响应回来**再清——否则运行中的那一轮会被抹掉，而扩展还能 `session_before_switch` 取消这次切换；
+  2. `apply_response` 增加 `Some("new")` 分支：`reset_session` + `history_pending = true` + 发两个查询。
+- **守卫**：`a_new_session_answer_clears_the_old_transcript_and_asks_again`（apply 层）、`tapping_new_session_is_a_press_with_a_consequence`（`rt.click("new-session")` 必须给出反馈——没有子进程时是 toast `open a project first`，**行不能是死按钮**）。
+
+### 89. 新会话/发了消息，侧栏不出现新行：列表是扫描出来的，要有人请它重扫
+- **现象**：新建会话、发第一条消息之后，左侧列表还是原来的那些行。
+- **根因**：侧栏只有一个来源——扫 `~/.pi/agent/sessions/--<cwd>--/`。它只在启动、切项目、导入、隐藏时被调用过；**会话文件是 pi 在收到第一条用户消息时写的**，客户端不重扫就永远看不到。
+- **修法**：加一个 `sessions_dirty` 标志，两处置位、每帧一次消费：
+  1. `get_state` 的 `session_file` **变了**（新会话/切换）→ dirty；
+  2. `message_end` 的 `role == "user"`（第一条消息给会话命名、落盘）→ dirty；
+  3. `pi::poll` 开头：`if state.sessions_dirty { state.sessions_dirty = false; refresh_sessions(state); }`——**只在多有事时扫**，不要按定时器轮询。
+- **标题从哪来**：`sessions::read_head` 取首条用户消息（若有 `session_info.name` 则优先）——所以"第一句就是标题"是建立在这条消息已经写进文件之上的，消息结束后重扫才不会拿到空标题。
+- **守卫**：`a_prompt_marks_the_sidebar_for_a_rescan`（apply 层置位）、`a_new_session_file_lands_in_the_sidebar_after_a_rescan`（`refresh_sessions_in` 对临时 sessions 根扫出 1 行、标题=首句、id 正确）。
+
+### 90. 排序：默认按更新时间倒序；"正序"对名字是 A→Z，对时间是旧→新
+- **要求**：默认更新时间倒序（最新在上）；加排序按钮，支持 名称 / 创建时间 / 更新时间 × 正序 / 倒序。
+- **数据**：`Session` 原来只有 `updated`（mtime）。补 `created`：**优先 header 的 `timestamp`**，其次文件名前缀 `2026-01-01T10-00-00-000Z`，最后才退到 mtime——自己写了 RFC3339 → epoch 的解析（`days_from_civil` 是 `civil_from_days` 的逆运算）。
+- **模型**：`Sort { key: SortKey{Updated|Created|Name|Custom}, ascending: bool }`，默认 `{Updated, false}`。存 `~/.config/pi-client/session-sort.json`。
+- **语义**：`ascending` 对时间是"旧→新"；对**名称**是 A→Z（这符合直觉，别把两个轴的"正序"强行统一成一种方向）。同值时回退到更新时间倒序，避免抖动。
+- **名称排序是自然的**：`session 2` 要在 `session 10` 前面。**只按字符串比较会得到 `10 < 2`**（第一次就跑挂）。要切分成 Num/Text 段分别比较：数字段按数值、文本段小写比较、数字段排在同位置文本段前。
+- **与拖拽的关系**：拖动写 `session-order.json` 并把 key 置为 `Custom`；**再选任何真实 key 就清空那份手动顺序**——拖出来的顺序不该压过用户后来选的排序。
+- **UI**：侧栏头 `[count] [⇅ ↓] [▣]`，按钮上直接写着当前键的箭头（倒序 `↓` / 正序 `↑`，Custom 只显示图标），点开 popup 菜单勾选 key 与方向。
+- **又一次切片事故**：`s.index(终点)` 落在 `s.index(起点)` 之前，`s[:start] + new + s[end:]` 复制了整段，编译报 `apply_sort defined multiple times`。**改大段先断言 `start < end`**（这次是第二次踩，教训照抄 #83）。
+- **守卫**：`sorting_by_name_is_natural_and_honours_the_direction`、`the_sort_round_trips_through_its_file`、`a_session_carries_its_creation_time_from_the_header`、`a_file_name_stamp_is_read_when_the_header_has_none`、`the_sidebar_shows_how_the_list_is_ordered`（按钮存在 + 默认 `↓` + Name/asc 显示 `↑`）。
+
+### 91. 排序图标自己画（图标集里没有 sort-desc）；AI 工作时圆点要呼吸
+- **计数去掉**：侧栏头不再显示会话数徽标——列表本身就在下面，数字是重复信息。头行变成 `[项目 chip] [排序按钮] [折叠按钮]`。
+- **排序图标**：`rune_theme_opencode::icons` 里**没有** `sort`/`sort-desc`（172 个图标里只有 `CHEVRON_GRABBER_VERTICAL`、`ARROW_UP` 等）。用户要的是"三横杠递减"，于是用 3 个 `el()` 直接画：`14 / 9.5 / 5` 宽、1.5 高、`radius 0.75`、`gap 2.5`，颜色 `p.icon_muted`，旁边再放一个 `↑/↓` 表示方向。**图标缺失时自己拼，比换个语义相近的凑合要诚实**。
+- **呼吸**：表头 `dot` 的透明度 = `breath(clock)`，**1.2s 正弦**在 0.35–1.0 之间（0.3s 最亮、0.9s 最暗），只在 `live && healthy` 时生效；其余状态固定 1.0。
+  - **帧从哪来**：`session_view::poll` 的 Working 动画本来会持续唤醒，但**别依赖别人**——`pi::poll` 在 `state.streaming` 时 `tx.wake_at(seconds + 1/30)`，30fps 自己保证时钟在走。
+  - **可测**：把相位抽成 `view::breath(clock) -> f32` 纯函数，断言 0.3→1.0、0.9→0.35、0→0.675 以及 120 个采样点都在 [0.35, 1.0]。UI 的"动效"也要能单测，否则只能靠眼睛。
+- **守卫**：`the_sidebar_header_carries_no_session_count`（徽标不在，chip < sort < toggle）、`a_working_turn_breathes_the_status_dot`、`the_sidebar_shows_how_the_list_is_ordered`。
+
+### 92. 首页：一屏说清"这是什么、怎么开始、最近在哪"；打开项目自带会话
+- **版式**（`welcome()`）：560pt 卡、`padding 28`、`radius 16`、发丝边 + ring 阴影；上半是 **π 标记（accent，26pt/600）+ pi / A native client for pi** 与一句说明；中间**主按钮 `Open project…`**（参考的 `ButtonVariant::Contrast`）+ `Ctrl+O` 键帽；下面是 `RECENT` 小标题与 44pt 行（`FOLDER` 图标 · 名字 + 路径两行 · `CHEVRON_RIGHT`），空列表给 "No recent projects yet."。
+- **打开项目自带会话**：`pi::start()` 原来直接 `sessions::scan(cwd)`——**绕过了隐藏集合与排序**。改成 `refresh_sessions(state)`（= scan → 过滤 hidden → 按 `session_sort` 排 → 写 `state.sessions`）。所以"打开项目后自动导入会话"是一条路径出来的：`switch_project`/`add_project` → `start` → `refresh_sessions`。
+- **静帧怎么截首页**：`--scene` 走 tooling 分支，该分支默认**拿进程 cwd 当项目**（否则所有 shell 场景都会变成首页）。加 `FORCE_HOME: AtomicBool`：`main` 看到 `--scene home` 就置位，setup 不再兜底 cwd —— `--scene home --snap x.png`（配 `XDG_CONFIG_HOME` 注入最近项目）。
+- **守卫**：`with_no_project_the_window_is_the_welcome_page`（"Open project"、Ctrl+O、"No recent projects yet"、按钮存在）、`the_welcome_page_lists_the_projects_to_reopen`（RECENT 标题、行高 44、同行同宽）。
+
+### 93. "关闭项目"和"Home"是同一件事，按有没有项目换个说法
+- **要求**：项目菜单加"关闭项目"，关闭后进入首页。
+- **其实已有 `Home` 做同样的事**（`pi::go_home`：shutdown 子进程、清 cwd/sessions、`projects.active = None`、写 config）。所以不新增第二个动作，而是**给同一个动作按状态命名**：项目开着时叫 `Close project`（note `stop pi and go home`），没开项目时叫 `Home`（note `no project open`）。两个名字并排会让人以为它们不一样。
+- **不忘记任何东西**：`projects.list` 不清空（重开是一下点击，不是重新挑路径）；运行中拒绝（"Esc the running turn first"）。
+- **可测性**：把菜单行抽成 `project_ui::rows(&State) -> Vec<Row>`（纯数据），`menu()` 只是给它套上 `Item`。`Menu` 的内部列表是私有的，直接断言菜单项只能靠布局；抽一层纯数据后，`Close project` / `Remove from list…`（danger）/ 无项目时没有 Remove 都能直接断言。
+- **`go_home_in(state, config_dir)`**：把配置目录作为参数传进来，测试用临时目录，**绝不碰真实 `$HOME/.config`**（`go_home` 仍写真实目录）。
+- **静帧**：`--scene project-menu`（场景里 `open_menu(&mut Tx::default())`，锚到 `projects-chip`）。
+- **守卫**：`an_open_project_offers_close_project_and_nothing_offers_it_without_one`、`closing_the_project_lands_on_the_home_page`（active/cwd/sessions 清空、list 保留、视图变 welcome）、`closing_is_refused_while_a_turn_streams`。
+
+### 94. 关闭项目要确认；同一张卡说清"什么留下"
+- **要求**：关闭项目需要提示。
+- **做法**：`project_ui::ask_close(state)` 弹已有的 `confirm` 卡（`ConfirmAction::CloseProject`），菜单的 `Close project` 和 ⇧⌘P 的 `Close project` 都走它；没有项目时（菜单那行叫 `Home`）没有什么可关，直接回首页。
+- **文案**：标题 `Close project?`，subject 项目名，detail 路径，note 写清**什么会留下**——"pi stops and the window returns to the home page. The project and its sessions stay in the list."（和 Remove/Delete 的 note 同一个句式：先说什么发生，再说什么不发生）。`ok = "Close project"`，`danger = false`（不是破坏性操作）。
+- **回答**：`confirm()` 里 `CloseProject => pi::go_home(state)`——真正关的时候才 shutdown 子进程、清 cwd/sessions、写 `active = null`。
+- **守卫**：`closing_a_project_asks_first_and_says_the_list_keeps_it`（问之前 active 仍在；标题/按钮字/note 含 "stay in the list"；卡片两个按钮都在）、`closing_the_project_lands_on_the_home_page`、`closing_is_refused_while_a_turn_streams`。
+
+### 95. 扩展的 fire-and-forget 消息不是"忽略即可"——它们丢了用户就看不到扩展说的话
+- **现状**：`apply_ui` 开头 `if !request.method.is_dialog() { return false; }`，把 `notify`/`setStatus`/`setWidget`/`setTitle`/`set_editor_text` 全部丢掉。协议解析其实早就齐了（`pi-protocol::ui::UiBody`）。
+- **落地**（`docs/rpc-extension-ui.md` 的字段名：`notifyType`/`statusKey`/`statusText`/`widgetKey`/`widgetLines`/`widgetPlacement`）：
+  | 方法 | 落点 |
+  |---|---|
+  | `notify` | info/warning → `note_said("pi", msg)`；**error → `note_fault(msg)`**（同时进 faults 记录） |
+  | `setStatus` | `state.statuses: BTreeMap<key, text>`，缺 text 即清除该 key；表头右侧一条 `UI_SMALL` 灰字 chips（` · ` 连接，`truncate`，`max_w 220`） |
+  | `setWidget` | `state.widgets: BTreeMap<key, Widget{lines, placement}>`；`aboveEditor` 在 composer 上方、`belowEditor` 在下方；**composer 同列宽 `dock_w`**、`CODE` 等宽字体、不换行——widget 不能把会话列撑宽 |
+  | `setTitle` | `state.window_title`，表头优先于会话名 |
+  | `set_editor_text` | 直接写 `state.composer`（`pasteToEditor` 在 RPC 下也走这里），同时清 `pill_values` |
+- **两个布局上的坑**：
+  1. **空 widget 不能挂一个 0×0 的子元素**——它会占掉 dock 的 gap，把 composer 顶上去 8pt，结果 **toast 的 clearance 判定（读上一帧 composer 位置）对不上**，出现 8pt 重叠（测试立刻抓到）。改成 `.children(Option<El>)`，没有内容就不加子节点。
+  2. `fire_and_forget_requests_do_not_block` 这条老测试断言 `!apply(...)`，现在这些消息**会改变状态**，语义要改成"不阻塞（不开 dialog、不欠 `cancelled` 回复），但要显示"。
+- **守卫**：`an_extension_notification_becomes_a_notice`、`status_and_widget_entries_set_and_clear_by_key`、`a_title_and_an_editor_text_land_where_the_user_can_see_them`、`extension_status_widgets_and_title_have_places_to_land`（上面/下面的 widget 分别在 composer 的上下、文案都在）、`fire_and_forget_requests_show_without_blocking`。
+- **实测**：`test/fixtures/dock-demo.ts` 加了 `/ui-status`、`/ui-widget`、`/ui-widget-below`、`/ui-notify`、`/ui-title`、`/ui-clear`，对真 pi 跑出 `setWidget`/`setStatus` 请求，字段与解析一致。
+- **仍未做**：`entry_appended`（扩展自定义条目，`Transcript` 里没有它的行类型）、`execution.failed` 横幅。
+
+### 96. 设置中心：照参考的两栏（rail + 卡片行），只放真有的设置
+- **结构**（参考 `features/settings/src/shell.rs` + `rows.rs`）：左 240pt rail（`← Back` + 页面行：图标 + 标签，选中行 `p.hover` + `UI_MED`），右侧页面列 `max_w 728`、`padding 28`；每个 section = 标题 + `layer-1` 卡片（`radius 8 · px 20 · ring_in(border_muted)`），行与行之间 `rule(0.5, p.border)`；行 = 左列（标题 `UI_MED` + 描述 `UI` muted `wrap`）+ 右侧 `row().justify_end()` 的控件。可选行 56pt，`py 12`，`gap 16`。
+- **控件**：开关用 `rune_kit::Switch::new(on).web().on_toggle(...)`；多选用 `chip`（选中 `p.hover` + `border`）；动作复用 `widgets::button(.., Ghost)`。
+- **只放真有的设置**：项目列表（Open/Close project）、会话排序（key + 方向）、隐藏会话（计数 + Restore all）、启动项（Open the last project）、外观（主题）、快捷键（只读表）。**没有接线的旋钮不放进设置页**——那比空页更糟。
+- **两个布局坑**：
+  1. 页面列若写 `grow().max_w(728)`，会在 `scroller.hidden(viewport, content)` 里被压到内容宽度（截图里卡片只有 314pt，描述挤成一条竖排）。改成 `w_full().max_w(728)` + 外层 `col().w_full().items_center()`。
+  2. 行里的控件要**单独包一层** `row().key("control").justify_end()`（参考如此），否则它和左侧文字列抢宽度，出现文字压在按钮上。
+- **主题**：`Prefs { theme: System|Dark|Light }` → `dark = theme.dark(cx.system_dark())`，palette 随之变；存 `settings.json`（原子写）。`open_last_project=false` 时 `setup` 忽略"上次项目"，直接开首页。
+- **入口**：侧栏底部 `⚙ Settings` 行；`Esc` 先关设置（若有 `confirm` 卡则让卡片先答）。
+- **静帧**：`--scene settings / settings-appearance / settings-shortcuts`。
+- **守卫**：`preferences_round_trip_through_the_file`、`a_theme_says_whether_the_palette_is_dark`、`the_settings_screen_replaces_the_shell_and_has_its_three_pages`、`each_settings_page_shows_its_own_controls`、`escape_leaves_the_settings_screen`、`the_sidebar_foot_opens_the_settings_screen`。
+
+### 97. 设置是"面板级"页面：泳道要留着；主题那一行别被后续重写吃掉
+- **用户反馈**：① 设置缺少泳道；② light 无效。
+- **泳道**：参考的 Settings 是**面板内**页面（`settings_region` 进的是 panel，不是整窗；`shell/view/mod.rs:522`）。原来我把设置铺满整窗，会话列表就消失了。改成：shell 照旧，只有 `panel_body` 换成 `settings::view(..)`；`sidebar`（泳道）与底部 `⚙ Settings` 保留。
+- **页面导航**：rail 需要 1180pt 以上的余量，会话列只有 ~636pt。参考在 800pt 以下就把 rail 换成"Back + 页面菜单"（`shell.rs`），我照这个：`← Back` + 右侧 `⚙ General ⌄` 菜单（`opencode_ui::popup`，勾选当前页）。
+- **light 无效的真相**：`view()` 里那行 `let dark = state.prefs.theme.dark(cx.system_dark())` **在某次整段替换里被写回了 `cx.system_dark()`**——功能写了、没接上（palette 单元测试全绿也发现不了）。验证方式固化下来：
+  ```sh
+  XDG_CONFIG_HOME=/tmp/cfg-light ./target/debug/pi-client --snap x.png --scene demo   # settings.json 里 theme: light
+  ```
+  顺带把 `setup` 的 prefs 加载打了临时日志确认链路（`pi-client: prefs Prefs { theme: Light, .. }`）。
+- **照搬了参考里"真能落地"的那部分页面**：General（会话排序/方向/隐藏会话/启动项）、Appearance（主题）、**Projects**（列表 + Open/Reveal + 添加 + 关闭）、**Notifications**（Show notices 开关 + 时长 3/5/8/12s，接到 `Prefs.notice_seconds`）、Shortcuts（只读）、About（客户端版本、配置目录、sessions 目录 + Reveal）。参考里依赖其宿主的东西（终端放置、托盘、renderer、字体槽、worktree）**没有假装有**。
+- **通知开关的语义**：`notices=false` 时 **不弹卡但仍记录 faults** —— 记录是客户端的记忆，卡片是它的声音。
+- **守卫**：`preferences_round_trip_through_the_file`（含 notices/notice_seconds）、`notices_can_be_turned_off_and_their_duration_follows_the_preference`、`the_settings_screen_replaces_the_shell_and_has_its_three_pages`（已改为断言**泳道仍在**、`composer-dock` 不在、页面菜单在）、`each_settings_page_shows_its_own_controls`（补 Projects/Notifications/About）。
+
+### 98. 多语言用"英文原文作键"，未翻译就回落，绝不把键名发给用户
+- **参考的做法**：`opencode-i18n` + keyed catalogs（`t!("settings.general.row.theme.title")`）。pi 客户端自己的字符串不多，于是用**英文原文当键**：`t("Settings")` → `设置`，查不到就返回英文原文。好处是**覆盖可以一页一页长**，永远不会把 `settings.general.row.theme.title` 这种键泄漏给用户。
+- **落地**：`i18n.rs`：`Language::{English, SimplifiedChinese}`、线程局部的 `ACTIVE`（`view()` 每帧 `i18n::apply(&state.prefs)` 设置一次，避免把语言参数穿过每个 view 函数）、`t()`/`tf()`、`CATALOG: &[(&str,&str)]`。
+- **pi 自己的话不翻译**：命令描述、模型名、工具输出都是 agent 的；客户端转述就是在造假。
+- **偏好**：`Prefs.language`（存 `settings.json`），General 页 `Interface → Language` 一行两个 chip（English / 简体中文）。
+- **验收**：静帧不能靠场景设 prefs——`setup` 会用配置覆盖场景（老坑）。用配置文件注入：
+  ```sh
+  XDG_CONFIG_HOME=/tmp/cfg-zh ./target/debug/pi-client --snap x.png --scene settings   # language: zh-CN, theme: light
+  ```
+- **守卫**：`every_catalog_entry_is_reachable_and_chinese_is_not_english`（英文=原文、中文生效、未翻译回落）、`a_language_round_trips_by_id`。
+
+### 99. 扩展页：只报 pi 已经告诉过我们的事
+- **数据来源**：技能与扩展来自 `get_commands`（`source` 是 `skill` / `extension`，扩展还带 `sourceInfo.path`）；**MCP 服务没有任何 pi 列表**——它只在某个工具真的跑过之后才可见，所以从 transcript 的 `mcp__<server>__<tool>` 调用里读出来，页面上写明"某个服务的工具跑过一次后才会出现在这里"。
+- **没做开关**：参考的开关写的是它自己的 `opencode.json`；pi 的 MCP/扩展启停要改 pi 的 settings 或装包，属于下一步（写入必须可验证，不能假装能切）。
+- **静帧**：`--scene settings-extensions`（场景里造一条 skill 命令与一条带 `sourceInfo.path` 的扩展命令）。
+- 守卫：`each_settings_page_shows_its_own_controls` 里的 Projects/Notifications/About 断言；扩展页暂靠静帧（数据来自 state，逻辑是纯读）。
+
+### 100. 终端位置先做成"可持久化的偏好"，面板另算
+- **要求**：终端 + 终端位置（侧边/底部），参考 opencode-rune。
+- **本轮做了**：`Prefs.terminal: TerminalPlacement{Side,Bottom}` + General 页 `Interface → Terminal placement` 两个 chip，落盘。
+- **没做（明确）**：真正的终端面板。参考是用 `crates/terminal`（VT 解析 + PTY）嵌在面板里，那是独立的一块（PTY 子进程、按键转发、resize、渲染行）；半成品不如没有，所以先只把位置记下来。
+- 同样的诚实边界：参考 Appearance 里的**界面/代码/终端字体**与**缩放**、**减弱动态效果**需要 Rune 的字体注册与缩放 API——本仓库能用的 Rune 版本没有公开的 setter，写上去就是假开关，故未做。
+
+### 101. 多语言的遗漏几乎都在"拼给 chip 的字符串"和"popup 的标签"上
+- **现象**：设置页已经很中文了，但排序 chip 还是 `Updated / Created / Name`，方向 chip 是 `Ascending / Descending`，页面菜单还是 `General / Appearance / …`。
+- **根因**：`t()` 只在**明确写出**的地方生效。这两类地方传的是"构造出来的字符串"：
+  1. `chip(p, key, label, …)` / `action(p, key, label, …)` 的 label 来自 `SortKey::label()` 之类的 `&'static str`，没包 `t()`；
+  2. popup 的 `Item::new(id, label)`——**id 必须保持英文**（它是 pick 的回值），只有 label 该翻译。于是要找 `T(item.label())`。
+- **做法**：id 用 `page.label()`（英文，稳定），label 用 `crate::i18n::t(page.label())`；`pick` 回值时同时接受英文 id 与翻译后的 label（两者都可能是回值，取决于菜单实现）。
+- **验收靠截图**：`XDG_CONFIG_HOME=/tmp/cfg-zh … --scene settings` 一眼就能看出哪里还是英文——**每加一个页面/一行都要照这张图再看一遍**。
+- **守卫**：`every_catalog_entry_is_reachable_and_chinese_is_not_english`；视觉验收用上面的命令。
+
+### 102. 背景：主题色 / 纯色 / 动态；颜色用参考的 ColorPicker，动态只在需要时跑帧
+- **偏好**：`Prefs.background: Theme | Solid | Animated` + `Prefs.background_hex`（`#rrggbb`，读的时候**校验**，非法就回落默认，绝不让坏值进渲染）。
+- **渲染**：根节点用 `.gradient(top, bottom)`：
+  - `Theme` → 调色板的 `bg_deep` 两次（等于纯色）；
+  - `Solid` → 自选色两次；
+  - `Animated` → 上面固定为基色，下面在 8s 正弦上向白色提 `0..10%`——**慢到读作"光"，而不是动画**。
+- **帧从哪来**：`pi::poll` 里只有 `Animated` 时 `tx.wake_at(seconds + 1/20)`；其它两种一帧都不多跑（省电，也避免"静止却持续重绘"）。
+- **取色**：`rune_kit::ColorPicker`（参考的控件）内联在行里，240×150，带 6 个常用底色 swatch；`on_change` 直接写 `prefs.background_hex` 并落盘。`Hsv::from_hex` 失败时用 `unwrap_or_default()`，不用 `expect`（clippy `expect_used = warn`）。
+- **色值 API 坑**：`rune::Color` 没有 `rgb8/rgba`，是 `srgb_u8/srgba_u8`；提亮要自己算并用 `srgba_u8` 组装。
+- **守卫**：`the_ground_is_the_theme_or_the_chosen_colour_or_that_colour_breathing`（Solid 两停相同、Animated 只有下停随 clock 变）、`a_background_colour_is_read_from_hex_and_rejected_when_it_is_not_one`、`the_appearance_page_picks_a_background_and_shows_the_colour_only_when_it_matters`（Theme 时不出现取色器）。
+
+### 103. 面板透明度与毛玻璃：Rune 自己的 backdrop blur，别指望合成器
+- **做法**：`Prefs.panel_alpha`（0.35–1，0.35 是文字还能读的下限）与 `Prefs.panel_blur`（0–40pt）。`settings::panel_look(prefs, surface) -> (fill, blur)` 是纯函数：返回 `surface.alpha(a)`，且 `blur <= 0.5` 时返回 **0**——**没有可见变化的模糊会白付一次全屏拷贝**。
+- **渲染**：`panel-frame` 与 `sidebar` 用 `panel_look` 的返回值，`blur > 0` 时 `.backdrop_blur(blur)`（`rune::El::backdrop_blur`：模糊**应用自己**已经画在它背后的内容，各平台一致，系统的"减弱透明度"打开时会自动跳过）。
+- **控件**：`rune_kit::Slider::new(key, value).range(..).step(..).width(220).value_text(..).on_change(..)`，右侧 `value_text` 直接显示百分比/数值。
+- **注意**：滑块的**数值文字不是普通 glyph**（`texts()` 断言读不到），测试应断言 slider 元素本身（宽度、纵向顺序），别断言 "100%"。
+- **守卫**：`the_panels_take_an_alpha_and_a_blur_and_ignore_a_blur_that_cannot_show`（默认 alpha=1/blur=0；极端值被钳到 0.35 / 40）、`the_appearance_page_adjusts_panel_opacity_and_glass`（两个 slider 存在且纵向排列）。
+
+### 104.（已更正）背景图 / 动图 / 视频：Rune 的公开 API 够用，是我上一轮读漏了
+- **更正**：`rune::image::ImageCache` 有公开的 `file(path, size_pt, scale) -> Image`（`file_scaled`、`load(bytes)`、`svg` 等同族），解码在后台线程，`Image::pixels()` 直接给元素用，**动图（GIF/WebP）由 Rune 自己推进**（`is_animated()` / `frame_count()`）。视频是 `rune::Player::file(path)` + `El::video(&player, SurfaceFit)`，而 `media`/`gif`/`webp` 都在 **rune 的默认 features 里**（本仓库用 `default-features = true`，不需要额外开）。
+- 我上一轮说"没有从路径加载的入口、视频要开 feature"是**错的**：读的是 `rune-image` 内部的 cache 模块，没看到 `ImageCache::file` 这个公开面。教训：**判断"API 不存在"之前，先 grep 调用方**（opencode-rune 的 `session-view/src/images/*` 里就有 `.pixels_fit(image.pixels(), ..)`）。
+- **落地**（`background.rs`）：`kind_of(path)` 按扩展名分 Image/Video/Unknown；`load(state, path)` → 图片走 `state.view.media.image_cache().file(path, 1600, 1.0)`，视频走 `Player::file` + `set_looping/set_muted/set_waker(pi_waker)` + `play()`；`element()` 画成全窗 `absolute(0,0)` 层，压在 shell 之下、面板 alpha/blur 之上。
+- **偏好**：`Prefs.background_media: Option<String>`，启动时若文件还在就加载，不在了就把偏好清掉（不静默留一个坏路径）。
+- **守卫**：`a_file_is_classified_by_its_extension`、`a_background_image_loads_and_is_drawn_under_the_shell`（写入一张 1×1 PNG → `load` → `presented("background-media")` 与 `window` 等宽；不可用的扩展名不改动现有背景）。
+
+### 105. 半透明面板里不能再画不透明的主题表面——否则玻璃上全是"补丁"
+- **现象**：面板透明度调低后，会话行仍然是**不透明的深色块**（截图里一行行把玻璃挖出了洞），选中行同样。
+- **根因**：行填充用的是 `p.bg_base`（不透明主题表面）；面板本身透明了，行却各自盖了一层实色。
+- **修法**：
+  - 行平时 **`Color::TRANSPARENT`**（面板已经给了表面），选中/悬停用 `settings::surface(prefs, p.row_active/p.hover)` = 同色但乘面板 alpha；
+  - 设置页的 `settings-list` 卡片同理：`view()` 把 alpha 放进线程局部 `CARD_ALPHA`，`list()` 用它给 `p.layer1` 加 alpha——**否则每个 builder 都要多传一个 `Prefs`**。
+- **规则**：**面板内部的"表面"要跟着面板的透明度走**；只有真正浮在面板之上的东西（对话框、通知、菜单）才保持不透明。
+- **守卫**：静帧 `--scene demo`（行不再是实块）、`--scene settings`（卡片透出底色）；`the_ground_is_the_theme_or…` 覆盖 ground，`the_panels_take_an_alpha…` 覆盖表面。
+
+### 106. 背景从三态变四态，并且可自由配置
+- `Background::{Theme, Solid, Gradient, Animated}`：
+  - `Solid` 一种颜色；
+  - `Gradient` 两种颜色（上/下两停，`El::gradient(top, bottom)` —— Rune 的这条 API 是竖直双停，所以"角度"没有做，也不假装有）；
+  - `Animated` 同样的两停，**两停反相呼吸**（不是单向上浮），周期 `background_seconds`（3–30s，滑块可调）。
+- **新偏好**：`background_to_hex`、`background_seconds`；两个颜色分别用两个 `ColorPicker`（`background-picker` / `background-to-picker`），键名区分以便测试与定位。
+- **钳位**：读偏好时 `background_seconds` 被夹到 3–30；`ground()` 里再夹一次（防御来自旧文件的值）。
+- **守卫**：`the_ground_is_the_theme_or_the_chosen_colour_or_that_colour_breathing`（Gradient 两停不同且不随时间动；Animated 两停都动且反相）。
+
+### 107. 会话面板里那块黑：被复用的时间线自己又铺了一层 `bg_base`
+- **现象**：面板调透明后，**会话列**中间仍是一块黑色矩形，而它下面的输入框区域是透的——同一列两种表面。
+- **根因**（`session-view/src/jump.rs:616`）：`timeline-fade-{id}` 用 `fill(p.bg_base)` 铺满整个时间线舞台。我们的面板已经铺了一层半透明表面，时间线又铺了**第二层不透明**的，于是这一块比相邻区域更实。
+- **修法**：给 `session_view` 一个**专用调色板**（`Pal` 是 `Copy`，可以克隆后改字段）：
+  ```rust
+  pub fn session_palette(p, prefs) -> Pal {
+      let mut out = *p;
+      out.bg_base = Color::TRANSPARENT;   // 舞台不再铺第二层
+      out.bg_deep = Color::TRANSPARENT;
+      out.layer1 = cover(p.layer1);       // 卡片跟着面板 alpha
+      out.layer2 = cover(p.layer2);
+      out
+  }
+  ```
+  面板自己那一层成为整列**唯一**的表面（时间线 + 输入框区域），于是"下面那块"与上面统一。
+- **同时**：会话列的表面现在可单独配置——`Prefs.session_surface: Theme | Solid` + `session_hex`（Appearance → 会话面板，`Theme colour` / `Solid colour` + 取色器），与窗口底色独立。
+- **规则**：**被复用的组件若自带背景填充，要么给它一个透明的调色板，要么让它成为唯一的表面**；两层半透明叠加会变成"更深的黑"，两层不透明叠加则露馅。
+- **守卫**：`the_session_column_has_its_own_surface_and_one_fill`（主题/纯色、`bg_base == TRANSPARENT`、`layer1.a == panel_alpha`）、`the_appearance_page_sets_the_session_column_s_surface`（主题时无取色器，纯色时出现）。
+
+### 108. 把"舞台"清成 `Color::TRANSPARENT`，结果得到一条黑条
+- **现象**：会话面板统一后，输入框上方仍有一条**纯黑横条**。
+- **根因**：`jump.rs` 的 `timeline-bottom-fade` 用 `p.bg_base` 造渐变：
+  `bg.alpha(0.84) / alpha(0.50) / alpha(0.16)`。我把调色板的 `bg_base` 设成了 `Color::TRANSPARENT`——那是**黑色且 alpha 0**，`.alpha(0.84)` 得到的是**黑色的 84%**，于是渐变下半段成了一条黑带。
+- **三次尝试，才对**（同一个 `bg_base` 要同时满足两个用途：舞台铺满整列、底部渐变按 `bg.alpha(x)` 派生停点）：
+  1. `Color::TRANSPARENT`（黑 + alpha 0）→ 渐变下半段是**纯黑**；
+  2. `surface.alpha(0.0)`（正确色相 + alpha 0）→ 渐变仍然是**把这一列压暗**，因为表面色本身比"表面叠在背景上"的结果更暗；
+  3. **`composite.alpha(0.0)`**，其中 `composite = 表面(alpha) over 窗口底色` —— 渐变淡入的是"这一列本来长什么样"，于是**两个用途都看不见**。
+  ```rust
+  let composite = color_over(session_base(prefs, p.bg_base).alpha(alpha), ground);
+  out.bg_base = composite.alpha(0.0);   // 舞台不可见；渐变淡到"已经是这个颜色"
+  ```
+  `color_over(src, dst) = dst.mix(src, src.a)`——`Color::mix` 是线性光插值，正好就是直通 alpha 的 `over`。
+- **通用规则**：**"透明"不等于"什么都没有"**，而且**一个颜色若被别人拿去派生亮度/alpha，它要代表"最终可见的结果"，不是"参与混合的原料"**。判断标准：把该颜色的 alpha 设成任意 x，画面都不该出现一块与周围不同的色块。
+- **守卫**：`the_session_column_has_its_own_surface_and_one_fill`：`bg_base.a == 0`、`bg_base.rgb == 复合色`（且**不等于**裸背景色），`layer1.a` 介于 0.5 与 1 之间。静帧再用像素采样确认过：同一条竖线上没有跳变。
+
+### 109. 那条线是 `timeline-bottom-fade`，在玻璃面板上**永远**淡不进去
+- **查明**：`--tree` 里输入框上方只有两个元素——`jump-lane`（透明）与 `timeline-bottom-fade`（y=584, h=20, w=616）。那条线就是它。
+- **为什么修不掉**：它的停点是 `bg.alpha(0.84) … bg.alpha(0.0)`，`bg` 是调色板的 `bg_base`。它要淡入的是"这一列的表面色"。**玻璃面板没有单一的表面色**——背后是渐变/动图/视频，还被 blur 过，逐像素逐帧都在变，任何快照色都会在某个 y 上显形（上一轮用 `ground_bottom` 合成只压低了差异，没有消除）。
+- **真正的修法**：**把它关掉**。它的高度是个 knob：`session_view::knobs::COMPOSER_FADE`（默认 20）。但 `Knobs::get` 在 **`panel` feature 关闭时永远返回默认值**——所以先给 `rune-knobs` 打开 `features = ["panel"]`，再在偏好变化/启动时设置：
+  ```rust
+  let reach = if prefs.panel_alpha >= 0.999 { 20.0 } else { 0.0 };
+  state.knobs.set(&session_view::knobs::COMPOSER_FADE, reach);
+  ```
+  面板不透明时保留这条淡出（那时它正是用来遮住时间线被输入框切断的边）；玻璃时关掉。
+- **验证方式**：`--tree` 里 `timeline-bottom-fade` 在玻璃配置下**计数为 0**，不透明配置下**计数为 2**（同一元素被树里两处引用）。
+- **守卫**：`the_composer_fade_is_off_while_the_panels_are_glass`（alpha 1 → 20；alpha 0.6 → 0）。
+- **教训**：**"调色板改颜色"只能修"颜色错了"，修不了"这个元素在玻璃上根本不该存在"**。判断标准：如果这个元素的作用是"与某个不透明表面融为一体"，而我们的表面是半透明的，那就该让它的几何或开关归零，而不是继续调颜色。
+
+### 110. 渐变方向与"预设光效"：先看 Rune 有什么原语，再决定敢承诺到哪
+- **方向**：`El::linear_gradient(angle, stops)` 是 CSS 约定（`0` = 上到下? 见下），`El::gradient(top, bottom)` 只是它的特例。偏好存**角度**（0–360，滑块步长 5），渲染用 `linear_gradient(angle.to_radians(), …)`。**坑**：`gradient()` 文档写的是 `PI` 为 top-to-bottom，而 `linear_gradient` 的 `0.0` 是 bottom-to-top、`PI/2` 左到右——两者基准不同，换算时不要凭直觉。
+- **预设光效**（`Background::{Pulse, Aurora, Spotlight, Starfield}`）都只用普通元素实现，不写 shader：
+  - **Aurora**：3 个大圆角块，`radial_gradient` + `blur(70)`，位置各自 `sin/cos` 漂移；**每个块必须有独立相位**（`+ n * 2.1`），否则 `t=0` 时三块完全重叠成一块。
+  - **Spotlight**：2 个更大的径向光斑，周期更长（18/24s）。
+  - **Starfield**：36 远星 + 16 近星，`x = ((t·v/w) + phase).fract()·w`，分两层不同速度/大小/透明度。
+  - **Pulse**：不额外画层，只让两停渐变的亮度随 `background_seconds` 起伏。
+- **代价与边界**：这些是"近似"，不是 shader 级效果。**没做的四个**——粒子连线（星座）、飘落粒子（雪/雨/尘）、波浪、流体噪声、赛博网格——需要 `El::shape`/自定义 WGSL 与上千个图元，属于另一轮；不假装已有。
+- **帧**：只有会动的模式才 `tx.wake_at`（20 fps），固定模式一帧不多跑（`animates(mode)`）。
+- **守卫**：`each_effect_preset_paints_its_own_layers_and_only_those_move`（Aurora 3、Spotlight 2、Starfield 52、其余 0；`animates` 只对四种动效为真）。
+
+### 111. 输入框是"贴在玻璃上的贴纸"：它也得用同一份调色板
+- **现象**：面板透明、时间线统一后，输入框卡片仍是一块**不透明深色**，像贴上去的。
+- **根因**：`session_view::composer::composer(state, p)` 用的是**原始调色板**，它的字段/工具栏底色取自 `layer1/layer2/bg_base`——不透明。时间线我换成了 `session_palette`，输入框却忘了换。
+- **修法**：把**同一份** `session_palette` 也交给 composer（`request_dock` 同样）：
+  ```rust
+  session_view::composer::request_dock(state, &session_pal)
+      .unwrap_or_else(|| session_view::composer::composer(state, &session_pal))
+  ```
+- **规则**：**一个面板里所有被复用的子视图要用同一份（半透明）调色板**。只改自己画的元素、漏掉借用组件的入口，就会剩下这种"贴纸"。
+- **验收**：静帧里输入框应透出背后的蓝色渐变（`/tmp/sc96-composer.png`），而不是一块纯色。
+
+### 112. 时钟驱动的界面会"冻住到鼠标移动"：`poll` 必须同时**要帧**和**报改动**
+- **现象**：动效背景（Aurora/星空/呼吸）停在原地，一晃鼠标才动一下。
+- **官方语义**（读源码而非猜）：
+  - `runtime/frame/step.rs`：`run_frame_poll(...)` 之后 **`if changed { ran = true; why |= CommitWhy::POLL; }`** ——**只有 `poll` 返回 `true`，这一帧才会重建视图**。
+  - `el/tx.rs::wake_after` 文档："`wake_after(Duration::ZERO)` from the poll asks for the next frame: a poll that steps its own animation from the frame clock keeps a shown window or overlay drawing at the display's rate this way, until it stops asking."
+- **根因**：`state.clock` 是**普通字段**（不是 `Tracked`），视图读它不会建立依赖；我的 `poll` 只 `tx.wake_at(...)`（要了下一帧）却把 `changed` 留给了其它子系统（视口里没东西在动时是 `false`）。于是：帧来了、视图没重建 → 画面不动；鼠标一动，指针事件弄脏了视图 → 恰好重建一次。
+- **修法**（两半都要）：
+  ```rust
+  let clock_driven = state.streaming || settings::animates(state.prefs.background);
+  if clock_driven { tx.wake_after(std::time::Duration::ZERO); }
+  let mut changed = session_view::poll(state, seconds, tx);
+  changed |= clock_driven;      // ← 少了这一行就冻住
+  ```
+- **端到端验证**（不碰鼠标）：同一窗口间隔 2 秒截两张图比较
+  ```
+  magick compare -metric AE live-a.png live-b.png null:  → 8605 (0.0049)
+  ```
+  0 就是冻住；几千个像素在变，说明真的在动。
+- **守卫**：`a_moving_background_dirts_the_view_and_asks_for_the_next_frame`（Aurora 时 `poll` 必须回 `true`；Solid 时必须回 `false`，别为了动效让静止界面也满帧跑）。
+
+### 113. 亮背景把玻璃面板的对比度吃掉了：压暗的是**底色**，不是面板
+- **现象**："有点太亮了"——动效背景是亮蓝/亮紫时，半透明的输入框与面板整片发亮，文字像浮在光上。
+- **判断**：问题不在面板 alpha，而在**背后太亮**。给面板加不透明度会让整块变成实心板（就不是玻璃了）；正确的做法是在**底色和 shell 之间**加一层压暗。
+- **落地**：
+  - `Prefs.background_dim`（0–70%，默认 45%），渲染为基底之上的 `el().key("background-dim")` 全窗黑色 `alpha(dim)`；
+  - Appearance 新增 **背景压暗** 滑块（`background-dim`）；
+  - 同时把动效自身调淡：极光 `lighten` 0.35→0.15、alpha 0.85→0.5、聚光 0.45→0.28（第一版确实偏亮）。
+- **输入框要跟随，不要加实度**（第一版我给它 `alpha + 0.35`，被用户否掉）：它应当和面板**完全同一套玻璃**——同一份 `session_palette`，再加同一个 `backdrop_blur(panel_blur)`（在 `composer()` 返回的元素上补上模糊）。"控件要更实"是对的通用直觉，但在这里破坏了"整列一块玻璃"的一致性；解决亮度要靠 #113 的**背景压暗**，而不是让某一块变实。
+- **守卫**：`the_background_can_be_dimmed_under_the_shell`（0 时不生成该层；0.45 时铺满窗口）。
+
+### 114. i18n 又漏了：这次是"字面量直接传给行/按钮"
+- **现象**：设置页里 `项目` / `按键` / `关于` 三页仍有英文：`Open` `Reveal` `Open project…` `Close project` `Settings and lists` `Interrupt` `Command palette` `Close overlay`……
+- **根因**：`t()` 只作用于写了 `t()` 的地方，而这三页是按"能跑就行"的写法演进出来的：`action(p, key, "Reveal", …)`、`setting(p, key, "Open", …)`、快捷键表整行 `(title, keys, desc)` 直接落字符串。
+- **修法**：**所有用户可见的字面量都过 `t()`，包括按钮 label、行标题、行描述、行尾状态字**；`Item::new(id, label)` 的 `id` 保持英文，只译 label。
+- **用测试兜底**（比肉眼靠谱）：把每一页在中文下渲染出来，断言**没有任何一行恰好等于已知英文标签**（项目名/路径含英文字母属正常，所以按"整行相等"判断，不做子串匹配）。
+  ```rust
+  for page in Page::ALL { state.prefs.language = SimplifiedChinese; … assert!(!shown.lines().any(|l| l.trim() == word)) }
+  ```
+  新加一行忘了翻译，这条会立刻指出是哪一页哪个词。
+- **守卫**：`no_settings_page_leaves_an_english_label_behind_in_chinese`。
+
+### 115. 输入框成了"一块亮紫色的板"：层色不该把底色烤进去
+- **现象**：动效背景是蓝紫时，输入框是一块**高饱和的蓝紫板**，与四周安静的玻璃明显不同（截图 `/tmp/pi-clipboard-b1eb2dcf…png`）。
+- **根因**：`session_palette` 里 `cover(colour) = color_over(session_base(colour).alpha(alpha), ground)` —— 把**底色合成进层色**了。`layer1/layer2` 因此变成了"表面+背景"的宽色相，再以 0.75 左右的不透明度盖在面板上 → 一块比周围更饱和的贴片。（`color_over` 只有 `bg_base/bg_deep` 那个"给底部淡出用"的复合色需要。）
+- **修法**：**层色 = 主题表面色 × 面板 alpha**，不与底色合成：
+  ```rust
+  let cover = |colour| session_base(prefs, colour).alpha(alpha);   // 不 color_over
+  ```
+  只有 `bg_base/bg_deep` 保留复合色（且 alpha 0）。
+- **通用规则**：**"给淡出用的复合色"只应出现在被用来派生透明度的那个色槽上**；其它表面色一律保持主题原色 + alpha，否则玻璃会被背后的画面"染色"。
+- **守卫**：`the_session_column_has_its_own_surface_and_one_fill` 改成断言 `layer1.a == panel_alpha`、`layer1.rgb == 表面色 rgb`、且 `layer1.rgb != 复合色`（不因背景变色）。
+
+### 116. 星空"看不见"：`backdrop_blur` 把玻璃背后的细节平均掉了，不是星点画少了
+- **排查**：`--tree` 里 100 颗 `star-*` 都在正确的坐标、fill 有 alpha；但采样星点中心像素 = 背景色。
+  把 `panel_blur` 设成 **0** 再截图 → 星星清晰可见。**元凶是面板的 `backdrop_blur`，不是星星。**
+- **量化**：`panel_blur = 10pt` 时，连 30pt 的径向光晕都被抹平；说明这条模糊路径的等效核远大于 sigma（大概率先降采样）。**细粒度背景细节 + 毛玻璃 = 看不见**，这是物理，不是 bug。
+- **做过的改动**：星点从 2pt 硬圆点改成 **16/30pt 的径向光晕**（`radial_gradient` 0→0.3→1 三停）+ 每颗独立 `sin` 闪烁 + 两层速度 8/24；暗化层改到**效果层下面**（否则星星被黑色洗掉 45%）。
+- **用户侧结论**：想要星空可见，**面板毛玻璃要小（≈0–4pt）**；想要强毛玻璃，就用大色块的预设（Aurora / Spotlight）而不是星点。
+- **教训**：**"我怎么调参数都看不见"时，先做一次"把可疑因素归零"的对照实验**（这里：把 blur 设 0），比继续加亮度快得多。
+
+### 117. 星空"太假"的三个来源，以及可用的正确画法
+- **假的来源**（不是艺术分歧，是可指出的三点）：
+  1. **一个尺寸、一种颜色、一个速度** → 均匀撒点没有纵深；
+  2. **所有星同步闪烁** → 像呼吸灯不像夜空；
+  3. **没有光带** → 天幕是平的，星点像噪点。
+- **这次的做法**（`settings.rs::effect_layers` → `Starfield`）：
+  - **三层景深**（24 近 / 8 中 / 3 远），速度不同且带一点**斜向漂移**（`y` 随漂移微调，像天穹缓慢转动）；
+  - **尺寸按幂律**：`size = lo + (hi-lo)·h³`，大星极少、小星极多（`h` 是黄金比哈希，保证漫散但可复现）；
+  - **三种色温**：白 / 蓝白 / 淡琥珀（`p.text` 向 (150,190,255) 与 (255,214,160) 各混 50–55%）；
+  - **每颗独立周期**（1.2–4.8s）与相位；**亮星闪得弱**（steady 0.75）、暗星闪得强（0.45），符合人眼对亮星的观感；
+  - 背景加一条低对比**银河光带**（横向 `linear_gradient`，峰值 alpha 0.035）。
+- **Rune 侧还有更正规的路**：`El::shape(Shape)` 可以在**一个元素里**画任意多条圆/路径（不产生 N 个布局节点），适合上千颗星；本轮为省时间沿用"每星一个元素"（121 个），因为量级还扛得住。**上百颗以上就该换 Shape**。
+- **仍受 #116 约束**：`backdrop_blur` 会把玻璃背后的细小点抹掉——星空要清晰，毛玻璃就得小（0–4pt）。
+- **验证**：`--scene demo` + `background: starfield` + `panel_blur: 0` 静帧（`/tmp/sc109-star.png`）能看到三档大小、三色、斜向分布与银河带。
+
+### 118. 星空照文章实现：`orbit` 与 `zoom` 两套数学 + HSB 配色
+- **来源**：掘金《动态星空粒子效果》的 Starfield.js（`https://juejin.cn/post/7580623265791885350`）。它只有两种核心效果：
+  - **orbit（圆周）**：`x = sin(t·speed)·R + orbitX`，`y = cos(t·speed)·R + orbitY`，每颗星自己的 `R/speed/相位`，闪烁 `alpha = 0.5 + 0.5·sin(t·speed·2)`；
+  - **zoom（穿越）**：`scale = z/maxZ`，`screen = centre + p·scale`，`size = r·(0.5 + scale²·10)`，`alpha = min(scale·1.2, 1)`，`z` 随 `zoomSpeed` 增长并回绕到 `maxZ`。
+- **配色**：文章用 HSB 主题（8 个色相：0 红 / 30 橙 / 60 黄 / 120 绿 / 180 青 / 217 蓝 / 270 紫 / 330 粉）。新增 `star_hue/star_sat/star_light` 三项，`hsl_to_color()` 手写 HSL→RGB（`rune::Color` 只有整数打包构造 `srgb_u32` / `srgb_u8`，没有浮点 f32 构造）。
+- **落地**：`Background::Starfield` = orbit，新增 `Background::Warp` = zoom；星子用 `Color::WHITE.mix(theme, 0.35)` 让白色带一点主题色；Warp 里出界的星直接 `continue`（不给布局）。
+- **取舍**：文章在 canvas 上跑 800–1500 颗；这里是元素节点，**取 240（orbit）/ 200（zoom）**。要上千颗就该换 `El::shape` 单元素多圆。
+- **设置**：Appearance 里星空/穿越显示 **色相 / 饱和度 / 亮度** 三个滑块，穿越另有 **穿越速度**（0.3–8×）。
+- **验证**：`--scene demo` + `background: starfield` → `/tmp/sc110-orbit.png`（240 颗、有大小分层）；`background: warp` → `/tmp/sc110-warp.png`（中心向外透视放大）。
+
+---
+
+## 复查入口
+
+```sh
+cargo test                      # 258 个测试，上述守卫都在里面
+cargo clippy --all-targets      # 本仓库零告警
+cargo run -p pi-client-desktop -- --selftest
+cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
+```

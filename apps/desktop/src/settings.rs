@@ -1,0 +1,2043 @@
+//! Settings: the client's own preferences and lists, on one screen with a rail of pages.
+//!
+//! The layout is the reference's (`features/settings/src/shell.rs`): a 240 pt rail of pages beside
+//! the page column; the page is a stack of sections, each a title over a `layer-1` card whose rows
+//! are title + description on the left and a control on the right, separated by hairline rules
+//! (`rows.rs::list`, `rows.rs::setting`). Only things this client actually stores have a row —
+//! a settings screen that shows knobs nothing reads is worse than a short one.
+
+use opencode_ui::palette::Pal;
+use rune_kit::Hsv;
+use opencode_ui::widgets;
+use rune::{El, Tx, col, row, rule, text};
+
+use crate::state::State;
+
+/// Which page the settings screen shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    General,
+    Appearance,
+    Projects,
+    Notifications,
+    Extensions,
+    Shortcuts,
+    About,
+}
+
+impl Page {
+    pub const ALL: [Page; 7] = [
+        Page::General,
+        Page::Appearance,
+        Page::Projects,
+        Page::Extensions,
+        Page::Notifications,
+        Page::Shortcuts,
+        Page::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::General => "General",
+            Page::Appearance => "Appearance",
+            Page::Projects => "Projects",
+            Page::Extensions => "Extensions",
+            Page::Notifications => "Notifications",
+            Page::Shortcuts => "Shortcuts",
+            Page::About => "About",
+        }
+    }
+
+    fn glyph(self) -> &'static rune::Icon {
+        match self {
+            Page::General => &rune_theme_opencode::icons::SETTINGS_GEAR,
+            Page::Appearance => &rune_theme_opencode::icons::APPEARANCE,
+            Page::Projects => &rune_theme_opencode::icons::FOLDER,
+            Page::Extensions => &rune_theme_opencode::icons::EXTENSIONS,
+            Page::Notifications => &rune_theme_opencode::icons::BUBBLE_5,
+            Page::Shortcuts => &rune_theme_opencode::icons::KEYBOARD,
+            Page::About => &rune_theme_opencode::icons::OUTLINE_GLOBE_PLUS,
+        }
+    }
+}
+
+/// The window's appearance: follow the desktop, or be explicit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 3] = [Theme::System, Theme::Dark, Theme::Light];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Theme::System => "system",
+            Theme::Dark => "dark",
+            Theme::Light => "light",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Theme> {
+        Some(match id {
+            "system" => Theme::System,
+            "dark" => Theme::Dark,
+            "light" => Theme::Light,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::System => "System",
+            Theme::Dark => "Dark",
+            Theme::Light => "Light",
+        }
+    }
+
+    /// Whether the palette is the dark one, given what the desktop reports.
+    pub fn dark(self, system_dark: bool) -> bool {
+        match self {
+            Theme::System => system_dark,
+            Theme::Dark => true,
+            Theme::Light => false,
+        }
+    }
+}
+
+/// Everything in `~/.config/pi-client/settings.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefs {
+    pub theme: Theme,
+    /// Reopen the project that was open last, or start on the home page.
+    pub open_last_project: bool,
+    /// Show notices (the bottom-right cards). Off keeps the client quiet but still records faults.
+    pub notices: bool,
+    /// How long a notice stays up, in seconds.
+    pub notice_seconds: f64,
+    /// The language the client's own text is drawn in.
+    pub language: crate::i18n::Language,
+    /// Where the terminal opens in the session column.
+    pub terminal: TerminalPlacement,
+    /// The window's ground: the theme's, a chosen colour, or an animated drift of that colour.
+    pub background: Background,
+    /// The chosen ground colour, `#rrggbb`.
+    pub background_hex: String,
+    /// The gradient's other colour (bottom stop), `#rrggbb`.
+    pub background_to_hex: String,
+    /// One breath of an animated ground, in seconds.
+    pub background_seconds: f32,
+    /// The gradient's direction, in degrees (0 is top to bottom).
+    pub background_angle: f32,
+    /// Star hue in degrees (0–360): the article's eight themes are 0 red, 30 orange, 60 yellow,
+    /// 120 green, 180 cyan, 217 blue, 270 purple, 330 pink.
+    pub star_hue: f32,
+    /// Star saturation (0–100).
+    pub star_sat: f32,
+    /// Star lightness (0–100).
+    pub star_light: f32,
+    /// How fast the warp's stars fly toward the viewer.
+    pub star_zoom: f32,
+    /// How much the ground is dimmed under the shell: a bright picture makes glass panels and
+    /// their text unreadable, and dimming the backdrop is what keeps the contrast.
+    pub background_dim: f32,
+    /// How solid the panels are over the ground: 1 is the theme's own surface, 0.35 is glass.
+    pub panel_alpha: f32,
+    /// Backdrop blur behind the panels, in points. 0 is off.
+    pub panel_blur: f32,
+    /// A background image, animated image or video, by path. `None` draws the colour ground.
+    pub background_media: Option<String>,
+    /// The session column's own surface: the theme's, or one colour over it.
+    pub session_surface: Surface,
+    /// That colour, `#rrggbb`, when `session_surface` is `Solid`.
+    pub session_hex: String,
+}
+
+/// What the session column's own surface is: the theme's, or one colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Surface {
+    #[default]
+    Theme,
+    Solid,
+}
+
+impl Surface {
+    pub const ALL: [Surface; 2] = [Surface::Theme, Surface::Solid];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Surface::Theme => "theme",
+            Surface::Solid => "solid",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Surface> {
+        Some(match id {
+            "theme" => Surface::Theme,
+            "solid" => Surface::Solid,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Surface::Theme => "Theme colour",
+            Surface::Solid => "Solid colour",
+        }
+    }
+}
+
+/// What the window's ground is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Background {
+    /// The palette's own deep colour.
+    #[default]
+    Theme,
+    /// One colour, everywhere.
+    Solid,
+    /// Two colours along a chosen angle.
+    Gradient,
+    /// Breathing light: the gradient's brightness rises and falls.
+    Pulse,
+    /// Aurora: three broad colour washes drifting out of step.
+    Aurora,
+    /// Two soft spots of light moving slowly.
+    Spotlight,
+    /// Starfield: stars orbiting a centre (the article's `orbit` effect).
+    Starfield,
+    /// Warp: stars flying past the viewer (the article's `zoom` effect).
+    Warp,
+}
+
+impl Background {
+    pub const ALL: [Background; 8] = [
+        Background::Theme,
+        Background::Solid,
+        Background::Gradient,
+        Background::Pulse,
+        Background::Aurora,
+        Background::Spotlight,
+        Background::Starfield,
+        Background::Warp,
+    ];
+
+    /// Whether this mode paints layers of its own on top of the two-stop gradient.
+    pub fn is_effect(self) -> bool {
+        matches!(
+            self,
+            Background::Aurora | Background::Spotlight | Background::Starfield | Background::Warp
+        )
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Background::Theme => "theme",
+            Background::Solid => "solid",
+            Background::Gradient => "gradient",
+            Background::Pulse => "pulse",
+            Background::Aurora => "aurora",
+            Background::Spotlight => "spotlight",
+            Background::Starfield => "starfield",
+            Background::Warp => "warp",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Background> {
+        Some(match id {
+            "theme" => Background::Theme,
+            "solid" => Background::Solid,
+            "gradient" => Background::Gradient,
+            "pulse" => Background::Pulse,
+            // The old name, so a preference written before the presets existed keeps working.
+            "animated" => Background::Pulse,
+            "aurora" => Background::Aurora,
+            "spotlight" => Background::Spotlight,
+            "starfield" => Background::Starfield,
+            "warp" => Background::Warp,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Background::Theme => "Theme colour",
+            Background::Solid => "Solid colour",
+            Background::Gradient => "Gradient",
+            Background::Pulse => "Pulse",
+            Background::Aurora => "Aurora",
+            Background::Spotlight => "Spotlight",
+            Background::Starfield => "Starfield",
+            Background::Warp => "Warp",
+        }
+    }
+}
+
+/// The most transparent the panels may get: below this the text on them stops being readable.
+pub const PANEL_ALPHA_MIN: f32 = 0.35;
+/// The strongest blur the picker offers, in points.
+pub const PANEL_BLUR_MAX: f32 = 40.0;
+
+
+/// The article's hue/saturation/lightness to a colour (h in degrees, s and l in 0..=100).
+pub fn hsl_to_color(hue: f32, saturation: f32, lightness: f32) -> rune::Color {
+    let h = (hue.rem_euclid(360.0)) / 360.0;
+    let s = (saturation / 100.0).clamp(0.0, 1.0);
+    let l = (lightness / 100.0).clamp(0.0, 1.0);
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let channel = |t: f32| {
+        let t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    let u8_of = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    rune::Color::srgb_u8(
+        u8_of(channel(h + 1.0 / 3.0)),
+        u8_of(channel(h)),
+        u8_of(channel(h - 1.0 / 3.0)),
+    )
+}
+
+fn prefs_seconds(seconds: f32) -> f32 {
+    seconds.clamp(BACKGROUND_SECONDS_MIN, BACKGROUND_SECONDS_MAX)
+}
+
+/// A colour lifted toward white, so a wash on a dark ground reads as light rather than as paint.
+fn lighten(colour: rune::Color) -> rune::Color {
+    colour.mix(rune::Color::WHITE, 0.15)
+}
+
+/// The layers an effect preset paints over the two-stop ground.
+///
+/// These are ordinary elements — a radial gradient on a blurred box for light, a few dozen small
+/// circles for dust — not shaders. That is deliberate: it keeps the whole background inside Rune's
+/// normal paint path (no GPU pipeline to maintain, no platform fallback), at the cost of being an
+/// approximation: a true fluid-noise or constellation look needs a shader and is not claimed here.
+pub fn effect_layers(state: &State, p: &Pal, win: [f32; 2]) -> Vec<El> {
+    let mode = state.prefs.background;
+    if !mode.is_effect() {
+        return Vec::new();
+    }
+    let t = state.clock;
+    let from = parse_hex(&state.prefs.background_hex).unwrap_or(p.accent);
+    let to = parse_hex(&state.prefs.background_to_hex).unwrap_or(p.accent);
+    let (w, h) = (win[0].max(1.0), win[1].max(1.0));
+    let mut out = Vec::new();
+    match mode {
+        Background::Aurora => {
+            // Three broad washes, each drifting on its own sine so they meet and separate.
+            let colours = [from, to, from.mix(to, 0.5)];
+            for (at, colour) in colours.iter().enumerate() {
+                let n = at as f64;
+                // Each wash starts at its own place in the cycle, so they never stack into one
+                // blob (at t = 0 they would otherwise all sit at the same phase).
+                let phase = t * std::f64::consts::TAU / (14.0 + 4.0 * n) + n * 2.1;
+                let x = (w * 0.5 + (w * 0.42) * phase.sin() as f32) - w * 0.45;
+                let y = (h * 0.5 + (h * 0.34) * (phase * 0.8).cos() as f32) - h * 0.45;
+                out.push(
+                    rune::el()
+                        .key(format!("aurora-{at}"))
+                        .absolute(x, y)
+                        .size(w * 0.9, h * 0.9)
+                        .radius(w * 0.45)
+                        .blur(70.0)
+                        .radial_gradient(
+                            [0.5, 0.5],
+                            w * 0.45,
+                            [(0.0, lighten(*colour).alpha(0.5)), (0.7, colour.alpha(0.2)), (1.0, colour.alpha(0.0))],
+                        ),
+                );
+            }
+        }
+        Background::Spotlight => {
+            for (at, colour) in [from, to].iter().enumerate() {
+                let n = at as f64;
+                let phase = t * std::f64::consts::TAU / (18.0 + 6.0 * n);
+                let x = (w * 0.35 + (w * 0.5) * (phase + n).sin() as f32) - w * 0.35;
+                let y = (h * 0.3 + (h * 0.5) * (phase * 0.7 + n).cos() as f32) - h * 0.35;
+                out.push(
+                    rune::el()
+                        .key(format!("spotlight-{at}"))
+                        .absolute(x, y)
+                        .size(w * 0.75, w * 0.75)
+                        .radius(w * 0.375)
+                        .blur(40.0)
+                        .radial_gradient(
+                            [0.5, 0.5],
+                            w * 0.375,
+                            [(0.0, colour.alpha(0.28)), (0.55, colour.alpha(0.08)), (1.0, colour.alpha(0.0))],
+                        ),
+                );
+            }
+        }
+        Background::Starfield | Background::Warp => {
+            // The article's Starfield.js (`https://juejin.cn/post/7580623265791885350`):
+            //   orbit — x = sin(t·speed)·R + orbitX, y = cos(t·speed)·R + orbitY, alpha 0.5+0.5·sin;
+            //   zoom  — scale = z/maxZ, screen = centre + p·scale, size = r·(0.5 + scale²·10),
+            //           alpha = min(scale·1.2, 1).
+            // Elements this client can afford: a few hundred per frame (the canvas version runs
+            // 800–1500 because a canvas has no layout nodes; `El::shape` would be the way there).
+            let colour = hsl_to_color(state.prefs.star_hue, state.prefs.star_sat, state.prefs.star_light);
+            let hash = |at: usize, salt: f32| ((at as f32 + 1.0) * salt).fract();
+            if mode == Background::Starfield {
+                const COUNT: usize = 240;
+                let (cx, cy) = (w * 0.5, h * 0.5);
+                let reach = w.max(h) * 0.62;
+                let pace = 8.0 / prefs_seconds(state.prefs.background_seconds).max(1.0) as f64;
+                for at in 0..COUNT {
+                    let orbit = reach * (0.12 + 0.88 * hash(at, 0.754_877));
+                    let ox = cx + (hash(at, 0.618_034) - 0.5) * reach * 0.5;
+                    let oy = cy + (hash(at, 0.381_966) - 0.5) * reach * 0.5;
+                    let speed = 0.08 + 0.5 * hash(at, 0.569_840) as f64;
+                    let phase = hash(at, 0.271_828) as f64 * std::f64::consts::TAU;
+                    let angle = t * speed * pace + phase;
+                    let x = angle.sin() as f32 * orbit + ox;
+                    let y = angle.cos() as f32 * orbit + oy;
+                    let size = 1.0 + 2.4 * hash(at, 0.141_421).powi(2);
+                    let twinkle = 0.5 + 0.5 * (angle * 2.0).sin() as f32;
+                    out.push(
+                        rune::el()
+                            .key(format!("star-{at}"))
+                            .absolute(x - size / 2.0, y - size / 2.0)
+                            .size(size, size)
+                            .radius(size / 2.0)
+                            .fill(rune::Color::WHITE.mix(colour, 0.35).alpha(0.25 + 0.65 * twinkle)),
+                    );
+                }
+            } else {
+                const COUNT: usize = 200;
+                let max_z = 1000.0f32;
+                let zoom = state.prefs.star_zoom.max(0.3);
+                let (cx, cy) = (w * 0.5, h * 0.5);
+                for at in 0..COUNT {
+                    let px = (hash(at, 0.754_877) - 0.5) * w * 1.6;
+                    let py = (hash(at, 0.618_034) - 0.5) * h * 1.6;
+                    let z0 = hash(at, 0.381_966) * max_z;
+                    // Loop the depth: every star flies at the same zoomSpeed and wraps once past.
+                    let travelled = (t as f32 * zoom * 90.0) % max_z;
+                    let z = (z0 + travelled) % max_z;
+                    let scale = z / max_z;
+                    let x = cx + px * scale;
+                    let y = cy + py * scale;
+                    if x < -8.0 || y < -8.0 || x > w + 8.0 || y > h + 8.0 {
+                        continue;
+                    }
+                    let base = 0.6 + 1.6 * hash(at, 0.141_421);
+                    let size = (base * (0.5 + scale * scale * 10.0)).clamp(0.6, 9.0);
+                    let alpha = (scale * 1.2).min(1.0);
+                    out.push(
+                        rune::el()
+                            .key(format!("warp-{at}"))
+                            .absolute(x - size / 2.0, y - size / 2.0)
+                            .size(size, size)
+                            .radius(size / 2.0)
+                            .fill(rune::Color::WHITE.mix(colour, 0.35).alpha(alpha)),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Whether a mode moves on its own, so the frame loop has to keep ticking for it.
+pub fn animates(mode: Background) -> bool {
+    matches!(
+        mode,
+        Background::Pulse
+            | Background::Aurora
+            | Background::Spotlight
+            | Background::Starfield
+            | Background::Warp
+    )
+}
+
+/// The session column's base colour, before the panel alpha is applied.
+pub fn session_base(prefs: &Prefs, theme_colour: rune::Color) -> rune::Color {
+    match prefs.session_surface {
+        Surface::Theme => theme_colour,
+        Surface::Solid => parse_hex(&prefs.session_hex).unwrap_or(theme_colour),
+    }
+}
+
+/// A palette whose covering fills are the session column's own surface.
+///
+/// The reused timeline paints its stage with `p.bg_base` (and its scroll area with `bg_deep`), so
+/// an opaque palette there is exactly what left a black rectangle inside a translucent panel:
+/// handing `session_view` a palette whose fills carry the panel's alpha makes the column one
+/// surface instead of a card with a hole in it.
+pub fn session_palette(
+    p: &opencode_ui::palette::Pal,
+    prefs: &Prefs,
+    ground: rune::Color,
+) -> opencode_ui::palette::Pal {
+    let mut out = *p;
+    let alpha = prefs.panel_alpha.clamp(PANEL_ALPHA_MIN, 1.0);
+    // A layer inside the column is the **theme's own surface at the panel's alpha** — not the
+    // surface composited over the ground: baking the ground's colour into it made the composer a
+    // saturated slab of whatever picture sat behind (pitfalls #115).
+    let cover = |colour: rune::Color| session_base(prefs, colour).alpha(alpha);
+    // The timeline's *stage* fills `bg_base` over the whole column, and its bottom fade builds
+    // stops with `bg.alpha(0.84)`-style calls from the same colour. One value has to satisfy both:
+    //
+    //   * alpha 0, so the stage adds nothing over the panel's own surface;
+    //   * RGB of **what the panel already looks like** (the surface over the ground), so the fade
+    //     blends into the column instead of into black.
+    //
+    // A transparent black satisfied the first and turned the fade into the dark bar above the
+    // composer (pitfalls #108); a transparent *surface colour* still shaded it darker than the
+    // glass around it. The composite is the only colour that is invisible in both roles.
+    let composite = color_over(session_base(prefs, p.bg_base).alpha(alpha), ground);
+    out.bg_base = composite.alpha(0.0);
+    out.bg_deep = composite.alpha(0.0);
+    out.layer1 = cover(p.layer1);
+    out.layer2 = cover(p.layer2);
+    out
+}
+
+/// `src` composited over an opaque `dst`: straight-alpha `over`, in linear light (`Color::mix`).
+fn color_over(src: rune::Color, dst: rune::Color) -> rune::Color {
+    dst.mix(src, src.a.clamp(0.0, 1.0))
+}
+
+/// What the panels draw with: their fill at the chosen alpha, and the blur behind them.
+///
+/// The blur is Rune's own `backdrop_blur`, which blurs what has been drawn behind the element on
+/// every platform (and is skipped while the system asks for reduced transparency) — so the ground
+/// colour and the animated background show through the panels as glass rather than as a flat tint.
+pub fn panel_look(prefs: &Prefs, surface: rune::Color) -> (rune::Color, f32) {
+    let alpha = prefs.panel_alpha.clamp(PANEL_ALPHA_MIN, 1.0);
+    let blur = prefs.panel_blur.clamp(0.0, PANEL_BLUR_MAX);
+    // A blur with nothing to fade costs a full-screen copy for no visual change.
+    (surface.alpha(alpha), if blur > 0.5 { blur } else { 0.0 })
+}
+
+/// The colours a background drifts between, given its mode and the frame clock.
+///
+/// `Solid` and `Theme` return the same colour twice (a flat fill); `Animated` breathes between the
+/// colour and a slightly lifted copy of it on an 8 s sine — slow enough to read as light, not as an
+/// animation.
+/// The most the ground may be dimmed: past this a background picture is pointless.
+pub const BACKGROUND_DIM_MAX: f32 = 0.7;
+pub const BACKGROUND_SECONDS_MIN: f32 = 3.0;
+pub const BACKGROUND_SECONDS_MAX: f32 = 30.0;
+
+pub fn ground(
+    prefs: &Prefs,
+    theme_deep: rune::Color,
+    clock: f64,
+) -> (rune::Color, rune::Color) {
+    let from = parse_hex(&prefs.background_hex).unwrap_or(theme_deep);
+    let to = parse_hex(&prefs.background_to_hex).unwrap_or(theme_deep);
+    match prefs.background {
+        Background::Theme => (theme_deep, theme_deep),
+        Background::Solid => (from, from),
+        Background::Gradient => (from, to),
+        Background::Aurora
+        | Background::Spotlight
+        | Background::Starfield
+        | Background::Warp => (from, to),
+        Background::Pulse => {
+            // Both stops breathe, out of phase: the ground drifts between the two colours instead
+            // of pulsing in one direction, at whatever speed the preference asks for.
+            let seconds = prefs
+                .background_seconds
+                .clamp(BACKGROUND_SECONDS_MIN, BACKGROUND_SECONDS_MAX) as f64;
+            let phase = (clock * std::f64::consts::TAU / seconds).sin() as f32;
+            let lift = 0.12 * (phase * 0.5 + 0.5);
+            (lift_colour(to, lift), lift_colour(from, lift * 0.6))
+        }
+    }
+}
+
+/// An opaque theme surface at the panels' transparency, so a row or a card inside a translucent
+/// panel does not punch an opaque hole in it.
+pub fn surface(prefs: &Prefs, colour: rune::Color) -> rune::Color {
+    colour.alpha(prefs.panel_alpha.clamp(PANEL_ALPHA_MIN, 1.0))
+}
+
+/// `#rrggbb` (or `#rgb`) to a colour, `None` when it is not one.
+pub fn parse_hex(hex: &str) -> Option<rune::Color> {
+    let hex = hex.trim().trim_start_matches('#');
+    let expand = |c: char| -> String { format!("{c}{c}") };
+    let full = match hex.len() {
+        3 => hex.chars().map(expand).collect::<String>(),
+        6 => hex.to_owned(),
+        _ => return None,
+    };
+    let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&full[range], 16).ok();
+    Some(rune::Color::srgb_u8(channel(0..2)?, channel(2..4)?, channel(4..6)?))
+}
+
+/// A colour with its channels lifted toward white by `lift` (0..1).
+fn lift_colour(colour: rune::Color, lift: f32) -> rune::Color {
+    let lift = lift.clamp(0.0, 1.0);
+    let up = |channel: f32| ((channel + (1.0 - channel) * lift) * 255.0).round().clamp(0.0, 255.0) as u8;
+    rune::Color::srgba_u8(
+        up(colour.r),
+        up(colour.g),
+        up(colour.b),
+        (colour.a * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Where the terminal panel lives (the reference's `terminal-placement`, `侧边`/`底部`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalPlacement {
+    #[default]
+    Side,
+    Bottom,
+}
+
+impl TerminalPlacement {
+    pub const ALL: [TerminalPlacement; 2] = [TerminalPlacement::Side, TerminalPlacement::Bottom];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            TerminalPlacement::Side => "side",
+            TerminalPlacement::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<TerminalPlacement> {
+        Some(match id {
+            "side" => TerminalPlacement::Side,
+            "bottom" => TerminalPlacement::Bottom,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TerminalPlacement::Side => "Side",
+            TerminalPlacement::Bottom => "Bottom",
+        }
+    }
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            theme: Theme::System,
+            open_last_project: true,
+            notices: true,
+            notice_seconds: 5.0,
+            language: crate::i18n::Language::English,
+            terminal: TerminalPlacement::Side,
+            background: Background::Theme,
+            background_hex: "#202024".to_owned(),
+            background_to_hex: "#0b0b0d".to_owned(),
+            background_seconds: 8.0,
+            background_angle: 180.0,
+            star_hue: 217.0,
+            star_sat: 61.0,
+            star_light: 53.0,
+            star_zoom: 2.0,
+            background_dim: 0.45,
+            panel_alpha: 1.0,
+            panel_blur: 0.0,
+            background_media: None,
+            session_surface: Surface::Theme,
+            session_hex: "#141416".to_owned(),
+        }
+    }
+}
+
+pub fn path_in(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("settings.json")
+}
+
+pub fn load(dir: &std::path::Path) -> Prefs {
+    let Ok(text) = std::fs::read_to_string(path_in(dir)) else {
+        return Prefs::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Prefs::default();
+    };
+    let theme = value
+        .get("theme")
+        .and_then(serde_json::Value::as_str)
+        .and_then(Theme::parse)
+        .unwrap_or_default();
+    let open_last_project = value
+        .get("open_last_project")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let notices = value.get("notices").and_then(serde_json::Value::as_bool).unwrap_or(true);
+    let notice_seconds = value
+        .get("notice_seconds")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|seconds| (1.0..=30.0).contains(seconds))
+        .unwrap_or(5.0);
+    let language = value
+        .get("language")
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::i18n::Language::parse)
+        .unwrap_or_default();
+    let terminal = value
+        .get("terminal")
+        .and_then(serde_json::Value::as_str)
+        .and_then(TerminalPlacement::parse)
+        .unwrap_or_default();
+    let background = value
+        .get("background")
+        .and_then(serde_json::Value::as_str)
+        .and_then(Background::parse)
+        .unwrap_or_default();
+    let background_to_hex = value
+        .get("background_to_hex")
+        .and_then(serde_json::Value::as_str)
+        .filter(|hex| parse_hex(hex).is_some())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "#0b0b0d".to_owned());
+    let background_angle = value
+        .get("background_angle")
+        .and_then(serde_json::Value::as_f64)
+        .map(|angle| angle.rem_euclid(360.0) as f32)
+        .unwrap_or(180.0);
+    let star_hue = value
+        .get("star_hue")
+        .and_then(serde_json::Value::as_f64)
+        .map(|hue| hue.rem_euclid(360.0) as f32)
+        .unwrap_or(217.0);
+    let star_sat = value
+        .get("star_sat")
+        .and_then(serde_json::Value::as_f64)
+        .map(|v| v.clamp(0.0, 100.0) as f32)
+        .unwrap_or(61.0);
+    let star_light = value
+        .get("star_light")
+        .and_then(serde_json::Value::as_f64)
+        .map(|v| v.clamp(0.0, 100.0) as f32)
+        .unwrap_or(53.0);
+    let star_zoom = value
+        .get("star_zoom")
+        .and_then(serde_json::Value::as_f64)
+        .map(|v| v.clamp(0.3, 8.0) as f32)
+        .unwrap_or(2.0);
+    let background_dim = value
+        .get("background_dim")
+        .and_then(serde_json::Value::as_f64)
+        .map(|dim| dim.clamp(0.0, BACKGROUND_DIM_MAX as f64) as f32)
+        .unwrap_or(0.45);
+    let background_seconds = value
+        .get("background_seconds")
+        .and_then(serde_json::Value::as_f64)
+        .map(|seconds| seconds.clamp(BACKGROUND_SECONDS_MIN as f64, BACKGROUND_SECONDS_MAX as f64) as f32)
+        .unwrap_or(8.0);
+    let background_hex = value
+        .get("background_hex")
+        .and_then(serde_json::Value::as_str)
+        .filter(|hex| parse_hex(hex).is_some())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "#202024".to_owned());
+    let panel_alpha = value
+        .get("panel_alpha")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|alpha| (PANEL_ALPHA_MIN as f64..=1.0).contains(alpha))
+        .map(|alpha| alpha as f32)
+        .unwrap_or(1.0);
+    let panel_blur = value
+        .get("panel_blur")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|blur| (0.0..=PANEL_BLUR_MAX as f64).contains(blur))
+        .map(|blur| blur as f32)
+        .unwrap_or(0.0);
+    Prefs {
+        theme,
+        open_last_project,
+        notices,
+        notice_seconds,
+        language,
+        terminal,
+        background,
+        background_hex,
+        background_to_hex,
+        background_seconds,
+        background_angle,
+        star_hue,
+        star_sat,
+        star_light,
+        star_zoom,
+        background_dim,
+        panel_alpha,
+        panel_blur,
+        session_surface: value
+            .get("session_surface")
+            .and_then(serde_json::Value::as_str)
+            .and_then(Surface::parse)
+            .unwrap_or_default(),
+        session_hex: value
+            .get("session_hex")
+            .and_then(serde_json::Value::as_str)
+            .filter(|hex| parse_hex(hex).is_some())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "#141416".to_owned()),
+        background_media: value
+            .get("background_media")
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned),
+    }
+}
+
+pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let text = serde_json::to_string_pretty(&serde_json::json!({
+        "version": 1,
+        "theme": prefs.theme.id(),
+        "open_last_project": prefs.open_last_project,
+        "notices": prefs.notices,
+        "notice_seconds": prefs.notice_seconds,
+        "language": prefs.language.id(),
+        "terminal": prefs.terminal.id(),
+        "background": prefs.background.id(),
+        "background_hex": prefs.background_hex,
+        "background_to_hex": prefs.background_to_hex,
+        "background_seconds": prefs.background_seconds,
+        "background_angle": prefs.background_angle,
+        "star_hue": prefs.star_hue,
+        "star_sat": prefs.star_sat,
+        "star_light": prefs.star_light,
+        "star_zoom": prefs.star_zoom,
+        "background_dim": prefs.background_dim,
+        "panel_alpha": prefs.panel_alpha,
+        "panel_blur": prefs.panel_blur,
+        "background_media": prefs.background_media,
+        "session_surface": prefs.session_surface.id(),
+        "session_hex": prefs.session_hex,
+    }))
+    .map_err(|error| error.to_string())?;
+    let target = path_in(dir);
+    let temporary = target.with_extension("json.tmp");
+    std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
+    std::fs::rename(&temporary, &target).map_err(|error| error.to_string())
+}
+
+// The panel's transparency for this frame, so a card built deep in the page follows it without
+// threading `Prefs` through every builder.
+thread_local! {
+    static CARD_ALPHA: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// The settings screen, drawn in the session column (the swimlane keeps its sessions beside it).
+///
+/// A rail needs room the session column does not have, so the pages ride a top bar here — the
+/// reference's own compact layout under 800 pt (`shell.rs`): Back, then the pages as a row.
+pub fn view(state: &State, p: &Pal, win: [f32; 2]) -> El {
+    CARD_ALPHA.with(|slot| slot.set(state.prefs.panel_alpha.clamp(PANEL_ALPHA_MIN, 1.0)));
+    let page = state.settings_page.unwrap_or(Page::General);
+    let _ = win;
+
+    // The reference's compact header: Back on the left, the page menu on the right. Six page
+    // names in a 636 pt column do not fit, and a menu always does.
+    let tabs = row().key("settings-tabs").w_full().gap(8.0).center_y().child(
+        row()
+            .key("settings-back")
+            .role("button")
+            .label(crate::i18n::t("Back"))
+            .h(28.0)
+            .px(8.0)
+            .gap(8.0)
+            .radius(6.0)
+            .center_y()
+            .hover(p.hover)
+            .hit()
+            .on_press(|s: &mut State, _tx: &mut Tx| close(s))
+            .child(rune::icon(&rune_theme_opencode::icons::ARROW_LEFT, 16.0).color(p.icon_muted))
+            .child(text(crate::i18n::t("Back")).font(opencode_ui::style::UI).color(p.muted)),
+    );
+    let tabs = tabs
+        .child(rune::el().grow(1.0))
+        .child(
+            row()
+                .key("settings-page-menu")
+                .role("button")
+                .label(format!("{}: {}", crate::i18n::t("Page"), page.label()))
+                .h(28.0)
+                .px(8.0)
+                .gap(8.0)
+                .radius(6.0)
+                .center_y()
+                .hover(p.hover)
+                .hit()
+                .on_press(|s: &mut State, tx: &mut Tx| open_pages(s, tx))
+                .child(rune::icon(page.glyph(), 14.0).color(p.icon_muted))
+                .child(
+                    text(crate::i18n::t(page.label()))
+                        .font(opencode_ui::style::UI_MED)
+                        .color(p.text),
+                )
+                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 12.0).color(p.icon_muted)),
+        );
+
+    // One row: Back and the pages. The active tab names the page, so a heading under it would say
+    // it twice — the sections below carry their own titles.
+    let head = col().key("settings-head").w_full().padding(12.0).child(tabs);
+
+    let body = col()
+        .key("settings-page")
+        .w_full()
+        .padding(16.0)
+        .gap(22.0)
+        .children(match page {
+            Page::General => Some(general(state, p)),
+            Page::Appearance => Some(appearance(state, p)),
+            Page::Projects => Some(projects(state, p)),
+            Page::Extensions => Some(extensions(state, p)),
+            Page::Notifications => Some(notifications(state, p)),
+            Page::Shortcuts => Some(shortcuts(p)),
+            Page::About => Some(about(state, p)),
+        });
+
+    let scroller = opencode_ui::scroller::scroller("settings").hidden(
+        col().key("settings-scroll").w_full().grow(1.0).shrink().min_h(0.0),
+        col().key("settings-column").w_full().items_center().child(body),
+    );
+
+    col().key("settings-screen").w_full().h_full().child(head).child(scroller)
+}
+
+/// The page picker behind the header's menu button.
+pub fn open_pages(state: &mut State, tx: &mut Tx) {
+    use opencode_ui::popup::{self, Item, Menu};
+    let current = state.settings_page.unwrap_or(Page::General);
+    let mut menu = Menu::new("Settings");
+    for page in Page::ALL {
+        // The id stays the English page name; only what is drawn is translated.
+        menu = menu.item(
+            Item::new(page.label(), crate::i18n::t(page.label())).checked(page == current),
+        );
+    }
+    popup::open_drawn(state, menu, rune::PopupAnchor::Key("settings-page-menu".into()), tx, |s, picked, _tx| {
+        if let Some(picked) = picked
+            && let Some(page) = Page::ALL
+                .into_iter()
+                .find(|page| page.label() == picked || crate::i18n::t(page.label()) == picked)
+        {
+            open(s, page);
+        }
+    });
+}
+
+/// A section: its title over its card.
+fn section(p: &Pal, title: &str, card: El) -> El {
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(text(title.to_owned()).font(opencode_ui::style::UI_MED).color(p.text))
+        .child(card)
+}
+
+/// A `settings-list` card: `layer-1`, 8 pt corners, 20 in from each side, rows split by hairlines.
+fn list(p: &Pal, key: &str, rows: Vec<El>) -> El {
+    // The card follows the panel's transparency, so a page inside a glass panel is glass too.
+    let fill = p.layer1.alpha(CARD_ALPHA.with(std::cell::Cell::get));
+    let n = rows.len();
+    rows.into_iter().enumerate().fold(
+        col()
+            .key(format!("settings-list-{key}"))
+            .w_full()
+            .px(20.0)
+            .radius(8.0)
+            .fill(fill)
+            .box_shadow(Pal::ring_in(p.border_muted)),
+        |list, (at, row)| list.child(row).children((at + 1 < n).then(|| rule(0.5, p.border))),
+    )
+}
+
+/// One settings row: title + description on the left, the control on the right.
+fn setting(p: &Pal, key: &str, title: &str, description: &str, control: El) -> El {
+    row()
+        .key(format!("setting-{key}"))
+        .w_full()
+        .min_h(56.0)
+        .py(12.0)
+        .gap(16.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title.to_owned()).font(opencode_ui::style::UI_MED).color(p.text))
+                .children((!description.is_empty()).then(|| {
+                    text(description.to_owned())
+                        .font(opencode_ui::style::UI)
+                        .color(p.muted)
+                        .wrap()
+                })),
+        )
+        .child(row().key("control").justify_end().child(control))
+}
+
+fn switch(p: &Pal, key: &str, on: bool, toggle: impl Fn(&mut State) + 'static) -> El {
+    rune_kit::Switch::new(on)
+        .web()
+        .on_toggle(toggle)
+        .build(&opencode_ui::palette::kit(p))
+        .key(key.to_owned())
+        .padding(4.0)
+}
+
+/// A small neutral button.
+fn action(p: &Pal, key: &str, label: &str, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    let kit = opencode_ui::palette::kit(p);
+    widgets::button(label, rune_kit::ButtonVariant::Ghost)
+        .on_press(press)
+        .build(&kit)
+        .key(key)
+}
+
+/// One of a set of chips: the chosen one is filled, the rest are quiet.
+fn chip(p: &Pal, key: &str, label: &str, chosen: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    text(label)
+        .key(key)
+        .role("button")
+        .label(label)
+        .font(opencode_ui::style::UI)
+        .color(if chosen { p.text } else { p.muted })
+        .px(8.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(if chosen { p.hover } else { rune::Color::TRANSPARENT })
+        .border(1.0, if chosen { p.border } else { rune::Color::TRANSPARENT })
+        .hover(p.hover)
+        .hit()
+        .on_press(press)
+}
+
+fn general(state: &State, p: &Pal) -> El {
+    // Sessions: the same sort the sidebar's button sets, and the hidden ones.
+    let sort = state.session_sort;
+    let keys = [
+        (crate::sessions::SortKey::Updated, crate::i18n::t("Updated")),
+        (crate::sessions::SortKey::Created, crate::i18n::t("Created")),
+        (crate::sessions::SortKey::Name, crate::i18n::t("Name")),
+    ];
+    let mut key_chips = row().key("sort-keys").gap(4.0).center_y();
+    for (key, label) in keys {
+        key_chips = key_chips.child(chip(
+            p,
+            &format!("sort-key-{}", key.id()),
+            &label,
+            sort.key == key,
+            move |s, _tx| crate::pi::set_sort(s, Some(key), None),
+        ));
+    }
+    let direction = row()
+        .key("sort-direction")
+        .gap(4.0)
+        .center_y()
+        .child(chip(p, "sort-asc", &crate::i18n::t("Ascending"), sort.ascending, |s, _tx| {
+            crate::pi::set_sort(s, None, Some(true))
+        }))
+        .child(chip(p, "sort-desc", &crate::i18n::t("Descending"), !sort.ascending, |s, _tx| {
+            crate::pi::set_sort(s, None, Some(false))
+        }));
+
+    let hidden = crate::sessions::load_hidden(&crate::projects::config_dir()).len();
+    let session_rows = vec![
+        setting(
+            p,
+            "sort-key",
+            &crate::i18n::t("Sort sessions by"),
+            &crate::i18n::t("How the sidebar lists this project's sessions."),
+            key_chips,
+        ),
+        setting(
+            p,
+            "sort-direction",
+            &crate::i18n::t("Direction"),
+            &crate::i18n::t("Ascending is oldest first, or A to Z for names."),
+            direction,
+        ),
+        setting(
+            p,
+            "hidden-sessions",
+            &crate::i18n::t("Hidden sessions"),
+            &if hidden == 0 {
+                crate::i18n::t("None hidden. `Remove from list` puts a session here.")
+            } else {
+                format!(
+                    "{hidden} {}",
+                    crate::i18n::t("hidden from the list. Their files are untouched.")
+                )
+            },
+            if hidden == 0 {
+                text(crate::i18n::t("None")).font(opencode_ui::style::UI_SMALL).color(p.faint)
+            } else {
+                action(p, "restore-hidden", &crate::i18n::t("Restore all"), |s, _tx| {
+                    crate::pi::restore_hidden(s)
+                })
+            },
+        ),
+    ];
+
+    let prefs = state.prefs.clone();
+    let mut interface_rows = Vec::new();
+    let mut languages = row().key("language-chips").gap(4.0).center_y();
+    for language in crate::i18n::Language::ALL {
+        languages = languages.child(chip(
+            p,
+            &format!("language-{}", language.id().to_lowercase()),
+            language.label(),
+            prefs.language == language,
+            move |s, _tx| {
+                s.prefs.language = language;
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            },
+        ));
+    }
+    interface_rows.push(setting(
+        p,
+        "language",
+        &crate::i18n::t("Language"),
+        &crate::i18n::t("Change the language of the client's own text"),
+        languages,
+    ));
+    let mut placements = row().key("terminal-chips").gap(4.0).center_y();
+    for placement in TerminalPlacement::ALL {
+        placements = placements.child(chip(
+            p,
+            &format!("terminal-{}", placement.id()),
+            &crate::i18n::t(placement.label()),
+            prefs.terminal == placement,
+            move |s, _tx| {
+                s.prefs.terminal = placement;
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            },
+        ));
+    }
+    interface_rows.push(setting(
+        p,
+        "terminal-placement",
+        &crate::i18n::t("Terminal placement"),
+        &crate::i18n::t("Where the terminal opens in the session column"),
+        placements,
+    ));
+
+    let startup_rows = vec![setting(
+            p,
+            "open-last",
+            &crate::i18n::t("Open the last project on launch"),
+            &crate::i18n::t("Off starts on the home page every time."),
+        switch(p, "switch-open-last", prefs.open_last_project, |s| {
+            s.prefs.open_last_project = !s.prefs.open_last_project;
+            crate::settings::save_prefs(s);
+        }),
+    )];
+
+    col()
+        .key("general")
+        .w_full()
+        .gap(22.0)
+        .child(section(
+            p,
+            &crate::i18n::t("Interface"),
+            list(p, "interface", interface_rows),
+        ))
+        .child(section(p, &crate::i18n::t("Sessions"), list(p, "sessions", session_rows)))
+        .child(section(p, &crate::i18n::t("Startup"), list(p, "startup", startup_rows)))
+}
+
+fn appearance(state: &State, p: &Pal) -> El {
+    let theme = state.prefs.theme;
+    let mut chips = row().key("theme-chips").gap(4.0).center_y();
+    for each in Theme::ALL {
+        chips = chips.child(chip(
+            p,
+            &format!("theme-{}", each.id()),
+            &crate::i18n::t(each.label()),
+            theme == each,
+            move |s, _tx| {
+                s.prefs.theme = each;
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            },
+        ));
+    }
+
+    let mut backgrounds = row().key("background-chips").gap(4.0).center_y();
+    for mode in Background::ALL {
+        backgrounds = backgrounds.child(chip(
+            p,
+            &format!("background-{}", mode.id()),
+            &crate::i18n::t(mode.label()),
+            state.prefs.background == mode,
+            move |s, _tx| {
+                s.prefs.background = mode;
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            },
+        ));
+    }
+
+    let mut rows = vec![
+        setting(
+            p,
+            "theme",
+            &crate::i18n::t("Colour scheme"),
+            &crate::i18n::t("System follows the desktop's dark appearance."),
+            chips,
+        ),
+        setting(
+            p,
+            "background",
+            &crate::i18n::t("Background"),
+            &crate::i18n::t(
+                "The window's ground: the theme's colour, a colour you pick, or that colour breathing.",
+            ),
+            backgrounds,
+        ),
+    ];
+    if matches!(state.prefs.background, Background::Starfield | Background::Warp) {
+        let kit = opencode_ui::palette::kit(p);
+        let hue = state.prefs.star_hue;
+        let slider = |key: &'static str, value: f32, range: std::ops::RangeInclusive<f32>, step: f32, unit: &'static str, set: fn(&mut State, f32)| {
+            rune_kit::Slider::new(key, value)
+                .range(range)
+                .step(step)
+                .width(220.0)
+                .value_text(format!("{value:.0}{unit}"))
+                .on_change(move |s: &mut State, v, _committed| {
+                    set(s, v);
+                    crate::settings::save_prefs(s);
+                })
+                .build(&kit)
+        };
+        rows.push(setting(
+            p,
+            "star-hue",
+            &crate::i18n::t("Star hue"),
+            &crate::i18n::t("0 red · 30 orange · 60 yellow · 120 green · 180 cyan · 217 blue · 270 purple · 330 pink"),
+            slider("star-hue", hue, 0.0..=360.0, 1.0, "°", |s, v| s.prefs.star_hue = v),
+        ));
+        rows.push(setting(
+            p,
+            "star-sat",
+            &crate::i18n::t("Saturation"),
+            &crate::i18n::t("How colourful the stars are."),
+            slider("star-sat", state.prefs.star_sat, 0.0..=100.0, 1.0, "%", |s, v| s.prefs.star_sat = v),
+        ));
+        rows.push(setting(
+            p,
+            "star-light",
+            &crate::i18n::t("Lightness"),
+            &crate::i18n::t("How bright the stars are."),
+            slider("star-light", state.prefs.star_light, 0.0..=100.0, 1.0, "%", |s, v| s.prefs.star_light = v),
+        ));
+        if state.prefs.background == Background::Warp {
+            rows.push(setting(
+                p,
+                "star-zoom",
+                &crate::i18n::t("Zoom speed"),
+                &crate::i18n::t("How fast the stars fly past the viewer."),
+                slider("star-zoom", state.prefs.star_zoom, 0.3..=8.0, 0.1, "×", |s, v| s.prefs.star_zoom = v),
+            ));
+        }
+    }
+    let dim = state.prefs.background_dim;
+    let dim_slider = rune_kit::Slider::new("background-dim", dim * 100.0)
+        .range(0.0..=(BACKGROUND_DIM_MAX * 100.0))
+        .step(1.0)
+        .width(220.0)
+        .value_text(format!("{:.0}%", dim * 100.0))
+        .on_change(|s: &mut State, value, _committed| {
+            s.prefs.background_dim = value / 100.0;
+            crate::settings::save_prefs(s);
+        })
+        .build(&opencode_ui::palette::kit(p));
+    rows.push(setting(
+        p,
+        "background-dim",
+        &crate::i18n::t("Dim the background"),
+        &crate::i18n::t("Darkens the ground under the panels so text keeps its contrast."),
+        dim_slider,
+    ));
+    if state.prefs.background != Background::Theme {
+        rows.push(setting(
+            p,
+            "background-colour",
+            &crate::i18n::t(if state.prefs.background == Background::Gradient
+                || state.prefs.background == Background::Pulse
+            {
+                "Top colour"
+            } else {
+                "Background colour"
+            }),
+            &crate::i18n::t("Pick the colour behind everything. The panels keep the theme's."),
+            colour_picker(p, "background-picker", &state.prefs.background_hex, |s, hex| {
+                s.prefs.background_hex = hex;
+            }),
+        ));
+    }
+    if state.prefs.background == Background::Gradient
+        || state.prefs.background == Background::Pulse
+    {
+        rows.push(setting(
+            p,
+            "background-to",
+            &crate::i18n::t("Bottom colour"),
+            &crate::i18n::t("The gradient's other end."),
+            colour_picker(p, "background-to-picker", &state.prefs.background_to_hex, |s, hex| {
+                s.prefs.background_to_hex = hex;
+            }),
+        ));
+    }
+    if matches!(
+        state.prefs.background,
+        Background::Gradient | Background::Pulse | Background::Aurora
+    ) {
+        let angle = state.prefs.background_angle;
+        let direction = rune_kit::Slider::new("background-angle", angle)
+            .range(0.0..=360.0)
+            .step(5.0)
+            .width(220.0)
+            .value_text(format!("{angle:.0}°"))
+            .on_change(|s: &mut State, value, _committed| {
+                s.prefs.background_angle = value;
+                crate::settings::save_prefs(s);
+            })
+            .build(&opencode_ui::palette::kit(p));
+        rows.push(setting(
+            p,
+            "background-angle",
+            &crate::i18n::t("Gradient direction"),
+            &crate::i18n::t("Clockwise from the top: 180° runs top to bottom."),
+            direction,
+        ));
+    }
+    if crate::settings::animates(state.prefs.background) {
+        let seconds = state.prefs.background_seconds;
+        let speed = rune_kit::Slider::new("background-seconds", seconds)
+            .range(BACKGROUND_SECONDS_MIN..=BACKGROUND_SECONDS_MAX)
+            .step(0.5)
+            .width(220.0)
+            .value_text(format!(
+                "{seconds:.0} {}",
+                crate::i18n::t("s per breath")
+            ))
+            .on_change(|s: &mut State, value, _committed| {
+                s.prefs.background_seconds = value;
+                crate::settings::save_prefs(s);
+            })
+            .build(&opencode_ui::palette::kit(p));
+        rows.push(setting(
+            p,
+            "background-speed",
+            &crate::i18n::t("Breathing speed"),
+            &crate::i18n::t("How long one drift between the two colours takes."),
+            speed,
+        ));
+    }
+    let alpha = state.prefs.panel_alpha;
+    let blur = state.prefs.panel_blur;
+    let kit = opencode_ui::palette::kit(p);
+    let opacity = rune_kit::Slider::new("panel-alpha", alpha)
+        .range(PANEL_ALPHA_MIN..=1.0)
+        .step(0.01)
+        .width(220.0)
+        .value_text(format!("{:.0}%", alpha * 100.0))
+        .on_change(|s: &mut State, value, _committed| {
+            s.prefs.panel_alpha = value;
+            crate::settings::save_prefs(s);
+        })
+        .build(&kit);
+    let frosted = rune_kit::Slider::new("panel-blur", blur)
+        .range(0.0..=PANEL_BLUR_MAX)
+        .step(1.0)
+        .width(220.0)
+        .value_text(if blur < 0.5 {
+            crate::i18n::t("Off")
+        } else {
+            format!("{blur:.0}")
+        })
+        .on_change(|s: &mut State, value, _committed| {
+            s.prefs.panel_blur = value;
+            crate::settings::save_prefs(s);
+        })
+        .build(&kit);
+    let media = state.prefs.background_media.clone();
+    let mut media_controls = row().key("background-media-controls").gap(6.0).center_y();
+    media_controls = media_controls.children(media.as_ref().map(|_| {
+        action(p, "background-media-clear", &crate::i18n::t("Clear"), |s, _tx| {
+            s.prefs.background_media = None;
+            crate::background::clear(s);
+            crate::settings::save_prefs(s);
+        })
+    }));
+    media_controls = media_controls.child(action(
+        p,
+        "background-media-pick",
+        &crate::i18n::t("Choose…"),
+        |_s, tx| {
+            let options = rune::FileDialogOptions {
+                title: crate::i18n::t("Background image or video"),
+                filters: vec![
+                    (
+                        crate::i18n::t("Images and videos"),
+                        vec![
+                            "png".into(), "jpg".into(), "jpeg".into(), "webp".into(),
+                            "gif".into(), "svg".into(), "avif".into(),
+                            "mp4".into(), "webm".into(), "mov".into(), "mkv".into(),
+                        ],
+                    ),
+                ],
+                ..Default::default()
+            };
+            tx.open_files(options, |s: &mut State, answer, _tx| {
+                let Ok(Some(paths)) = answer else {
+                    return;
+                };
+                let Some(path) = paths.first() else {
+                    return;
+                };
+                if crate::background::load(s, path) {
+                    s.prefs.background_media = Some(path.to_string_lossy().into_owned());
+                    crate::settings::save_prefs(s);
+                } else {
+                    s.note_said(
+                        crate::i18n::t("Not a background"),
+                        crate::i18n::t("Pick an image, an animated GIF or WebP, or a video."),
+                    );
+                }
+            });
+        },
+    ));
+    let mut surfaces = row().key("session-surface-chips").gap(4.0).center_y();
+    for mode in Surface::ALL {
+        surfaces = surfaces.child(chip(
+            p,
+            &format!("session-surface-{}", mode.id()),
+            &crate::i18n::t(mode.label()),
+            state.prefs.session_surface == mode,
+            move |s, _tx| {
+                s.prefs.session_surface = mode;
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            },
+        ));
+    }
+    let mut surface_rows = vec![setting(
+        p,
+        "session-surface",
+        &crate::i18n::t("Session column"),
+        &crate::i18n::t("The conversation's own surface, independent of the window's ground."),
+        surfaces,
+    )];
+    if state.prefs.session_surface == Surface::Solid {
+        surface_rows.push(setting(
+            p,
+            "session-colour",
+            &crate::i18n::t("Session colour"),
+            &crate::i18n::t("One colour for the conversation and its composer strip."),
+            colour_picker(p, "session-picker", &state.prefs.session_hex, |s, hex| {
+                s.prefs.session_hex = hex;
+            }),
+        ));
+    }
+
+    let panel_rows = vec![
+        setting(
+            p,
+            "panel-alpha",
+            &crate::i18n::t("Panel opacity"),
+            &crate::i18n::t("How much of the background shows through the sidebar and the session column."),
+            opacity,
+        ),
+        setting(
+            p,
+            "panel-blur",
+            &crate::i18n::t("Frosted glass"),
+            &crate::i18n::t("Blur what is behind the panels, so a colour or an animated ground reads as light through glass."),
+            frosted,
+        ),
+    ];
+    rows.push(setting(
+        p,
+        "background-media",
+        &crate::i18n::t("Background image or video"),
+        &match &media {
+            Some(path) => path.clone(),
+            None => crate::i18n::t("An image, an animated GIF or WebP, or a video behind the panels."),
+        },
+        media_controls,
+    ));
+    col()
+        .key("appearance")
+        .w_full()
+        .gap(22.0)
+        .child(section(p, &crate::i18n::t("Theme"), list(p, "theme", rows)))
+        .child(section(
+            p,
+            &crate::i18n::t("Session column"),
+            list(p, "session-surface", surface_rows),
+        ))
+        .child(section(p, &crate::i18n::t("Panels"), list(p, "panels", panel_rows)))
+}
+
+/// The reference's `ColorPicker` (`rune_kit::ColorPicker`), inline in the row: dragging it sets the
+/// ground, and the swatches underneath are the colours most grounds want.
+fn colour_picker(p: &Pal, key: &'static str, hex: &str, set: fn(&mut State, String)) -> El {
+    // The default is written as the same literal the prefs default uses, and `from_hex` on it is
+    // total — a wrong literal would be a compile-time-visible test failure, not a panic here.
+    let fallback = Hsv::from_hex("#202024").unwrap_or_default();
+    let current = Hsv::from_hex(hex).unwrap_or(fallback);
+    let swatches: Vec<Hsv> = ["#101014", "#202024", "#2b1f2e", "#16232b", "#1d2a1f", "#2b2118"]
+        .iter()
+        .filter_map(|hex| Hsv::from_hex(hex))
+        .collect();
+    rune_kit::ColorPicker::new(current)
+        .size(240.0, 150.0)
+        .swatches(swatches)
+        .label(crate::i18n::t("Background colour"))
+        .on_change(move |s: &mut State, hsv, _tx| {
+            set(s, hsv.hex());
+            crate::settings::save_prefs(s);
+        })
+        .build(&opencode_ui::palette::kit(p))
+        .key(key)
+}
+
+/// Projects: the list, with each row's way in, and the two things you can do to the open one.
+fn projects(state: &State, p: &Pal) -> El {
+    let mut rows = Vec::new();
+    for project in &state.projects.list {
+        let active = state.projects.active.as_deref() == Some(project.path.as_path());
+        let path = project.path.clone();
+        let name = project.name.clone();
+        rows.push(setting(
+            p,
+            &format!("project-{name}"),
+            &name,
+            &project.path.display().to_string(),
+            row()
+                .key("project-controls")
+                .gap(6.0)
+                .center_y()
+                .children((!active).then(|| {
+                    action(p, &format!("project-open-{name}"), &crate::i18n::t("Open"), move |s, _tx| {
+                        crate::pi::switch_project(s, &path)
+                    })
+                }))
+                .children(active.then(|| {
+                    text(crate::i18n::t("Open"))
+                        .key(format!("project-current-{name}"))
+                        .font(opencode_ui::style::UI_SMALL)
+                        .color(p.faint)
+                }))
+                .child({
+                    let path = project.path.clone();
+                    action(p, &format!("project-reveal-{name}"), &crate::i18n::t("Reveal"), move |_s, tx| {
+                        let _ = tx.reveal_path(&path);
+                    })
+                }),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push(setting(
+            p,
+            "no-projects",
+            &crate::i18n::t("No projects yet"),
+            &crate::i18n::t("Open a folder to give pi a place to work."),
+            action(p, "settings-add-project", &crate::i18n::t("Open project…"), |_s, tx| {
+                crate::project_ui::add_project(tx)
+            }),
+        ));
+    }
+    rows.push(setting(
+            p,
+            "add-project",
+            &crate::i18n::t("Add a project"),
+            &crate::i18n::t("Pick any folder; its pi sessions come with it."),
+        action(p, "settings-add-another", &crate::i18n::t("Open project…"), |_s, tx| {
+            crate::project_ui::add_project(tx)
+        }),
+    ));
+    if state.projects.active.is_some() {
+        rows.push(setting(
+            p,
+            "close-project",
+            &crate::i18n::t("Close project"),
+            &crate::i18n::t("Stop pi and return to the home page. The project and its sessions stay in the list."),
+            action(p, "settings-close-project", &crate::i18n::t("Close project"), |s, _tx| {
+                crate::project_ui::ask_close(s)
+            }),
+        ));
+    }
+    col().key("projects-page").w_full().child(section(p, &crate::i18n::t("Projects"), list(p, "projects", rows)))
+}
+
+/// Extensions: what this project's pi can load, read from what it already told us.
+///
+/// Skills and extensions come from `get_commands` (`source` is `skill` or `extension`, and an
+/// extension command carries the file it came from). MCP servers are not in any pi list — a server
+/// only becomes visible when one of its tools runs — so they are read off the transcript's
+/// `mcp__<server>__<tool>` calls: real, and honestly a record of what has been *used*.
+fn extensions(state: &State, p: &Pal) -> El {
+    let mut skills = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    for command in &state.commands {
+        match command.source.as_deref() {
+            Some("skill") => skills.push(setting(
+                p,
+                &format!("skill-{}", command.name),
+                &format!("/{}", command.name),
+                command.description.as_deref().unwrap_or(""),
+                text(crate::i18n::t("Skill")).font(opencode_ui::style::UI_SMALL).color(p.faint),
+            )),
+            Some("extension") => {
+                let path = command
+                    .source_info
+                    .as_ref()
+                    .and_then(|info| info.get("path"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if !path.is_empty() && !files.iter().any(|known| known == path) {
+                    files.push(path.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut extension_rows = Vec::new();
+    for file in &files {
+        let path = std::path::PathBuf::from(file);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.clone());
+        let reveal = path.clone();
+        extension_rows.push(setting(
+            p,
+            &format!("extension-{name}"),
+            &name,
+            file,
+            action(p, &format!("reveal-extension-{name}"), &crate::i18n::t("Reveal"), move |_s, tx| {
+                let _ = tx.reveal_path(&reveal);
+            }),
+        ));
+    }
+
+    let mut servers: Vec<String> = Vec::new();
+    for message in &state.transcript.messages {
+        let opencode_kit::model::Message::Assistant(assistant) = message else {
+            continue;
+        };
+        for part in &assistant.parts {
+            let opencode_kit::model::Part::Tool(tool) = part else {
+                continue;
+            };
+            if let Some(rest) = tool.name.strip_prefix("mcp__")
+                && let Some((server, _tool)) = rest.split_once("__")
+                && !servers.iter().any(|known| known == server)
+            {
+                servers.push(server.to_owned());
+            }
+        }
+    }
+    let mcp_rows: Vec<El> = if servers.is_empty() {
+        vec![setting(
+            p,
+            "mcp-none",
+            &crate::i18n::t("No MCP server has been used in this session yet."),
+            &crate::i18n::t("A server appears here once a tool from it has run."),
+            text("MCP").font(opencode_ui::style::UI_SMALL).color(p.faint),
+        )]
+    } else {
+        servers
+            .iter()
+            .map(|server| {
+                setting(
+                    p,
+                    &format!("mcp-{server}"),
+                    server,
+                    "mcp__",
+                    text(crate::i18n::t("MCP")).font(opencode_ui::style::UI_SMALL).color(p.muted),
+                )
+            })
+            .collect()
+    };
+
+    let skill_rows = if skills.is_empty() {
+        vec![setting(
+            p,
+            "no-skills",
+            &crate::i18n::t("No skills registered."),
+            "",
+            text("").font(opencode_ui::style::UI_SMALL),
+        )]
+    } else {
+        skills
+    };
+    let extension_rows = if extension_rows.is_empty() {
+        vec![setting(
+            p,
+            "no-extensions",
+            &crate::i18n::t("No extensions registered."),
+            "",
+            text("").font(opencode_ui::style::UI_SMALL),
+        )]
+    } else {
+        extension_rows
+    };
+
+    col()
+        .key("extensions-page")
+        .w_full()
+        .gap(22.0)
+        .child(
+            text(crate::i18n::t(
+                "What this project's pi can load: MCP servers, extensions, skills.",
+            ))
+            .font(opencode_ui::style::UI)
+            .color(p.muted)
+            .wrap(),
+        )
+        .child(section(p, &crate::i18n::t("MCP"), list(p, "mcp", mcp_rows)))
+        .child(section(
+            p,
+            &crate::i18n::t("Extensions"),
+            list(p, "extensions", extension_rows),
+        ))
+        .child(section(p, &crate::i18n::t("Skills"), list(p, "skills", skill_rows)))
+}
+
+/// Notices: whether they appear at all, and how long they stay.
+fn notifications(state: &State, p: &Pal) -> El {
+    let prefs = state.prefs.clone();
+    let mut durations = row().key("notice-durations").gap(4.0).center_y();
+    for seconds in [3.0, 5.0, 8.0, 12.0] {
+        durations = durations.child(chip(
+            p,
+            &format!("notice-{seconds}"),
+            &format!("{seconds:.0}s"),
+            (prefs.notice_seconds - seconds).abs() < 0.01,
+            move |s, _tx| {
+                s.prefs.notice_seconds = seconds;
+                crate::settings::save_prefs(s);
+            },
+        ));
+    }
+    let rows = vec![
+        setting(
+            p,
+            "notices",
+            &crate::i18n::t("Show notices"),
+            &crate::i18n::t("The cards at the bottom right: exports, imports, failures. Off keeps the client quiet; faults are still recorded."),
+            switch(p, "switch-notices", prefs.notices, |s| {
+                s.prefs.notices = !s.prefs.notices;
+                crate::settings::save_prefs(s);
+            }),
+        ),
+        setting(
+            p,
+            "notice-duration",
+            &crate::i18n::t("How long they stay"),
+            &crate::i18n::t("Seconds on screen before a notice fades."), durations),
+    ];
+    col()
+        .key("notifications-page")
+        .w_full()
+        .child(section(p, &crate::i18n::t("Notices"), list(p, "notices", rows)))
+}
+
+/// About: the facts worth reading off — versions and where things live.
+fn about(state: &State, p: &Pal) -> El {
+    let config = crate::projects::config_dir();
+    let sessions = crate::sessions::sessions_root();
+    let rows = vec![
+        setting(
+            p,
+            "client-version",
+            &crate::i18n::t("pi client"),
+            &crate::i18n::t("Rust + Rune, one process, pi over its RPC protocol."),
+            keycap(p, env!("CARGO_PKG_VERSION")),
+        ),
+        setting(
+            p,
+            "config-dir",
+            &crate::i18n::t("Settings and lists"),
+            &config.display().to_string(),
+            action(p, "reveal-config", &crate::i18n::t("Reveal"), move |_s, tx| {
+                let _ = tx.reveal_path(crate::projects::config_dir());
+            }),
+        ),
+        setting(
+            p,
+            "sessions-dir",
+            &crate::i18n::t("Sessions"),
+            &sessions.display().to_string(),
+            action(p, "reveal-sessions", &crate::i18n::t("Reveal"), move |_s, tx| {
+                let _ = tx.reveal_path(crate::sessions::sessions_root());
+            }),
+        ),
+    ];
+    let _ = state;
+    col().key("about-page").w_full().child(section(p, &crate::i18n::t("About"), list(p, "about", rows)))
+}
+
+fn shortcuts(p: &Pal) -> El {
+    let rows = [
+        ("Add project", "Ctrl+O", "Choose a folder; its sessions load with it."),
+        ("Command palette", "Ctrl+K · ⇧⌘P", "Everything the client can do and every pi command."),
+        ("Interrupt", "Esc", "Clear the queue first, then stop the running turn."),
+        ("Close overlay", "Esc", "A menu, a card, a drawer — whatever is on top."),
+    ];
+    let rows = rows
+        .iter()
+        .map(|(title, keys, description)| {
+            setting(
+                p,
+                &title.to_lowercase(),
+                &crate::i18n::t(title),
+                &crate::i18n::t(description),
+                keycap(p, keys),
+            )
+        })
+        .collect();
+    col().key("shortcuts").w_full().child(section(p, &crate::i18n::t("Keys"), list(p, "shortcuts", rows)))
+}
+
+fn keycap(p: &Pal, keys: &str) -> El {
+    text(keys.to_owned())
+        .font(opencode_ui::style::UI_SMALL)
+        .color(p.muted)
+        .px(6.0)
+        .py(2.0)
+        .radius(5.0)
+        .fill(p.layer2)
+}
+
+/// Opens the settings screen on `page`.
+pub fn open(state: &mut State, page: Page) {
+    state.settings_page = Some(page);
+    state.touch_chrome();
+}
+
+/// Leaves the settings screen.
+pub fn close(state: &mut State) {
+    if state.settings_page.take().is_some() {
+        state.touch_chrome();
+    }
+}
+
+/// Turns the timeline's composer fade off while the panels are glass.
+///
+/// The fade blends the timeline into the composer on a **single** surface colour; a translucent
+/// panel has no such colour (a blurred, animated ground behind it changes per pixel and per frame),
+/// so any fade paints a visible band above the composer. Its reach is a knob, and this client reads
+/// knobs' set values (`rune-knobs/panel`), so it can simply be zero there. An opaque panel keeps the
+/// fade, which is what hides the timeline's cut-off behind the composer.
+pub fn apply_knobs(state: &mut State) {
+    let reach = if state.prefs.panel_alpha >= 0.999 { 20.0 } else { 0.0 };
+    state.knobs.set(&session_view::knobs::COMPOSER_FADE, reach);
+}
+
+/// Writes the preferences to the config directory, or says why not.
+pub fn save_prefs(state: &mut State) {
+    apply_knobs(state);
+    let dir = crate::projects::config_dir();
+    if let Err(error) = save(&dir, &state.prefs) {
+        state.note_fault(format!("could not save settings: {error}"), None);
+    }
+    state.touch_chrome();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_round_trip_through_the_file() {
+        let dir = std::env::temp_dir().join(format!("pi-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load(&dir), Prefs::default(), "missing file: defaults");
+
+        let saved = Prefs {
+            theme: Theme::Light,
+            open_last_project: false,
+            notices: false,
+            notice_seconds: 7.0,
+            language: crate::i18n::Language::SimplifiedChinese,
+            terminal: TerminalPlacement::Bottom,
+            background: Background::Pulse,
+            background_hex: "#123456".to_owned(),
+            background_to_hex: "#654321".to_owned(),
+            background_seconds: 12.0,
+            background_angle: 135.0,
+            star_hue: 270.0,
+            star_sat: 70.0,
+            star_light: 60.0,
+            star_zoom: 3.0,
+            background_dim: 0.5,
+            panel_alpha: 0.6,
+            panel_blur: 18.0,
+            background_media: Some("/tmp/wall.mp4".to_owned()),
+            session_surface: Surface::Solid,
+            session_hex: "#101820".to_owned(),
+        };
+        save(&dir, &saved).unwrap();
+        assert_eq!(load(&dir), saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_ground_is_the_theme_or_the_chosen_colour_or_that_colour_breathing() {
+        let theme_deep = rune::Color::srgb_u8(10, 10, 10);
+        let theme = Prefs::default();
+        assert_eq!(ground(&theme, theme_deep, 0.0), (theme_deep, theme_deep));
+
+        let solid = Prefs { background: Background::Solid, ..Prefs::default() };
+        let (a, b) = ground(&solid, theme_deep, 0.0);
+        assert_eq!(a, b, "a solid ground is one colour");
+        assert_eq!(a, parse_hex("#202024").expect("a colour"));
+
+        // Gradient: two fixed colours.
+        let gradient = Prefs {
+            background: Background::Gradient,
+            background_hex: "#101010".to_owned(),
+            background_to_hex: "#404040".to_owned(),
+            ..Prefs::default()
+        };
+        let (top, bottom) = ground(&gradient, theme_deep, 0.0);
+        assert_ne!(top, bottom, "a gradient runs from one colour to the other");
+        assert_eq!(ground(&gradient, theme_deep, 5.0), (top, bottom), "and it does not move");
+
+        // Animated: both stops breathe, out of phase, at the preferred speed.
+        let animated = Prefs { background: Background::Pulse, ..Prefs::default() };
+        let (top_a, bottom_a) = ground(&animated, theme_deep, 0.0);
+        let (top_b, bottom_b) = ground(&animated, theme_deep, 2.0);
+        assert_ne!(top_a, top_b, "the top stop breathes too");
+        assert_ne!(bottom_a, bottom_b, "and the bottom one");
+        assert_ne!(top_a, bottom_a, "out of phase, so the ground drifts");
+    }
+
+    #[test]
+    fn the_panels_take_an_alpha_and_a_blur_and_ignore_a_blur_that_cannot_show() {
+        let surface = rune::Color::srgb_u8(20, 20, 20);
+        let solid = Prefs::default();
+        let (fill, blur) = panel_look(&solid, surface);
+        assert_eq!(fill.a, 1.0, "solid by default");
+        assert_eq!(blur, 0.0, "and no full-screen copy for no visual change");
+
+        let glass = Prefs { panel_alpha: 0.5, panel_blur: 18.0, ..Prefs::default() };
+        let (fill, blur) = panel_look(&glass, surface);
+        assert!((fill.a - 0.5).abs() < 0.01, "half transparent");
+        assert_eq!(blur, 18.0);
+
+        // The floor keeps text readable, and the ceiling keeps the blur honest.
+        let extreme = Prefs { panel_alpha: 0.0, panel_blur: 400.0, ..Prefs::default() };
+        let (fill, blur) = panel_look(&extreme, surface);
+        assert!((fill.a - PANEL_ALPHA_MIN).abs() < 0.01, "{}", fill.a);
+        assert_eq!(blur, PANEL_BLUR_MAX);
+    }
+
+    #[test]
+    fn the_session_column_has_its_own_surface_and_one_fill() {
+        let theme = rune::Color::srgb_u8(20, 20, 20);
+        let followers = Prefs::default();
+        assert_eq!(session_base(&followers, theme), theme, "theme by default");
+
+        let solid = Prefs { session_surface: Surface::Solid, session_hex: "#102030".to_owned(), ..Prefs::default() };
+        let base = session_base(&solid, theme);
+        assert_eq!(base, parse_hex("#102030").expect("a colour"));
+
+        // The palette session_view draws with: its stage is cleared (the panel paints the surface),
+        // its layers follow the panel alpha.
+        let p = opencode_ui::palette::pal(true);
+        let glass = Prefs { panel_alpha: 0.5, ..solid };
+        let ground = rune::Color::srgb_u8(40, 90, 60);
+        let panel = session_palette(&p, &glass, ground);
+        assert_eq!(panel.bg_base.a, 0.0, "no second fill over the panel");
+        // …coloured like what the panel already looks like, so the timeline's bottom fade blends
+        // into the column rather than shading it darker (pitfalls #108).
+        let composite = color_over(base.alpha(0.5), ground);
+        assert!((panel.bg_base.r - composite.r).abs() < 0.001, "fade colour is the composite");
+        assert!((panel.bg_base.g - composite.g).abs() < 0.001);
+        assert!((panel.bg_base.b - composite.b).abs() < 0.001);
+        assert!((panel.bg_base.r - ground.r).abs() > 0.001, "and not the bare ground");
+        // A layer is the theme's own surface at the panel's alpha — NOT composited with the
+        // ground, or it turns into a slab of whatever picture is behind it.
+        assert!((panel.layer1.a - 0.5).abs() < 0.01, "{}", panel.layer1.a);
+        assert_eq!(
+            panel.layer1.r,
+            session_base(&glass, p.layer1).r,
+            "the layer keeps the surface's own colour, not the ground's"
+        );
+        assert_ne!(panel.layer1.r, composite.r, "and is not the ground-mixed colour");
+    }
+
+    #[test]
+    fn each_effect_preset_paints_its_own_layers_and_only_those_move() {
+        let p = opencode_ui::palette::pal(true);
+        let win = [900.0, 720.0];
+        let mut state = crate::state::State::default();
+        state.clock = 2.0;
+
+        for (mode, expected) in [
+            (Background::Theme, 0),
+            (Background::Solid, 0),
+            (Background::Gradient, 0),
+            (Background::Pulse, 0),
+            (Background::Aurora, 3),
+            (Background::Spotlight, 2),
+            (Background::Starfield, 240),
+        ] {
+            state.prefs.background = mode;
+            let layers = effect_layers(&state, &p, win);
+            assert_eq!(layers.len(), expected, "{} layers for {}", layers.len(), mode.id());
+        }
+        // The presets that move ask for frames; the fixed ones do not.
+        assert!(animates(Background::Starfield));
+        assert!(animates(Background::Pulse));
+        assert!(!animates(Background::Gradient));
+        assert!(!animates(Background::Solid));
+    }
+
+    #[test]
+    fn the_composer_fade_is_off_while_the_panels_are_glass() {
+        // A translucent panel has no single colour for the fade to blend into, so its reach is
+        // zero there and the default 20 pt when the panel is opaque again.
+        let mut state = crate::state::State::default();
+        state.prefs.panel_alpha = 1.0;
+        apply_knobs(&mut state);
+        assert_eq!(state.knobs.get(&session_view::knobs::COMPOSER_FADE), 20.0);
+
+        state.prefs.panel_alpha = 0.6;
+        apply_knobs(&mut state);
+        assert_eq!(state.knobs.get(&session_view::knobs::COMPOSER_FADE), 0.0);
+    }
+
+    #[test]
+    fn a_background_colour_is_read_from_hex_and_rejected_when_it_is_not_one() {
+        assert!(parse_hex("#202024").is_some());
+        assert!(parse_hex("20 20 24").is_none());
+        assert_eq!(parse_hex("#fff"), parse_hex("#ffffff"), "short form expands");
+    }
+
+    #[test]
+    fn a_theme_says_whether_the_palette_is_dark() {
+        assert!(Theme::System.dark(true));
+        assert!(!Theme::System.dark(false));
+        assert!(Theme::Dark.dark(false), "an explicit dark ignores the desktop");
+        assert!(!Theme::Light.dark(true));
+        assert_eq!(Theme::parse("light"), Some(Theme::Light));
+        assert_eq!(Theme::parse("sepia"), None);
+    }
+}

@@ -1,0 +1,45 @@
+//! `pi-client` — opens the window unless Rune's own tooling flags are present
+//! (`--snap`, `--tree`, `--script`, `--scene`), which the binary forwards untouched.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+use std::path::PathBuf;
+
+fn main() {
+    // Rune's own tooling flags decide it before they are forwarded: a snapshot run must not spawn
+    // a `pi` child, or the picture depends on this machine's sessions and on a process starting.
+    let tooling = std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--snap" | "--tree" | "--scene" | "--script" | "--video" | "--first-pixels" | "--list-scenes"
+        )
+    });
+    pi_client_desktop::TOOLING.store(tooling, std::sync::atomic::Ordering::Relaxed);
+    // `--scene home --snap …`: the one scene that must not borrow the cwd as a project.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let home = args.windows(2).any(|pair| pair[0] == "--scene" && pair[1] == "home");
+    pi_client_desktop::FORCE_HOME.store(home, std::sync::atomic::Ordering::Relaxed);
+    let mut dir = None;
+    let mut selftest = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dir" | "-C" => dir = args.next().map(PathBuf::from),
+            "--selftest" => selftest = true,
+            _ => {}
+        }
+    }
+    if selftest {
+        match pi_client_desktop::selftest(dir) {
+            Ok(summary) => println!("{summary}"),
+            Err(error) => {
+                eprintln!("selftest failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    pi_client_desktop::run(dir);
+}

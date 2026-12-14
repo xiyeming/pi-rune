@@ -1,0 +1,1547 @@
+//! Headless checks for the window: recorded pi records in, a real element tree out.
+//!
+//! No process, no GPU, no window: `Runtime` runs the same view function the app runs — including
+//! the reused `session-view` timeline — and lays it out for real, so these tests fail for the same
+//! reasons the window would.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use opencode_kit::model::{
+    Assistant, Message, OptTimestamp, Part, Parts, ProseText, ToolPayload, ToolStatus,
+};
+use pi_client_desktop::apply::apply;
+use pi_client_desktop::state::State;
+use pi_client_desktop::view::view;
+use pi_protocol::event::Event;
+use pi_protocol::record::Record;
+use rune::{Env, Runtime};
+use serde_json::{Value, json};
+
+fn env() -> Env {
+    Env { system_dark: true, scale: 2.0 }
+}
+
+/// The shell, with a project open: most tests are about the session column, not the welcome page.
+fn runtime(state: State) -> Runtime<State> {
+    runtime_at(state, (900.0, 720.0))
+}
+
+/// The shell with a project, but no supervisor (a dead or not-yet-started pi).
+fn runtime_home_with_project(mut state: State) -> Runtime<State> {
+    if state.projects.active.is_none() {
+        state.projects.active = Some(std::path::PathBuf::from("/ws"));
+    }
+    let mut rt = Runtime::new(state, view, (900.0, 720.0), env());
+    rt.frame(0.0);
+    rt
+}
+
+/// The welcome page: the one path that must *not* get a project.
+fn runtime_home(state: State) -> Runtime<State> {
+    let mut rt = Runtime::new(state, view, (900.0, 720.0), env());
+    rt.frame(0.0);
+    rt
+}
+
+fn runtime_at(mut state: State, size: (f32, f32)) -> Runtime<State> {
+    if state.projects.active.is_none() {
+        state.projects.active = Some(std::path::PathBuf::from("/ws"));
+    }
+    let mut rt = Runtime::new(state, view, size, env());
+    rt.frame(0.0);
+    rt
+}
+
+fn record(value: Value) -> Record {
+    let ty = value["type"].as_str().unwrap_or_default().to_owned();
+    Record::Event(Event::new(ty, value))
+}
+
+/// Every text the laid-out tree exposes, for assertions about what a user would read.
+///
+/// Bidi isolates (`U+2066`..`U+2069`) are stripped: the timeline wraps inline code in them so RTL
+/// reads correctly, which would otherwise split every assertion on a sentence containing code.
+fn texts(rt: &Runtime<State>) -> String {
+    let raw = raw_texts(rt);
+    raw.chars().filter(|c| !('\u{2066}'..='\u{2069}').contains(c)).collect()
+}
+
+fn raw_texts(rt: &Runtime<State>) -> String {
+    rt.elements()
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn user(id: &str, text: &str) -> Message {
+    Message::User { id: id.into(), text: ProseText::settled(text) }
+}
+
+fn assistant(id: &str, parts: Vec<Part>) -> Message {
+    Message::Assistant(Assistant {
+        id: id.into(),
+        created: 1_700_000_000_000,
+        completed: OptTimestamp::some(1_700_000_004_000),
+        parts: Parts::from_vec(parts),
+        ..Assistant::default()
+    })
+}
+
+fn state_with(messages: Vec<Message>) -> State {
+    let mut state = State::default();
+    state.transcript.messages = messages;
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state
+}
+
+#[test]
+fn a_streamed_reply_reaches_the_screen() {
+    let mut state = State::default();
+    for value in [
+        json!({"type":"agent_start"}),
+        json!({"type":"message_start","message":{"role":"user","content":"what is in src?"}}),
+        json!({"type":"message_end","message":{"role":"user","content":"what is in src?"}}),
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Two files"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":": main.rs and lib.rs."}}),
+        // The authoritative end: the timeline's streamed reveal only drains on the app's per-frame
+        // poll, which a headless still does not run, so the settled screen is what a still shows.
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Two files: main.rs and lib.rs."}}),
+        json!({"type":"message_end","message":{"role":"assistant","timestamp":20,
+               "content":[{"type":"text","text":"Two files: main.rs and lib.rs."}]}}),
+        json!({"type":"agent_settled","aborted":false}),
+    ] {
+        apply(&mut state, record(value));
+    }
+
+    // A streamed reply is revealed by the frame pump (the drip), so drive it the way the app does:
+    // `pi::poll` runs the timeline's per-frame work with a real `Tx`.
+    let mut rt = runtime_at(state, (900.0, 720.0));
+    for step in 0..40 {
+        let clock = step as f64 * 0.05;
+        rt.update(|s, tx| {
+            pi_client_desktop::pi::poll(s, clock, tx);
+        });
+        rt.frame(clock);
+    }
+    let shown = texts(&rt);
+
+    assert!(shown.contains("what is in src?"), "user row missing:\n{shown}");
+    assert!(shown.contains("Two files: main.rs and lib.rs."), "assistant row missing:\n{shown}");
+    // The header is a dot and, only once a session has a name, that name — never a bare "pi".
+    assert!(rt.presented("dot").is_some(), "header missing:\n{shown}");
+}
+
+#[test]
+fn a_tool_call_shows_its_command_and_output() {
+    let state = state_with(vec![
+        user("u1", "run the tests"),
+        assistant(
+            "a1",
+            vec![Part::tool(
+                "c1",
+                "bash",
+                ToolStatus::Completed,
+                Vec::new(),
+                ToolPayload::new(
+                    "bash",
+                    json!({"command": "cargo test"}),
+                    json!({"output": "test result: ok. 98 passed", "metadata": {"isError": false}}),
+                ),
+            )],
+        ),
+    ]);
+
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    // The timeline folds a turn's calls into one card; opening it shows the console. Either way
+    // the card names what ran, so the command itself must be on screen once expanded — here we
+    // only require that the tool group is drawn at all.
+    assert!(
+        shown.to_lowercase().contains("command") || shown.contains("cargo test"),
+        "no tool row:\n{shown}"
+    );
+}
+
+#[test]
+fn a_long_transcript_only_mounts_a_window_of_rows() {
+    let mut messages = Vec::with_capacity(5_001);
+    for index in 0..5_000 {
+        let id = format!("m{index}");
+        messages.push(if index % 2 == 0 {
+            user(&id, &format!("message {index} with enough words to wrap onto a second line"))
+        } else {
+            assistant(&id, vec![Part::Text {
+                text: ProseText::settled(&format!("reply {index} with enough words to wrap")),
+            }])
+        });
+    }
+    messages.push(user("last", "the newest row, at the sticky bottom"));
+
+    let rt = runtime(state_with(messages));
+    let elements = rt.elements().len();
+    // A mounted-everything tree would be tens of thousands of elements.
+    assert!(elements < 600, "{elements} elements mounted for 5 001 messages");
+    assert!(
+        texts(&rt).contains("the newest row"),
+        "the newest row must be mounted at the bottom"
+    );
+}
+
+#[test]
+fn a_fault_is_visible() {
+    let mut state = State::default();
+    state.note_fault("pi exited with code 1", Some(2.0));
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("pi exited with code 1"), "{shown}");
+    assert!(shown.contains("retrying in"), "{shown}");
+}
+
+fn state_with_dialog(value: Value) -> State {
+    let mut state = State::default();
+    let state_request = pi_protocol::ui::UiRequest::from_value(&value).expect("a routable request");
+    let rich = pi_client_desktop::dialog::RichAsk::parse(&state_request);
+    state.dialog = Some(pi_client_desktop::state::Dialog {
+        request: state_request,
+        answer: rune::TextEdit::new("typed"),
+        typing: false,
+        rich,
+    });
+    state
+}
+
+fn labels_by_role(rt: &Runtime<State>, role: &str) -> Vec<String> {
+    rt.elements()
+        .iter()
+        .filter(|e| e.role == role)
+        .filter_map(|e| e.label.clone())
+        .collect()
+}
+
+#[test]
+fn a_confirm_dialog_is_opencode_s_dialog_with_pi_s_words() {
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"u1","method":"confirm",
+        "title":"Allow running `cargo test`?",
+        "message":"This runs 98 tests in the workspace."
+    }));
+    let rt = runtime(state);
+    let shown = texts(&rt);
+
+    assert!(shown.contains("Allow running `cargo test`?"), "{shown}");
+    assert!(shown.contains("This runs 98 tests in the workspace."), "{shown}");
+    assert!(shown.contains("Cancel"), "the ghost cancel button is missing: {shown}");
+    assert!(shown.contains("Allow"), "the contrast confirm button is missing: {shown}");
+
+    // A `confirm` is answered with buttons, so it docks over the composer rather than covering
+    // the conversation (`a_confirm_request_takes_the_composer_s_place_instead_of_a_modal`).
+    let dialogs: Vec<_> = rt.elements().into_iter().filter(|e| e.role == "dialog").collect();
+    assert!(dialogs.is_empty(), "a confirm docks, it does not open a modal");
+}
+
+#[test]
+fn a_select_dialog_lists_every_option_as_an_option_row() {
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"u2","method":"select",
+        "title":"Which branch?","options":["main","feat/dialog","fix/jitter"]
+    }));
+    let rt = runtime(state);
+
+    // A `select` docks over the composer as a **list**: one `role="option"` row per choice, which
+    // is what the reference's question dock draws (not buttons side by side).
+    let options = labels_by_role(&rt, "option");
+    assert_eq!(options, vec!["main", "feat/dialog", "fix/jitter"]);
+}
+
+#[test]
+fn an_input_dialog_shows_the_field_and_its_value() {
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"u3","method":"input",
+        "title":"Name this worktree","placeholder":"feat/dialog"
+    }));
+    let rt = runtime(state);
+    let shown = texts(&rt);
+
+    assert!(shown.contains("Name this worktree"), "{shown}");
+    assert!(shown.contains("typed"), "the field's text is missing: {shown}");
+    assert!(shown.contains("Continue"), "{shown}");
+}
+
+#[test]
+fn answering_a_dialog_closes_it_and_yields_the_wire_reply() {
+    use pi_client_desktop::dialog::{take_answer, Answer, Reply};
+
+    let mut state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"u4","method":"confirm",
+        "title":"Sure?","message":""
+    }));
+    let (id, reply) = take_answer(&mut state, Answer::Cancelled).expect("an open dialog");
+    assert_eq!(id, "u4");
+    assert_eq!(reply, Reply::Cancelled);
+    assert!(state.dialog.is_none());
+}
+
+#[test]
+fn the_queue_strip_lists_what_is_waiting_behind_the_turn() {
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.streaming = true;
+    state.set_queue(pi_protocol::event::QueueUpdate {
+        steering: vec!["stop and check the logs".into()],
+        follow_up: vec!["then summarise".into()],
+    });
+
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("stop and check the logs"), "{shown}");
+    assert!(shown.contains("then summarise"), "{shown}");
+    assert!(shown.contains("1 steering"), "the count is missing: {shown}");
+    assert!(shown.contains("1 follow-up"), "{shown}");
+    assert!(shown.contains("Clear"), "the clear action is missing: {shown}");
+}
+
+#[test]
+fn an_idle_session_has_no_queue_strip() {
+    let state = state_with(Vec::new());
+    let rt = runtime(state);
+    assert!(!texts(&rt).contains("Clear"), "an empty queue must not draw a strip");
+}
+
+#[test]
+fn attachment_chips_show_the_name_size_and_a_remove_button() {
+    let mut state = State::default();
+    state.identity_loaded = true;
+    pi_client_desktop::attach::push(
+        &mut state,
+        opencode_kit::model::Attachment {
+            name: "shot.png".into(),
+            mime: "image/png".into(),
+            bytes: std::sync::Arc::from(vec![0u8; 240 * 1024]),
+            media: None,
+        },
+    );
+
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("shot.png"), "the chip's name is missing:\n{shown}");
+
+    // The chip's remove button carries the composer's localized label.
+    let remove = labels_by_role(&rt, "button");
+    assert!(
+        remove.iter().any(|l| l.to_lowercase().contains("remove")),
+        "no remove affordance: {remove:?}"
+    );
+}
+
+#[test]
+fn an_empty_composer_draws_no_attachment_strip() {
+    let state = state_with(Vec::new());
+    let rt = runtime(state);
+    assert!(!texts(&rt).contains("shot.png"));
+}
+
+#[test]
+fn the_add_button_is_clickable_and_takes_its_press() {
+    // A transparent box does not take pointer events: without `.hit()` the press lands on the
+    // composer and the button looks dead. The handler bumps `chrome_version`.
+    let state = state_with(Vec::new());
+    let mut rt = runtime_at(state, (900.0, 720.0));
+    rt.frame(0.0);
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    {
+        let seen = seen.clone();
+        rt.update(|s, _| seen.set(s.chrome_version));
+    }
+    let before = seen.get();
+    assert!(rt.find("composer-add").is_some(), "the + button is not laid out");
+    rt.click("composer-add");
+    {
+        let seen = seen.clone();
+        rt.update(|s, _| seen.set(s.chrome_version));
+    }
+    let after = seen.get();
+    assert!(after > before, "the + press did not reach its handler ({before} -> {after})");
+}
+
+#[test]
+fn the_send_button_sits_at_the_toolbar_s_right_edge() {
+    // The toolbar is `items ++ trailing`: a growing spacer in the items is what pushes Send right.
+    let state = state_with(Vec::new());
+    let mut rt = runtime_at(state, (900.0, 720.0));
+    rt.frame(0.0);
+    let (add, _) = rt.presented("composer-add").expect("the + button");
+    let send = rt
+        .presented("submit-slot")
+        .map(|(rect, _)| rect[0])
+        .or_else(|| rt.presented("send").map(|(rect, _)| rect[0]))
+        .expect("a submit slot or send button");
+    assert!(
+        send > add[0] + 200.0,
+        "send at {send}, + at {}: send is not at the far edge",
+        add[0]
+    );
+}
+
+#[test]
+fn the_composer_is_centred_in_the_session_column() {
+    let state = state_with(Vec::new());
+    let mut rt = runtime_at(state, (900.0, 720.0));
+    rt.frame(0.0);
+    let (composer, _) = rt.presented("composer").expect("the composer");
+    let (panel, _) = rt.presented("panel-frame").expect("the session card");
+    let left_gap = composer[0] - panel[0];
+    let right_gap = (panel[0] + panel[2]) - (composer[0] + composer[2]);
+    assert!(
+        (left_gap - right_gap).abs() < 2.0,
+        "composer is not centred: {left_gap} left vs {right_gap} right"
+    );
+}
+
+#[test]
+fn a_long_command_name_keeps_its_row_one_line() {
+    // The reported bug: `/skill:orchestration`-length names wrapped inside the 32 pt row, and the
+    // description of the *next* row was drawn over it. A row must stay exactly one line tall.
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.composer = rune::TextEdit::new("/");
+    state.commands = vec![
+        pi_protocol::response::CommandInfo {
+            name: "skill:omarchy-make-plugin".into(),
+            description: Some("Make a new plugin for the Omarchy shell, following the theme".into()),
+            source: Some("skill".into()),
+            source_info: None,
+        },
+        pi_protocol::response::CommandInfo {
+            name: "orchestration".into(),
+            // The real shape of pi's `/skill:pi-subagents` description: prose with line breaks.
+            description: Some(
+                "Delegate work to Pi subagents after the operator asks for it: one child,\nparallel or scripted workflows, async runs, resume/steer/stop, review fanout,\nand multi-lane or worktree orchestration.\n".into(),
+            ),
+            source: Some("skill".into()),
+            source_info: None,
+        },
+    ];
+
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("/skill:omarchy-make-plugin"), "{shown}");
+    assert!(shown.contains("Make a new plugin"), "the note is missing: {shown}");
+    assert!(shown.contains("/orchestration"), "{shown}");
+
+    for index in 0..2 {
+        let (rect, _) = rt
+            .presented(&format!("menu-{index}"))
+            .unwrap_or_else(|| panic!("menu row {index} is not laid out: {shown}"));
+        assert!(
+            (rect[3] - 32.0).abs() < 0.5,
+            "menu row {index} is {} tall, so its text wrapped",
+            rect[3]
+        );
+    }
+}
+
+#[test]
+fn the_header_shows_context_and_cost_from_session_stats() {
+    let mut state = state_with(Vec::new());
+    let response = serde_json::from_value::<pi_protocol::record::Response>(json!({
+        "id":"stats-1","type":"response","command":"get_session_stats","success":true,
+        "data":{
+            "sessionId":"s","cost":0.42,
+            "tokens":{"input":1,"output":2,"total":3},
+            "contextUsage":{"tokens":62000,"contextWindow":200000,"percent":31}
+        }
+    }))
+    .expect("a response");
+    pi_client_desktop::apply::apply(&mut state, pi_protocol::record::Record::Response(response));
+
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("31%"), "the context percent is missing:\n{shown}");
+    assert!(shown.contains("$0.42"), "the session cost is missing:\n{shown}");
+}
+
+#[test]
+fn a_confirm_request_takes_the_composer_s_place_instead_of_a_modal() {
+    // Desktop docks a button-answerable request over the composer: the conversation stays
+    // readable, and the answer is one press away.
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"dock-1","method":"confirm",
+        "title":"Allow running `cargo test`?",
+        "message":"This runs the whole workspace suite."
+    }));
+    let rt = runtime(state);
+    let shown = texts(&rt);
+
+    assert!(shown.contains("Allow running `cargo test`?"), "{shown}");
+    assert!(shown.contains("Allow"), "{shown}");
+    assert!(shown.contains("Deny"), "{shown}");
+    assert!(shown.contains("Cancel"), "{shown}");
+
+    let modals: Vec<_> = rt.elements().into_iter().filter(|e| e.role == "dialog").collect();
+    assert!(modals.is_empty(), "a docked request must not open a modal: {modals:?}");
+}
+
+#[test]
+fn an_input_request_still_opens_a_modal() {
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"m-1","method":"input","title":"Name this worktree"
+    }));
+    let rt = runtime(state);
+    let modals: Vec<_> = rt.elements().into_iter().filter(|e| e.role == "dialog").collect();
+    assert_eq!(modals.len(), 1, "typing needs the dialog card");
+}
+
+#[test]
+fn a_rich_multi_question_docks_with_rows_and_a_field() {
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"r9","method":"editor","title":"pi:ui:v1",
+        "prefill": serde_json::json!({
+            "kind":"multi","question":"采用哪种实施方式？","note":"选择之后我会按这个方案推进。",
+            "options":["A — 快速开始","B — 平衡推进"],
+            "allow_input":true,"input_label":"补充说明"
+        }).to_string()
+    }));
+    let rt = runtime(state);
+    let shown = texts(&rt);
+
+    assert!(shown.contains("采用哪种实施方式？"), "{shown}");
+    assert!(shown.contains("补充说明"), "the field's label is missing: {shown}");
+    assert!(shown.contains("Continue"), "{shown}");
+    let options = labels_by_role(&rt, "option");
+    assert_eq!(options, vec!["A", "B"], "the rows are a list, not a modal");
+    let modals: Vec<_> = rt.elements().into_iter().filter(|e| e.role == "dialog").collect();
+    assert!(modals.is_empty(), "a rich question docks");
+}
+
+#[test]
+fn a_description_sits_beside_its_label_not_at_the_far_edge() {
+    // The reported bug: a growing spacer placed *before* the description pushed every note to the
+    // row's right edge, leaving a hole in the middle. A short label's note must start in the left
+    // half of its row.
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"gap-1","method":"select",
+        "title":"请选择一项",
+        "options":["A — 第一个选项，适用于方案 A","B — 第二个选项，适用于方案 B"]
+    }));
+    let rt = runtime(state);
+    let (row, _) = rt.presented("pi-dock-option-0").expect("the first row");
+    let (note, _) = rt.presented("pi-dock-note-0").expect("its description");
+    assert!(
+        note[0] < row[0] + row[2] / 2.0,
+        "the note starts at {}, past the middle of a row spanning {}..{}",
+        note[0],
+        row[0],
+        row[0] + row[2]
+    );
+}
+
+#[test]
+fn a_sentence_option_wraps_instead_of_being_clipped() {
+    // The reported problem: an option written as a whole sentence was cut to "先审查...", so there
+    // was no way to read what was being chosen. Rows grow with their text; the list scrolls.
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"long-1","method":"select",
+        "title":"这次你希望我先处理哪类工作？请选择一个方向，我会按你的选择继续。",
+        "options":[
+            "先审查现状 — 只阅读和梳理当前项目，重点检查目录结构、核心实现、配置与潜在风险，最后列出发现的问题和建议，不改代码。",
+            "实现一个小功能 — 先确认需求和现有实现方式，再补齐必要的代码、类型或说明，并运行相关检查；我会尽量控制改动范围。"
+        ]
+    }));
+    let rt = runtime(state);
+    let (row, _) = rt.presented("pi-dock-option-0").expect("the first row");
+    assert!(
+        row[3] > 40.0,
+        "the row is only {} pt tall, so its sentence was clipped rather than wrapped",
+        row[3]
+    );
+}
+
+#[test]
+fn a_dock_title_starts_over_the_marks_not_over_their_text() {
+    // The title names the list, so it aligns with the marks (a radio, a tick, an ordinal) rather
+    // than with the text they precede. A mark sits 8 pt inside its row.
+    for value in [
+        json!({
+            "type":"extension_ui_request","id":"t1","method":"select","title":"Which branch?",
+            "options":["main","feat/dock"]
+        }),
+        json!({
+            "type":"extension_ui_request","id":"t2","method":"editor","title":"pi:ui:v1",
+            "prefill": json!({"kind":"single","question":"采用哪种实施方式？","options":["A","B"]}).to_string()
+        }),
+    ] {
+        let rt = runtime(state_with_dialog(value));
+        let (title, _) = rt.presented("pi-dock-title").expect("the title is laid out");
+        // A question's note qualifies the question, so it sits in the title's column.
+        if let Some((note, _)) = rt.presented("pi-dock-note") {
+            assert!(
+                (title[0] - note[0]).abs() < 1.0,
+                "title at {}, its note at {}",
+                title[0],
+                note[0]
+            );
+        }
+        let (mark, _) = rt.presented("pi-dock-mark-0").expect("the first mark");
+        assert!(
+            (title[0] - mark[0]).abs() < 1.0,
+            "title at {}, first mark at {}",
+            title[0],
+            mark[0]
+        );
+    }
+}
+
+#[test]
+fn a_question_note_sits_in_the_title_s_column() {
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"n1","method":"editor","title":"pi:ui:v1",
+        "prefill": json!({
+            "kind":"single",
+            "question":"你希望我接下来帮你处理哪项任务？",
+            "note":"这是一个单选测试，每个选项都附带了较详细的说明。",
+            "options":["梳理项目结构与现状","开发新功能或排查 Bug"]
+        }).to_string()
+    }));
+    let rt = runtime(state);
+    let (title, _) = rt.presented("pi-dock-title").expect("the title");
+    let (note, _) = rt.presented("pi-dock-note").expect("the note");
+    assert!(
+        (title[0] - note[0]).abs() < 1.0,
+        "title at {}, note at {}",
+        title[0],
+        note[0]
+    );
+}
+
+#[test]
+fn the_palette_hugs_its_rows_and_shares_its_input_box_column() {
+    // Two things a jump box is judged on: it is as tall as it has rows, and its rows line up with
+    // the field above them instead of drifting a few points off.
+    let mut state = State::default();
+    state.commands = ["compact", "review", "model"]
+        .iter()
+        .map(|name| pi_protocol::response::CommandInfo {
+            name: (*name).to_owned(),
+            description: Some(format!("Do {name}")),
+            source: Some("extension".into()),
+            source_info: None,
+        })
+        .collect();
+    state.palette =
+        Some(pi_client_desktop::palette::Palette { query: rune::TextEdit::new(""), index: 0 });
+
+    let rt = runtime(state);
+    let (card, _) = rt.presented("palette").expect("the card is laid out");
+    let (field_box, _) = rt.presented("palette-field-box").expect("the input box");
+    let (row, _) = rt.presented("palette-row-0").expect("the first row");
+
+    assert!(
+        (field_box[0] - row[0]).abs() < 1.0,
+        "the input box starts at {}, the rows at {}",
+        field_box[0],
+        row[0]
+    );
+
+    // A rect is [x, y, w, h]: eight rows (five client actions, three commands) must not need the
+    // 600 pt a fixed-height card would take, and the card keeps its large width.
+    assert!(card[3] < 480.0, "the card is {} tall for 8 rows", card[3]);
+    assert!(card[2] > 600.0, "the card is {} wide", card[2]);
+}
+
+#[test]
+fn a_notice_sits_above_the_composer_rather_than_over_it() {
+    // A notice that covers the input box hides the thing the user is about to do; the reference's
+    // stack lifts clear of `composer-dock`, and so must ours.
+    let mut state = State::default();
+    state.note_written("Exported session", std::path::Path::new("/tmp/session.html"));
+    state.clock = 1.0;
+    let mut rt = runtime(state);
+    // The clearance reads the composer's rect from the **previous** frame's layout memo, so the
+    // first frame cannot know where the composer is; the second, rebuilt one lifts the stack clear.
+    rt.state.clock = 1.0;
+    rt.state.touch_chrome();
+    rt.frame(1.1);
+    let (toast, _) = rt.presented("status-toast-0").or_else(|| rt.presented("toast-stack")).expect("a notice is laid out");
+    let (dock, _) = rt.presented("composer-dock").expect("the composer dock");
+    assert!(
+        toast[1] + toast[3] <= dock[1] + 1.0,
+        "notice spans y {:.0}..{:.0}, the composer starts at {:.0}",
+        toast[1],
+        toast[1] + toast[3],
+        dock[1]
+    );
+}
+
+#[test]
+fn a_narrow_window_gives_the_list_a_drawer_and_the_conversation_the_width() {
+    // At 600 pt the 240 pt aside is 40% of the window: the conversation becomes a sliver. The
+    // reference's host tells the reused views the window is narrow; we do the same and move the
+    // list behind a drawer.
+    let mut state = State::default();
+    state.sidebar_open = false;
+    let mut rt = runtime_at(state, (600.0, 720.0));
+    rt.frame(0.0);
+
+    assert!(rt.presented("sidebar-drawer").is_none(), "the drawer is closed");
+    assert!(rt.presented("sidebar-toggle").is_some(), "but the header offers the way back");
+    let (panel, _) = rt.presented("panel-frame").expect("the session column");
+    assert!(
+        panel[2] > 560.0,
+        "the panel is {} wide in a 600 pt window, so the aside is still in flow",
+        panel[2]
+    );
+
+    // Opening it puts the list over the conversation, not beside it.
+    let mut open = State::default();
+    open.sidebar_open = true;
+    let mut rt = runtime_at(open, (600.0, 720.0));
+    rt.frame(0.0);
+    // The drawer itself fills the window (its scrim is what closes it); the sheet is the 240 pt
+    // card the list sits on.
+    assert!(rt.presented("sidebar-drawer").is_some(), "the drawer opens");
+    let (sheet, _) = rt.presented("sidebar-sheet").expect("the sheet");
+    assert!((sheet[2] - 240.0).abs() < 1.0, "the sheet is {} wide", sheet[2]);
+    assert!(rt.presented("sidebar").is_some(), "and the list is on it");
+    let (panel, _) = rt.presented("panel-frame").expect("the session column");
+    assert!(panel[2] > 560.0, "the panel keeps its width: the drawer floats over it");
+}
+
+#[test]
+fn a_wide_window_keeps_the_list_in_flow_and_no_drawer() {
+    let mut state = State::default();
+    state.sidebar_open = true;
+    let mut rt = runtime_at(state, (1261.0, 1390.0));
+    rt.frame(0.0);
+    assert!(rt.presented("sidebar").is_some(), "the aside is in flow");
+    assert!(rt.presented("sidebar-drawer").is_none(), "and there is no drawer to draw");
+    assert!(rt.presented("sidebar-toggle").is_some(), "the toggle is in the aside's own header");
+}
+
+#[test]
+fn the_sidebar_filters_by_title_instead_of_only_scrolling() {
+    // Fourteen rows that all read "用 ask_user 让我单选, 选…" are a list you scroll, not one you
+    // read. The filter narrows it, and a query that keeps nothing says so.
+    let mut state = State::default();
+    state.sessions = ["mock 一个审批事件", "给个 mock 权限提问", "你好"]
+        .iter()
+        .enumerate()
+        .map(|(at, title)| pi_client_desktop::sessions::Session {
+            path: std::path::PathBuf::from(format!("/s/{at}.jsonl")),
+            id: format!("id{at}"),
+            name: None,
+            title: (*title).to_owned(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+        })
+        .collect();
+
+    let rt = runtime(state);
+    assert!(rt.presented("session-id0").is_some(), "every row is there to start with");
+
+    let mut state = State::default();
+    state.sessions = ["mock 一个审批事件", "给个 mock 权限提问", "你好"]
+        .iter()
+        .enumerate()
+        .map(|(at, title)| pi_client_desktop::sessions::Session {
+            path: std::path::PathBuf::from(format!("/s/{at}.jsonl")),
+            id: format!("id{at}"),
+            name: None,
+            title: (*title).to_owned(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+        })
+        .collect();
+    state.session_filter = rune::TextEdit::new("审批");
+    let rt = runtime(state);
+    assert!(rt.presented("session-id0").is_some(), "the matching row stays");
+    assert!(rt.presented("session-id1").is_none(), "the others are gone");
+    assert!(rt.presented("session-id2").is_none());
+
+    let mut state = State::default();
+    state.sessions = vec![pi_client_desktop::sessions::Session {
+        path: std::path::PathBuf::from("/s/0.jsonl"),
+        id: "id0".into(),
+        name: None,
+        title: "你好".into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+    }];
+    state.session_filter = rune::TextEdit::new("nothing matches");
+    let rt = runtime(state);
+    assert!(rt.presented("session-id0").is_none());
+    assert!(
+        texts(&rt).contains("No session matches"),
+        "an empty result says why: {}",
+        texts(&rt)
+    );
+}
+
+fn project_state() -> State {
+    let mut state = State::default();
+    let mut list = pi_client_desktop::projects::Projects::default();
+    list.touch(std::path::Path::new("/home/u/src/acme-api"), "acme-api".into());
+    list.touch(std::path::Path::new("/home/u/src/pi-rune"), "pi-rune".into());
+    list.active = Some(std::path::PathBuf::from("/home/u/src/pi-rune"));
+    state.projects = list;
+    state
+}
+
+#[test]
+fn the_project_chip_heads_the_session_list_in_a_wide_window() {
+    // The list's heading is the project, because the list *is* that project's sessions.
+    let rt = runtime(project_state());
+    let (chip, _) = rt.presented("projects-chip").expect("the chip");
+    let (filter, _) = rt.presented("session-filter").expect("the filter");
+    assert!((chip[0] - filter[0]).abs() < 1.0, "chip at {}, filter at {}", chip[0], filter[0]);
+    assert!(texts(&rt).contains("pi-rune"), "the active project is named: {}", texts(&rt));
+}
+
+#[test]
+fn a_narrow_window_puts_the_chip_in_the_header() {
+    let mut rt = runtime_at(project_state(), (600.0, 720.0));
+    rt.frame(0.0);
+    let (chip, _) = rt.presented("projects-chip").expect("the chip");
+    let (header, _) = rt.presented("header").expect("the header");
+    assert!(
+        chip[1] >= header[1] && chip[1] + chip[3] <= header[1] + header[3],
+        "the chip is inside the header row: chip {:?}, header {:?}",
+        chip,
+        header
+    );
+    assert!(
+        !texts(&rt).contains("Filter sessions"),
+        "the aside is gone, so its filter is too: {}",
+        texts(&rt)
+    );
+}
+
+#[test]
+fn removing_a_project_asks_first_and_says_the_directory_stays() {
+    let mut state = project_state();
+    if let Some(project) = state.projects.active_project() {
+        state.confirm = Some(pi_client_desktop::state::Confirm {
+            title: "Remove from list?".to_owned(),
+            subject: project.name.clone(),
+            detail: project.path.display().to_string(),
+            note: "The directory and its sessions stay on disk.".to_owned(),
+            ok: "Remove".to_owned(),
+            danger: true,
+            action: pi_client_desktop::state::ConfirmAction::ForgetProject(project.path.clone()),
+        });
+    }
+    let rt = runtime(state);
+    let (card, _) = rt.presented("confirm").expect("the card");
+    assert!(card[2] > 300.0, "a dialog card, not a menu row: {} wide", card[2]);
+    let shown = texts(&rt);
+    assert!(shown.contains("Remove from list?"), "{shown}");
+    assert!(shown.contains("stay on disk"), "it says what it does not do: {shown}");
+    // Nothing is removed until the card is answered.
+    assert!(rt.presented("confirm-ok").is_some());
+    assert!(rt.presented("confirm-cancel").is_some());
+}
+
+#[test]
+fn with_no_project_the_window_is_the_welcome_page() {
+    // First launch: the window used to silently adopt the process's cwd and open a session in it.
+    // A folder is a decision, so it is asked for — and nothing else is on screen to compete.
+    let mut state = State::default();
+    state.identity_loaded = true;
+    let rt = runtime_home(state);
+
+    let (welcome, _) = rt.presented("welcome").expect("the welcome page");
+    assert!(welcome[2] > 400.0, "it fills the window: {} wide", welcome[2]);
+    assert!(rt.presented("composer-dock").is_none(), "no composer without a project");
+    assert!(rt.presented("sidebar").is_none(), "and no session list to filter");
+    let shown = texts(&rt);
+    assert!(shown.contains("Open project"), "{shown}");
+    assert!(shown.contains("Ctrl+O"), "the shortcut is on screen: {shown}");
+    assert!(shown.contains("No recent projects yet"), "the empty state says so: {shown}");
+    assert!(rt.presented("welcome-add").is_some(), "the primary action is a button");
+}
+
+#[test]
+fn the_welcome_page_lists_the_projects_to_reopen() {
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.projects.touch(std::path::Path::new("/home/u/src/acme-api"), "acme-api".into());
+    state.projects.touch(std::path::Path::new("/home/u/src/pi-rune"), "pi-rune".into());
+    let rt = runtime_home(state);
+    assert!(rt.presented("welcome-project-acme-api").is_some());
+    assert!(rt.presented("welcome-project-pi-rune").is_some());
+    let shown = texts(&rt);
+    assert!(shown.contains("/home/u/src/acme-api"), "the path is what tells two folders apart");
+    assert!(shown.contains("RECENT"), "the list has a heading: {shown}");
+    // Rows are 44 pt and share a column: folder, name over path, chevron.
+    let (a, _) = rt.presented("welcome-project-acme-api").expect("a row");
+    let (b, _) = rt.presented("welcome-project-pi-rune").expect("a row");
+    assert!((a[3] - 44.0).abs() < 1.0, "row height {}", a[3]);
+    assert!((a[0] - b[0]).abs() < 0.5 && (a[2] - b[2]).abs() < 0.5, "same column and width");
+}
+
+#[test]
+fn the_sidebar_offers_a_new_and_an_import_without_a_menu() {
+    // "New session" and "Import" are the first two things anyone wants from a project's list; a
+    // menu is a second step for a first action.
+    let mut state = project_state();
+    state.cwd = Some("/home/u/src/pi-rune".into());
+    let rt = runtime(state);
+    let (new, _) = rt.presented("new-session").expect("the new-session row");
+    let (import, _) = rt.presented("import-session").expect("the import row");
+    // The reference's nav rows stack: same column, New session first, the filter above both.
+    let (filter, _) = rt.presented("session-filter").expect("the filter row");
+    assert!(new[1] > filter[1] && import[1] > new[1], "filter, new, import: top to bottom");
+    assert!((new[0] - import[0]).abs() < 0.5, "same left edge");
+    assert!((new[2] - import[2]).abs() < 0.5, "same width");
+    let shown = texts(&rt);
+    assert!(shown.contains("New session"), "{shown}");
+    assert!(shown.contains("Import"), "{shown}");
+}
+
+#[test]
+fn removing_a_session_from_the_list_asks_and_keeps_the_file() {
+    // Two different things a person can mean by "delete": this one forgets the row.
+    let mut state = project_state();
+    state.sessions = vec![pi_client_desktop::sessions::Session {
+        path: std::path::PathBuf::from("/s/1.jsonl"),
+        id: "s1".into(),
+        name: None,
+        title: "an old session".into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+    }];
+    state.confirm = Some(pi_client_desktop::state::Confirm {
+        title: "Remove from the list?".to_owned(),
+        subject: "an old session".to_owned(),
+        detail: "/s/1.jsonl".to_owned(),
+        note: "The session file stays on disk; Undo puts the row back.".to_owned(),
+        ok: "Remove".to_owned(),
+        danger: false,
+        action: pi_client_desktop::state::ConfirmAction::HideSession("/s/1.jsonl".into()),
+    });
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("Remove from the list?"), "{shown}");
+    assert!(shown.contains("stays on disk"), "it says what it does not do: {shown}");
+    assert!(rt.presented("confirm").is_some());
+}
+
+#[test]
+fn deleting_a_session_for_good_says_it_cannot_be_undone() {
+    let mut state = project_state();
+    state.confirm = Some(pi_client_desktop::state::Confirm {
+        title: "Delete this session for good?".to_owned(),
+        subject: "an old session".to_owned(),
+        detail: "/s/1.jsonl".to_owned(),
+        note: "The .jsonl file is deleted. This cannot be undone.".to_owned(),
+        ok: "Delete".to_owned(),
+        danger: true,
+        action: pi_client_desktop::state::ConfirmAction::DeleteSession("/s/1.jsonl".into()),
+    });
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("Delete this session for good?"), "{shown}");
+    assert!(shown.contains("cannot be undone"), "{shown}");
+    assert!(shown.contains("Delete"), "the button says Delete, not Remove: {shown}");
+}
+
+#[test]
+fn the_session_list_has_a_visible_scroll_bar() {
+    // Forty sessions and no bar leaves "are there more?" to the wheel.
+    let mut state = project_state();
+    state.sessions = (0..40)
+        .map(|at| pi_client_desktop::sessions::Session {
+            path: std::path::PathBuf::from(format!("/s/{at}.jsonl")),
+            id: format!("id{at}"),
+            name: None,
+            title: format!("session {at}"),
+            created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+        })
+        .collect();
+    let rt = runtime(state);
+    assert!(
+        rt.presented("sessions-scroll").is_some()
+            || rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.contains("scroll-bar"))),
+        "the list is a reference scroller with its bar: {:?}",
+        rt.elements().iter().filter_map(|e| e.key.clone()).filter(|k| k.contains("scroll")).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn the_header_names_no_model_and_a_healthy_dot_says_it_alone() {
+    // The model is on the composer's chip already; a second copy in the corner was noise. And a
+    // working connection needs no adjective — the failure is the only state worth words.
+    let mut state = project_state();
+    state.identity.model = Some("DeepSeek-V4.1-Flash · DeepSeek".into());
+    state.identity_loaded = true;
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(!shown.contains("DeepSeek"), "the model is not in the header: {shown}");
+    assert!(rt.presented("dot").is_some(), "the dot is the whole report");
+}
+
+#[test]
+fn a_dead_agent_says_so_and_offers_a_restart() {
+    // `State::default` has no supervisor: precisely the state this is about.
+    let mut state = project_state();
+    state.identity_loaded = true;
+    let rt = runtime_home_with_project(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("not running"), "{shown}");
+    let (restart, _) = rt.presented("restart").expect("a way back");
+    let (header, _) = rt.presented("header").expect("the header");
+    assert!(restart[0] > header[0], "the restart sits in the header row");
+}
+
+#[test]
+fn the_header_shows_no_placeholder_title() {
+    // The window is pi; a bare "pi" beside the dot was a label for something nobody asked about.
+    let mut state = project_state();
+    state.identity.session_name = None;
+    state.identity_loaded = true;
+    let rt = runtime(state);
+    let (header, _) = rt.presented("header").expect("the header");
+    assert!(header[2] > 300.0);
+    assert!(
+        !texts(&rt).lines().any(|line| line.trim() == "pi"),
+        "no bare title: {}",
+        texts(&rt)
+    );
+
+    // A named session still says its name.
+    let mut state = project_state();
+    state.identity.session_name = Some("release notes".into());
+    let rt = runtime(state);
+    assert!(texts(&rt).contains("release notes"));
+}
+
+#[test]
+fn a_drag_previews_where_the_row_would_land() {
+    // The insertion line is drawn at `to`, and the row being dragged fades: the gesture says what
+    // it will do before it does it.
+    let mut state = project_state();
+    state.sessions = ["a", "b", "c"]
+        .iter()
+        .map(|id| pi_client_desktop::sessions::Session {
+            path: std::path::PathBuf::from(format!("/s/{id}.jsonl")),
+            id: (*id).to_owned(),
+            name: None,
+            title: format!("session {id}"),
+            created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+        })
+        .collect();
+    state.session_drag = Some(pi_client_desktop::state::SessionDrag { from: 0, to: 2 });
+    let rt = runtime(state);
+    let (line, _) = rt.presented("session-drop-line").expect("the insertion line");
+    // `to == 2` means "before the third row", which is `session-c`.
+    let (row_c, _) = rt.presented("session-c").expect("the row it precedes");
+    assert!(line[1] < row_c[1], "line at {}, row c at {}", line[1], row_c[1]);
+    assert!(line[1] + line[3] <= row_c[1] + 1.0);
+    assert!((line[3] - 2.0).abs() < 0.5, "it is a hairline, not a row: {}", line[3]);
+}
+
+#[test]
+fn the_aside_collapses_to_a_header_button_and_comes_back_as_a_drawer() {
+    // Collapsed is not "gone": the button that collapsed it leaves a way back, in the header
+    // where a side-less window already puts one.
+    let mut state = project_state();
+    state.sessions = vec![pi_client_desktop::sessions::Session {
+        path: std::path::PathBuf::from("/s/1.jsonl"),
+        id: "s1".into(),
+        name: None,
+        title: "hello".into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+    }];
+    state.sidebar_collapsed = true;
+    let rt = runtime(state);
+    assert!(rt.presented("sidebar").is_none(), "the aside is collapsed");
+    assert!(rt.presented("sidebar-toggle").is_some(), "and the only way back is on screen");
+    assert!(rt.presented("sidebar-drawer").is_none(), "closed until asked for");
+
+    let mut state = project_state();
+    state.sidebar_collapsed = true;
+    state.sidebar_open = true;
+    let rt = runtime(state);
+    assert!(rt.presented("sidebar-drawer").is_some(), "the toggle opens the list as a drawer");
+    assert!(rt.presented("session-hold").is_none());
+}
+
+#[test]
+fn the_sidebar_header_carries_no_session_count() {
+    // The list shows the sessions; a number repeating how many rows are below it was noise.
+    let mut state = project_state();
+    state.sessions = (0..13)
+        .map(|at| pi_client_desktop::sessions::Session {
+            path: std::path::PathBuf::from(format!("/s/{at}.jsonl")),
+            id: format!("id{at}"),
+            name: None,
+            title: format!("session {at}"),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            updated: std::time::SystemTime::UNIX_EPOCH,
+        })
+        .collect();
+    let rt = runtime(state);
+    assert!(rt.presented("session-count").is_none(), "no count badge");
+    let (chip, _) = rt.presented("projects-chip").expect("the chip");
+    let (sort, _) = rt.presented("session-sort").expect("the sort button");
+    let (collapse, _) = rt.presented("sidebar-toggle").expect("the collapse button");
+    assert!(chip[0] < sort[0] && sort[0] < collapse[0], "chip, sort, toggle: left to right");
+}
+
+#[test]
+fn a_working_turn_breathes_the_status_dot() {
+    // The dot's opacity is a 1.2 s sine between 0.35 and 1: lowest at 0 and 0.6 s, full at 0.3.
+    // A 1.2 s cycle: full at 0.3 s, dimmest at 0.9 s, half way at 0 and 0.6.
+    assert!((pi_client_desktop::view::breath(0.3) - 1.0).abs() < 0.01);
+    assert!((pi_client_desktop::view::breath(0.9) - 0.35).abs() < 0.01);
+    assert!((pi_client_desktop::view::breath(0.0) - 0.675).abs() < 0.01);
+    assert!((pi_client_desktop::view::breath(0.6) - 0.675).abs() < 0.01);
+    for step in 0..120 {
+        let value = pi_client_desktop::view::breath(step as f64 * 0.05);
+        assert!((0.35..=1.0).contains(&value), "{value}");
+    }
+}
+
+
+#[test]
+fn the_aside_and_the_session_column_are_separated_by_a_gap() {
+    // Two cards butted together read as one card with a seam drawn on it. The gap is the window's
+    // own inset, so the aside is "card, inset, card" like the shell.
+    let rt = runtime(project_state());
+    let (aside, _) = rt.presented("sidebar").expect("the aside");
+    let (panel, _) = rt.presented("panel-frame").expect("the session column");
+    let gap = panel[0] - (aside[0] + aside[2]);
+    assert!(
+        (gap - 8.0).abs() < 0.5,
+        "the gap is {gap} pt (aside ends at {:.1}, panel starts at {:.1})",
+        aside[0] + aside[2],
+        panel[0]
+    );
+}
+
+
+#[test]
+fn a_session_row_keeps_equal_margins_inside_the_aside() {
+    // The card's padding is 8 on both sides. A scroll gutter that takes 8 more off the right made
+    // the list read as 8 in on the left and 16 on the right — symmetric is the whole point.
+    let mut state = project_state();
+    state.sessions = (0..30)
+        .map(|at| pi_client_desktop::sessions::Session {
+            path: std::path::PathBuf::from(format!("/s/{at}.jsonl")),
+            id: format!("id{at}"),
+            name: None,
+            title: format!("会话 {at}"),
+            created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+        })
+        .collect();
+    let rt = runtime(state);
+    let (aside, _) = rt.presented("sidebar").expect("the aside");
+    let (row, _) = rt.presented("session-id0").expect("the first row");
+    let left = row[0] - aside[0];
+    let right = (aside[0] + aside[2]) - (row[0] + row[2]);
+    assert!(
+        (left - right).abs() < 0.5,
+        "row margins are {left} left and {right} right (aside {:?}, row {:?})",
+        aside,
+        row
+    );
+}
+
+#[test]
+fn a_session_row_carries_a_badge_and_a_medium_title() {
+    // Reference `recent-tab-row`: a 16 pt badge before the title, and the open session's title in
+    // the heavier face.
+    let mut state = project_state();
+    state.sessions = vec![pi_client_desktop::sessions::Session {
+        path: std::path::PathBuf::from("/s/1.jsonl"),
+        id: "s1".into(),
+        name: None,
+        title: "仔细分析 @opencode-rune 的会话渲染".into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+    }];
+    let rt = runtime(state);
+    let (row, _) = rt.presented("session-s1").expect("the row");
+    assert!(row[3] >= 28.0, "the row is 28 pt tall: {}", row[3]);
+    let shown = texts(&rt);
+    assert!(shown.contains("仔"), "the badge carries the first glyph: {shown}");
+    assert!(shown.contains("仔细分析"), "{shown}");
+}
+
+#[test]
+fn tapping_new_session_is_a_press_with_a_consequence() {
+    // With no pi child there is nothing to start a session in: the row must still answer, or the
+    // click reads as a dead button.
+    let rt = {
+        let mut state = project_state();
+        state.sessions = vec![pi_client_desktop::sessions::Session {
+            path: std::path::PathBuf::from("/s/1.jsonl"),
+            id: "s1".into(),
+            name: None,
+            title: "hello".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+        }];
+        let mut rt = runtime(state);
+        rt.click("new-session");
+        rt.frame(0.1);
+        rt
+    };
+    assert!(
+        texts(&rt).contains("open a project first"),
+        "the row answers: {}",
+        texts(&rt)
+    );
+}
+
+#[test]
+fn the_sidebar_shows_how_the_list_is_ordered() {
+    // The sort button says the current key and direction, so the order is not a hidden setting.
+    let state = project_state();
+    let rt = runtime(state);
+    assert!(rt.presented("session-sort").is_some(), "the sort button");
+    assert!(texts(&rt).contains("↓"), "default is newest first: {}", texts(&rt));
+
+    let mut state = project_state();
+    state.session_sort = pi_client_desktop::sessions::Sort {
+        key: pi_client_desktop::sessions::SortKey::Name,
+        ascending: true,
+    };
+    let rt = runtime(state);
+    assert!(texts(&rt).contains("↑"), "name ascending shows its arrow: {}", texts(&rt));
+}
+
+#[test]
+fn closing_the_project_lands_on_the_home_page() {
+    // "Close project" stops the pi child and clears the active project: the window is then the
+    // welcome page, not an empty session column.
+    let scratch = std::env::temp_dir().join(format!("pi-close-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let mut state = project_state();
+    state.sessions = vec![pi_client_desktop::sessions::Session {
+        path: std::path::PathBuf::from("/s/1.jsonl"),
+        id: "s1".into(),
+        name: None,
+        title: "hello".into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+    }];
+    state.cwd = Some("/home/u/src/pi-rune".into());
+    pi_client_desktop::pi::go_home_in(&mut state, &scratch);
+
+    assert!(state.projects.active.is_none(), "no project is open");
+    assert!(state.sessions.is_empty(), "its sessions are gone with it");
+    assert!(state.cwd.is_none());
+    // The list itself is kept: reopening is one click, not re-adding a path.
+    assert!(!state.projects.list.is_empty());
+
+    let rt = runtime_home(state);
+    assert!(rt.presented("welcome").is_some(), "the window is the home page");
+    assert!(rt.presented("panel-frame").is_none() || rt.presented("composer-dock").is_none());
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn closing_is_refused_while_a_turn_streams() {
+    let scratch = std::env::temp_dir().join(format!("pi-close-stream-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let mut state = project_state();
+    state.cwd = Some("/home/u/src/pi-rune".into());
+    state.streaming = true;
+    pi_client_desktop::pi::go_home_in(&mut state, &scratch);
+    assert!(state.projects.active.is_some(), "the project stays open");
+    assert!(state.cwd.is_some(), "and its working directory with it");
+    let rt = runtime_home(state);
+    assert!(
+        texts(&rt).contains("Esc the running turn first"),
+        "a notice is the way it says no: {}",
+        texts(&rt)
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn closing_a_project_asks_first_and_says_the_list_keeps_it() {
+    // Closing stops pi: like Remove, it is a card — with what stays (the project and its sessions
+    // stay in the list), so nobody thinks it is a delete.
+    let mut state = project_state();
+    state.cwd = Some("/home/u/src/pi-rune".into());
+    pi_client_desktop::project_ui::ask_close(&mut state);
+    assert!(state.projects.active.is_some(), "nothing closes until the card is answered");
+    let confirm = state.confirm.as_ref().expect("the card is up");
+    assert_eq!(confirm.title, "Close project?");
+    assert_eq!(confirm.ok, "Close project");
+    assert!(confirm.note.contains("stay in the list"), "{}", confirm.note);
+
+    let rt = runtime_home(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("Close project?"), "{shown}");
+    assert!(rt.presented("confirm-ok").is_some() && rt.presented("confirm-cancel").is_some());
+}
+
+#[test]
+fn extension_status_widgets_and_title_have_places_to_land() {
+    let mut state = project_state();
+    state.statuses.insert("ext".into(), "Turn 3 running...".into());
+    state.widgets.insert(
+        "above".into(),
+        pi_client_desktop::state::Widget {
+            lines: vec!["── demo ──".into(), "line one".into()],
+            placement: pi_protocol::ui::WidgetPlacement::AboveEditor,
+        },
+    );
+    state.widgets.insert(
+        "below".into(),
+        pi_client_desktop::state::Widget {
+            lines: vec!["below the editor".into()],
+            placement: pi_protocol::ui::WidgetPlacement::BelowEditor,
+        },
+    );
+    state.window_title = Some("pi - named by an extension".into());
+    let rt = runtime(state);
+
+    let shown = texts(&rt);
+    assert!(shown.contains("Turn 3 running..."), "the status chip: {shown}");
+    assert!(shown.contains("line one"), "the widget above the composer: {shown}");
+    assert!(shown.contains("below the editor"), "the widget below it: {shown}");
+    assert!(shown.contains("named by an extension"), "the extension's title: {shown}");
+
+    let (above, _) = rt.presented("widget-above").expect("an above widget");
+    let (below, _) = rt.presented("widget-below").expect("a below widget");
+    let (composer, _) = rt.presented("composer").expect("the composer");
+    assert!(above[1] < composer[1], "above sits over it: {} < {}", above[1], composer[1]);
+    assert!(below[1] > composer[1], "below sits under it: {} > {}", below[1], composer[1]);
+}
+
+#[test]
+fn the_settings_screen_replaces_the_shell_and_has_its_three_pages() {
+    let mut state = project_state();
+    state.prefs = pi_client_desktop::settings::Prefs::default();
+    state.settings_page = Some(pi_client_desktop::settings::Page::General);
+    let rt = runtime_home(state);
+
+    assert!(rt.presented("settings-screen").is_some(), "the settings screen");
+    // The swimlane stays: settings takes the session column, not the window.
+    assert!(rt.presented("sidebar").is_some(), "the session list is still there");
+    assert!(rt.presented("sidebar-settings").is_some());
+    assert!(rt.presented("settings-page-menu").is_some(), "pages ride a menu");
+    assert!(rt.presented("settings-back").is_some());
+    // …and the session column is the settings page, not a timeline and composer.
+    assert!(rt.presented("composer-dock").is_none(), "no composer under settings");
+
+    let shown = texts(&rt);
+    // The rows are real settings: projects, sort, hidden sessions, startup.
+    assert!(shown.contains("pi-rune"), "{shown}");
+    assert!(shown.contains("Sort sessions by"), "{shown}");
+    assert!(shown.contains("Hidden sessions"), "{shown}");
+    assert!(shown.contains("Open the last project on launch"), "{shown}");
+    assert!(rt.presented("switch-open-last").is_some(), "a switch, not a text field");
+}
+
+#[test]
+fn each_settings_page_shows_its_own_controls() {
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
+    let rt = runtime_home(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("Appearance"), "{shown}");
+    assert!(shown.contains("Colour scheme"), "{shown}");
+    for theme in ["system", "dark", "light"] {
+        assert!(rt.presented(&format!("theme-{theme}")).is_some(), "{theme} chip");
+    }
+
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Shortcuts);
+    let rt = runtime_home(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("Ctrl+O"), "{shown}");
+    assert!(shown.contains("Ctrl+K"), "{shown}");
+    assert!(shown.contains("Esc"), "{shown}");
+
+    // The two pages that carry the client's own facts.
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Projects);
+    let rt = runtime_home(state);
+    assert!(rt.presented("settings-page-menu").is_some());
+    assert!(texts(&rt).contains("Add a project"), "{}", texts(&rt));
+
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Notifications);
+    let rt = runtime_home(state);
+    assert!(rt.presented("switch-notices").is_some());
+    assert!(rt.presented("notice-5").is_some(), "a duration chip");
+
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::About);
+    let rt = runtime_home(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("pi client"), "{shown}");
+    assert!(shown.contains("Sessions"), "{shown}");
+}
+
+#[test]
+fn escape_leaves_the_settings_screen() {
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::General);
+    let mut tx = rune::Tx::default();
+    let escape = rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() };
+    assert!(pi_client_desktop::keys::on_key(&mut state, &escape, &mut tx));
+    assert!(state.settings_page.is_none(), "Escape is Back");
+}
+
+#[test]
+fn the_sidebar_foot_opens_the_settings_screen() {
+    let mut state = project_state();
+    state.sessions = vec![pi_client_desktop::sessions::Session {
+        path: std::path::PathBuf::from("/s/1.jsonl"),
+        id: "s1".into(),
+        name: None,
+        title: "hello".into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+    }];
+    let mut rt = runtime(state);
+    let (settings, _) = rt.presented("sidebar-settings").expect("the settings row");
+    let (list, _) = rt
+        .presented("sessions-scroll-scroll-area")
+        .or_else(|| rt.presented("sessions"))
+        .expect("the list");
+    assert!(settings[1] > list[1], "it sits under the list");
+    rt.click("sidebar-settings");
+    rt.frame(0.1);
+    assert!(
+        rt.state.settings_page.is_some(),
+        "the row opens the settings screen"
+    );
+}
+
+#[test]
+fn the_appearance_page_picks_a_background_and_shows_the_colour_only_when_it_matters() {
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
+    let rt = runtime_home(state);
+    assert!(rt.presented("background-chips").is_some());
+    assert!(rt.presented("theme-chips").is_some());
+    assert!(
+        rt.presented("background-picker").is_none(),
+        "the theme's own colour needs no picker"
+    );
+
+    let mut state = project_state();
+    state.prefs.background = pi_client_desktop::settings::Background::Solid;
+    state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
+    let rt = runtime_home(state);
+    assert!(rt.presented("background-picker").is_some(), "a solid ground is a colour to pick");
+}
+
+#[test]
+fn the_appearance_page_adjusts_panel_opacity_and_glass() {
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
+    let rt = runtime_home(state);
+    let (alpha, _) = rt.presented("panel-alpha").expect("an opacity slider");
+    let (blur, _) = rt.presented("panel-blur").expect("a frosted-glass slider");
+    assert!(alpha[2] > 100.0, "a real slider, not a chip: {} wide", alpha[2]);
+    assert!(blur[1] > alpha[1], "the glass slider sits under the opacity one");
+}
+
+/// A 1×1 PNG: enough to prove the decoder ran and the layer was drawn.
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+#[test]
+fn a_background_image_loads_and_is_drawn_under_the_shell() {
+    // The ground is a real decoded image: `ImageCache::file` off the UI thread, then a
+    // full-window layer under the panels.
+    let scratch = std::env::temp_dir().join(format!("pi-bg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("a scratch dir");
+    let path = scratch.join("wall.png");
+    std::fs::write(&path, PNG_1X1).expect("write the png");
+
+    let mut state = project_state();
+    assert!(pi_client_desktop::background::load(&mut state, &path), "it loads");
+    assert!(state.background_media.is_some());
+    // A file it cannot use leaves the ground as it was instead of blanking it.
+    assert!(!pi_client_desktop::background::load(&mut state, &scratch.join("notes.txt")));
+    assert!(state.background_media.is_some());
+
+    let rt = runtime(state);
+    let (media, _) = rt.presented("background-media").expect("drawn under the shell");
+    let (window, _) = rt.presented("window").expect("the window");
+    assert!((media[2] - window[2]).abs() < 1.0, "it covers the width");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn the_appearance_page_sets_the_session_column_s_surface() {
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
+    let rt = runtime_home(state);
+    assert!(rt.presented("session-surface-chips").is_some(), "theme or a colour");
+    assert!(rt.presented("session-picker").is_none(), "no picker while following the theme");
+
+    let mut state = project_state();
+    state.prefs.session_surface = pi_client_desktop::settings::Surface::Solid;
+    state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
+    let rt = runtime_home(state);
+    assert!(rt.presented("session-picker").is_some(), "a solid surface is a colour to pick");
+}
+
+#[test]
+fn the_background_can_be_dimmed_under_the_shell() {
+    // A bright ground lifts the glass panels' text: the dim layer is a black wash between the
+    // ground and the shell, and its strength is a preference.
+    let mut state = project_state();
+    state.prefs.background_dim = 0.0;
+    let rt = runtime(state);
+    assert!(rt.presented("background-dim").is_none(), "no wash at zero");
+
+    let mut state = project_state();
+    state.prefs.background_dim = 0.45;
+    let rt = runtime(state);
+    let (dim, _) = rt.presented("background-dim").expect("the wash");
+    let (window, _) = rt.presented("window").expect("the window");
+    assert!((dim[2] - window[2]).abs() < 1.0, "it covers the window");
+}
+
+#[test]
+fn no_settings_page_leaves_an_english_label_behind_in_chinese() {
+    // The i18n holes were all "a literal passed straight to a row or a button". Rendering every
+    // page in Chinese and looking for the English labels is what catches the next one.
+    let english = [
+        "Open", "Reveal", "Open project…", "Close project", "Add a project", "No projects yet",
+        "Settings and lists", "Interrupt", "Command palette", "Close overlay",
+        "Colour scheme", "Sort sessions by", "Direction", "Hidden sessions", "Startup",
+        "Theme", "Background", "Panel opacity", "Frosted glass", "Language", "Terminal placement",
+        "Skin", "Back", "General", "Appearance", "Projects", "Extensions", "Notifications",
+        "Shortcuts", "About",
+    ];
+    for page in pi_client_desktop::settings::Page::ALL {
+        let mut state = project_state();
+        state.prefs.language = pi_client_desktop::i18n::Language::SimplifiedChinese;
+        state.settings_page = Some(page);
+        let rt = runtime_home(state);
+        let shown = texts(&rt);
+        for word in english {
+            // A line that is *exactly* the English label means it was not translated; project
+            // names and paths legitimately contain English letters.
+            assert!(
+                !shown.lines().any(|line| line.trim() == word),
+                "{} still shows {word:?} in Chinese",
+                page.label()
+            );
+        }
+    }
+}

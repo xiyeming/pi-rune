@@ -1,0 +1,1173 @@
+//! pi's `ctx.ui` requests, drawn as OpenCode's dialogs.
+//!
+//! Not a lookalike: this module calls `opencode-ui`'s own dialog code — `DialogSize`,
+//! `sized_modal`, `dialog_card`, `dialog_close_button`, `TITLE`/`BODY`, `Button`, and `kit()`.
+//! The geometry therefore matches OpenCode pixel for pixel, and a design change upstream arrives
+//! with the dependency instead of being re-implemented here.
+//!
+//! Structure copied from `features/session-menu/src/view.rs::confirm` (Desktop's `<Dialog fit>`):
+//!
+//! ```text
+//! card  radius 12 · layer-01 · overlay elevation · clip_soft(0) · modal(click-outside, Escape)
+//! ├─ header  col  padding 16  gap 4
+//! │           title  TITLE 15/20/530/−0.13
+//! │           description  BODY 13/20/440  muted
+//! └─ footer  row  padding 16  gap 8   spacer | Cancel(Ghost) | primary(Contrast/Danger)
+//! ```
+//!
+//! Cancel carries `autofocus()`, Escape and a press outside both cancel, and dismissing always
+//! writes a `cancelled` response: pi blocks the extension on that id.
+
+use opencode_ui::dialog::{DialogSize, TITLE};
+use opencode_ui::palette::{kit, pal, Pal};
+use opencode_ui::style::UI;
+use opencode_ui::widgets::{button, dialog_card, sized_modal, DialogKind, Fit, BODY, LABEL};
+use pi_protocol::ui::{UiBody, UiRequest};
+use rune::{Color, Cx, El, Tx, col, el, row, spacer, text};
+use rune_kit::ButtonVariant;
+
+use crate::state::State;
+
+/// Which dialog each request gets. Mirrors how Desktop sizes the equivalent: a confirmation fits
+/// its content, a list takes the large fixed card, a paragraph gets `Tall`.
+fn size(request: &UiRequest) -> (DialogSize, Fit) {
+    match &request.body {
+        UiBody::Confirm { .. } => (DialogSize::Normal, Fit::Content),
+        UiBody::Input { .. } => (DialogSize::Normal, Fit::Content),
+        UiBody::Editor { .. } => (DialogSize::Tall, Fit::Content),
+        UiBody::Select { .. } => (DialogSize::Large, Fit::Fixed),
+        _ => (DialogSize::Normal, Fit::Content),
+    }
+}
+
+/// Whether this request takes the composer's place instead of the window.
+///
+/// Desktop docks a request that can be answered with buttons over the composer
+/// (`session-permission-dock.tsx`, the question dock), so the timeline stays readable and the
+/// answer is one press away. A request that needs typing (`input`, `editor`) stays a modal.
+pub fn docked(request: &UiRequest) -> bool {
+    if RichAsk::parse(request).is_some() {
+        return true;
+    }
+    matches!(request.body, UiBody::Select { .. } | UiBody::Confirm { .. })
+}
+
+/// The dock's face: the request drawn where the composer was.
+pub fn face(state: &State, p: &Pal) -> Option<Vec<El>> {
+    let dialog = state.dialog.as_ref()?;
+    let request = &dialog.request;
+    if !docked(request) {
+        return None;
+    }
+
+    if let Some(rich) = &dialog.rich {
+        return Some(vec![rich_face(state, p, dialog, rich)]);
+    }
+
+    let mut body = col().key("pi-dock").w_full().padding(12.0).gap(10.0);
+    body = body.child(
+        col()
+            .key("pi-dock-question")
+            .w_full()
+            .gap(2.0)
+            .child(
+                row()
+                    .key("pi-dock-title-row")
+                    .w_full()
+                    .pl(if matches!(request.body, UiBody::Select { .. }) {
+                        ROW_MARK_INSET
+                    } else {
+                        0.0
+                    })
+                    .child(
+                        text(request.heading().to_owned())
+                            .key("pi-dock-title")
+                            .font(opencode_ui::style::UI_MED)
+                            .color(p.text)
+                            .wrap()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            )
+            .children(match &request.body {
+                UiBody::Confirm { message, .. } if !message.is_empty() => {
+                    Some(text(message.clone()).font(BODY).color(p.muted).wrap().w_full())
+                }
+                _ => None,
+            }),
+    );
+
+    match &request.body {
+        UiBody::Select { options, .. } if dialog.typing => {
+            // "Other…" was taken: the same dock becomes a field, so "pick one *or* type your own"
+            // is one screen rather than two round trips. The typed text is the answer.
+            body = body
+                .child(field_box(p, &dialog.answer, false, None))
+                .child(
+                    row()
+                        .key("pi-dock-actions")
+                        .w_full()
+                        .gap(8.0)
+                        .child(ghost(p, "pi-dock-back", "Back", Answer::Back, false))
+                        .child(filled(p, "pi-dock-ok", "Continue", Answer::Value)),
+                );
+        }
+        UiBody::Select { options, .. } => {
+            // A list, as the reference's question dock draws its options: one row each, full
+            // width, `row()` metrics from the pickers rather than buttons side by side. The row
+            // carries the whole option text (which may be `label — description`) and a hover
+            // tooltip with it, because a row truncates.
+            let mut list = col().key("pi-dock-options").w_full().gap(2.0).max_h(240.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false });
+            let selected = state.menu_index.min(options.len().saturating_sub(1));
+            for (at, label) in options.iter().enumerate() {
+                let whole = label.clone();
+                let (head, note) = split_option(label);
+                let other = is_other(label);
+                list = list.child(
+                    // A row grows with its text: an option is frequently a whole sentence, and a
+                    // truncated one cannot be chosen responsibly. The list scrolls past `max_h`.
+                    row()
+                        .key(format!("pi-dock-option-{at}"))
+                        .role("option")
+                        .label(whole.clone())
+                        .w_full()
+                        .min_h(32.0)
+                        .py(4.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(if at == selected { p.hover } else { Color::TRANSPARENT })
+                        .hover(p.hover)
+                        .hit()
+                        .help(whole)
+                        // The label sits **over** its description rather than beside it: an
+                        // option is often a sentence, and side by side they would squeeze each
+                        // other into slivers.
+                        .child(
+                            col()
+                                .key("pi-dock-row-text")
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    // The ordinal sits on the label's line, so a two-line row
+                                    // never leaves it floating between the halves.
+                                    row()
+                                        .w_full()
+                                        .gap(8.0)
+                                        .center_y()
+                                        .child(
+                                            // A fixed column whose digit hugs its left edge, so
+                                            // every label lines up and the title above lands on
+                                            // the same edge as the marks.
+                                            row()
+                                                .key(format!("pi-dock-mark-{at}"))
+                                                .w(14.0)
+                                                .center_y()
+                                                .child(
+                                                    text(format!("{at}", at = at + 1))
+                                                        .font(LABEL)
+                                                        .color(p.faint),
+                                                ),
+                                        )
+                                        .child(
+                                            text(head)
+                                                .font(opencode_ui::style::UI)
+                                                .color(p.text)
+                                                .wrap()
+                                                .shrink()
+                                                .min_w(0.0),
+                                        ),
+                                )
+                                .children((!note.is_empty()).then(|| {
+                                    text(note)
+                                        .key(format!("pi-dock-note-{at}"))
+                                        .font(OPTION_NOTE)
+                                        .color(p.muted)
+                                        .wrap()
+                                        .w_full()
+                                        .pl(20.0)
+                                })),
+                        )
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            if other {
+                                start_typing(s);
+                                tx.instant();
+                            } else {
+                                answer(s, Answer::Option(at), tx)
+                            }
+                        }),
+                );
+            }
+            body = body.child(list).child(
+                row()
+                    .key("pi-dock-actions")
+                    .w_full()
+                    .gap(8.0)
+                    .child(el().grow(1.0))
+                    .child(ghost(p, "pi-dock-cancel", "Cancel", Answer::Cancelled, false)),
+            );
+        }
+        UiBody::Confirm { .. } => {
+            body = body.child(
+                row()
+                    .key("pi-dock-actions")
+                    .w_full()
+                    .gap(8.0)
+                    .child(el().grow(1.0))
+                    .child(ghost(p, "pi-dock-cancel", "Cancel", Answer::Cancelled, false))
+                    .child(ghost(p, "pi-dock-deny", "Deny", Answer::Confirmed(false), false))
+                    .child(filled(p, "pi-dock-allow", "Allow", Answer::Confirmed(true))),
+            );
+        }
+        _ => {}
+    }
+    Some(vec![body])
+}
+
+/// A rich question: the question, its rows with a tick or a dot, an optional field, and Continue.
+fn rich_face(state: &State, p: &Pal, dialog: &crate::state::Dialog, rich: &RichAsk) -> El {
+    let mut body = col().key("pi-dock").w_full().padding(12.0).gap(10.0).child(
+        col()
+            .key("pi-dock-question")
+            .w_full()
+            .gap(2.0)
+            .child(
+                // The title stands over the **marks**, not over their text: it names the list,
+                // and a list's marks are its left edge. Everything under it (note, labels,
+                // descriptions, a field) starts one column further in. The padding sits on a
+                // wrapping row: a text node's own `.pl` does not move its box.
+                row()
+                    .key("pi-dock-title-row")
+                    .w_full()
+                    .pl(ROW_MARK_INSET)
+                    .child(
+                        text(rich.question.clone())
+                            .key("pi-dock-title")
+                            .font(opencode_ui::style::UI_MED)
+                            .color(p.text)
+                            .wrap()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            )
+            // The note belongs to the **title**, not to the list: it qualifies the question, so it
+            // shares the title's column rather than the options' text column.
+            .children((!rich.note.is_empty()).then(|| {
+                row().w_full().pl(ROW_MARK_INSET).child(
+                    text(rich.note.clone())
+                        .key("pi-dock-note")
+                        .font(BODY)
+                        .color(p.muted)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+            })),
+    );
+
+    if rich.kind != RichKind::Text {
+        let mut list = col().key("pi-dock-options").w_full().gap(4.0).max_h(220.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false });
+        let lit = state.menu_index.min(rich.options.len().saturating_sub(1));
+        for (at, option) in rich.options.iter().enumerate() {
+            let on = rich.selected.contains(&at);
+            let mark = match rich.kind {
+                RichKind::Multi => el()
+                    .key(format!("pi-dock-mark-{at}"))
+                    .size(14.0, 14.0)
+                    .radius(3.0)
+                    .border(1.0, if on { p.accent } else { p.border })
+                    .fill(if on { p.accent } else { Color::TRANSPARENT })
+                    .center()
+                    .children(on.then(|| text("✓").font(LABEL).color(p.on_fill))),
+                _ => el()
+                    .key(format!("pi-dock-mark-{at}"))
+                    .size(14.0, 14.0)
+                    .radius(7.0)
+                    .border(1.0, if on { p.accent } else { p.border })
+                    .center()
+                    .children(on.then(|| el().size(6.0, 6.0).radius(3.0).fill(p.accent))),
+            };
+            list = list.child(
+                row()
+                    .key(format!("pi-dock-option-{at}"))
+                    .role("option")
+                    .label(option.label.clone())
+                    .w_full()
+                    .min_h(32.0)
+                    .py(4.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if at == lit { p.hover } else { Color::TRANSPARENT })
+                    .hover(p.hover)
+                    .hit()
+                    .help(format!(
+                        "{}{}",
+                        option.label,
+                        if option.description.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {}", option.description)
+                        }
+                    ))
+                    .child(
+                        col()
+                            .key("pi-dock-row-text")
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(mark)
+                                    .child(
+                                        text(option.label.clone())
+                                            .font(opencode_ui::style::UI)
+                                            .color(p.text)
+                                            .wrap()
+                                            .shrink()
+                                            .min_w(0.0),
+                                    ),
+                            )
+                            .children((!option.description.is_empty()).then(|| {
+                                text(option.description.clone())
+                                    .font(OPTION_NOTE)
+                                    .color(p.muted)
+                                    .wrap()
+                                    .w_full()
+                                    .pl(22.0)
+                            })),
+                    )
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if let Some(rich) = s.dialog.as_mut().and_then(|d| d.rich.as_mut()) {
+                            rich.toggle(at);
+                        }
+                        s.menu_index = at;
+                        tx.instant();
+                        s.touch_chrome();
+                    }),
+            );
+        }
+        body = body.child(list);
+    }
+
+    if rich.kind == RichKind::Text || rich.allow_input {
+        body = body.child(
+            col()
+                .key("pi-dock-field")
+                .w_full()
+                .pl(ROW_TEXT_INSET)
+                .gap(4.0)
+                .children(
+                    (rich.kind != RichKind::Text)
+                        .then(|| text(rich.input_label.clone()).font(LABEL).color(p.muted)),
+                )
+                .child(field_box(p, &dialog.answer, false, None)),
+        );
+    }
+
+    // Nothing ticked and nothing typed is not an answer: the primary stays disabled rather than
+    // sending an empty reply the model would have to interpret.
+    let ready = rich.ready(dialog.answer.text.as_str());
+    let mut submit = filled(p, "pi-dock-submit", "Continue", Answer::Submit);
+    if !ready {
+        submit = submit.disabled(true);
+    }
+    body.child(
+        row()
+            .key("pi-dock-actions")
+            .w_full()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(ghost(p, "pi-dock-cancel", "Cancel", Answer::Cancelled, false))
+            .child(submit),
+    )
+}
+
+/// The scrim and the card, ready to hang off the window root, or `None` when nothing is pending
+/// (or the request is docked over the composer instead).
+pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<Vec<El>> {
+    let dialog = state.dialog.as_ref()?;
+    let request = &dialog.request;
+    if docked(request) {
+        return None;
+    }
+    let dark = cx.system_dark();
+    let palette = pal(dark);
+    let p: &Pal = &palette;
+    // The window in points. Our shell has no zoom transform, so the root's laid-out size is it.
+    // The first frame has no measurement yet: `sized_modal` clamps against whatever it gets.
+    let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
+    let win = [win[0].max(0.0), win[1].max(0.0)];
+    let (size, fit) = size(request);
+
+    let card = dialog_card(p, kind(request))
+        .key("pi-dialog")
+        .role("dialog")
+        .label(request.heading().to_owned())
+        .clip_soft(0.0)
+        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
+            crate::dialog::answer(s, Answer::Cancelled, tx)
+        });
+
+    let card = match &request.body {
+        UiBody::Confirm { message, .. } => {
+            let card = if message.is_empty() {
+                card
+            } else {
+                card.child(
+                    col()
+                        .key("pi-dialog-header")
+                        .w_full()
+                        .padding(16.0)
+                        .gap(4.0)
+                        .child(text(request.heading().to_owned()).font(TITLE).color(p.text))
+                        .child(text(message.clone()).font(BODY).color(p.muted).wrap().w_full()),
+                )
+            };
+            card.child(
+                row()
+                    .key("pi-dialog-footer")
+                    .w_full()
+                    .padding(16.0)
+                    .gap(8.0)
+                    .child(spacer())
+                    .child(ghost(p, "pi-dialog-cancel", "Cancel", Answer::Cancelled, true))
+                    .child(filled(p, "pi-dialog-confirm", "Allow", Answer::Confirmed(true))),
+            )
+        }
+        UiBody::Select { options, .. } => {
+            // `compact_option_row` is the row *shell* (32 tall, 8/6 insets, 6 pt corners, hover
+            // fill, `role="option"`); the label is the caller's child, as OpenCode's menus do it.
+            let mut list = opencode_ui::dialog::compact_results_col("pi-dialog-options");
+            for (at, label) in options.iter().enumerate() {
+                let key = format!("pi-dialog-option-{at}");
+                list = list.child(
+                    opencode_ui::dialog::compact_option_row(p, key, label.clone(), false, 6.0)
+                        .hover(p.hover)
+                        .hit()
+                        .child(text(label.clone()).font(UI).color(p.text).grow(1.0).shrink())
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            answer(s, Answer::Option(at), tx)
+                        }),
+                );
+            }
+            card.child(
+                col()
+                    .key("pi-dialog-header")
+                    .w_full()
+                    .padding(16.0)
+                    .child(text(request.heading().to_owned()).font(TITLE).color(p.text)),
+            )
+            // The card's height is fixed (`Fit::Fixed`), so the list must take the room between
+            // the header and the footer; otherwise the footer floats up under the title.
+            .child(
+                col()
+                    .key("pi-dialog-body")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .px(6.0)
+                    .scroll(rune::ScrollSpec { stick_bottom: false })
+                    .child(list),
+            )
+            .child(
+                row()
+                    .key("pi-dialog-footer")
+                    .w_full()
+                    .padding(16.0)
+                    .gap(8.0)
+                    .child(spacer())
+                    .child(ghost(p, "pi-dialog-cancel", "Cancel", Answer::Cancelled, true)),
+            )
+        }
+        UiBody::Input { .. } | UiBody::Editor { .. } => {
+            let multiline = matches!(request.body, UiBody::Editor { .. });
+            let hint = match &request.body {
+                UiBody::Input { placeholder, .. } => placeholder.clone(),
+                UiBody::Editor { prefill, .. } => prefill.clone(),
+                _ => None,
+            };
+            let field = field_box(p, &dialog.answer, multiline, hint.as_deref());
+            card.child(
+                col()
+                    .key("pi-dialog-header")
+                    .w_full()
+                    .padding(16.0)
+                    .child(text(request.heading().to_owned()).font(TITLE).color(p.text)),
+            )
+            .child(col().key("pi-dialog-body").w_full().px(16.0).child(field))
+            .child(
+                row()
+                    .key("pi-dialog-footer")
+                    .w_full()
+                    .padding(16.0)
+                    .gap(8.0)
+                    .child(spacer())
+                    .child(ghost(p, "pi-dialog-cancel", "Cancel", Answer::Cancelled, false))
+                    .child(filled(p, "pi-dialog-submit", "Continue", Answer::Value)),
+            )
+        }
+        // A request this client shows but cannot answer meaningfully: offer the only honest exit.
+        _ => card.child(
+            row()
+                .key("pi-dialog-footer")
+                .w_full()
+                .padding(16.0)
+                .gap(8.0)
+                .child(spacer())
+                .child(ghost(p, "pi-dialog-cancel", "Dismiss", Answer::Cancelled, true)),
+        ),
+    };
+
+    Some(sized_modal("pi-dialog", p, size, fit, win, card))
+}
+
+/// Forms keep `layer-01`; searchable lists and pickers keep the base surface (Desktop's
+/// `DialogKind`).
+fn kind(request: &UiRequest) -> DialogKind {
+    match &request.body {
+        UiBody::Select { .. } => DialogKind::List,
+        _ => DialogKind::Form,
+    }
+}
+
+/// Where a dock row's mark (a radio, a tick, an ordinal) starts: the row's own `px(8)`. A dock's
+/// title sits on this column, over the marks rather than over their text.
+const ROW_MARK_INSET: f32 = 8.0;
+
+/// Where a dock row's text starts: its `px(8)` + the 14 pt mark + the 8 pt gap. Prose that sits
+/// *outside* a row (the question's note, a free-text field and its label) is inset to this column
+/// so every left text edge in the dock lines up (`docs/pitfalls.md` #55).
+const ROW_TEXT_INSET: f32 = 30.0;
+
+/// A row's grey half: 12/18, one step down from the label's 13/16 — prose, not a label.
+const OPTION_NOTE: rune::TextStyle = rune::TextStyle::new(12.0, 440.0).lh(18.0);
+
+/// A rich question carried over `ctx.ui.editor`, the one method whose payload is free text.
+///
+/// pi's RPC UI has `select` (single choice), `input` (one line), `editor` (multi-line) and
+/// `confirm`; it has no multi-select and no "choose or type". So a richer question travels as
+/// **JSON in an `editor`'s prefill**, under a title that names the convention:
+///
+/// ```text
+/// title:    "pi:ui:v1"
+/// prefill:  {"kind":"multi","question":"…","options":[{"label":"A","description":"…"}],
+///            "allow_input":true,"input_label":"补充描述"}
+/// answer:   {"kind":"multi","selected":["A","C"],"text":"…"}      (as the editor's value)
+/// ```
+///
+/// Five shapes fall out of two fields: `kind` (`single` / `multi` / `text`) and `allow_input`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichAsk {
+    pub kind: RichKind,
+    pub question: String,
+    pub note: String,
+    pub options: Vec<RichOption>,
+    /// A free-text answer beside the list ("choose one *or* type your own").
+    pub allow_input: bool,
+    pub input_label: String,
+    /// Rows the user has ticked (multi) or the row they picked (single).
+    pub selected: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RichKind {
+    Single,
+    Multi,
+    /// No list: just the field.
+    Text,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// The convention's title. Versioned so a later shape can coexist.
+pub const RICH_TITLE: &str = "pi:ui:v1";
+
+impl RichAsk {
+    /// Unpacks an `editor` request that carries the convention, or `None` for an ordinary editor.
+    pub fn parse(request: &UiRequest) -> Option<RichAsk> {
+        let UiBody::Editor { title, prefill } = &request.body else {
+            return None;
+        };
+        if title.trim() != RICH_TITLE {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(prefill.as_deref()?).ok()?;
+        let kind = match value.get("kind").and_then(serde_json::Value::as_str) {
+            Some("multi") => RichKind::Multi,
+            Some("text") => RichKind::Text,
+            _ => RichKind::Single,
+        };
+        let options = value
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        if let Some(text) = item.as_str() {
+                            let (label, description) = split_option(text);
+                            RichOption { label, description }
+                        } else {
+                            RichOption {
+                                label: item
+                                    .get("label")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                description: item
+                                    .get("description")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            }
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(RichAsk {
+            kind,
+            question: value
+                .get("question")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            note: value
+                .get("note")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            options,
+            allow_input: value
+                .get("allow_input")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            input_label: value
+                .get("input_label")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("补充说明")
+                .to_owned(),
+            selected: Vec::new(),
+        })
+    }
+
+    /// Ticks or unticks row `at`: one choice for `single`, any number for `multi`.
+    pub fn toggle(&mut self, at: usize) {
+        if at >= self.options.len() {
+            return;
+        }
+        match self.kind {
+            RichKind::Single => {
+                self.selected = vec![at];
+            }
+            RichKind::Multi => {
+                if let Some(open) = self.selected.iter().position(|row| *row == at) {
+                    self.selected.remove(open);
+                } else {
+                    self.selected.push(at);
+                }
+            }
+            RichKind::Text => {}
+        }
+    }
+
+    /// Whether Continue would send something.
+    pub fn ready(&self, typed: &str) -> bool {
+        match self.kind {
+            RichKind::Text => !typed.trim().is_empty(),
+            _ if self.allow_input && !typed.trim().is_empty() => true,
+            _ => !self.selected.is_empty(),
+        }
+    }
+
+    /// The answer the extension receives as the editor's value.
+    pub fn answer(&self, typed: &str) -> String {
+        let selected: Vec<&str> = self
+            .selected
+            .iter()
+            .filter_map(|at| self.options.get(*at))
+            .map(|option| option.label.as_str())
+            .collect();
+        serde_json::json!({
+            "kind": match self.kind {
+                RichKind::Single => "single",
+                RichKind::Multi => "multi",
+                RichKind::Text => "text",
+            },
+            "selected": selected,
+            "text": typed.trim(),
+        })
+        .to_string()
+    }
+}
+
+/// An option the user may answer by typing instead (`Other…`, `其他`, `自定义`).
+///
+/// pi's `select` has no "custom" flag, so this is a **convention** the client honours: an
+/// extension that offers one of these labels gets a field in the same dock, and the typed text is
+/// returned as the select's value. A server-side `custom` flag would retire it.
+pub fn is_other(option: &str) -> bool {
+    let head = option
+        .split(['—', '–', '：', ':'])
+        .next()
+        .unwrap_or(option)
+        .trim();
+    matches!(
+        head.to_ascii_lowercase().as_str(),
+        "other" | "other..." | "other…" | "custom" | "custom..." | "custom…" | "something else"
+    ) || matches!(head, "其他" | "其它" | "其他…" | "自定义" | "其他选项")
+}
+
+/// `label — description` split for a two-part row. The separators are the ones prose uses; a path
+/// like `fix/jitter` has none, so it stays one part.
+pub fn split_option(option: &str) -> (String, String) {
+    for sep in [" — ", " – ", " - ", "：", ": "] {
+        if let Some((head, note)) = option.split_once(sep) {
+            return (head.trim().to_owned(), note.trim().to_owned());
+        }
+    }
+    (option.trim().to_owned(), String::new())
+}
+
+/// What a press on a dialog control means.
+#[derive(Clone, Debug)]
+pub enum Answer {
+    Confirmed(bool),
+    /// Back from a typed answer to the list it came from.
+    Back,
+    /// A rich question's Continue: the ticks and the field become one JSON value.
+    Submit,
+    /// The option at this index of a `select`.
+    Option(usize),
+    /// `input` / `editor`: send the field's text.
+    Value,
+    Cancelled,
+}
+
+pub(crate) fn ghost(p: &Pal, key: &str, label: &str, answer: Answer, autofocus: bool) -> El {
+    let k = kit(p);
+    let mut b = button(label, ButtonVariant::Ghost)
+        .on_press(move |s: &mut State, tx: &mut Tx| crate::dialog::answer(s, answer.clone(), tx))
+        .build(&k)
+        .key(key);
+    if autofocus {
+        b = b.autofocus();
+    }
+    b
+}
+
+pub(crate) fn filled(p: &Pal, key: &str, label: &str, answer: Answer) -> El {
+    let k = kit(p);
+    button(label, ButtonVariant::Contrast)
+        .on_press(move |s: &mut State, tx: &mut Tx| crate::dialog::answer(s, answer.clone(), tx))
+        .build(&k)
+        .key(key)
+}
+
+/// A `text-input-v2` field: 32 tall, 8 in from each side, 6 pt corners, `layer-02` on a hairline.
+/// Multi-line (`editor`) grows instead, to the same `180 pt` cap the composer uses.
+fn field_box(p: &Pal, edit: &rune::TextEdit, multiline: bool, hint: Option<&str>) -> El {
+    let input = opencode_ui::style::field(edit, BODY)
+        .key("pi-dialog-field")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .selection_style(p.field_selection)
+        // Route edits back to the request's answer. `on_edit_opt` rather than `on_edit`: the
+        // card can close under a keystroke that was already queued, and the closure must not
+        // panic on a dialog that is gone.
+        .on_edit_opt(|s: &mut State| s.dialog.as_mut().map(|dialog| &mut dialog.answer))
+        .return_inserts_newline(multiline)
+        .on_submit(|s: &mut State, tx: &mut Tx| answer(s, Answer::Value, tx));
+    let input = match hint {
+        Some(hint) if !hint.is_empty() => input.placeholder(hint, p.faint),
+        _ => input,
+    };
+    if multiline {
+        col()
+            .w_full()
+            .min_h(120.0)
+            .max_h(180.0)
+            .padding(8.0)
+            .radius(6.0)
+            .fill(p.layer2)
+            .border(1.0, p.border)
+            .clip_soft(6.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false })
+            .child(input)
+    } else {
+        row()
+            .w_full()
+            .h(32.0)
+            .px(8.0)
+            .radius(6.0)
+            .fill(p.layer2)
+            .border(1.0, p.border)
+            .center_y()
+            .child(input)
+    }
+}
+
+/// The reply a dialog's control produces, owned so it can be inspected and sent separately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Value(String),
+    Confirmed(bool),
+    Cancelled,
+}
+
+impl Reply {
+    /// The wire form pi reads.
+    pub fn wire(&self) -> pi_protocol::ui::UiResponse<'_> {
+        match self {
+            Reply::Value(value) => pi_protocol::ui::UiResponse::Value(value),
+            Reply::Confirmed(confirmed) => pi_protocol::ui::UiResponse::Confirmed(*confirmed),
+            Reply::Cancelled => pi_protocol::ui::UiResponse::Cancelled,
+        }
+    }
+}
+
+/// Closes the open dialog and says what to send: the request `id` and the reply.
+///
+/// Every path produces a reply. Dropping the request instead would leave pi's extension blocked
+/// until its own timeout, so a `select` with a stale index answers `cancelled` rather than nothing.
+pub fn take_answer(state: &mut State, answer: Answer) -> Option<(String, Reply)> {
+    let mut dialog = state.dialog.take()?;
+    let reply = match answer {
+        Answer::Confirmed(confirmed) => Reply::Confirmed(confirmed),
+        Answer::Submit => match &dialog.rich {
+            Some(rich) => Reply::Value(rich.answer(dialog.answer.text.as_str())),
+            None => Reply::Value(dialog.answer.text.clone()),
+        },
+        // Back to the options: the card stays up, the field goes away.
+        Answer::Back => {
+            dialog.typing = false;
+            state.dialog = Some(dialog);
+            return None;
+        }
+        Answer::Option(at) => match &dialog.request.body {
+            UiBody::Select { options, .. } => {
+                options.get(at).cloned().map_or(Reply::Cancelled, Reply::Value)
+            }
+            _ => Reply::Cancelled,
+        },
+        // An empty answer is still an answer: pi's `input` accepts `""`, and only the user can
+        // say whether that means "nothing" or "clear it".
+        Answer::Value => Reply::Value(dialog.answer.text.clone()),
+        Answer::Cancelled => Reply::Cancelled,
+    };
+    Some((dialog.request.id.clone(), reply))
+}
+
+/// Switches a `select` dock from its list to a field ("Other…"). The caller settles the frame.
+pub fn start_typing(state: &mut State) {
+    if let Some(dialog) = state.dialog.as_mut() {
+        dialog.typing = true;
+        dialog.answer = rune::TextEdit::default();
+    }
+    state.menu_index = 0;
+    state.touch_chrome();
+}
+
+/// Answers the open dialog: writes the response pi is blocked on, then closes the card.
+pub fn answer(state: &mut State, answer: Answer, tx: &mut Tx) {
+    let Some((id, reply)) = take_answer(state, answer) else {
+        return;
+    };
+    if let Some(supervisor) = state.supervisor.as_mut() {
+        supervisor.reply_ui(&id, reply.wire());
+    }
+    // A surface that is going away takes no travel.
+    tx.instant();
+    state.touch_chrome();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pi_protocol::ui::UiRequest;
+    use serde_json::json;
+
+    fn request(value: serde_json::Value) -> UiRequest {
+        UiRequest::from_value(&value).expect("a routable request")
+    }
+
+    #[test]
+    fn a_confirmation_fits_its_content_at_the_normal_size() {
+        let r = request(json!({
+            "type":"extension_ui_request","id":"u1","method":"confirm",
+            "title":"Allow running tests?","message":"This runs `cargo test`."
+        }));
+        assert_eq!(size(&r), (DialogSize::Normal, Fit::Content));
+        assert!(matches!(kind(&r), DialogKind::Form));
+    }
+
+    #[test]
+    fn a_select_takes_the_large_list_card() {
+        let r = request(json!({
+            "type":"extension_ui_request","id":"u2","method":"select",
+            "title":"Pick one","options":["a","b"]
+        }));
+        assert_eq!(size(&r), (DialogSize::Large, Fit::Fixed));
+        assert!(matches!(kind(&r), DialogKind::List));
+    }
+
+    fn rich_request(kind: &str, allow_input: bool) -> UiRequest {
+        let payload = json!({
+            "kind": kind,
+            "question": "采用哪种实施方式？",
+            "note": "选择之后我会按这个方案推进。",
+            "options": ["A — 快速开始", "B — 平衡推进", {"label":"C","description":"稳妥实施"}],
+            "allow_input": allow_input,
+            "input_label": "补充说明"
+        });
+        request(json!({
+            "type":"extension_ui_request","id":"r1","method":"editor",
+            "title":"pi:ui:v1","prefill":payload.to_string()
+        }))
+    }
+
+    #[test]
+    fn a_rich_question_is_unpacked_from_an_editor() {
+        let rich = RichAsk::parse(&rich_request("multi", true)).expect("the convention");
+        assert_eq!(rich.kind, RichKind::Multi);
+        assert!(rich.allow_input);
+        assert_eq!(rich.options.len(), 3);
+        assert_eq!(rich.options[0].label, "A");
+        assert_eq!(rich.options[0].description, "快速开始");
+        assert_eq!(rich.options[2].description, "稳妥实施", "object options carry a description");
+        assert_eq!(rich.input_label, "补充说明");
+        assert!(docked(&rich_request("multi", true)), "a rich question docks");
+    }
+
+    #[test]
+    fn an_ordinary_editor_is_not_the_convention() {
+        let plain = request(json!({
+            "type":"extension_ui_request","id":"e1","method":"editor","title":"Edit notes","prefill":"x"
+        }));
+        assert!(RichAsk::parse(&plain).is_none());
+        assert!(!docked(&plain), "a plain editor keeps the modal");
+    }
+
+    #[test]
+    fn single_replaces_the_choice_and_multi_toggles_it() {
+        let mut rich = RichAsk::parse(&rich_request("single", false)).expect("the convention");
+        rich.toggle(0);
+        rich.toggle(2);
+        assert_eq!(rich.selected, vec![2], "single keeps one");
+
+        let mut rich = RichAsk::parse(&rich_request("multi", false)).expect("the convention");
+        rich.toggle(0);
+        rich.toggle(2);
+        rich.toggle(2);
+        assert_eq!(rich.selected, vec![0], "multi toggles");
+    }
+
+    #[test]
+    fn the_answer_carries_the_ticks_and_the_field_as_json() {
+        let mut rich = RichAsk::parse(&rich_request("multi", true)).expect("the convention");
+        rich.toggle(0);
+        rich.toggle(2);
+        let value: serde_json::Value = serde_json::from_str(&rich.answer("  补充一点 ")).expect("json");
+        assert_eq!(value["kind"], json!("multi"));
+        assert_eq!(value["selected"], json!(["A", "C"]));
+        assert_eq!(value["text"], json!("补充一点"), "the field is trimmed");
+        // Continue sends nothing until something is ticked — or typed, when the question offers
+        // a field. Without `allow_input` there is no field to type into.
+        let empty = RichAsk::parse(&rich_request("multi", false)).expect("the convention");
+        assert!(!empty.ready(""));
+        assert!(!empty.ready("只说一句"), "no field is offered here");
+        let with_field = RichAsk::parse(&rich_request("multi", true)).expect("the convention");
+        assert!(with_field.ready("只说一句"));
+    }
+
+    #[test]
+    fn an_option_splits_into_a_label_and_its_description() {
+        assert_eq!(
+            split_option("A — 方案 A：快速开始，优先验证核心流程。"),
+            ("A".to_owned(), "方案 A：快速开始，优先验证核心流程。".to_owned())
+        );
+        assert_eq!(split_option("main"), ("main".to_owned(), String::new()));
+        // A path's slash is not a separator.
+        assert_eq!(split_option("fix/jitter"), ("fix/jitter".to_owned(), String::new()));
+    }
+
+    #[test]
+    fn the_other_row_is_recognised_in_every_shape_a_model_writes() {
+        for option in [
+            "Other…",
+            "Other...",
+            "Other — type your own",
+            "Custom…",
+            "其他",
+            "自定义 — 我来说明",
+        ] {
+            assert!(is_other(option), "{option} should offer typing");
+        }
+        for option in ["main", "A — 方案 A", "fix/jitter", "Otherwise"] {
+            assert!(!is_other(option), "{option} is a normal choice");
+        }
+    }
+
+    #[test]
+    fn taking_other_switches_the_dock_to_a_field() {
+        let mut state = State::default();
+        state.dialog = Some(crate::state::Dialog {
+            request: request(json!({
+                "type":"extension_ui_request","id":"u9","method":"select",
+                "title":"Pick","options":["A","Other…"]
+            })),
+            answer: rune::TextEdit::default(),
+            typing: false,
+            rich: None,
+        });
+        // The row is the last option; the dock turns into a field without answering.
+        start_typing(&mut state);
+        let dialog = state.dialog.as_ref().expect("still open");
+        assert!(dialog.typing);
+
+        state.dialog.as_mut().expect("open").answer = rune::TextEdit::new("我想选 D");
+        let (id, reply) = take_answer(&mut state, Answer::Value).expect("an answer");
+        assert_eq!(id, "u9");
+        assert_eq!(reply, Reply::Value("我想选 D".into()));
+    }
+
+    #[test]
+    fn the_typed_text_reaches_the_extension_through_the_wire_reply() {
+        // The chain the user asked about: the field → the dock's answer JSON → pi's
+        // `extension_ui_response` → the extension's tool result → the model's context.
+        let mut state = State::default();
+        state.dialog = Some(crate::state::Dialog {
+            request: request(json!({
+                "type":"extension_ui_request","id":"wire-1","method":"editor","title":"pi:ui:v1",
+                "prefill": json!({
+                    "kind":"single",
+                    "question":"接下来你想让我重点讲解哪一类内容？",
+                    "options":["项目代码与架构梳理","报错原因与调试思路"],
+                    "allow_input":true,
+                    "input_label":"也可以直接输入具体的问题"
+                }).to_string()
+            })),
+            answer: rune::TextEdit::new("test test 1"),
+            typing: false,
+            rich: None,
+        });
+        let rich = RichAsk::parse(&state.dialog.as_ref().expect("open").request).expect("convention");
+        state.dialog.as_mut().expect("open").rich = Some(rich);
+
+        let (id, reply) = take_answer(&mut state, Answer::Submit).expect("an answer");
+        assert_eq!(id, "wire-1");
+        let Reply::Value(json) = reply else { panic!("expected a value reply") };
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["text"], json!("test test 1"), "the field is what pi receives");
+        assert_eq!(value["selected"], json!([]), "nothing was ticked");
+    }
+
+    #[test]
+    fn back_returns_to_the_list_without_answering() {
+        let mut state = State::default();
+        state.dialog = Some(crate::state::Dialog {
+            request: request(json!({
+                "type":"extension_ui_request","id":"u10","method":"select","title":"Pick","options":["A"]
+            })),
+            answer: rune::TextEdit::default(),
+            typing: true,
+            rich: None,
+        });
+        assert!(take_answer(&mut state, Answer::Back).is_none());
+        let dialog = state.dialog.as_ref().expect("the list is back");
+        assert!(!dialog.typing);
+    }
+
+    #[test]
+    fn a_confirmation_answers_yes_or_no() {
+        let mut state = State::default();
+        state.dialog = Some(crate::state::Dialog {
+            request: request(json!({
+                "type":"extension_ui_request","id":"u1","method":"confirm","title":"Sure?","message":""
+            })),
+            answer: rune::TextEdit::default(),
+            typing: false,
+            rich: None,
+        });
+        let (id, reply) = take_answer(&mut state, Answer::Confirmed(true)).expect("an open dialog");
+        assert_eq!(id, "u1");
+        assert_eq!(reply, Reply::Confirmed(true));
+        assert!(state.dialog.is_none(), "the card must close");
+    }
+
+    #[test]
+    fn a_select_answers_with_the_chosen_label_by_value() {
+        let mut state = State::default();
+        state.dialog = Some(crate::state::Dialog {
+            request: request(json!({
+                "type":"extension_ui_request","id":"u2","method":"select",
+                "title":"Pick","options":["main","feat/dialog"]
+            })),
+            answer: rune::TextEdit::default(),
+            typing: false,
+            rich: None,
+        });
+        let (_, reply) = take_answer(&mut state, Answer::Option(1)).expect("an open dialog");
+        assert_eq!(reply, Reply::Value("feat/dialog".into()));
+    }
+
+    #[test]
+    fn a_stale_select_index_answers_cancelled_not_nothing() {
+        let mut state = State::default();
+        state.dialog = Some(crate::state::Dialog {
+            request: request(json!({
+                "type":"extension_ui_request","id":"u2","method":"select","title":"Pick","options":["a"]
+            })),
+            answer: rune::TextEdit::default(),
+            typing: false,
+            rich: None,
+        });
+        let (_, reply) = take_answer(&mut state, Answer::Option(9)).expect("an open dialog");
+        assert_eq!(reply, Reply::Cancelled);
+    }
+
+    #[test]
+    fn an_input_answers_with_its_field_text() {
+        let mut state = State::default();
+        state.dialog = Some(crate::state::Dialog {
+            request: request(json!({
+                "type":"extension_ui_request","id":"u3","method":"input","title":"Name"
+            })),
+            answer: rune::TextEdit::new("feat/dialog"),
+            typing: false,
+            rich: None,
+        });
+        let (_, reply) = take_answer(&mut state, Answer::Value).expect("an open dialog");
+        assert_eq!(reply, Reply::Value("feat/dialog".into()));
+    }
+
+    #[test]
+    fn an_editor_gets_the_tall_card() {
+        let r = request(json!({
+            "type":"extension_ui_request","id":"u3","method":"editor","title":"Edit","prefill":"x"
+        }));
+        assert_eq!(size(&r), (DialogSize::Tall, Fit::Content));
+    }
+}

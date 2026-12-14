@@ -1,0 +1,356 @@
+//! Maps pi's persisted messages onto `opencode-kit`'s model, so the vendored-by-path
+//! `session-view` timeline renders a pi session.
+//!
+//! This is the seam that makes reuse possible at all: `session-view` is written against
+//! [`opencode_kit::model::Transcript`], and that model's constructors — `prepare_page`,
+//! `Parts::from_vec`, `ProseText::settled`, `Part::tool` — are public. Nothing in
+//! `opencode-rune` needs patching to accept pi data.
+//!
+//! # What pi gives, and what this needs
+//!
+//! | pi | here |
+//! |---|---|
+//! | `message.role == "user"`, `content: string \| Block[]` | `Message::User` |
+//! | `role == "assistant"`, blocks of `text` / `thinking` / `toolCall` | `Message::Assistant` with `Part`s |
+//! | `role == "toolResult"`, `toolCallId` | folded into the call's `Part::Tool` payload |
+//! | `role == "custom"` / `"bashExecution"` | not mapped yet (see [`skipped`]) |
+//!
+//! Two invariants the timeline relies on:
+//!
+//! * **ids must be unique and non-empty**, and `prepare_page` rejects the page otherwise. pi
+//!   messages carry no id on the wire, so the caller passes the *session entry* id — which is also
+//!   what makes a row's identity stable across a re-read.
+//! * **a finished message must say so.** `Assistant::completed` left empty makes the timeline draw
+//!   a live "Working" tail on a reply that ended long ago.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+use opencode_kit::model::{
+    Assistant, Message, OptTimestamp, Part, Parts, ProseText, ReasoningText, ToolPayload,
+    ToolStatus, Transcript,
+};
+use serde_json::Value;
+
+/// One pi entry to map: its session-entry id and the message it holds.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry<'a> {
+    /// The session entry id (`get_entries`/session JSONL `id`). Must be unique and non-empty.
+    pub id: &'a str,
+    /// The `message` value: `{ role, content, timestamp, usage?, stopReason?, ... }`.
+    pub message: &'a Value,
+}
+
+/// Why a page could not become a transcript.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AdapterError {
+    /// Nothing in the page maps to a row. The report still says what was skipped and why, so a UI
+    /// can explain an empty session instead of showing a blank one.
+    #[error("nothing in this page maps to a transcript row")]
+    NothingMapped { skipped: Vec<Skipped> },
+    /// `prepare_page` refused the page: duplicate or empty ids. A caller that minted ids itself
+    /// (rather than using session entry ids) is the usual cause.
+    #[error("the timeline refused {messages} messages: ids must be unique and non-empty")]
+    Refused { messages: usize },
+}
+
+/// Roles this adapter does not map yet, and why. Kept explicit so a UI can count them rather than
+/// silently dropping content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skipped {
+    /// A `custom` message from an extension (`customType` in the entry).
+    Custom,
+    /// A `bashExecution` message from pi's own `bash` command.
+    BashExecution,
+    /// A `toolResult` that matched no `toolCall`.
+    OrphanToolResult,
+    /// A message with no role this adapter knows.
+    UnknownRole,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub messages: usize,
+    pub skipped: Vec<Skipped>,
+}
+
+/// Builds a transcript for `session`.
+///
+/// Messages are mapped in order; a tool result is attached to its call wherever that call lives,
+/// so a `toolResult` that arrives after later messages still fills the right row.
+pub fn build(session: &str, entries: &[Entry<'_>]) -> Result<(Transcript, Report), AdapterError> {
+    let outputs = tool_outputs(entries);
+    let mut report = Report::default();
+    let mut messages = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let role = entry.message.get("role").and_then(Value::as_str).unwrap_or_default();
+        match role {
+            "user" => {
+                let text = user_text(entry.message);
+                messages.push(Message::User {
+                    id: entry.id.to_owned(),
+                    text: ProseText::settled(&text),
+                });
+            }
+            "assistant" => {
+                messages.push(Message::Assistant(assistant(entry, &outputs)));
+            }
+            "toolResult" => {
+                if !outputs.contains_key(entry.id) && tool_call_id(entry.message).is_none() {
+                    report.skipped.push(Skipped::OrphanToolResult);
+                }
+            }
+            "custom" => report.skipped.push(Skipped::Custom),
+            "bashExecution" => report.skipped.push(Skipped::BashExecution),
+            _ => report.skipped.push(Skipped::UnknownRole),
+        }
+    }
+
+    report.messages = messages.len();
+    if messages.is_empty() {
+        return Err(AdapterError::NothingMapped { skipped: report.skipped });
+    }
+    match Transcript::prepare_page(session.to_owned(), messages) {
+        Ok(transcript) => Ok((transcript, report)),
+        Err(refused) => Err(AdapterError::Refused { messages: refused.len() }),
+    }
+}
+
+/// Tool outputs by call id, so an assistant's `toolCall` block can carry what the call returned.
+fn tool_outputs(entries: &[Entry<'_>]) -> std::collections::HashMap<String, Output> {
+    let mut out = std::collections::HashMap::new();
+    for entry in entries {
+        if entry.message.get("role").and_then(Value::as_str) != Some("toolResult") {
+            continue;
+        }
+        let Some(id) = tool_call_id(entry.message) else {
+            continue;
+        };
+        out.insert(
+            id.to_owned(),
+            Output {
+                text: content_text(entry.message),
+                is_error: entry
+                    .message
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            },
+        );
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct Output {
+    text: String,
+    is_error: bool,
+}
+
+fn tool_call_id(message: &Value) -> Option<&str> {
+    message
+        .get("toolCallId")
+        .or_else(|| message.get("tool_call_id"))
+        .and_then(Value::as_str)
+}
+
+fn user_text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| match block.get("type").and_then(Value::as_str) {
+                Some("text") => block.get("text").and_then(Value::as_str),
+                Some("image") => Some("[image]"),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The visible text of a message whose content is a block list (a tool result, a custom message).
+fn content_text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn timestamp(message: &Value) -> i64 {
+    message.get("timestamp").and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn assistant(entry: &Entry<'_>, outputs: &std::collections::HashMap<String, Output>) -> Assistant {
+    let message = entry.message;
+    let mut parts = Vec::new();
+
+    if let Some(Value::Array(blocks)) = message.get("content") {
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    let text = block.get("text").and_then(Value::as_str).unwrap_or_default();
+                    parts.push(Part::Text { text: ProseText::settled(text) });
+                }
+                Some("thinking") => {
+                    let text = block.get("thinking").and_then(Value::as_str).unwrap_or_default();
+                    parts.push(Part::Reasoning {
+                        text: ReasoningText::settled(text),
+                        started: 0,
+                        completed: OptTimestamp::NONE,
+                    });
+                }
+                Some("toolCall") => {
+                    let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    let input = block.get("arguments").cloned().unwrap_or(Value::Null);
+                    let output = outputs.get(id);
+                    // A call with no result never finished: pi either is still running it or the
+                    // turn was interrupted, and the timeline draws both differently.
+                    let status = match output {
+                        None => ToolStatus::Running,
+                        Some(output) if output.is_error => ToolStatus::Error,
+                        Some(_) => ToolStatus::Completed,
+                    };
+                    let metadata = match output {
+                        Some(output) => serde_json::json!({
+                            "output": output.text,
+                            "metadata": { "isError": output.is_error },
+                        }),
+                        None => Value::Null,
+                    };
+                    parts.push(Part::tool(id, name, status, Vec::new(), ToolPayload::new(name, input, metadata)));
+                }
+                // Images and unknown blocks: the timeline has its own image rows, which need
+                // decoded media the adapter does not own.
+                _ => {}
+            }
+        }
+    }
+
+    let mut assistant = Assistant {
+        id: entry.id.to_owned(),
+        parts: Parts::from_vec(parts),
+        created: timestamp(message),
+        completed: OptTimestamp::some(timestamp(message)),
+        ..Assistant::default()
+    };
+    if let Some(usage) = message.get("usage") {
+        assistant.cost = usage
+            .get("cost")
+            .and_then(|cost| cost.get("total"))
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| usage.get("cost").and_then(Value::as_f64).unwrap_or(0.0));
+    }
+    assistant
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entry<'a>(id: &'a str, message: &'a Value) -> Entry<'a> {
+        Entry { id, message }
+    }
+
+    #[test]
+    fn a_user_turn_and_a_reply_become_two_messages() {
+        let user = json!({"role":"user","content":"what is in src?","timestamp":10});
+        let assistant = json!({
+            "role":"assistant","timestamp":20,
+            "content":[{"type":"text","text":"Two files."}]
+        });
+        let (transcript, report) =
+            build("s1", &[entry("e1", &user), entry("e2", &assistant)]).expect("mapped");
+        assert_eq!(report.messages, 2);
+        assert_eq!(transcript.messages.len(), 2);
+        assert!(report.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_tool_result_fills_its_call() {
+        let assistant = json!({
+            "role":"assistant","timestamp":20,
+            "content":[
+                {"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"}},
+                {"type":"text","text":"done"}
+            ]
+        });
+        let result = json!({
+            "role":"toolResult","timestamp":21,"toolCallId":"c1",
+            "content":[{"type":"text","text":"main.rs"}],"isError":false
+        });
+        let (transcript, _) = build("s1", &[entry("a", &assistant), entry("r", &result)])
+            .expect("mapped");
+
+        let Message::Assistant(reply) = &transcript.messages[0] else {
+            panic!("expected an assistant message")
+        };
+        assert_eq!(reply.parts.len(), 2, "tool call and trailing text");
+        let Part::Tool(tool) = &reply.parts.clone().into_iter().next().expect("a part") else {
+            panic!("expected a tool part")
+        };
+        assert_eq!(&*tool.id, "c1");
+        assert_eq!(tool.status, ToolStatus::Completed);
+    }
+
+    #[test]
+    fn an_unfinished_call_stays_running() {
+        let assistant = json!({
+            "role":"assistant","timestamp":20,
+            "content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{}}]
+        });
+        let (transcript, _) = build("s1", &[entry("a", &assistant)]).expect("mapped");
+        let Message::Assistant(reply) = &transcript.messages[0] else { panic!() };
+        let Part::Tool(tool) = &reply.parts.clone().into_iter().next().expect("a part") else {
+            panic!()
+        };
+        assert_eq!(tool.status, ToolStatus::Running);
+    }
+
+    #[test]
+    fn a_finished_reply_is_not_left_streaming() {
+        // The timeline draws a "Working" tail on any assistant message without `completed`.
+        let assistant = json!({"role":"assistant","timestamp":33,"content":[{"type":"text","text":"hi"}]});
+        let (transcript, _) = build("s1", &[entry("a", &assistant)]).expect("mapped");
+        let Message::Assistant(reply) = &transcript.messages[0] else { panic!() };
+        assert_eq!(reply.completed.get(), Some(33));
+    }
+
+    #[test]
+    fn unmapped_roles_are_counted_not_dropped_silently() {
+        let custom = json!({"role":"custom","content":"note from an extension","timestamp":1});
+        let bash = json!({"role":"bashExecution","content":[{"type":"text","text":"$ ls"}],"timestamp":2});
+        let refused = build("s1", &[entry("c", &custom), entry("b", &bash)]);
+        match refused {
+            Err(AdapterError::NothingMapped { skipped }) => {
+                assert_eq!(skipped, vec![Skipped::Custom, Skipped::BashExecution]);
+            }
+            other => panic!("expected NothingMapped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_are_refused_rather_than_rendered() {
+        let first = json!({"role":"user","content":"a","timestamp":1});
+        let second = json!({"role":"user","content":"b","timestamp":2});
+        let refused = build("s1", &[entry("same", &first), entry("same", &second)]);
+        assert!(
+            matches!(refused, Err(AdapterError::Refused { messages: 2 })),
+            "got {refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_page_says_so() {
+        assert!(matches!(build("s1", &[]), Err(AdapterError::NothingMapped { .. })));
+    }
+}

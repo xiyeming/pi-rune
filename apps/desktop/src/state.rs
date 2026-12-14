@@ -1,0 +1,879 @@
+//! The client's state, built on OpenCode's transcript model.
+//!
+//! The transcript is [`opencode_kit::model::Transcript`] rather than a bespoke type, because that
+//! is what the reused timeline renders. Its constructors and mutators are public, so pi's events
+//! fold into it directly:
+//!
+//! * `Transcript::messages` is public, so rows append in place and `bump_structural_rev` tells the
+//!   timeline the row structure moved.
+//! * `Parts::update`/`set` bump a part's generation, so a streamed word repaints one block.
+//! * `ProseText::push_str` appends without reallocating the accumulated reply, and `settle()` marks
+//!   it finished.
+//!
+//! Two invariants still hold from the earlier model, and for the same reasons:
+//! **`message_end` is authoritative** (it replaces whatever deltas built), and **ids are the
+//! session entry's or a minted stable one** — `prepare_page` and the row memo both depend on them.
+
+
+
+use opencode_kit::model::{
+    Assistant, Attachment, Message, ModelRef, OptTimestamp, Part, Parts, ProseText, Transcript,
+};
+use pi_supervisor::Supervisor;
+use rune::TextEdit;
+use session_view::pickers::Pickers;
+
+/// How many transcript rows the window keeps.
+///
+/// A session can run for days, and every row holds its text and its parts. pi can re-read older
+/// entries, so holding them all buys nothing a scroll cannot re-fetch.
+pub const MAX_MESSAGES: usize = 2_000;
+
+/// Rows are dropped in batches rather than one per push: draining a `Vec` from the front is O(n),
+/// and doing it on every message would be quadratic over a long session.
+const EVICT_SLACK: usize = 256;
+
+/// How many refused dialogs may wait to be answered.
+pub const MAX_PENDING_CANCELS: usize = 32;
+
+/// A notice's own button: what pressing it should do (`ToastAction::Custom`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// Open the file the client just wrote, in whatever the desktop opens `.html` with.
+    Open(std::path::PathBuf),
+    /// Show it in the file manager.
+    Reveal(std::path::PathBuf),
+    /// Put a hidden session back in the list.
+    Unhide(std::path::PathBuf),
+}
+
+/// A text widget an extension set, and where it asked for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Widget {
+    pub lines: Vec<String>,
+    pub placement: pi_protocol::ui::WidgetPlacement,
+}
+
+/// A session row in flight: `from` is fixed for the gesture, `to` follows the pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionDrag {
+    pub from: usize,
+    pub to: usize,
+}
+
+/// A confirmation card: the client's own decision, not pi's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirm {
+    pub title: String,
+    /// What the card is about, on its own line (a project name, a session title).
+    pub subject: String,
+    /// A path or a count, shown quiet under the subject.
+    pub detail: String,
+    /// What happens, in one sentence — including what does **not**.
+    pub note: String,
+    /// The button's label ("Remove", "Delete").
+    pub ok: String,
+    /// The button is destructive: red, and the card says so.
+    pub danger: bool,
+    pub action: ConfirmAction,
+}
+
+/// What a confirmed card does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmAction {
+    /// Forget a project: the directory and its sessions stay.
+    ForgetProject(std::path::PathBuf),
+    /// Hide a session from the list: the file stays.
+    HideSession(std::path::PathBuf),
+    /// Delete a session's file for good.
+    DeleteSession(std::path::PathBuf),
+    /// Stop pi and return to the home page. The project stays in the list.
+    CloseProject,
+}
+
+/// An export that has to wait for its session to be loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingExport {
+    /// The session file pi must be showing first.
+    pub session: String,
+    /// The file the user picked in the save dialog.
+    pub output: String,
+}
+
+/// A connection problem worth showing: process death, a refused command, a bad frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fault {
+    pub message: String,
+    /// Seconds until the supervisor tries again, when it will.
+    pub retry_in: Option<f64>,
+}
+
+/// Who the user is talking as, for the header.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Identity {
+    pub session_id: Option<String>,
+    /// The session's file, which is how the sidebar marks the open one.
+    pub session_file: Option<String>,
+    pub session_name: Option<String>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub context_percent: Option<f64>,
+    /// The session's running cost in US dollars (`get_session_stats`).
+    pub cost: Option<f64>,
+}
+
+/// An extension dialog waiting on the user. pi blocks that extension until it is answered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dialog {
+    pub request: pi_protocol::ui::UiRequest,
+    /// Free-text answer for `input` / `editor`, and for a `select` the user is answering by
+    /// typing ("Other…").
+    pub answer: TextEdit,
+    /// A `select` whose list offered "Other…" and the user took it: the dock shows a field
+    /// instead of the rows, and the typed text becomes the answer.
+    pub typing: bool,
+    /// An `editor` carrying the rich-question convention (`pi:ui:v1`): single, multi, or text,
+    /// each optionally with a free-text answer beside it.
+    pub rich: Option<crate::dialog::RichAsk>,
+}
+
+pub struct State {
+    pub supervisor: Option<Supervisor>,
+    pub identity: Identity,
+    /// The one session this window shows. The reused timeline asks for it by name.
+    pub session_id: String,
+    pub transcript: Transcript,
+    /// Index into `transcript.messages` of the assistant turn still streaming.
+    pub open_reply: Option<usize>,
+    pub streaming: bool,
+    pub queue: pi_protocol::event::QueueUpdate,
+    pub dialog: Option<Dialog>,
+    /// Requests the reducer refused (a second dialog while one is open). They still need an
+    /// answer, or pi's extension stays blocked until its own timeout.
+    pub pending_cancels: Vec<String>,
+    pub faults: Vec<Fault>,
+    pub composer: TextEdit,
+    /// Files attached to the next prompt, in the order they were attached. OpenCode's own type:
+    /// `session_view`'s composer draws its chips from the host's slice.
+    pub attachments: Vec<Attachment>,
+    /// Files and folders attached by path: pi carries no path channel, so these ride the prompt as
+    /// `@path` lines (`attach::path_mentions`).
+    pub path_attachments: Vec<opencode_kit::prompt::PathAttachment>,
+    /// The composer's model and agent pickers — OpenCode's, holding a catalog we fill from pi.
+    pub pickers: Pickers,
+    /// The model pi reports running, as a picker would name it.
+    pub current_model: Option<ModelRef>,
+    /// Bumped on every transcript change; the timeline's version, and what makes it re-project.
+    pub rows_version: u64,
+    /// Bumped when chrome-only state changes, so the header repaints.
+    pub chrome_version: u64,
+    /// Set once the first frame's data has landed, so launch does not animate.
+    pub settled: bool,
+    /// `get_messages` is in flight, so its answer may replace the transcript.
+    pub history_pending: bool,
+    /// The first `get_state` landed.
+    pub identity_loaded: bool,
+    /// Rows dropped off the top by [`State::enforce_budget`].
+    pub evicted: u64,
+    /// Records the supervisor's bounded queue had to drop, as last reported.
+    pub dropped_seen: u64,
+    /// Per-window timeline state the reused view owns (disclosures, media, scroll ends, …).
+    pub view: session_view::ViewState,
+    /// Timeline knobs (the reused view reads these directly).
+    pub knobs: rune_knobs::Knobs,
+    /// Seconds since start, for the timeline's clocks.
+    pub clock: f64,
+    /// The client's own preferences (`settings.json`): the theme, and whether to reopen the last
+    /// project on launch.
+    pub prefs: crate::settings::Prefs,
+    /// The settings screen, when it is open, and which page it shows.
+    pub settings_page: Option<crate::settings::Page>,
+    /// The ground's image or video, when one is chosen (`Prefs.background_media`).
+    pub background_media: Option<crate::background::Media>,
+    /// How the sidebar orders sessions (persisted in `session-sort.json`).
+    pub session_sort: crate::sessions::Sort,
+    /// The sidebar's list needs a rescan: a session started, or a prompt gave it its title.
+    pub sessions_dirty: bool,
+    /// The workspace pi runs in, for file links and the session list.
+    pub cwd: Option<String>,
+    /// The workspace's sessions, newest first (`sessions::scan`).
+    pub sessions: Vec<crate::sessions::Session>,
+    /// The id of the compaction pi is running, so its end lands on the same message.
+    pub compaction: Option<String>,
+    /// The thinking levels pi offers for the current model
+    /// (`get_available_thinking_levels`), published to the picker as the model's variants.
+    pub thinking_levels: Vec<String>,
+    /// pi's commands (`get_commands`), for the composer's `/` menu.
+    pub commands: Vec<pi_protocol::response::CommandInfo>,
+    /// The workspace's paths (`files::index`), for the composer's `@` menu.
+    pub files: Vec<String>,
+    /// The highlighted row in whichever composer menu is open.
+    pub menu_index: usize,
+    /// ⌘K's box (client actions and pi's commands), when it is open.
+    pub palette: Option<crate::palette::Palette>,
+    /// The reference's popup menus (in-window `menu-v2` surfaces): a session row's context menu
+    /// is one. It brings row metrics, keyboard traversal and outside-press dismissal with it.
+    pub popup: opencode_ui::popup::Popup<State>,
+    /// The rename card a session menu row opens.
+    pub rename: Option<crate::session_menu::Rename>,
+    /// The folders this client opens, and which one the pi child is running in.
+    pub projects: crate::projects::Projects,
+    /// The frame waker `pi::start` needs, kept so switching projects can start a new child.
+    pub pi_waker: Option<rune::Waker>,
+    /// The session row being dragged: where it started and where it would land.
+    pub session_drag: Option<SessionDrag>,
+    /// A client-side decision the window is waiting on ("Remove from list?", "Delete for good?").
+    pub confirm: Option<Confirm>,
+    /// Extension status entries (`ctx.ui.setStatus`), by key: shown as quiet chips in the header.
+    pub statuses: std::collections::BTreeMap<String, String>,
+    /// Extension widgets (`ctx.ui.setWidget`), by key: text blocks above or below the composer.
+    pub widgets: std::collections::BTreeMap<String, Widget>,
+    /// The title an extension asked for (`ctx.ui.setTitle`), which names the window.
+    pub window_title: Option<String>,
+    /// The sidebar's filter: with fourteen sessions named "用 ask_user 让我单选…" the list needs a
+    /// way to be read, not just scrolled.
+    pub session_filter: TextEdit,
+    /// The aside is collapsed to nothing in a wide window; the header's `Sessions ▸` brings the
+    /// list back as a drawer, exactly as a narrow window does.
+    pub sidebar_collapsed: bool,
+    /// The session list shown as a drawer over the session column (a narrow window only; wide
+    /// windows have the list in flow and never read this).
+    pub sidebar_open: bool,
+    /// The reference's own notice stack (bottom-right Sonner cards), so a line the client has to
+    /// say looks like one of Desktop's rather than a strip of its own.
+    pub toasts: opencode_ui::toast::StatusToast<Notice>,
+    /// A session the user asked to export while it was closed: pi exports the loaded one, so the
+    /// export runs once the switch lands on this path, and writes to the chosen file.
+    pub pending_export: Option<PendingExport>,
+    /// The `+` menu is open (an in-app menu, since the native one is macOS/Windows only).
+    pub add_menu_open: bool,
+    /// The thinking-level menu is open (its chip sits beside the model chip).
+    pub level_menu_open: bool,
+    /// What each composer pill means on the wire, by pill id (`command:<name>` → `/name`,
+    /// `path:<path>` → `@<path>`).
+    pub pill_values: std::collections::HashMap<String, String>,
+    /// A `/` or `@` menu was dismissed with Escape. Those menus are derived from the text, so the
+    /// flag has to outlive the frame Escape ran in — but only until the draft changes, or typing
+    /// back to the same text would never reopen it (`docs/pitfalls.md` #36).
+    pub menu_dismissed: bool,
+    /// The composer text as of the last check: when it differs, a dismissal is over.
+    pub menu_text_seen: String,
+    next_key: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            supervisor: None,
+            identity: Identity::default(),
+            session_id: "pi-session".into(),
+            transcript: Transcript::default(),
+            open_reply: None,
+            streaming: false,
+            queue: pi_protocol::event::QueueUpdate::default(),
+            dialog: None,
+            pending_cancels: Vec::new(),
+            faults: Vec::with_capacity(2),
+            composer: TextEdit::default(),
+            attachments: Vec::new(),
+            path_attachments: Vec::new(),
+            pickers: Pickers::default(),
+            current_model: None,
+            rows_version: 1,
+            chrome_version: 1,
+            settled: false,
+            history_pending: false,
+            identity_loaded: false,
+            evicted: 0,
+            dropped_seen: 0,
+            view: session_view::ViewState::default(),
+            knobs: rune_knobs::Knobs::default(),
+            clock: 0.0,
+            cwd: None,
+            prefs: crate::settings::Prefs::default(),
+            background_media: None,
+            settings_page: None,
+            session_sort: crate::sessions::Sort::default(),
+            sessions_dirty: false,
+            sessions: Vec::new(),
+            compaction: None,
+            thinking_levels: Vec::new(),
+            commands: Vec::new(),
+            files: Vec::new(),
+            menu_index: 0,
+            add_menu_open: false,
+            palette: None,
+            popup: opencode_ui::popup::Popup::new(),
+            projects: crate::projects::Projects::default(),
+            pi_waker: None,
+            session_drag: None,
+            confirm: None,
+            statuses: std::collections::BTreeMap::new(),
+            widgets: std::collections::BTreeMap::new(),
+            window_title: None,
+            session_filter: TextEdit::default(),
+            sidebar_collapsed: false,
+            sidebar_open: false,
+            toasts: opencode_ui::toast::StatusToast::new(),
+            rename: None,
+            pending_export: None,
+            level_menu_open: false,
+            pill_values: std::collections::HashMap::new(),
+            menu_dismissed: false,
+            menu_text_seen: String::new(),
+            next_key: 1,
+        }
+    }
+}
+
+impl State {
+    /// A stable message id. pi carries none on the wire, and the timeline keys rows by id, so it
+    /// must come from something durable — the session entry when there is one, this when not.
+    pub fn next_id(&mut self) -> String {
+        self.next_key += 1;
+        format!("pi-{}", self.next_key)
+    }
+
+    /// A row was added, replaced, or dropped: the projection must re-run.
+    pub fn touch_rows(&mut self) {
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.transcript.bump_structural_rev();
+    }
+
+    /// Only text inside an existing row changed.
+    ///
+    /// Deliberately **not** `touch_rows`: the projection is keyed on `structural_rev`, and bumping
+    /// it on every streamed word would re-project the transcript many times a second. A part's own
+    /// generation carries a text change to the row that owns it.
+    pub fn touch_text(&mut self) {
+        self.rows_version = self.rows_version.wrapping_add(1);
+    }
+
+    /// Drops the attachment whose identity `id` names (`session_view::images::identity`).
+    pub fn remove_attachment(&mut self, id: &str) {
+        let at = self
+            .attachments
+            .iter()
+            .position(|att| session_view::images::identity(att) == id);
+        if let Some(at) = at {
+            self.attachments.remove(at);
+            self.touch_chrome();
+        }
+    }
+
+    pub fn clear_attachments(&mut self) {
+        if !self.attachments.is_empty() || !self.path_attachments.is_empty() {
+            self.attachments.clear();
+            self.path_attachments.clear();
+            self.touch_chrome();
+        }
+    }
+
+    pub fn touch_chrome(&mut self) {
+        self.chrome_version = self.chrome_version.wrapping_add(1);
+    }
+
+    /// Queues a `cancelled` answer, bounded so a spamming extension cannot grow it without limit.
+    pub fn defer_cancel(&mut self, id: String) {
+        self.pending_cancels.push(id);
+        if self.pending_cancels.len() > MAX_PENDING_CANCELS {
+            let extra = self.pending_cancels.len() - MAX_PENDING_CANCELS;
+            self.pending_cancels.drain(..extra);
+        }
+    }
+
+    /// The open assistant message, creating one if a delta arrived without a `message_start`.
+    pub fn open_assistant(&mut self) -> usize {
+        if let Some(index) = self.open_reply
+            && index < self.transcript.messages.len()
+        {
+            return index;
+        }
+        let id = self.next_id();
+        let created = self.now_ms();
+        self.transcript.messages.push(Message::Assistant(Assistant {
+            id,
+            created,
+            ..Assistant::default()
+        }));
+        let index = self.transcript.messages.len() - 1;
+        self.open_reply = Some(index);
+        self.touch_rows();
+        index
+    }
+
+    /// Starts a new assistant message even if one is open (a second step after tools).
+    pub fn begin_assistant(&mut self) -> usize {
+        self.open_reply = None;
+        self.open_assistant()
+    }
+
+    pub fn now_ms(&self) -> i64 {
+        // The timeline wants wall-clock milliseconds for stamps and relative times.
+        #[allow(clippy::disallowed_methods)]
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        ms
+    }
+
+    /// The parts of message `index`, if it is an assistant turn.
+    pub fn parts_mut(&mut self, index: usize) -> Option<&mut Parts> {
+        match self.transcript.messages.get_mut(index) {
+            Some(Message::Assistant(assistant)) => Some(&mut assistant.parts),
+            _ => None,
+        }
+    }
+
+    /// Makes `parts` addressable at `index`, padding with empty text so pi's `contentIndex` — which
+    /// counts every block, including ones this client skips — maps onto the part list.
+    pub fn pad_parts(parts: &mut Parts, index: usize) {
+        while parts.len() <= index {
+            parts.push(Part::Text { text: ProseText::default() });
+        }
+    }
+
+    /// Appends streamed text to `(message, contentIndex)`.
+    pub fn append_delta(&mut self, message: usize, index: usize, thinking: bool, delta: &str) {
+        let Some(parts) = self.parts_mut(message) else {
+            return;
+        };
+        Self::pad_parts(parts, index);
+        parts.update(index, |part| match part {
+            Part::Text { text } if !thinking => text.push_str(delta),
+            Part::Reasoning { text, .. } if thinking => text.push_str(delta),
+            // The wire changed the block kind under this index (a provider repack): trust the
+            // later event rather than concatenating unlike blocks.
+            slot => {
+                *slot = if thinking {
+                    Part::Reasoning {
+                        text: {
+                            let mut text = opencode_kit::model::ReasoningText::settled("");
+                            text.push_str(delta);
+                            text
+                        },
+                        started: 0,
+                        completed: OptTimestamp::NONE,
+                    }
+                } else {
+                    let mut text = ProseText::default();
+                    text.push_str(delta);
+                    Part::Text { text }
+                };
+            }
+        });
+        self.touch_text();
+    }
+
+    /// Replaces a block with authoritative content (`*_end`).
+    pub fn replace_block(&mut self, message: usize, index: usize, thinking: bool, content: &str) {
+        let Some(parts) = self.parts_mut(message) else {
+            return;
+        };
+        Self::pad_parts(parts, index);
+        parts.set(
+            index,
+            if thinking {
+                Part::Reasoning {
+                    text: opencode_kit::model::ReasoningText::settled(content),
+                    started: 0,
+                    completed: OptTimestamp::NONE,
+                }
+            } else {
+                Part::Text { text: ProseText::settled(content) }
+            },
+        );
+        self.touch_text();
+    }
+
+    /// Puts a tool call at `(message, contentIndex)`.
+    pub fn set_tool(&mut self, message: usize, index: usize, part: Part) {
+        let Some(parts) = self.parts_mut(message) else {
+            return;
+        };
+        Self::pad_parts(parts, index);
+        parts.set(index, part);
+        self.touch_text();
+    }
+
+    /// Finds a tool part by call id, newest first, and edits it.
+    pub fn with_tool_mut<R>(&mut self, id: &str, f: impl FnOnce(&mut Part) -> R) -> Option<R> {
+        // `update_each` needs `FnMut`; taking the `FnOnce` out of an `Option` runs it once.
+        let mut once = Some(f);
+        for message in self.transcript.messages.iter_mut().rev() {
+            let Message::Assistant(assistant) = message else {
+                continue;
+            };
+            let mut out = None;
+            assistant.parts.update_each(|_, part| {
+                if out.is_some() {
+                    return false;
+                }
+                if let Part::Tool(tool) = part
+                    && &*tool.id == id
+                {
+                    if let Some(f) = once.take() {
+                        out = Some(f(part));
+                    }
+                    return true;
+                }
+                false
+            });
+            if out.is_some() {
+                return out;
+            }
+        }
+        None
+    }
+
+    /// Drops the oldest rows once the transcript passes its budget, returning how many went.
+    ///
+    /// Keeps [`State::open_reply`] pointing at the same message: a stray index into a shifted `Vec`
+    /// would stream text into the wrong row.
+    pub fn enforce_budget(&mut self) -> usize {
+        let len = self.transcript.messages.len();
+        if len <= MAX_MESSAGES + EVICT_SLACK {
+            return 0;
+        }
+        let drop = len - MAX_MESSAGES;
+        self.transcript.messages.drain(..drop);
+        if let Some(open) = self.open_reply {
+            self.open_reply = open.checked_sub(drop);
+        }
+        self.evicted = self.evicted.saturating_add(drop as u64);
+        self.touch_rows();
+        self.touch_chrome();
+        drop
+    }
+
+    pub fn set_queue(&mut self, queue: pi_protocol::event::QueueUpdate) -> bool {
+        if self.queue == queue {
+            return false;
+        }
+        self.queue = queue;
+        true
+    }
+
+    pub fn note_fault(&mut self, message: impl Into<String>, retry_in: Option<f64>) {
+        let message = message.into();
+        if self.faults.iter().any(|f| f.message == message) {
+            return;
+        }
+        // The vector is the bounded record (`pi.rs` reads it to know a reconnect landed); the
+        // toast is what the user sees. A failure stays until dismissed when it will retry, and
+        // leaves on its own otherwise — a wall of persistent warnings is not a notice.
+        if !self.prefs.notices {
+            self.faults.push(Fault { message, retry_in });
+            if self.faults.len() > 3 {
+                self.faults.remove(0);
+            }
+            self.touch_chrome();
+            return;
+        }
+        match retry_in {
+            Some(seconds) => opencode_ui::toast::fail(
+                self,
+                message.clone(),
+                format!("retrying in {seconds:.0}s"),
+            ),
+            None => {
+                let mut entry = opencode_ui::toast::Entry::new(message.clone(), None, false);
+                entry.action = None;
+                opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
+            }
+        }
+        self.faults.push(Fault { message, retry_in });
+        if self.faults.len() > 3 {
+            self.faults.remove(0);
+        }
+        self.touch_chrome();
+    }
+
+    /// Queues a `cancelled` answer for the open request without touching the rest of the dialog
+    /// state, for the paths that tear a session down (a project switch).
+    pub fn defer_cancel_quietly(&mut self) {
+        if let Some(dialog) = self.dialog.take() {
+            self.defer_cancel(dialog.request.id);
+        }
+    }
+
+    /// A success notice, with the file it wrote one press away.
+    pub fn note_written(&mut self, title: impl Into<String>, path: &std::path::Path) {
+        let shown = path.to_string_lossy().into_owned();
+        let mut entry = opencode_ui::toast::Entry::new(title, Some(shown), false);
+        entry.buttons = vec![
+            opencode_ui::toast::ToastButton::primary("Open", Notice::Open(path.to_path_buf())),
+            opencode_ui::toast::ToastButton::secondary(
+                "Show in folder",
+                Notice::Reveal(path.to_path_buf()),
+            ),
+        ];
+        if self.prefs.notices {
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
+        }
+        self.touch_chrome();
+    }
+
+    /// "Removed from the list" with an Undo, because hiding is reversible and the button is the
+    /// difference between a safe action and a scary one.
+    pub fn note_hidden(&mut self, path: &std::path::Path) {
+        let mut entry = opencode_ui::toast::Entry::new(
+            "Removed from the list",
+            Some("the file is still there".to_owned()),
+            false,
+        );
+        entry.buttons = vec![opencode_ui::toast::ToastButton::primary(
+            "Undo",
+            Notice::Unhide(path.to_path_buf()),
+        )];
+        if self.prefs.notices {
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
+        }
+        self.touch_chrome();
+    }
+
+    /// A plain line, no button: something the client did that nobody needs to act on.
+    pub fn note_said(&mut self, title: impl Into<String>, description: impl Into<String>) {
+        if !self.prefs.notices {
+            return;
+        }
+        let mut entry = opencode_ui::toast::Entry::new(title, Some(description.into()), false);
+        entry.action = None;
+        opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
+        self.touch_chrome();
+    }
+
+    pub fn clear_faults(&mut self) {
+        if !self.faults.is_empty() {
+            self.faults.clear();
+            // The notice that said so goes with the state it described.
+            opencode_ui::toast::dismiss(self);
+            self.touch_chrome();
+        }
+    }
+
+    /// The trailing text of the open reply, for a one-line "live" hint under the transcript.
+    pub fn live_hint(&self) -> Option<String> {
+        let message = self.transcript.messages.get(self.open_reply?)?;
+        let Message::Assistant(assistant) = message else {
+            return None;
+        };
+        for part in assistant.parts.iter().rev() {
+            match part {
+                Part::Text { text } => return Some(tail(&text.to_string(), 120)),
+                Part::Tool(tool) => return Some(format!("{} · {}", tool.name.as_ref(), tool.id)),
+                Part::Reasoning { .. } => continue,
+            }
+        }
+        None
+    }
+}
+
+/// `1240` → `1,240`; grouping only, because a token count is read at a glance next to a cost.
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn tail(text: &str, max: usize) -> String {
+    let line = text.lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default();
+    let tail: String = line.chars().rev().take(max).collect::<Vec<_>>().into_iter().rev().collect();
+    tail.trim().to_owned()
+}
+
+/// The timeline's seam: everything `session-view` asks of its host.
+///
+/// Only three methods have no default (`knobs`, `clock`, `active_session_id`); the rest are the
+/// window's own per-view state, which `delegate_view_state!` forwards to [`State::view`].
+impl session_view::TimelineHost for State {
+    fn knobs(&self) -> &rune_knobs::Knobs {
+        &self.knobs
+    }
+
+    fn clock(&self) -> f64 {
+        self.clock
+    }
+
+    fn active_session_id(&self) -> Option<&str> {
+        Some(&self.session_id)
+    }
+
+    fn transcript_version(&self, session: &str) -> Option<u64> {
+        (session == self.session_id).then_some(self.rows_version)
+    }
+
+    fn transcript(&self, session: &str) -> Option<&Transcript> {
+        (session == self.session_id).then_some(&self.transcript)
+    }
+
+    fn session_title(&self, _session: &str) -> Option<String> {
+        self.identity.session_name.clone()
+    }
+
+    fn session_directory(&self, _session: &str) -> Option<&str> {
+        self.cwd.as_deref()
+    }
+
+    fn now_ms(&self) -> i64 {
+        State::now_ms(self)
+    }
+
+    /// The numbers a finished turn's footer shows: its tokens and what it cost.
+    ///
+    /// `session_view` only draws a host footer when [`TimelineHost::message_footer_version`] is
+    /// non-zero — its default is "no plugin registered one", which is why an empty footer looks
+    /// like a missing feature rather than a hook nobody implemented.
+    fn message_footer(
+        &self,
+        p: &opencode_ui::palette::Pal,
+        info: &session_view::timeline::MessageFooterInfo<'_>,
+    ) -> Vec<rune::El> {
+        let tokens = info.input_tokens + info.output_tokens;
+        let mut parts = Vec::new();
+        if tokens > 0 {
+            parts.push(format!("{} tokens", thousands(tokens)));
+        }
+        if info.cost > 0.0 {
+            parts.push(format!("${:.4}", info.cost));
+        }
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        vec![
+            rune::text(parts.join(" · "))
+                .key("footer-usage")
+                .font(opencode_ui::style::UI_SMALL)
+                .color(p.faint),
+        ]
+    }
+
+    /// Keyed on the transcript's structure: a step's usage lands with its `message_end`, so the
+    /// footer rebuilds when the turn ends, not on every streamed word.
+    fn message_footer_version(&self) -> u64 {
+        self.transcript.structural_rev()
+    }
+
+    fn is_session_executing(&self, _session: &str) -> bool {
+        self.streaming
+    }
+
+    fn is_session_live(&self, _session: &str) -> bool {
+        self.streaming
+    }
+
+    session_view::delegate_view_state!(view);
+}
+
+impl State {
+    /// Connects the reused view's background wakers (media decode, display math).
+    pub fn setup_view(&mut self, waker: rune::Waker) {
+        self.view.setup(waker, false);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn fill(state: &mut State, count: usize) {
+        for index in 0..count {
+            let id = format!("m{index}");
+            state.transcript.messages.push(Message::User {
+                id,
+                text: ProseText::settled(&format!("m{index}")),
+            });
+        }
+    }
+
+    #[test]
+    fn a_long_transcript_is_trimmed_to_its_budget() {
+        let mut state = State::default();
+        fill(&mut state, MAX_MESSAGES + EVICT_SLACK);
+        assert_eq!(state.enforce_budget(), 0, "inside the slack: nothing to do");
+
+        fill(&mut state, EVICT_SLACK);
+        let newest = state.transcript.messages.last().cloned();
+        let dropped = state.enforce_budget();
+        assert!(dropped > 0);
+        assert_eq!(state.transcript.messages.len(), MAX_MESSAGES);
+        assert_eq!(state.evicted, dropped as u64);
+        assert_eq!(
+            state.transcript.messages.last().cloned().map(|m| format!("{m:?}")),
+            newest.map(|m| format!("{m:?}")),
+            "trimming must keep the newest row, not the oldest"
+        );
+    }
+
+    #[test]
+    fn trimming_keeps_the_open_turn_pointing_at_the_same_message() {
+        let mut state = State::default();
+        fill(&mut state, MAX_MESSAGES + EVICT_SLACK);
+        let open = state.begin_assistant();
+        state.transcript.messages[open] = Message::Assistant(Assistant {
+            id: "open".into(),
+            ..Assistant::default()
+        });
+
+        fill(&mut state, EVICT_SLACK);
+        let dropped = state.enforce_budget();
+        assert!(dropped > 0);
+
+        let still_open = state.open_reply.expect("the open turn is near the end");
+        let Message::Assistant(assistant) = &state.transcript.messages[still_open] else {
+            panic!("the index must still point at the assistant turn")
+        };
+        assert_eq!(assistant.id, "open");
+    }
+
+    #[test]
+    fn notices_can_be_turned_off_and_their_duration_follows_the_preference() {
+        // "Show notices" off: the client stops talking, but a fault is still recorded — the
+        // record is the client's memory, the card is its voice.
+        let mut state = State::default();
+        state.prefs.notices = false;
+        state.note_said("hello", "there is nothing to see");
+        assert!(state.toasts.current().is_none(), "no card when notices are off");
+        state.note_fault("pi exited", None);
+        assert!(state.faults.iter().any(|fault| fault.message == "pi exited"));
+        assert!(state.toasts.current().is_none());
+
+        state.prefs.notices = true;
+        state.prefs.notice_seconds = 9.0;
+        state.note_said("hello", "now it shows");
+        assert!(state.toasts.current().is_some());
+    }
+
+    #[test]
+    fn an_open_turn_that_is_evicted_is_closed_rather_than_left_dangling() {
+        let mut state = State::default();
+        fill(&mut state, MAX_MESSAGES + EVICT_SLACK);
+        state.open_reply = Some(0);
+        fill(&mut state, EVICT_SLACK);
+        state.enforce_budget();
+        assert_eq!(state.open_reply, None);
+    }
+
+    #[test]
+    fn text_changes_do_not_restructure_the_projection() {
+        let mut state = State::default();
+        state.begin_assistant();
+        let structural = state.transcript.structural_rev();
+        for word in ["a", "b", "c"] {
+            state.append_delta(0, 0, false, word);
+        }
+        assert_eq!(
+            state.transcript.structural_rev(),
+            structural,
+            "a streamed word must not re-project the transcript"
+        );
+        assert!(state.rows_version > 1, "but it must still invalidate the view");
+    }
+}

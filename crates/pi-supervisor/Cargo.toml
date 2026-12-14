@@ -1,0 +1,15 @@
+[package]
+name = "pi-supervisor"
+description = "Spawns and supervises the `pi --mode rpc` child process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pi-protocol = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

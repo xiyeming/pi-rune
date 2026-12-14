@@ -1,0 +1,391 @@
+//! The seams `session_view` asks of its host: the composer's input box and the model picker.
+//!
+//! Both traits are almost entirely defaulted — `ComposerHost` needs four methods, `PickerHost`
+//! four — so reusing the real composer and the real picker costs a page of wiring rather than a
+//! reimplementation.
+
+use opencode_kit::model::Attachment;
+use opencode_ui::palette::Pal;
+use pi_protocol::Command;
+use rune::{El, Tx};
+use session_view::composer::ComposerHost;
+use session_view::pickers::{Effort, PickerHost, Selection};
+
+use crate::state::State;
+
+impl ComposerHost for State {
+    fn composer_edit(&self) -> &rune::TextEdit {
+        &self.composer
+    }
+
+    fn composer_edit_mut(&mut self) -> &mut rune::TextEdit {
+        &mut self.composer
+    }
+
+    fn composer_send(&mut self, _tx: &mut Tx) {
+        crate::pi::submit(self);
+    }
+
+    fn composer_stop(&mut self, _tx: &mut Tx) {
+        crate::pi::stop(self);
+    }
+
+    fn composer_busy(&self) -> bool {
+        self.streaming
+    }
+
+    /// A request that can be answered with buttons takes the composer's place, as Desktop's
+    /// permission and question docks do; the composer renders whatever is returned here.
+    fn composer_face(&self, p: &Pal) -> Option<Vec<El>> {
+        crate::dialog::face(self, p)
+    }
+
+    /// `!` puts the composer in shell mode: mono face, and a down-arrow send glyph, as Desktop's
+    /// shell mode does. [`crate::pi::command_for`] turns it into pi's `bash` command.
+    fn composer_shell_mode(&self) -> bool {
+        self.composer.text.trim_start().starts_with('!')
+    }
+
+    fn composer_attachments(&self) -> &[Attachment] {
+        &self.attachments
+    }
+
+    fn composer_remove_attachment(&mut self, identity: &str) {
+        State::remove_attachment(self, identity);
+    }
+
+    fn composer_paste_attachment(&mut self, attachment: Attachment) -> bool {
+        crate::attach::push(self, attachment)
+    }
+
+    fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
+        // Every path is offered: `push_path` refuses duplicates itself, and stopping at the first
+        // success would silently drop the rest of a multi-file paste.
+        let mut took = false;
+        for path in files {
+            took = crate::attach::push_path(self, path) || took;
+        }
+        took
+    }
+
+    fn composer_path_attachments(&self) -> &[opencode_kit::prompt::PathAttachment] {
+        &self.path_attachments
+    }
+
+    fn composer_remove_path_attachment(&mut self, path: &str) {
+        crate::attach::remove_path(self, path);
+    }
+
+    /// Keys in the composer: the `/` and `@` menus take the four that move and accept a row.
+    fn composer_on_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        crate::menu::on_key(self, ev, tx)
+    }
+
+    /// The composer's own left-hand toolbar: `+` then the model chip, as Desktop orders them
+    /// (`shell/view/composer/toolbar.rs`: the add menu's trigger first, then the picker triggers).
+    fn composer_toolbar_items(&self, p: &Pal, _scope: &str, _queues: bool) -> Vec<El> {
+        let mut out = vec![attach_button(p)];
+        out.extend(session_view::pickers::view::triggers(self, p));
+        // The toolbar is `items ++ trailing`, so a growing spacer here is what puts Send/Stop on
+        // the right edge (`shell/view/composer/toolbar.rs` ends its list the same way).
+        out.push(level_chip(self, p));
+        out.push(rune::spacer().key("room").h(28.0).min_w(0.0).grow(1.0));
+        out
+    }
+}
+
+/// The toolbar's `+`: an icon button at `button-v2`'s icon size (28×28, 6 pt corners) that asks the
+/// OS for image files.
+///
+/// Desktop opens its add *menu* here (attach, slash commands, shell mode). This client has one
+/// item, so the press goes straight to the picker: a menu with a single row would be a detour.
+fn attach_button(p: &Pal) -> El {
+    static PLUS: rune::Icon = rune::Icon {
+        name: "composer-add",
+        view: 16.0,
+        body: r#"<path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" stroke-linecap="round"/>"#,
+    };
+    rune::el()
+        .key("composer-add")
+        .role("button")
+        .label_static("Attach images")
+        .size(28.0, 28.0)
+        .radius(6.0)
+        .center()
+        // A transparent box does not take pointer events on its own; without this the press lands
+        // on the composer behind it and the button looks dead.
+        .hit()
+        .hover(p.hover)
+        .on_press(|s: &mut State, _tx: &mut Tx| {
+            // An in-app menu, not `Tx::popup_menu`: the native one is macOS/Windows only
+            // (`rune::popup_menu_supported()` is false on Linux), and Desktop's own
+            // `add_menu::shell()` exists for exactly that reason.
+            s.add_menu_open = !s.add_menu_open;
+            s.menu_index = 0;
+            s.touch_chrome();
+        })
+        .child(rune::icon(&PLUS, 16.0).color(p.icon_muted))
+}
+
+/// pi's thinking level, as a chip beside the model chip.
+///
+/// Desktop's effort chip is driven by `Model::variants`, whose type `opencode-kit` keeps private,
+/// so the same control is drawn here: a chip whose label is the level, opening the levels pi
+/// answered for this model. A pick sends `set_thinking_level`; `thinking_level_changed` settles it.
+fn level_chip(state: &State, p: &Pal) -> El {
+    let current = state.identity.thinking.clone().unwrap_or_default();
+    if state.thinking_levels.is_empty() {
+        return rune::el().size(0.0, 0.0);
+    }
+    let label = if current.is_empty() {
+        "Default".to_owned()
+    } else {
+        let mut chars = current.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect(),
+            None => "Default".to_owned(),
+        }
+    };
+    rune::el()
+        .key("level-trigger")
+        .role("button")
+        .label(format!("Thinking level: {label}"))
+        .px(6.0)
+        .h(24.0)
+        .radius(6.0)
+        .center_y()
+        .hover(p.hover)
+        .on_press(|s: &mut State| {
+            s.level_menu_open = !s.level_menu_open;
+            s.menu_index = 0;
+            s.touch_chrome();
+        })
+        .child(
+            rune::text(label)
+                .font(opencode_ui::style::UI)
+                .color(p.muted),
+        )
+        .child(
+            rune::icon(&CHEVRON, 12.0)
+                .color(p.faint)
+                .ml(2.0),
+        )
+}
+
+/// The chip's chevron, the same corner the reference's triggers draw.
+static CHEVRON: rune::Icon = rune::Icon {
+    name: "level-chevron",
+    view: 16.0,
+    body: r#"<path d="M5 6.5L8 9.5L11 6.5" stroke="currentColor" fill="none"/>"#,
+};
+
+/// Every file, and every kind of it: pi can read what it is given, so there is no filter to apply.
+pub fn open_files(tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Attach files".into(),
+        ..Default::default()
+    };
+    tx.open_files(options, |s: &mut State, answer, _tx| {
+        if let Ok(Some(paths)) = answer {
+            for path in &paths {
+                crate::attach::push_path(s, path);
+            }
+        }
+    });
+}
+
+/// A folder: pi reads it with its own tools once the prompt names it (`@path`).
+/// Brings a session `.jsonl` into this workspace's session list and opens it.
+///
+/// pi's RPC has no import command (`/import` is a TUI built-in), but a session is a file in a
+/// documented format and `switch_session` takes a path — so importing is: copy it under this
+/// workspace's directory, rescan the list, switch to it.
+pub fn import_sessions(tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Import session".to_owned(),
+        filters: vec![("pi session".to_owned(), vec!["jsonl".to_owned()])],
+        ..Default::default()
+    };
+    tx.open_files(options, |s: &mut State, answer, _tx| {
+        let Ok(Some(paths)) = answer else {
+            return;
+        };
+        let Some(cwd) = s.cwd.clone().map(std::path::PathBuf::from) else {
+            return;
+        };
+        let dir = crate::sessions::dir_for(&cwd);
+        for source in paths {
+            match crate::sessions::import_into(&dir, &source) {
+                Ok(imported) => {
+                    if let Some(elsewhere) = imported.cwd.as_deref()
+                        && elsewhere != cwd.to_string_lossy()
+                    {
+                        s.note_said("Imported session", format!("from {elsewhere}"));
+                    }
+                    s.sessions = crate::sessions::scan(&cwd);
+                    crate::pi::switch_session(s, &imported.path);
+                }
+                Err(error) => s.note_fault(format!("could not import: {error}"), None),
+            }
+        }
+        s.touch_chrome();
+    });
+}
+
+pub fn open_folder(tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Attach folder".into(),
+        ..Default::default()
+    };
+    tx.open_folder(options, |s: &mut State, answer, _tx| {
+        if let Ok(Some(path)) = answer {
+            crate::attach::push_path(s, &path);
+        }
+    });
+}
+
+impl PickerHost for State {
+    fn pickers(&self) -> &session_view::pickers::Pickers {
+        &self.pickers
+    }
+
+    fn pickers_mut(&mut self) -> &mut session_view::pickers::Pickers {
+        &mut self.pickers
+    }
+
+    fn picker_scope(&self) -> String {
+        self.session_id.clone()
+    }
+
+    /// What pi says it is running, so the chip shows the truth rather than the last pick while a
+    /// switch is in flight.
+    fn picker_running(&self) -> Option<Selection> {
+        self.current_model.as_ref().map(|model| Selection {
+            model: model.clone(),
+            agent: String::new(),
+            effort: Effort::Chosen,
+        })
+    }
+
+    /// A pick landed. pi changes model by command, not by tagging the next prompt, so send it now
+    /// and let `set_model`'s response confirm.
+    fn picker_changed(&mut self, _scope: &str) {
+        let pick = self.selection();
+
+        // The effort chip is pi's thinking level: a variant pick is a `set_thinking_level`, and
+        // `thinking_level_changed` is what makes the chip read back afterwards.
+        let level = pick.model.variant.clone();
+        if self.identity.thinking.as_deref() != Some(level.as_str()) && !level.is_empty() {
+            if let Some(supervisor) = self.supervisor.as_mut() {
+                supervisor.send(
+                    "set_thinking_level",
+                    &Command::set_thinking_level(level.clone()),
+                );
+            }
+            self.identity.thinking = Some(level);
+            self.touch_chrome();
+        }
+
+        if pick.model.id.is_empty() {
+            return;
+        }
+        let changed = match &self.current_model {
+            Some(current) => {
+                current.id != pick.model.id || current.provider != pick.model.provider
+            }
+            None => true,
+        };
+        if !changed {
+            return;
+        }
+        if let Some(supervisor) = self.supervisor.as_mut() {
+            supervisor.send("set_model", &Command::set_model(&pick.model.provider, &pick.model.id));
+        }
+        // Optimistic: the chip shows the pick at once; `get_state`/`set_model` correct it if pi
+        // disagrees.
+        self.current_model = Some(pick.model);
+        self.touch_chrome();
+    }
+}
+
+/// The reference's popup menus: a session row's context menu, and whatever else grows one.
+///
+/// Four methods, all of them answers this state already had — the clock, the motion knobs, and the
+/// popup cell itself. Drawn, not native: `Tx::popup_menu` is macOS- and Windows-only, so on Linux
+/// the in-window `menu-v2` surface is the only menu there is.
+impl opencode_ui::popup::PopupHost for State {
+    fn popup(&self) -> &opencode_ui::popup::Popup<Self> {
+        &self.popup
+    }
+
+    fn popup_mut(&mut self) -> &mut opencode_ui::popup::Popup<Self> {
+        &mut self.popup
+    }
+
+    fn knobs(&self) -> &rune_knobs::Knobs {
+        &self.knobs
+    }
+
+    fn clock(&self) -> f64 {
+        self.clock
+    }
+}
+
+/// The reference's notice stack (`Toast.Region`, bottom-right Sonner cards).
+///
+/// A notice is how the client reports what it did: a transcript exported, a session imported, a
+/// command pi refused. The buttons are the whole point of using the real stack — "Exported to
+/// /…/x.html" is one press from the file, not a path the user has to retype.
+impl opencode_ui::toast::ToastHost for State {
+    type CustomAction = crate::state::Notice;
+
+    fn toast(&self) -> &opencode_ui::toast::StatusToast<Self::CustomAction> {
+        &self.toasts
+    }
+
+    fn toast_mut(&mut self) -> &mut opencode_ui::toast::StatusToast<Self::CustomAction> {
+        &mut self.toasts
+    }
+
+    fn clock(&self) -> f64 {
+        self.clock
+    }
+
+    /// A notice is 320 pt wide on a desktop and the window less 32 in a narrow one
+    /// (`toast.tsx`'s `@media (max-width: 600px)`).
+    fn viewport_width(&self) -> f32 {
+        rune::memo::layout_size("window").map_or(0.0, |size| size[0])
+    }
+
+    /// The session column's composer sits at the bottom, so a notice steps above it.
+    fn composer_clearance(&self) -> opencode_ui::toast::ComposerClearance {
+        opencode_ui::toast::ComposerClearance::Session
+    }
+
+    fn custom_action_meta(&self, action: &Self::CustomAction) -> opencode_ui::toast::ActionMeta {
+        let (key, label) = match action {
+            crate::state::Notice::Open(_) => ("toast-open", "Open"),
+            crate::state::Notice::Reveal(_) => ("toast-reveal", "Show in folder"),
+            crate::state::Notice::Unhide(_) => ("toast-undo", "Undo"),
+        };
+        opencode_ui::toast::ActionMeta {
+            key,
+            label: label.to_owned(),
+            dedup: key.to_owned(),
+        }
+    }
+
+    fn on_custom_action(&mut self, id: u64, action: Self::CustomAction, tx: &mut Tx) {
+        match action {
+            // The desktop's own opener (`xdg-open` and friends), not a dialog.
+            crate::state::Notice::Open(path) => {
+                let _ = tx.open_path(path);
+            }
+            crate::state::Notice::Reveal(path) => {
+                let _ = tx.reveal_path(path);
+            }
+            crate::state::Notice::Unhide(path) => crate::pi::unhide_session(self, &path),
+        }
+        opencode_ui::toast::dismiss_id(self, id);
+    }
+}
