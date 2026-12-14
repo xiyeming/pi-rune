@@ -107,6 +107,7 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 ## 文档
 
 - [docs/pitfalls.md](docs/pitfalls.md) —— 每个值得记住的 bug，连同它的守卫测试（100+ 条）
-- [docs/reuse.md](docs/reuse.md) —— 复用 opencode-rune 的哪些部分，为什么
-- [docs/dialog.md](docs/dialog.md) —— dock 与对话框的设计
+- [docs/reuse.md](docs/reuse.md) · [中文](docs/reuse.zh-CN.md) —— 复用 opencode-rune 的哪些部分，为什么
+- [docs/dialog.md](docs/dialog.md) · [中文](docs/dialog.zh-CN.md) —— dock 与对话框的设计
 - [docs/memory.md](docs/memory.md) —— 有界容器与它们的守卫
+- [docs/projects-plan.md](docs/projects-plan.md) —— 项目功能的设计草图与后续设置中心计划

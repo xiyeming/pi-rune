@@ -113,7 +113,7 @@ Next:
 
 ## Docs
 
-- [docs/pitfalls.md](docs/pitfalls.md) — every bug worth remembering, with its guard test (100+ entries)
-- [docs/reuse.md](docs/reuse.md) — what is reused from opencode-rune and why
-- [docs/dialog.md](docs/dialog.md) — the dock/dialog design
-- [docs/memory.md](docs/memory.md) — bounded containers and their guards
+- [docs/pitfalls.md](docs/pitfalls.md) — every bug worth remembering, with its guard test (100+ entries, 中文)
+- [docs/reuse.md](docs/reuse.md) · [中文](docs/reuse.zh-CN.md) — what is reused from opencode-rune and why
+- [docs/dialog.md](docs/dialog.md) · [中文](docs/dialog.zh-CN.md) — the dock/dialog design
+- [docs/memory.md](docs/memory.md) — bounded containers and their guards (中文)

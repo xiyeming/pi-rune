@@ -1,5 +1,7 @@
 # Reusing opencode-rune's timeline (M0.5 result)
 
+**English** | [简体中文](reuse.zh-CN.md)
+
 **Verdict: GO — and shipped.** `session-view` renders a live pi session in the window without
 patching a line of its code.
 

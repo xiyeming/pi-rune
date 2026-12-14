@@ -1,5 +1,7 @@
 # The dialog: OpenCode's, not a lookalike
 
+**English** | [简体中文](dialog.zh-CN.md)
+
 pi's extension dialogs (`ctx.ui` → `extension_ui_request`) are drawn with **OpenCode's own dialog
 code**, imported by path from the sibling `opencode-rune` checkout:
 
