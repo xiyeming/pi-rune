@@ -1,5 +1,7 @@
 # pi-client
 
+**English** | [简体中文](README.zh-CN.md)
+
 A native desktop client for [pi](https://pi.dev), the coding agent — written in **Rust + [Rune](https://github.com/anomalyco/rune)** (one process, no Chromium).
 
 pi runs as a child process over its documented RPC protocol (`pi --mode rpc`, JSONL on stdio); the window is a Rune GPU surface. That keeps UI frame time independent of the agent, and keeps a crashing extension or tool from taking the window down with it.
