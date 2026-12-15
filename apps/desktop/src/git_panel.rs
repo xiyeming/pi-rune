@@ -471,6 +471,12 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .center_y()
                 .child(tabs)
                 .child(el().grow(1.0))
+                .children((gp.tab == Tab::Changes && gp.is_repo).then(|| {
+                    button(crate::i18n::t("History"), rune_kit::ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| crate::git_history::open(s, None))
+                        .build(&opencode_ui::palette::kit(p))
+                        .key("git-history-open")
+                }))
                 .children((gp.tab == Tab::Files).then(|| {
                     button("+", rune_kit::ButtonVariant::Ghost)
                         .on_press(|s: &mut State, tx: &mut Tx| {

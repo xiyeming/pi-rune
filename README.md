@@ -107,7 +107,7 @@ Recently landed:
 - **Terminal panel** — a real PTY + VT surface placed side or bottom, with drag-to-resize width/height,
   per-cell colours and cursor, scrollback & scrollbar, drag/word selection with copy/paste, focus-aware keyboard routing, and waker-driven immediate echo.
 - **Run panel** — task runner tab reading `.zed/tasks.json`, `.vscode/tasks.json` (JSONC), `Makefile` targets and custom `.pi-rune/tasks.json`, with filtering, project + per-task env vars, live output log, and confirmed stop/delete.
-- **Files & Git panel** — right-hand lazy workspace tree and `git status` changes (`Ctrl+Shift+G`), with syntax-highlighted diffs via `opencode-code-view::DiffViewer`.
+- **Files & Git panel** — right-hand lazy workspace tree and `git status` changes (`Ctrl+Shift+G`), with syntax-highlighted diffs via `opencode-code-view::DiffViewer`, plus a commit history viewer and Git operation menus (commit, pull/push, branch/tag management, rollback).
 - **MCP / extensions / skills toggles** — reads global and project config (project wins), writes pi's
   own files and calls `/reload` for instant effect.
 - **Prompt files** — edits global `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` and the project's

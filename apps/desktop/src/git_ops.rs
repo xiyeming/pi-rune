@@ -146,6 +146,7 @@ pub fn open_git_menu(state: &mut State, tx: &mut Tx) {
         .item(Item::new("pull", crate::i18n::t("Pull")).note(crate::i18n::t("git pull")).enabled(!(busy)))
         .item(Item::new("push", crate::i18n::t("Push")).note(crate::i18n::t("git push (-u if needed)")).enabled(!(busy)))
         .item(Item::new("fetch", crate::i18n::t("Fetch")).enabled(!(busy)))
+        .item(Item::new("history", crate::i18n::t("View commit history…")))
         .separator()
         .item(Item::new("switch", crate::i18n::t("Switch branch…")))
         .item(Item::new("create-branch", crate::i18n::t("Create branch…")))
@@ -174,6 +175,7 @@ pub fn open_git_menu(state: &mut State, tx: &mut Tx) {
                 run_async(s, "git push", args);
             }
             "fetch" => run_async(s, "git fetch", vec!["fetch".into()]),
+            "history" => crate::git_history::open(s, None),
             "switch" => crate::git_panel::switch_branch_menu(s, tx),
             "create-branch" => open_prompt(s, PromptKind::CreateBranch, "Create branch", "New branch name", ""),
             "merge" => open_prompt(s, PromptKind::MergeBranch, "Merge branch into current", "Branch to merge", ""),
@@ -236,6 +238,7 @@ pub fn open_change_menu(state: &mut State, path: String, status: char, at: [f32;
     }
     menu = menu
         .item(Item::new("discard", crate::i18n::t("Discard changes to this file…")).danger(true))
+        .item(Item::new("file-history", crate::i18n::t("View file history…")))
         .separator()
         .item(Item::new("diff", crate::i18n::t("View diff")))
         .item(Item::new("copy", crate::i18n::t("Copy relative path")));
@@ -250,6 +253,7 @@ pub fn open_change_menu(state: &mut State, path: String, status: char, at: [f32;
                 let _ = tx;
                 s.git_panel.open_diff_request = Some(p);
             }
+            "file-history" => crate::git_history::open(s, Some(p)),
             "copy" => { tx.copy(&p); s.note_said("Path copied", p); }
             _ => {}
         }

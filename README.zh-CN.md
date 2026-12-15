@@ -102,7 +102,7 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 
 - **终端面板** —— 真实 PTY + VT 表面，支持侧边/底部放置、拖拽调宽调高度、逐格前景/背景色与光标、滚轮回滚与滚动条、拖选/双击选词与复制粘贴、随 Rune 焦点切换、即时回显（waker 驱动）。
 - **运行面板** —— 右侧新增「运行」标签页：读取 `.zed/tasks.json`、`.vscode/tasks.json`（JSONC）、`Makefile` 目标及自定义 `.pi-rune/tasks.json`，支持过滤、项目级与任务级多环境变量、实时日志、停止/删除确认及新增/编辑/删除。
-- **文件与 Git 面板** —— 右侧工作区懒加载文件树与 `git status` 变更列表（`Ctrl+Shift+G`），点击变更用 `opencode-code-view::DiffViewer` 查看语法高亮 diff。
+- **文件与 Git 面板** —— 右侧工作区懒加载文件树与 `git status` 变更列表（`Ctrl+Shift+G`），点击变更用 `opencode-code-view::DiffViewer` 查看语法高亮 diff；支持提交历史查看器与完整 Git 操作菜单（提交、拉取/推送、分支/标签管理、回滚、暂存/放弃改动）。
 - **MCP / 扩展 / 技能开关** —— 读取全局与项目配置（项目优先去重），行内开关直接写入 pi 配置并 `/reload` 即时生效。
 - **提示词文件** —— 直接编辑全局 `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` 与项目 `.pi/` 同名文件，原子写入并热重载。
 - **字体与缩放** —— 扫描系统字体、可搜索下拉（界面/代码/终端）、终端独立字号、全局缩放（`cx.zoom`）。
