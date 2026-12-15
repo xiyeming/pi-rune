@@ -10,7 +10,7 @@ use opencode_ui::dialog::DialogSize;
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI, UI_MED};
 use opencode_ui::widgets::{BODY, Fit, LABEL, button, sized_modal};
-use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, col, row, text};
+use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 
 use crate::state::State;
 use crate::tasks::{self, Task};
@@ -26,6 +26,8 @@ pub struct TasksState {
     pub env_editor: bool,
     pub env_rows: Vec<EnvRow>,
     pub show_log: bool,
+    pub source_filter: Option<tasks::TaskSource>,
+    pub sort_by_source: bool,
 }
 
 pub struct TaskEditor {
@@ -323,6 +325,58 @@ pub fn panel(state: &State, p: &Pal) -> El {
     let query = ts.filter.text.trim().to_lowercase();
     let mut list = col().key("tasks-list").w_full().gap(3.0).padding(6.0);
 
+    // Source counts + filter chips + sort toggle.
+    let mut chips = row().key("tasks-source-filter").w_full().px(8.0).pb(4.0).gap(4.0).center_y().scroll_xy();
+    for (label, count, src) in [
+        (crate::i18n::t("All"), ts.all.len(), None),
+        ("Zed".to_owned(), ts.all.iter().filter(|t| t.source == tasks::TaskSource::Zed).count(), Some(tasks::TaskSource::Zed)),
+        ("VS Code".to_owned(), ts.all.iter().filter(|t| t.source == tasks::TaskSource::VsCode).count(), Some(tasks::TaskSource::VsCode)),
+        ("Make".to_owned(), ts.all.iter().filter(|t| t.source == tasks::TaskSource::Makefile).count(), Some(tasks::TaskSource::Makefile)),
+        (crate::i18n::t("Custom"), ts.all.iter().filter(|t| t.source == tasks::TaskSource::Custom).count(), Some(tasks::TaskSource::Custom)),
+    ] {
+        let on = ts.source_filter == src;
+        chips = chips.child(
+            row()
+                .key(format!("task-src-{}", src.map_or("all", |s| s.label())))
+                .h(22.0)
+                .px(8.0)
+                .center_y()
+                .radius(11.0)
+                .fill(if on { p.accent.alpha(0.25) } else { p.layer1 })
+                .border(1.0, if on { p.accent } else { p.border })
+                .hover(p.hover)
+                .hit()
+                .on_press(move |s: &mut State| { s.tasks.source_filter = src; s.touch_chrome(); })
+                .child(text(format!("{label} {count}")).font(LABEL).color(if on { p.text } else { p.muted })),
+        );
+    }
+    chips = chips.child(el().grow(1.0));
+    chips = chips.child(
+        row()
+            .key("tasks-sort")
+            .h(22.0)
+            .px(6.0)
+            .center_y()
+            .radius(5.0)
+            .hover(p.hover)
+            .hit()
+            .on_press(|s: &mut State| { s.tasks.sort_by_source = !s.tasks.sort_by_source; s.touch_chrome(); })
+            .child(text(crate::i18n::t(if ts.sort_by_source { "By source" } else { "By name" })).font(LABEL).color(p.muted)),
+    );
+    chips = chips.child(
+        row()
+            .key("tasks-reload")
+            .w(22.0)
+            .h(22.0)
+            .justify_center()
+            .center_y()
+            .radius(5.0)
+            .hover(p.hover)
+            .hit()
+            .on_press(|s: &mut State| { reload(s); s.touch_chrome(); })
+            .child(text("↻").font(UI).color(p.muted)),
+    );
+
     let mut filter_bar = row().key("tasks-filter").w_full().px(8.0).pb(4.0).gap(4.0).center_y().child(
         opencode_ui::style::field(&ts.filter, BODY)
             .key("tasks-filter-input")
@@ -350,10 +404,24 @@ pub fn panel(state: &State, p: &Pal) -> El {
     if ts.all.is_empty() {
         list = list.child(text(crate::i18n::t("No tasks found. Add one with +, or define Makefile / .vscode / .zed tasks.")).font(UI).color(p.muted).wrap().padding(8.0));
     }
-    for (idx, task) in ts.all.iter().enumerate() {
-        if !query.is_empty() && !task.label.to_lowercase().contains(&query) && !task.command.to_lowercase().contains(&query) {
-            continue;
-        }
+    let mut visible: Vec<&Task> = ts
+        .all
+        .iter()
+        .filter(|t| ts.source_filter.is_none_or(|src| t.source == src))
+        .filter(|t| query.is_empty() || t.label.to_lowercase().contains(&query) || t.command.to_lowercase().contains(&query))
+        .collect();
+    if ts.sort_by_source {
+        visible.sort_by(|a, b| (a.source as u8, a.label.to_lowercase()).cmp(&(b.source as u8, b.label.to_lowercase())));
+    } else {
+        visible.sort_by_key(|a| a.label.to_lowercase());
+    }
+    for (idx, task) in visible.iter().enumerate() {
+        let badge_color = match task.source {
+            tasks::TaskSource::Zed => rune::Color::srgb_u8(168, 132, 240),
+            tasks::TaskSource::VsCode => rune::Color::srgb_u8(84, 158, 235),
+            tasks::TaskSource::Makefile => rune::Color::srgb_u8(224, 156, 72),
+            tasks::TaskSource::Custom => rune::Color::srgb_u8(92, 196, 128),
+        };
         let running = ts.running.as_ref().is_some_and(|r| !r.done.load(Ordering::Relaxed) && r.label == task.label);
         let task_for_run = task.clone();
         let task_for_edit = task.clone();
@@ -374,7 +442,16 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .gap(6.0)
                         .center_y()
                         .child(text(task.label.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
-                        .child(text(task.source.label()).font(LABEL).color(p.faint))
+                        .child(
+                            row()
+                                .key(format!("task-badge-{idx}"))
+                                .h(18.0)
+                                .px(6.0)
+                                .center_y()
+                                .radius(4.0)
+                                .fill(badge_color.alpha(0.18))
+                                .child(text(task.source.label()).font(LABEL).color(badge_color)),
+                        )
                         .child(
                             row()
                                 .key(format!("task-run-{idx}"))
@@ -486,6 +563,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .shrink()
         .min_h(0.0)
         .child(filter_bar)
+        .child(chips)
         .child(
             col()
                 .key("tasks-scroll")

@@ -216,6 +216,11 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // Keep the Run tab's task list in sync with the active project.
+    if state.git_panel.open && state.git_panel.tab == crate::git_panel::Tab::Run {
+        state.tasks.ensure(state.cwd.as_deref());
+    }
+
     // Auto-refresh the Git panel on turn end and every 2 s while open (no manual button needed).
     let git_poll_due = state
         .git_panel
