@@ -92,7 +92,7 @@ pub enum ConfirmAction {
     /// Remove a custom task from .pi-rune/tasks.json.
     DeleteTask(String),
     /// Terminate the running task's child process.
-    StopTask,
+    StopTask(u64),
     GitDeleteBranch(String),
     GitForceDeleteBranch(String),
     GitDeleteTag(String),

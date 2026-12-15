@@ -106,7 +106,7 @@ Recently landed:
 
 - **Terminal panel** — a real PTY + VT surface placed side or bottom, with drag-to-resize width/height,
   per-cell colours and cursor, scrollback & scrollbar, drag/word selection with copy/paste, focus-aware keyboard routing, and waker-driven immediate echo.
-- **Run panel** — task runner tab reading `.zed/tasks.json`, `.vscode/tasks.json` (JSONC), `Makefile` targets and custom `.pi-rune/tasks.json`, with filtering, project + per-task env vars, live output log, and confirmed stop/delete.
+- **Run panel** — task runner tab reading `.zed/tasks.json`, `.vscode/tasks.json` (JSONC), `Makefile` targets and custom `.pi-rune/tasks.json`, with filtering, project + per-task env vars, parallel task runs, live output log, and confirmed stop/delete.
 - **Files & Git panel** — right-hand lazy workspace tree and `git status` changes (`Ctrl+Shift+G`), with syntax-highlighted diffs via `opencode-code-view::DiffViewer`, plus a commit history viewer and Git operation menus (commit, pull/push, branch/tag management, rollback).
 - **GPU shader backgrounds** — WGSL fragment-shader presets (fluid noise, waves, cyber grid) plus speed and intensity sliders for every animated preset.
 - **Multi-process projects** — switching projects parks the `pi` child and full view state (draft, terminal, file tabs), so returning is instant and background turns keep running; idle children sleep after 10 min and resume their last session.

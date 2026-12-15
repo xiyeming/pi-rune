@@ -21,7 +21,8 @@ pub struct TasksState {
     pub all: Vec<Task>,
     pub custom: tasks::CustomTasks,
     pub loaded_cwd: Option<String>,
-    pub running: Option<RunningTask>,
+    pub runs: Vec<RunningTask>,
+    pub next_run_id: u64,
     pub history: std::collections::HashMap<String, TaskHistory>,
     pub expanded_log: Option<String>,
     pub log_modal: Option<String>,
@@ -117,6 +118,7 @@ fn boxed_field(edit: &TextEdit, key: &str, hint: &str, p: &Pal, on_edit: impl Fn
 }
 
 pub struct RunningTask {
+    pub run_id: u64,
     pub id: String,
     pub label: String,
     pub command_line: String,
@@ -162,9 +164,6 @@ fn quote(arg: &str) -> String {
 }
 
 pub fn run(state: &mut State, task: &Task) {
-    if state.tasks.running.as_ref().is_some_and(|r| !r.done.load(Ordering::Relaxed)) {
-        return;
-    }
     let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) else { return };
     let workdir = tasks::resolve_cwd(&root, task.cwd.as_deref());
     if !workdir.is_dir() {
@@ -229,7 +228,10 @@ pub fn run(state: &mut State, task: &Task) {
                 output: output.clone(),
                 command_line: cmd_line.clone(),
             });
-            state.tasks.running = Some(RunningTask {
+            let run_id = state.tasks.next_run_id;
+            state.tasks.next_run_id += 1;
+            state.tasks.runs.push(RunningTask {
+                run_id,
                 id: task.id.clone(),
                 command_line: cmd_line,
                 label: task.label.clone(),
@@ -238,7 +240,6 @@ pub fn run(state: &mut State, task: &Task) {
                 done,
                 ok,
             });
-            state.tasks.show_log = true;
             state.note_said("Task started", task.label.clone());
         }
         Err(err) => state.note_fault(format!("spawn: {err}"), None),
@@ -246,8 +247,8 @@ pub fn run(state: &mut State, task: &Task) {
     state.touch_chrome();
 }
 
-pub fn request_stop(state: &mut State) {
-    if let Some(running) = state.tasks.running.as_ref() {
+pub fn request_stop(state: &mut State, run_id: u64) {
+    if let Some(running) = state.tasks.runs.iter().find(|r| r.run_id == run_id && !r.done.load(Ordering::Relaxed)) {
         state.confirm = Some(crate::state::Confirm {
             title: "Stop the running task?".to_owned(),
             subject: running.label.clone(),
@@ -255,14 +256,19 @@ pub fn request_stop(state: &mut State) {
             note: "The task's child process will be terminated.".to_owned(),
             ok: "Stop task".to_owned(),
             danger: true,
-            action: crate::state::ConfirmAction::StopTask,
+            action: crate::state::ConfirmAction::StopTask(run_id),
         });
         state.touch_chrome();
     }
 }
 
-pub fn stop(state: &mut State) {
-    let handle = state.tasks.running.as_ref().map(|r| (r.child.clone(), r.ok.clone(), r.done.clone(), r.label.clone()));
+pub fn stop(state: &mut State, run_id: u64) {
+    let handle = state
+        .tasks
+        .runs
+        .iter()
+        .find(|r| r.run_id == run_id)
+        .map(|r| (r.child.clone(), r.ok.clone(), r.done.clone(), r.label.clone()));
     if let Some((cell, ok, done, label)) = handle {
         if let Some(mut child) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.kill();
@@ -376,16 +382,17 @@ pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 
 
 pub fn sync_history(state: &mut State) {
-    let Some(running) = state.tasks.running.as_ref() else { return };
-    let done = running.done.load(Ordering::Relaxed);
-    let ok = running.ok.load(Ordering::Relaxed);
-    let status = if !done { RunStatus::Running } else if ok { RunStatus::Succeeded } else { RunStatus::Failed };
-    let lines = running.output.lock().unwrap_or_else(|e| e.into_inner());
-    let last = lines.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
-    if let Some(h) = state.tasks.history.get_mut(&running.label) {
-        h.status = status;
-        if !last.is_empty() {
-            h.last_line = last;
+    for running in &state.tasks.runs {
+        let done = running.done.load(Ordering::Relaxed);
+        let ok = running.ok.load(Ordering::Relaxed);
+        let status = if !done { RunStatus::Running } else if ok { RunStatus::Succeeded } else { RunStatus::Failed };
+        let lines = running.output.lock().unwrap_or_else(|e| e.into_inner());
+        let last = lines.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
+        if let Some(h) = state.tasks.history.get_mut(&running.label) {
+            h.status = status;
+            if !last.is_empty() {
+                h.last_line = last;
+            }
         }
     }
 }
@@ -429,6 +436,62 @@ fn open_in_terminal(state: &mut State, label: &str) {
         state.note_said("Opened in terminal", label.to_owned());
     }
     state.touch_chrome();
+}
+
+
+/// Parallel runs strip: one row per active/recent run with status, latest line and stop/dismiss.
+fn active_runs_strip(state: &State, p: &Pal) -> El {
+    let active_count = state.tasks.runs.iter().filter(|r| !r.done.load(Ordering::Relaxed)).count();
+    let mut col_el = col().key("tasks-active-runs").w_full().max_h(150.0).fill(p.layer1.alpha(0.5)).border(1.0, p.border);
+    col_el = col_el.child(
+        row().w_full().h(24.0).px(8.0).center_y()
+            .child(text(format!("{} ({active_count})", crate::i18n::t("Running tasks"))).font(LABEL).color(p.muted).grow(1.0))
+            .child(
+                text(crate::i18n::t("Clear finished")).font(LABEL).color(p.muted).px(6.0).radius(4.0).hover(p.hover).hit()
+                    .on_press(|s: &mut State| {
+                        s.tasks.runs.retain(|r| !r.done.load(Ordering::Relaxed));
+                        s.touch_chrome();
+                    }),
+            ),
+    );
+    let mut list = col().key("tasks-active-list").w_full().gap(1.0).padding(4.0).scroll(rune::ScrollSpec { stick_bottom: false });
+    for run in state.tasks.runs.iter().rev() {
+        let done = run.done.load(Ordering::Relaxed);
+        let ok = run.ok.load(Ordering::Relaxed);
+        let (badge, color) = if !done {
+            (crate::i18n::t("Running"), p.accent)
+        } else if ok {
+            (crate::i18n::t("Succeeded"), rune::Color::srgb_u8(92, 196, 128))
+        } else {
+            (crate::i18n::t("Failed"), p.danger)
+        };
+        let last = run.output.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
+        let run_id = run.run_id;
+        let label = run.label.clone();
+        list = list.child(
+            row()
+                .key(format!("active-run-{run_id}"))
+                .w_full()
+                .h(24.0)
+                .px(6.0)
+                .gap(6.0)
+                .center_y()
+                .child(text(badge).font(LABEL).color(color))
+                .child(text(label).font(UI).color(p.text).shrink().min_w(0.0).truncate_fade())
+                .child(text(last).font(LABEL).color(p.muted).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                .child(if !done {
+                    text("■").font(LABEL).color(p.danger).px(5.0).radius(4.0).hover(p.hover).hit()
+                        .on_press(move |s: &mut State| request_stop(s, run_id))
+                } else {
+                    text("×").font(UI).color(p.faint).px(5.0).radius(4.0).hover(p.hover).hit()
+                        .on_press(move |s: &mut State| {
+                            s.tasks.runs.retain(|r| r.run_id != run_id);
+                            s.touch_chrome();
+                        })
+                }),
+        );
+    }
+    col_el.child(list)
 }
 
 fn copy_log(state: &mut State, label: &str, tx: &mut Tx) {
@@ -587,7 +650,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
         let history = ts.history.get(&task.label);
         let status = history.map(|h| h.status);
         let latest = history.map(|h| h.last_line.clone()).unwrap_or_default();
-        let running = status == Some(RunStatus::Running);
+        let active_run = ts.runs.iter().find(|r| !r.done.load(Ordering::Relaxed) && r.label == task.label).map(|r| r.run_id);
+        let running = active_run.is_some();
         let task_for_run = (*task).clone();
         let task_for_edit = (*task).clone();
         let label = task.label.clone();
@@ -644,7 +708,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .hover(p.hover)
                         .hit()
                         .on_press(move |s: &mut State| {
-                            if running { request_stop(s); } else { run(s, &task_for_run); }
+                            if let Some(id) = active_run { request_stop(s, id); } else { run(s, &task_for_run); }
                         })
                         .child(text(if running { "■" } else { "▶" }).font(LABEL).color(if running { p.danger } else { p.accent })),
                 ),
@@ -767,6 +831,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .min_h(0.0)
         .child(filter_bar)
         .child(chips)
+        .children((!ts.runs.is_empty()).then(|| active_runs_strip(state, p)))
         .child(
             col()
                 .key("tasks-scroll")
