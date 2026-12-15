@@ -53,7 +53,7 @@ impl Page {
 
     fn glyph(self) -> &'static rune::Icon {
         match self {
-            Page::General => &rune_theme_opencode::icons::SETTINGS_GEAR,
+            Page::General => &rune_theme_opencode::icons::SLIDERS,
             Page::Prompts => &rune_theme_opencode::icons::BUBBLE_5,
             Page::Appearance => &rune_theme_opencode::icons::APPEARANCE,
             Page::Projects => &rune_theme_opencode::icons::FOLDER,
@@ -1178,27 +1178,11 @@ pub fn rail(state: &State, p: &Pal) -> El {
         .child(pages)
         .child(el().grow(1.0))
         .child(
-            row()
-                .key("settings-rail-back")
-                .role("button")
-                .label(crate::i18n::t("Back"))
-                .w_full()
-                .h(32.0)
-                .px(8.0)
-                .gap(8.0)
-                .radius(6.0)
-                .center_y()
-                .hover(p.hover.alpha(0.45))
-                .hit()
-                .on_press(|s: &mut State, _tx: &mut Tx| close(s))
-                .child(rune::icon(&rune_theme_opencode::icons::ARROW_LEFT, 16.0).color(p.icon_muted))
-                .child(text(crate::i18n::t("Back")).font(opencode_ui::style::UI).color(p.muted)),
-        )
-        .child(
             text(format!("pi-rune {}", env!("CARGO_PKG_VERSION")))
                 .font(opencode_ui::widgets::LABEL)
                 .color(p.faint)
-                .pl(8.0),
+                .px(8.0)
+                .pb(4.0),
         )
 }
 
