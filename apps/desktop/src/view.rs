@@ -916,7 +916,7 @@ pub fn welcome(state: &State, p: &Pal) -> El {
     // The reference's own button, so its height, radius and contrast colour are the ones every
     // other button in the window has.
     let kit = opencode_ui::palette::kit(p);
-    let open = opencode_ui::widgets::button("Open project…", rune_kit::ButtonVariant::Contrast)
+    let open = opencode_ui::widgets::button(crate::i18n::t("Open project…"), rune_kit::ButtonVariant::Contrast)
         .on_press(|_s: &mut State, tx: &mut Tx| crate::project_ui::add_project(tx))
         .build(&kit)
         .key("welcome-add");
@@ -957,14 +957,14 @@ pub fn welcome(state: &State, p: &Pal) -> El {
                         .gap(2.0)
                         .child(text("pi").font(opencode_ui::style::UI_MED).color(p.text))
                         .child(
-                            text("A native client for pi")
+                            text(crate::i18n::t("A native client for pi"))
                                 .font(opencode_ui::style::UI_SMALL)
                                 .color(p.muted),
                         ),
                 ),
         )
         .child(
-            text("Open a folder to start. pi works in that folder, and its sessions are listed under it.")
+            text(crate::i18n::t("Open a folder to start. pi works in that folder, and its sessions are listed under it."))
                 .font(UI)
                 .color(p.muted)
                 .wrap(),
@@ -985,7 +985,7 @@ pub fn welcome(state: &State, p: &Pal) -> El {
 
     let body = if state.projects.list.is_empty() {
         body.child(
-            text("No recent projects yet.")
+            text(crate::i18n::t("No recent projects yet."))
                 .key("welcome-empty")
                 .font(opencode_ui::style::UI_SMALL)
                 .color(p.faint),
@@ -993,7 +993,7 @@ pub fn welcome(state: &State, p: &Pal) -> El {
     } else {
         body
             .child(
-                text("RECENT")
+                text(crate::i18n::t("RECENT"))
                     .key("welcome-recent-head")
                     .font(LABEL)
                     .color(p.faint),

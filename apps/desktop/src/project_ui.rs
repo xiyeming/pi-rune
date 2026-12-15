@@ -47,12 +47,11 @@ pub fn rows(state: &State) -> Vec<Row> {
         out.push(Row {
             id: project.path.to_string_lossy().into_owned(),
             label: project.name.clone(),
-            note: format!(
-                "{} · {} session{}",
-                project.path.display(),
-                sessions,
-                if sessions == 1 { "" } else { "s" }
-            ),
+            note: if crate::i18n::active() == crate::i18n::Language::SimplifiedChinese {
+                format!("{} · {} 个会话", project.path.display(), sessions)
+            } else {
+                format!("{} · {} session{}", project.path.display(), sessions, if sessions == 1 { "" } else { "s" })
+            },
             checked: state.projects.active.as_deref() == Some(project.path.as_path()),
             danger: false,
             after_gap: true,
@@ -89,14 +88,14 @@ pub fn rows(state: &State) -> Vec<Row> {
 
 /// The chip's menu: the rows above, dressed as popup items.
 pub fn menu(state: &State) -> Menu {
-    let mut menu = Menu::new("Projects");
+    let mut menu = Menu::new(crate::i18n::t("Projects"));
     for row in rows(state) {
         if row.after_gap {
             menu = menu.separator();
         }
-        let mut item = Item::new(row.id, row.label);
+        let mut item = Item::new(row.id, crate::i18n::t(&row.label));
         if !row.note.is_empty() {
-            item = item.note(row.note);
+            item = item.note(crate::i18n::t(&row.note));
         }
         if row.checked {
             item = item.checked(true);
