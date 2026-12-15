@@ -1125,7 +1125,6 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(status_chips(state, p))
             .child(context_meter(state, p))
             .child(session_tree_toggle(state, p))
-            .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p));
     } else {
         head = head
