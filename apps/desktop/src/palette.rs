@@ -332,9 +332,9 @@ pub fn run(state: &mut State, tx: &mut Tx) {
 /// The palette card: a search field, the rows it keeps, and the key hint.
 pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let palette = state.palette.as_ref()?;
-    let dark = cx.system_dark();
-    let colors = opencode_ui::palette::pal(dark);
-    let p: &Pal = &colors;
+    // Follow the app's chosen theme (Light/Dark/System), not the OS appearance alone.
+    let pal = crate::view::palette();
+    let p: &Pal = &pal;
     // The window in points; the first frame has no measurement yet, and `sized_modal` clamps.
     let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
     let win = [win[0].max(0.0), win[1].max(0.0)];
@@ -351,7 +351,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         .color(p.text)
         .caret(p.text, p.selection)
         .selection_style(p.field_selection)
-        .placeholder("Type a command…", p.faint)
+        .placeholder(crate::i18n::t("Type a command…"), p.faint)
         // Bound to the palette, not to a dialog: the card can close under a keystroke that was
         // already queued, so the closure has to tolerate the palette being gone.
         .on_edit_opt(|s: &mut State| s.palette.as_mut().map(|palette| &mut palette.query))
@@ -403,12 +403,12 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         .min_w(0.0)
                         .gap(1.0)
                         .child(
-                            highlight_match(&item.title, query, UI, p.text, p.accent)
+                            highlight_match(&crate::i18n::t(&item.title), query, UI, p.text, p.accent)
                                 .shrink()
                                 .min_w(0.0),
                         )
                         .children((!item.note.is_empty()).then(|| {
-                            text(item.note.clone())
+                            text(if matches!(item.action, Action::Command(_)) { item.note.clone() } else { crate::i18n::t(&item.note) })
                                 .font(UI_SMALL)
                                 .color(p.muted)
                                 .truncate()
@@ -452,13 +452,13 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 .padding(12.0)
                 .gap(8.0)
                 .child(
-                    text(format!("{} commands · client actions", rows.len()))
+                    text(crate::i18n::tf("{} commands · client actions", &rows.len().to_string()))
                         .font(UI_SMALL)
                         .color(p.faint),
                 )
                 .child(el().grow(1.0))
                 .child(
-                    text("↑↓ move · Enter run · Esc close")
+                    text(crate::i18n::t("↑↓ move · Enter run · Esc close"))
                         .font(UI_SMALL)
                         .color(p.faint),
                 ),

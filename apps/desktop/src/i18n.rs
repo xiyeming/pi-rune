@@ -94,6 +94,29 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Working tree clean", "工作区干净，没有未提交的变更"),
     ("Esc close", "Esc 关闭"),
     ("Prompts", "提示词"),
+    ("Type a command…", "输入命令…"),
+    ("{} commands · client actions", "{} 条命令 · 客户端操作"),
+    ("New session", "新会话"),
+    ("Start a fresh session in this workspace", "在当前工作区开始一个新会话"),
+    ("Switch model…", "切换模型…"),
+    ("Open the model picker", "打开模型选择器"),
+    ("Thinking level…", "思考等级…"),
+    ("Open the reasoning-effort picker", "打开推理强度选择器"),
+    ("Attach file…", "附加文件…"),
+    ("Add files to the next prompt", "将文件附加到下一条消息"),
+    ("Close project", "关闭项目"),
+    ("Stop pi and show the home page", "停止 pi 并返回首页"),
+    ("Open another folder; sessions follow it", "打开另一个文件夹并切换会话"),
+    ("Bring a session .jsonl into this workspace", "将 .jsonl 会话文件导入当前工作区"),
+    ("Export session…", "导出会话…"),
+    ("Write the open session's transcript as HTML", "将当前会话记录导出为 HTML"),
+    ("Add a folder's path to the next prompt", "将文件夹路径附加到下一条消息"),
+    ("↑↓ move · Enter run · Esc close", "↑↓ 移动 · Enter 执行 · Esc 关闭"),
+    ("↑↓ move · Enter select · Esc close", "↑↓ 移动 · Enter 选择 · Esc 关闭"),
+    ("extension", "扩展命令"),
+    ("skill", "技能"),
+    ("prompt", "提示词模板"),
+    ("command", "命令"),
     ("Attach files…", "附加文件…"),
     ("any file", "任意文件"),
     ("Attach folder…", "附加文件夹…"),
@@ -353,6 +376,12 @@ pub static CATALOG: &[(&str, &str)] = &[
 /// Applies `Prefs.language` for this frame; the view calls it once, before building anything.
 pub fn apply(prefs: &Prefs) {
     set(prefs.language);
+    // Keep the reused reference components (model picker, Manage models, pickers) in the same
+    // language as the client's own strings.
+    opencode_i18n::set_locale(match prefs.language {
+        Language::English => "en",
+        Language::SimplifiedChinese => "zh",
+    });
 }
 
 #[cfg(test)]

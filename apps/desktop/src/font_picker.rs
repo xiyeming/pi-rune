@@ -233,7 +233,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         .color(p.faint),
                 )
                 .child(el().grow(1.0))
-                .child(text("↑↓ move · Enter select · Esc close").font(UI_SMALL).color(p.faint)),
+                .child(text(crate::i18n::t("↑↓ move · Enter select · Esc close")).font(UI_SMALL).color(p.faint)),
         );
 
     let children = sized_modal("font-picker-modal", p, DialogSize::Normal, Fit::Content, win, card);

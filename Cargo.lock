@@ -2706,6 +2706,7 @@ dependencies = [
  "base64 0.22.1",
  "fontique",
  "opencode-code-view",
+ "opencode-i18n",
  "opencode-kit",
  "opencode-ui",
  "pi-protocol",

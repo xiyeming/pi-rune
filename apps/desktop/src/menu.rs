@@ -354,7 +354,7 @@ pub fn view(state: &State, p: &Pal) -> Option<El> {
     for (index, item) in rows.iter().enumerate() {
         if !item.group.is_empty() && last_group.as_deref() != Some(item.group.as_str()) {
             last_group = Some(item.group.clone());
-            list = list.child(section_heading(p, &item.group));
+            list = list.child(section_heading(p, &crate::i18n::t(&item.group)));
         }
         let value = item.value.clone();
         let localised = matches!(open_for_rows, Open::Add | Open::Levels);

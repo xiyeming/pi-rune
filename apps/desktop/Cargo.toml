@@ -21,6 +21,7 @@ rune-theme-opencode = { workspace = true }
 # OpenCode's own design system and dialog code (MIT, sibling checkout): the dialog is not
 # re-implemented here, it is their `dialog_card`/`sized_modal` with pi's content in it.
 opencode-ui = { path = "../../../opencode-rune/crates/opencode-ui" }
+opencode-i18n = { path = "../../../opencode-rune/crates/opencode-i18n" }
 terminal = { path = "../../../opencode-rune/crates/terminal" }
 opencode-code-view = { path = "../../../opencode-rune/crates/opencode-code-view" }
 # The timeline itself, unpatched: `TimelineHost` is the whole seam (docs/reuse.md).
