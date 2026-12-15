@@ -482,17 +482,31 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 }))
 
         )
-        .children((gp.tab != Tab::Run).then(|| row().key("git-branch-bar").w_full().h(26.0).pl(8.0).pr(8.0).center_y().child(
-                text(branch_label)
-                    .font(LABEL)
-                    .color(if gp.is_repo { p.muted } else { p.faint })
-                    .px(6.0)
-                    .radius(4.0)
-                    .hover(if gp.is_repo { p.hover.alpha(0.5) } else { rune::Color::TRANSPARENT })
-                    .hit()
-                    .on_press(|s: &mut State, tx: &mut Tx| if s.git_panel.is_repo { crate::git_ops::open_git_menu(s, tx) }),
-            ),
-        ))
+        .children((gp.tab != Tab::Run).then(|| {
+            row()
+                .key("git-branch-bar")
+                .w_full()
+                .h(28.0)
+                .pl(8.0)
+                .pr(8.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("git-branch-button")
+                        .h(24.0)
+                        .px(6.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(5.0)
+                        .fill(if gp.is_repo { p.layer1.alpha(0.6) } else { rune::Color::TRANSPARENT })
+                        .border(1.0, if gp.is_repo { p.border } else { rune::Color::TRANSPARENT })
+                        .hover(if gp.is_repo { p.hover.alpha(0.5) } else { rune::Color::TRANSPARENT })
+                        .hit()
+                        .on_press(|s: &mut State, tx: &mut Tx| if s.git_panel.is_repo { crate::git_ops::open_git_menu(s, tx) })
+                        .child(text(branch_label).font(LABEL).color(if gp.is_repo { p.text } else { p.faint }))
+                        .children(gp.is_repo.then(|| text("▾").font(LABEL).color(p.muted))),
+                )
+        }))
         .children((gp.tab == Tab::Files).then(|| {
             row().key("git-filter-bar").w_full().px(8.0).pb(4.0).child(
                 opencode_ui::style::field(&gp.filter, BODY)
