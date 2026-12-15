@@ -78,7 +78,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // The aside is in flow only in a wide window that has not collapsed it; otherwise the list
     // lives behind a drawer and the header carries the way in.
     let aside = !narrow && !state.sidebar_collapsed;
-    let header = header(state, p, narrow, aside);
+    let has_tabs = !state.open_files.is_empty() && state.settings_page.is_none();
+    // With file tabs open the tab strip doubles as the session header: stacking the usual 48 pt
+    // header overlay above it pushed the conversation down for an almost empty band.
+    let header = (!has_tabs).then(|| header(state, p, narrow, aside));
     // The timeline paints its stage with the palette's own `bg_base`; give it the session
     // column's surface instead, at the panel's alpha, so the column is one surface.
     let (ground_top, ground_bottom) = crate::settings::ground(&state.prefs, p.bg_deep, state.clock);
@@ -99,7 +102,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         &state.session_id,
         Some(&state.transcript),
         Vec::new(),
-        Some(header),
+        header,
     );
 
     // `composer_dock_with` puts the composer in its own full-width, centred column: the composer
@@ -192,11 +195,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if blur > 0.0 {
         panel = panel.backdrop_blur(blur);
     }
-    let panel_body = if !state.open_files.is_empty() && state.settings_page.is_none() {
+    let panel_body = if has_tabs {
         col()
             .w_full()
             .h_full()
-            .child(file_tab_strip(state, p))
+            .child(file_tab_strip(state, p, narrow, aside))
             .child(rune::el().w_full().h(0.5).fill(p.border))
             .child(panel_body)
     } else {
@@ -800,7 +803,7 @@ fn file_tab_workspace(state: &State, p: &Pal, active: usize, cx: &mut Cx<State>)
         .child(col().key("file-tab-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(view, p, state, cx)))
 }
 
-fn file_tab_strip(state: &State, p: &Pal) -> El {
+fn file_tab_strip(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
     let active = state.active_file;
     // Underline tabs (VS Code style): the Session tab is pinned on the left behind a hairline
     // divider, file tabs scroll horizontally with a soft fade at the right edge, and the chevron
@@ -888,6 +891,9 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
                             tx.scroll_into_view_in("file-tab-strip-bar", format!("file-tab-{i}"));
                             s.touch_chrome();
                         })
+                        .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
+                            open_file_tab_menu(s, i, [press.x, press.y], tx);
+                        })
                         .child(
                             text(title)
                                 .font(if on { opencode_ui::style::UI_MED } else { UI })
@@ -942,7 +948,7 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
 
     let more = row()
         .key("file-tab-more")
-        .w(30.0)
+        .w(32.0)
         .h_full()
         .justify_center()
         .center_y()
@@ -976,13 +982,55 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
                 },
             );
         })
-        .child(text("▾").font(LABEL).color(p.muted));
+        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 16.0).color(p.muted));
 
-    row()
-        .key("file-tab-strip-bar")
-        .w_full()
-        .h(34.0)
-        .center_y()
+    // Session status that normally rides in the 48 pt session header: moved here so the strip
+    // replaces that header instead of stacking above it.
+    let live = state.streaming;
+    let status = state.supervisor.as_ref().map(|s| s.status().clone());
+    let healthy = matches!(status, Some(pi_supervisor::Status::Running));
+    let breath = if live && healthy { breath(state.clock) } else { 1.0 };
+    let dot = el()
+        .key("file-tab-dot")
+        .size(7.0, 7.0)
+        .radius(3.5)
+        .opacity(breath)
+        .fill(if !healthy { p.danger } else if live { p.accent } else { p.success });
+    let trouble: Option<(&str, bool)> = match &status {
+        Some(pi_supervisor::Status::Running) => None,
+        Some(pi_supervisor::Status::Starting) => Some(("starting", false)),
+        Some(pi_supervisor::Status::Retrying { .. }) => Some(("reconnecting…", false)),
+        Some(pi_supervisor::Status::Exited { .. }) => Some(("disconnected", true)),
+        Some(pi_supervisor::Status::Stopped) => Some(("stopped", true)),
+        None => Some(("not running", true)),
+    };
+    let title = state
+        .window_title
+        .clone()
+        .or_else(|| state.identity.session_name.clone());
+    let mut info = row().key("file-tab-status").gap(8.0).center_y().child(dot);
+    if !narrow && let Some(title) = title {
+        info = info.child(text(title).font(opencode_ui::style::UI_MED).color(p.text).truncate());
+    }
+    info = info
+        .children(trouble.map(|trouble| trouble_bits(p, trouble)))
+        .child(context_meter(state, p))
+        .child(status_chips(state, p))
+        .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
+        .children((state.queue.len() > 0).then(|| {
+            text(format!("{} queued", state.queue.len())).font(UI).color(p.muted)
+        }))
+        .children((state.evicted > 0).then(|| {
+            text(format!("{} older hidden", state.evicted)).font(UI).color(p.faint)
+        }));
+
+    let mut bar = row().key("file-tab-strip-bar").w_full().h(34.0).center_y();
+    if !aside {
+        bar = bar
+            .child(sidebar_toggle(state, p, narrow))
+            .child(crate::project_ui::chip(state, p).shrink().min_w(0.0));
+    }
+    bar
         .child(session_tab)
         .child(el().key("file-tab-divider").w(1.0).h(14.0).fill(p.border))
         .child(
@@ -996,9 +1044,6 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
                 .child(fade),
         )
         .child(more)
-        // The global toggles live here whenever file tabs are open, so they keep one fixed home
-        // across the Session and file tabs. `mr(16)` + the toggle's own `mr(-14)` puts the last
-        // box 2 pt from the panel edge, the same inset as the session header.
         .child(
             row()
                 .key("file-tab-controls")
@@ -1006,10 +1051,58 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
                 .center_y()
                 .mr(16.0)
                 .child(el().w(1.0).h(14.0).fill(p.border))
+                .child(info)
+                .child(el().w(1.0).h(14.0).fill(p.border))
                 .child(terminal_toggle(state, p))
                 .child(session_tree_toggle(state, p))
                 .child(right_sidebar_toggle(state, p)),
         )
+}
+
+/// File-tab context menu: close this tab, the others, either side, or every tab.
+fn open_file_tab_menu(state: &mut State, index: usize, at: [f32; 2], tx: &mut Tx) {
+    use opencode_ui::popup::{Item, Menu, PopupAnchor};
+    let len = state.open_files.len();
+    let mut menu = Menu::new(crate::i18n::t("Tab actions"));
+    menu = menu.item(Item::new("close-current", crate::i18n::t("Close current")));
+    menu = menu.item(Item::new("close-others", crate::i18n::t("Close others")).enabled(len > 1));
+    menu = menu.item(Item::new("close-left", crate::i18n::t("Close to the left")).enabled(index > 0));
+    menu = menu.item(Item::new("close-right", crate::i18n::t("Close to the right")).enabled(index + 1 < len));
+    menu = menu.item(Item::new("close-all", crate::i18n::t("Close all")));
+    opencode_ui::popup::open_drawn(state, menu, PopupAnchor::Point(at[0], at[1]), tx, move |s, picked, _tx| {
+        match picked {
+            Some("close-current") => close_tabs_where(s, |i, _| i == index),
+            Some("close-others") => close_tabs_where(s, |i, _| i != index),
+            Some("close-left") => close_tabs_where(s, |i, _| i < index),
+            Some("close-right") => close_tabs_where(s, |i, _| i > index),
+            Some("close-all") => close_tabs_where(s, |_, _| true),
+            _ => {}
+        }
+    });
+}
+
+/// Closes every open file tab matching the predicate and keeps/falls back to a sensible active
+/// tab: the nearest remaining one, or the Session tab when none are left.
+fn close_tabs_where(state: &mut State, should_close: impl Fn(usize, usize) -> bool) {
+    let len = state.open_files.len();
+    let active = state.active_file;
+    let mut kept = Vec::with_capacity(len);
+    let mut active_new = None;
+    for (i, file) in std::mem::take(&mut state.open_files).into_iter().enumerate() {
+        if should_close(i, len) {
+            continue;
+        }
+        if active == Some(i) {
+            active_new = Some(kept.len());
+        }
+        kept.push(file);
+    }
+    if active.is_some() && active_new.is_none() && !kept.is_empty() {
+        active_new = Some(active.unwrap_or(0).min(kept.len() - 1));
+    }
+    state.open_files = kept;
+    state.active_file = if state.open_files.is_empty() { None } else { active_new };
+    state.touch_chrome();
 }
 
 pub fn welcome(state: &State, p: &Pal) -> El {
@@ -1272,10 +1365,9 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(status_chips(state, p))
             .child(context_meter(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
-            // With file tabs open these live at the right end of the tab strip (one fixed home).
-            .children(state.open_files.is_empty().then(|| terminal_toggle(state, p)))
-            .children(state.open_files.is_empty().then(|| session_tree_toggle(state, p)))
-            .children(state.open_files.is_empty().then(|| right_sidebar_toggle(state, p)));
+            .child(terminal_toggle(state, p))
+            .child(session_tree_toggle(state, p))
+            .child(right_sidebar_toggle(state, p));
     } else {
         head = head
             .children(title.map(|title| {
@@ -1289,10 +1381,9 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(context_meter(state, p))
             .child(status_chips(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
-            // With file tabs open these live at the right end of the tab strip (one fixed home).
-            .children(state.open_files.is_empty().then(|| terminal_toggle(state, p)))
-            .children(state.open_files.is_empty().then(|| session_tree_toggle(state, p)))
-            .children(state.open_files.is_empty().then(|| right_sidebar_toggle(state, p)))
+            .child(terminal_toggle(state, p))
+            .child(session_tree_toggle(state, p))
+            .child(right_sidebar_toggle(state, p))
             .child(if queued > 0 {
                 text(format!("{queued} queued")).font(UI).color(p.muted)
             } else {
