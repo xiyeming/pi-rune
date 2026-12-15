@@ -635,48 +635,44 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                     .grow(1.0)
                     .shrink()
                     .min_h(0.0)
-                    .child(crate::file_viewer::body(view, p, state, cx))
-                    .child(
-                        // Bottom-right resize grip (also the bottom edge stays inside the window).
-                        row()
-                            .key("file-view-resize")
-                            .w_full()
-                            .h(16.0)
-                            .justify_end()
-                            .child(
-                                row()
-                                    .w(20.0)
-                                    .h(14.0)
-                                    .justify_end()
-                                    .center_y()
-                                    .pr(3.0)
-                                    .radius(3.0)
-                                    .hover(p.hover)
-                                    .hit()
-                                    .child(text("◢").font(LABEL).color(p.muted))
-                                    .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
-                                        tx.instant();
-                                        let max_w = (win[0] - 24.0).max(420.0);
-                                        let max_h = (win[1] - 24.0).max(280.0);
-                                        match d.phase {
-                                            rune::Phase::Down => {
-                                                let cur = s.viewer_size.unwrap_or([w, h]);
-                                                s.viewer_drag_start = Some(cur);
-                                            }
-                                            rune::Phase::Move => {
-                                                if let Some([w0, h0]) = s.viewer_drag_start {
-                                                    s.viewer_size = Some([
-                                                        (w0 + d.dx).clamp(420.0, max_w),
-                                                        (h0 + d.dy).clamp(280.0, max_h),
-                                                    ]);
-                                                    s.touch_chrome();
-                                                }
-                                            }
-                                            rune::Phase::Up => s.viewer_drag_start = None,
-                                        }
-                                    }),
-                            ),
-                    ),
+                    .child(crate::file_viewer::body(view, p, state, cx)),
+            )
+            // Floating bottom-right corner grip: no extra layout row under the code.
+            .child(
+                row()
+                    .key("file-view-resize")
+                    .absolute(w - 20.0, h - 20.0)
+                    .w(20.0)
+                    .h(20.0)
+                    .justify_end()
+                    .items_end()
+                    .pr(2.0)
+                    .pb(1.0)
+                    .radius(4.0)
+                    .hover(p.hover)
+                    .hit()
+                    .child(text("◢").font(LABEL).color(p.muted))
+                    .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+                        tx.instant();
+                        let max_w = (win[0] - 24.0).max(420.0);
+                        let max_h = (win[1] - 24.0).max(280.0);
+                        match d.phase {
+                            rune::Phase::Down => {
+                                let cur = s.viewer_size.unwrap_or([w, h]);
+                                s.viewer_drag_start = Some(cur);
+                            }
+                            rune::Phase::Move => {
+                                if let Some([w0, h0]) = s.viewer_drag_start {
+                                    s.viewer_size = Some([
+                                        (w0 + d.dx).clamp(420.0, max_w),
+                                        (h0 + d.dy).clamp(280.0, max_h),
+                                    ]);
+                                    s.touch_chrome();
+                                }
+                            }
+                            rune::Phase::Up => s.viewer_drag_start = None,
+                        }
+                    }),
             );
         let _ = state;
         return Some(
