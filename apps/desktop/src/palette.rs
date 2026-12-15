@@ -232,7 +232,7 @@ pub fn toggle(state: &mut State) {
 pub fn on_key_capture(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     // Ctrl+Shift+P. ⌘K and the system's own chord were taken by the desktop on the machine this
     // ships to, and a shortcut the window never receives is not a shortcut.
-    if !crate::keys::ctrl_shift(ev, 'p') {
+    if !crate::shortcuts::matches(&state.prefs, ev, "palette") {
         return false;
     }
     // A pi request owns the window while it is up: answering it comes first.

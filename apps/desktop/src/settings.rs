@@ -19,7 +19,6 @@ pub enum Page {
     General,
     Prompts,
     Appearance,
-    Projects,
     Notifications,
     Extensions,
     Shortcuts,
@@ -27,11 +26,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 8] = [
+    pub const ALL: [Page; 7] = [
         Page::General,
         Page::Prompts,
         Page::Appearance,
-        Page::Projects,
         Page::Extensions,
         Page::Notifications,
         Page::Shortcuts,
@@ -43,7 +41,6 @@ impl Page {
             Page::General => "General",
             Page::Prompts => "Prompts",
             Page::Appearance => "Appearance",
-            Page::Projects => "Projects",
             Page::Extensions => "Extensions",
             Page::Notifications => "Notifications",
             Page::Shortcuts => "Shortcuts",
@@ -56,7 +53,6 @@ impl Page {
             Page::General => &rune_theme_opencode::icons::SLIDERS,
             Page::Prompts => &rune_theme_opencode::icons::BUBBLE_5,
             Page::Appearance => &rune_theme_opencode::icons::APPEARANCE,
-            Page::Projects => &rune_theme_opencode::icons::FOLDER,
             Page::Extensions => &rune_theme_opencode::icons::EXTENSIONS,
             Page::Notifications => &rune_theme_opencode::icons::BUBBLE_5,
             Page::Shortcuts => &rune_theme_opencode::icons::KEYBOARD,
@@ -211,6 +207,8 @@ pub struct Prefs {
     pub session_surface: Surface,
     /// That colour, `#rrggbb`, when `session_surface` is `Solid`.
     pub session_hex: String,
+    /// Overrides for the customisable window shortcuts (action id -> canonical chord).
+    pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 /// What the session column's own surface is: the theme's, or one colour.
@@ -755,6 +753,7 @@ impl Default for Prefs {
             background_media: None,
             session_surface: Surface::Theme,
             session_hex: "#141416".to_owned(),
+            shortcuts: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -934,6 +933,18 @@ pub fn load(dir: &std::path::Path) -> Prefs {
             .filter(|hex| parse_hex(hex).is_some())
             .map(str::to_owned)
             .unwrap_or_else(|| "#141416".to_owned()),
+        shortcuts: value
+            .get("shortcuts")
+            .and_then(serde_json::Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| {
+                        let spec = v.as_str()?;
+                        crate::shortcuts::parse(spec).map(|_| (k.clone(), spec.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         background_media: value
             .get("background_media")
             .and_then(serde_json::Value::as_str)
@@ -988,6 +999,7 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "ui_zoom": prefs.ui_zoom,
         "session_surface": prefs.session_surface.id(),
         "session_hex": prefs.session_hex,
+        "shortcuts": prefs.shortcuts,
     }))
     .map_err(|error| error.to_string())?;
     let target = path_in(dir);
@@ -1096,10 +1108,9 @@ pub fn view(state: &State, p: &Pal, win: [f32; 2], show_rail: bool) -> El {
             Page::General => Some(general(state, p)),
             Page::Prompts => Some(crate::prompts::view(state, p)),
             Page::Appearance => Some(appearance(state, p)),
-            Page::Projects => Some(projects(state, p)),
             Page::Extensions => Some(extensions(state, p)),
             Page::Notifications => Some(notifications(state, p)),
-            Page::Shortcuts => Some(shortcuts(p)),
+            Page::Shortcuts => Some(shortcuts(state, p)),
             Page::About => Some(about(state, p)),
         });
 
@@ -1974,74 +1985,6 @@ fn colour_picker(p: &Pal, key: &'static str, hex: &str, set: fn(&mut State, Stri
 }
 
 /// Projects: the list, with each row's way in, and the two things you can do to the open one.
-fn projects(state: &State, p: &Pal) -> El {
-    let mut rows = Vec::new();
-    for project in &state.projects.list {
-        let active = state.projects.active.as_deref() == Some(project.path.as_path());
-        let path = project.path.clone();
-        let name = project.name.clone();
-        rows.push(setting(
-            p,
-            &format!("project-{name}"),
-            &name,
-            &project.path.display().to_string(),
-            row()
-                .key("project-controls")
-                .gap(6.0)
-                .center_y()
-                .children((!active).then(|| {
-                    action(p, &format!("project-open-{name}"), &crate::i18n::t("Open"), move |s, _tx| {
-                        crate::pi::switch_project(s, &path)
-                    })
-                }))
-                .children(active.then(|| {
-                    text(crate::i18n::t("Open"))
-                        .key(format!("project-current-{name}"))
-                        .font(opencode_ui::style::UI_SMALL)
-                        .color(p.faint)
-                }))
-                .child({
-                    let path = project.path.clone();
-                    action(p, &format!("project-reveal-{name}"), &crate::i18n::t("Reveal"), move |_s, tx| {
-                        let _ = tx.reveal_path(&path);
-                    })
-                }),
-        ));
-    }
-    if rows.is_empty() {
-        rows.push(setting(
-            p,
-            "no-projects",
-            &crate::i18n::t("No projects yet"),
-            &crate::i18n::t("Open a folder to give pi a place to work."),
-            action(p, "settings-add-project", &crate::i18n::t("Open project…"), |_s, tx| {
-                crate::project_ui::add_project(tx)
-            }),
-        ));
-    }
-    rows.push(setting(
-            p,
-            "add-project",
-            &crate::i18n::t("Add a project"),
-            &crate::i18n::t("Pick any folder; its pi sessions come with it."),
-        action(p, "settings-add-another", &crate::i18n::t("Open project…"), |_s, tx| {
-            crate::project_ui::add_project(tx)
-        }),
-    ));
-    if state.projects.active.is_some() {
-        rows.push(setting(
-            p,
-            "close-project",
-            &crate::i18n::t("Close project"),
-            &crate::i18n::t("Stop pi and return to the home page. The project and its sessions stay in the list."),
-            action(p, "settings-close-project", &crate::i18n::t("Close project"), |s, _tx| {
-                crate::project_ui::ask_close(s)
-            }),
-        ));
-    }
-    col().key("projects-page").w_full().child(section(p, &crate::i18n::t("Projects"), list(p, "projects", rows)))
-}
-
 /// Extensions: what this project's pi can load, read from what it already told us.
 ///
 /// Skills and extensions come from `get_commands` (`source` is `skill` or `extension`, and an
@@ -2321,14 +2264,68 @@ fn about(state: &State, p: &Pal) -> El {
     col().key("about-page").w_full().child(section(p, &crate::i18n::t("About"), list(p, "about", rows)))
 }
 
-fn shortcuts(p: &Pal) -> El {
-    let rows = [
-        ("Add project", "Ctrl+O", "Choose a folder; its sessions load with it."),
-        ("Command palette", "Ctrl+K · ⇧⌘P", "Everything the client can do and every pi command."),
+fn shortcuts(state: &State, p: &Pal) -> El {
+    let mut rows = Vec::new();
+    for spec in crate::shortcuts::ACTIONS {
+        let recording = state.shortcut_recording.as_deref() == Some(spec.id);
+        let current = crate::shortcuts::binding(&state.prefs, spec.id);
+        let label_now = if recording {
+            crate::i18n::t("Press keys…")
+        } else {
+            crate::shortcuts::display(&current)
+        };
+        let customized = state.prefs.shortcuts.contains_key(spec.id);
+        let id = spec.id;
+        let mut control = row().key(format!("shortcut-control-{id}")).gap(6.0).center_y();
+        if customized {
+            control = control.child(action(
+                p,
+                &format!("shortcut-reset-{id}"),
+                &crate::i18n::t("Reset"),
+                move |s, _tx| crate::shortcuts::reset(s, id),
+            ));
+        }
+        control = control.child(
+            row()
+                .key(format!("shortcut-{id}"))
+                .role("button")
+                .label(label_now.clone())
+                .h(28.0)
+                .px(10.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if recording { p.accent.alpha(0.16) } else { p.layer2.alpha(0.55) })
+                .border(1.0, if recording { p.accent.alpha(0.5) } else { p.border })
+                .hover(p.hover.alpha(0.6))
+                .hit()
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    if s.shortcut_recording.as_deref() == Some(id) {
+                        s.shortcut_recording = None;
+                    } else {
+                        s.shortcut_recording = Some(id.to_owned());
+                    }
+                    s.touch_chrome();
+                })
+                .child(
+                    text(label_now)
+                        .font(opencode_ui::style::UI_SMALL)
+                        .color(if recording { p.accent } else { p.text }),
+                ),
+        );
+        rows.push(setting(
+            p,
+            &format!("shortcut-{id}"),
+            &crate::i18n::t(spec.label),
+            &crate::i18n::t(spec.description),
+            control,
+        ));
+    }
+
+    let fixed = [
         ("Interrupt", "Esc", "Clear the queue first, then stop the running turn."),
         ("Close overlay", "Esc", "A menu, a card, a drawer — whatever is on top."),
     ];
-    let rows = rows
+    let fixed_rows = fixed
         .iter()
         .map(|(title, keys, description)| {
             setting(
@@ -2340,7 +2337,46 @@ fn shortcuts(p: &Pal) -> El {
             )
         })
         .collect();
-    col().key("shortcuts").w_full().child(section(p, &crate::i18n::t("Keys"), list(p, "shortcuts", rows)))
+
+    let mut page = col().key("shortcuts").w_full().gap(22.0);
+    if let Some(id) = state.shortcut_recording.as_deref() {
+        let name = crate::shortcuts::action(id)
+            .map(|action| crate::i18n::t(action.label))
+            .unwrap_or_default();
+        page = page.child(
+            row()
+                .key("shortcut-recording-hint")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(p.accent.alpha(0.12))
+                .border(1.0, p.accent.alpha(0.35))
+                .center_y()
+                .child(rune::icon(&rune_theme_opencode::icons::KEYBOARD, 16.0).color(p.accent))
+                .child(text(name).font(opencode_ui::style::UI_MED).color(p.text))
+                .child(
+                    text(crate::i18n::t("Press a shortcut… (Esc cancels)"))
+                        .font(opencode_ui::style::UI)
+                        .color(p.muted)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate_fade(),
+                ),
+        );
+    }
+    page.child(section(
+        p,
+        &crate::i18n::t("Custom shortcuts"),
+        list(p, "shortcuts", rows),
+    ))
+    .child(section(
+        p,
+        &crate::i18n::t("Fixed keys"),
+        list(p, "fixed-keys", fixed_rows),
+    ))
 }
 
 fn keycap(p: &Pal, keys: &str) -> El {
@@ -2420,6 +2456,7 @@ mod tests {
             background_media: Some("/tmp/wall.mp4".to_owned()),
             session_surface: Surface::Solid,
             session_hex: "#101820".to_owned(),
+            shortcuts: std::collections::BTreeMap::new(),
             terminal_width: 420.0,
             sidebar_width: 240.0,
             side_panel_width: 300.0,

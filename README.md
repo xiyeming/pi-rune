@@ -22,7 +22,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | **Notices** | the reference's toast stack: exported files open with `tx.open_path`, hidden sessions restore with Undo, update notices open the release page |
 | **Command palette** | ⌘K / ⇧⌘P: client actions + pi's `get_commands`, ranked (prefix > word start > tight subsequence) |
 | **Localisation** | English + 简体中文 (`i18n.rs`), English source strings as keys, untranslated strings fall back to English |
-| **Settings** | a panel-level screen in the reference's grammar: General, Appearance, Projects, Extensions, Notifications, Shortcuts, About (diagnostics + update check) |
+| **Settings** | a panel-level screen with a left page rail: General, Prompts, Appearance, Extensions, Notifications, Shortcuts, About (diagnostics + update check); customisable window shortcuts are recorded in Shortcuts and saved to `settings.json` |
 | **Appearance** | theme (System / Dark / Light); 11 background presets — **Theme / Solid / Gradient / Pulse / Aurora / Spotlight / Starfield / Warp / Fluid noise / Waves / Cyber grid** — as a dropdown, with palette pickers, star hue/saturation/lightness/speed, gradient direction, breathing speed, effect speed/intensity, dim; optional **image / animated GIF / video** background; panel opacity + frosted glass; session-column surface; UI/code/terminal fonts, terminal font size and whole-window zoom; code/file viewer background, opacity and blur |
 | **Files & Git panel** | resizable right rail with three tabs: **Changes** (conflicts/staged/unstaged groups, inline commit box, `opencode-code-view::DiffViewer` diffs, git history viewer with commit file diffs, full Git menu: commit, pull/push, branches, tags, rollback, discard), **Files** (lazy workspace tree, filter, new file/folder, rename, move to trash, copy path / relative path, add to `.gitignore`, expand/collapse all), and **Run** |
 | **Run panel** | task runner reading `.zed/tasks.json`, `.vscode/tasks.json` (JSONC), `Makefile` targets and custom `.pi-rune/tasks.json`: filter, source dropdown, sort by name/source, parallel runs, per-project and per-task env vars (deleting a non-empty variable asks first), collapsible logs, task editor dialogs, open in terminal |
@@ -95,7 +95,7 @@ Screenshots are regenerated from the headless scenes with `scripts/screenshots.s
 ## Tests
 
 ```sh
-cargo test                       # 297 tests: protocol framing, supervisor, reducer, layout geometry
+cargo test                       # 301 tests: protocol framing, supervisor, reducer, layout geometry
 cargo clippy --all-targets       # clean
 ```
 

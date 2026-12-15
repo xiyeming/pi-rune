@@ -248,6 +248,8 @@ pub struct State {
     pub update_rx: Option<std::sync::mpsc::Receiver<crate::updates::UpdateStatus>>,
     pub update_checked_at: Option<f64>,
     pub update_notified: bool,
+    /// Action id whose shortcut is being recorded in Settings, if any.
+    pub shortcut_recording: Option<String>,
     /// The thinking levels pi offers for the current model
     /// (`get_available_thinking_levels`), published to the picker as the model's variants.
     pub thinking_levels: Vec<String>,
@@ -387,6 +389,7 @@ impl Default for State {
             update_rx: None,
             update_checked_at: None,
             update_notified: false,
+            shortcut_recording: None,
             thinking_levels: Vec::new(),
             commands: Vec::new(),
             files: Vec::new(),

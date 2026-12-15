@@ -1442,6 +1442,32 @@ fn the_settings_screen_replaces_the_shell_and_has_its_three_pages() {
 }
 
 #[test]
+fn shortcuts_page_records_and_cancels_a_binding() {
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Shortcuts);
+    let mut rt = runtime_home(state);
+    assert!(rt.presented("shortcut-terminal").is_some(), "editable binding pill");
+    assert!(rt.presented("shortcut-palette").is_some());
+    rt.click("shortcut-terminal");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert_eq!(s.shortcut_recording.as_deref(), Some("terminal"));
+    });
+    assert!(rt.presented("shortcut-recording-hint").is_some(), "recording hint shown");
+    // Escape cancels without changing the binding.
+    rt.update(|s, _| {
+        let esc = rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        let mut tx = rune::Tx::default();
+        assert!(pi_client_desktop::keys::on_capture(s, &esc, &mut tx));
+        assert!(s.shortcut_recording.is_none());
+        assert!(s.prefs.shortcuts.is_empty());
+    });
+}
+
+#[test]
 fn each_settings_page_shows_its_own_controls() {
     let mut state = project_state();
     state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
@@ -1458,16 +1484,11 @@ fn each_settings_page_shows_its_own_controls() {
     let rt = runtime_home(state);
     let shown = texts(&rt);
     assert!(shown.contains("Ctrl+O"), "{shown}");
-    assert!(shown.contains("Ctrl+K"), "{shown}");
+    assert!(shown.contains("Ctrl+Shift+P"), "{shown}");
+    assert!(shown.contains("Ctrl+Shift+T"), "{shown}");
     assert!(shown.contains("Esc"), "{shown}");
 
-    // The two pages that carry the client's own facts.
-    let mut state = project_state();
-    state.settings_page = Some(pi_client_desktop::settings::Page::Projects);
-    let rt = runtime_home(state);
-    assert!(rt.presented("settings-rail-projects").is_some());
-    assert!(texts(&rt).contains("Add a project"), "{}", texts(&rt));
-
+    // The pages that carry the client's own facts.
     let mut state = project_state();
     state.settings_page = Some(pi_client_desktop::settings::Page::Notifications);
     let rt = runtime_home(state);

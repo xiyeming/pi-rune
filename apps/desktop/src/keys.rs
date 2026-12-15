@@ -8,27 +8,8 @@ use rune::{Key, KeyEvent, Tx};
 use crate::pi;
 use crate::state::State;
 
-/// Window-wide chords, heard before anything that has focus.
-///
-/// Two of them today: Ctrl+O adds a project, and the rest is the palette's (⌘K / ⇧⌘P). Capture
-/// phase matters for both — the composer holds focus almost all the time, and a text field would
-/// otherwise swallow the chord.
-/// A Ctrl+Shift+<letter> chord, in any of the shapes the platform delivers it: as `Key::Command`
-/// (with ctrl or cmd held) or as the shifted `Key::Text`.
-///
-/// The user's desktop keeps its own Ctrl+K / Cmd+Shift+P style shortcuts, so the client's two are
-/// plain **Ctrl+Shift+P** (palette) and **Ctrl+Shift+T** (terminal).
-pub fn ctrl_shift(ev: &KeyEvent, c: char) -> bool {
-    if !ev.mods.shift {
-        return false;
-    }
-    match &ev.key {
-        Key::Command(key) => key.eq_ignore_ascii_case(&c) && (ev.mods.ctrl || ev.mods.cmd),
-        Key::Text(text) => ev.mods.ctrl && text.eq_ignore_ascii_case(&c.to_string()),
-        _ => false,
-    }
-}
-
+// Client-wide shortcuts (customisable in Settings › Shortcuts) are matched through
+// `crate::shortcuts::matches` in `on_capture`, before focused controls see the key.
 /// What a key sends to the shell, when the terminal has the keyboard.
 fn terminal_bytes(ev: &KeyEvent) -> Option<Vec<u8>> {
     let seq: &[u8] = match &ev.key {
@@ -52,6 +33,20 @@ fn terminal_bytes(ev: &KeyEvent) -> Option<Vec<u8>> {
 }
 
 pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Recording a shortcut in Settings swallows every key: Esc cancels, a usable chord is saved.
+    if state.shortcut_recording.is_some() {
+        if ev.key == Key::Escape {
+            state.shortcut_recording = None;
+            state.touch_chrome();
+            return true;
+        }
+        if let Some(id) = state.shortcut_recording.clone()
+            && let Some(spec) = crate::shortcuts::from_event(ev)
+        {
+            crate::shortcuts::assign(state, &id, &spec);
+        }
+        return true;
+    }
     // Ctrl+Shift+T: the terminal panel. Works even with a request up: it is the client's, not the
     // conversation's.
     let is_c = match &ev.key {
@@ -93,7 +88,7 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         });
         return true;
     }
-    if ctrl_shift(ev, 'g') {
+    if crate::shortcuts::matches(&state.prefs, ev, "git_panel") {
         crate::git_panel::toggle(state);
         return true;
     }
@@ -124,7 +119,7 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if crate::term::keys(state, ev, tx) {
         return true;
     }
-    if ctrl_shift(ev, 't') {
+    if crate::shortcuts::matches(&state.prefs, ev, "terminal") {
         crate::term::toggle(state);
         return true;
     }
@@ -143,7 +138,7 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if ev.is_command('o') {
+    if crate::shortcuts::matches(&state.prefs, ev, "open_project") {
         // With a pi request waiting, the request is the task; a folder dialog on top of it is two
         // modals deep.
         if state.dialog.is_none() {

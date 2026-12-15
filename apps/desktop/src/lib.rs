@@ -30,6 +30,7 @@ pub mod menu;
 pub mod palette;
 pub mod session_menu;
 pub mod session_tree;
+pub mod shortcuts;
 pub mod settings;
 pub mod shader_bg;
 pub mod pi;
@@ -295,10 +296,6 @@ pub fn run(dir: Option<PathBuf>) {
         ("settings-shortcuts", |s| {
             projects_scene(s);
             s.settings_page = Some(crate::settings::Page::Shortcuts);
-        }),
-        ("settings-projects", |s| {
-            projects_scene(s);
-            s.settings_page = Some(crate::settings::Page::Projects);
         }),
         ("settings-notifications", |s| {
             projects_scene(s);
