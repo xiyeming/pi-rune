@@ -745,12 +745,27 @@ fn relative(at: std::time::SystemTime) -> String {
     let Ok(age) = std::time::SystemTime::now().duration_since(at) else {
         return String::new();
     };
-    let minutes = age.as_secs() / 60;
-    match minutes {
-        0 => "now".into(),
-        1..=59 => format!("{minutes}m"),
-        60..=1439 => format!("{}h", minutes / 60),
-        _ => format!("{}d", minutes / 1440),
+    relative_secs(age.as_secs(), crate::i18n::active() == crate::i18n::Language::SimplifiedChinese)
+}
+
+fn relative_secs(secs: u64, zh: bool) -> String {
+    let minutes = secs / 60;
+    if zh {
+        match minutes {
+            0 if secs < 10 => "刚刚".into(),
+            0 => format!("{secs}秒"),
+            1..=59 => format!("{minutes}分"),
+            60..=1439 => format!("{}小时", minutes / 60),
+            _ => format!("{}天", minutes / 1440),
+        }
+    } else {
+        match minutes {
+            0 if secs < 10 => "now".into(),
+            0 => format!("{secs}s"),
+            1..=59 => format!("{minutes}m"),
+            60..=1439 => format!("{}h", minutes / 60),
+            _ => format!("{}d", minutes / 1440),
+        }
     }
 }
 
@@ -1526,3 +1541,15 @@ fn queue_row(p: &Pal, key: String, tag: &'static str, text_of_item: &str) -> El 
         .child(text(tag).font(LABEL).color(p.faint))
 }
 
+
+#[cfg(test)]
+mod relative_time_tests {
+    #[test]
+    fn localises_sidebar_stamps() {
+        assert_eq!(super::relative_secs(5, true), "刚刚");
+        assert_eq!(super::relative_secs(45, true), "45秒");
+        assert_eq!(super::relative_secs(7 * 3600, true), "7小时");
+        assert_eq!(super::relative_secs(2 * 86400, true), "2天");
+        assert_eq!(super::relative_secs(2 * 86400, false), "2d");
+    }
+}
