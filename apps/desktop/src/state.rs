@@ -231,6 +231,8 @@ pub struct State {
     pub compaction: Option<String>,
     pub compact_requested: bool,
     pub compact_latched_session: Option<String>,
+    /// Last whole epoch second drawn, so the sidebar relative stamps refresh once a second.
+    pub last_clock_secs: u64,
     /// The thinking levels pi offers for the current model
     /// (`get_available_thinking_levels`), published to the picker as the model's variants.
     pub thinking_levels: Vec<String>,
@@ -360,6 +362,7 @@ impl Default for State {
             compaction: None,
             compact_requested: false,
             compact_latched_session: None,
+            last_clock_secs: 0,
             thinking_levels: Vec::new(),
             commands: Vec::new(),
             files: Vec::new(),

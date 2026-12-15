@@ -36,6 +36,11 @@ fn apply_response(state: &mut State, response: Response) -> bool {
 
     if !response.success {
         let what = response.error.as_deref().unwrap_or("failed");
+        if response.command == "compact" {
+            // Let the auto-compaction watcher retry on a later turn instead of latching forever.
+            state.compact_requested = false;
+            state.compact_latched_session = None;
+        }
         state.note_fault(format!("{} refused: {what}", response.command), None);
         return true;
     }

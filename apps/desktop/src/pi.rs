@@ -265,6 +265,19 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if state.diagnostics.open {
         crate::diagnostics::refresh(state);
     }
+    // Sidebar relative stamps (`刚刚`, `45秒`, `3分`) use the wall clock, so request a frame once a
+    // second while sessions are listed and mark the view changed when the second ticks.
+    if !state.sessions.is_empty() {
+        tx.wake_after(std::time::Duration::from_secs(1));
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now_secs != state.last_clock_secs {
+            state.last_clock_secs = now_secs;
+            changed = true;
+        }
+    }
     // Client-side auto-compaction threshold watcher (idle only, latched once per session).
     if state.prefs.auto_compact && state.identity_loaded {
         let pct = state
@@ -288,6 +301,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if let Some(sup) = state.supervisor.as_mut() {
                     sup.send("auto_compact", &pi_protocol::Command::Compact { custom_instructions: None });
                 }
+                eprintln!("[auto-compact] triggered at {pct:.1}% (threshold {threshold:.0}%)");
                 state.note_said("Auto compaction", format!("{pct:.0}% ≥ {threshold:.0}%"));
             }
         }

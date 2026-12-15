@@ -745,6 +745,7 @@ fn relative(at: std::time::SystemTime) -> String {
     let Ok(age) = std::time::SystemTime::now().duration_since(at) else {
         return String::new();
     };
+    // `age` is truncated to whole seconds; `pi::poll` ticks a frame every second so this stays live.
     relative_secs(age.as_secs(), crate::i18n::active() == crate::i18n::Language::SimplifiedChinese)
 }
 
