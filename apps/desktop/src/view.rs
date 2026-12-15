@@ -1585,7 +1585,10 @@ fn session_tree_toggle(state: &State, p: &Pal) -> El {
         .hover(p.hover)
         .hit()
         .on_press(|s: &mut State| crate::session_tree::open(s))
-        .child(text("⑂").font(opencode_ui::style::UI_MED).color(if state.session_tree.open { p.text } else { p.icon_muted }))
+        .child(
+            rune::icon(&rune_theme_opencode::icons::FORK, 16.0)
+                .color(if state.session_tree.open { p.text } else { p.icon_muted }),
+        )
 }
 
 /// Collapses or expands the right-hand Files & Git panel, mirroring the left sidebar toggle.
