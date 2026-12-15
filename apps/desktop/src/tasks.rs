@@ -293,6 +293,46 @@ pub fn load_all(root: &Path) -> (Vec<Task>, CustomTasks) {
     (all, custom)
 }
 
+/// Expands VS Code / Zed variables (`${workspaceFolder}`, `${workspaceRoot}`,
+/// `${workspaceFolderBasename}`, `${userHome}`, `${env:NAME}`) against the project root.
+pub fn expand_vars(input: &str, root: &Path) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let base = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let token = &after[..end];
+        let replacement = match token {
+            "workspaceFolder" | "workspaceRoot" => root.display().to_string(),
+            "workspaceFolderBasename" => base.clone(),
+            "userHome" => home.clone(),
+            _ => token.strip_prefix("env:").and_then(|k| std::env::var(k).ok()).unwrap_or_default(),
+        };
+        out.push_str(&replacement);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Resolves a task's working directory: expands variables, then joins relative paths onto `root`.
+pub fn resolve_cwd(root: &Path, cwd: Option<&str>) -> PathBuf {
+    match cwd {
+        Some(raw) if !raw.trim().is_empty() => {
+            let expanded = expand_vars(raw.trim(), root);
+            let path = PathBuf::from(expanded);
+            if path.is_absolute() { path } else { root.join(path) }
+        }
+        _ => root.to_path_buf(),
+    }
+}
+
 /// Parses `KEY=VALUE` lines (blank lines and `#` comments ignored) into an environment map.
 pub fn parse_env_lines(src: &str) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
@@ -346,5 +386,14 @@ mod tests {
         assert_eq!(env["RUST_LOG"], "debug");
         assert_eq!(env["API_URL"], "https://example.com");
         assert!(parse_env_lines("BAD_LINE").is_err());
+    }
+
+    #[test]
+    fn expands_vscode_workspace_folder_in_cwd() {
+        let root = Path::new("/home/u/railway");
+        let dir = resolve_cwd(root, Some("${workspaceFolder}/frontend/depot-bigscreen"));
+        assert_eq!(dir, Path::new("/home/u/railway/frontend/depot-bigscreen"));
+        assert_eq!(resolve_cwd(root, Some("frontend/app")), Path::new("/home/u/railway/frontend/app"));
+        assert_eq!(expand_vars("${workspaceFolderBasename}:${env:MISSING_VAR}", root), "railway:");
     }
 }

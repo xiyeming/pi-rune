@@ -161,17 +161,23 @@ pub fn run(state: &mut State, task: &Task) {
         return;
     }
     let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) else { return };
-    let workdir = task.cwd.as_deref().map(|rel| root.join(rel)).unwrap_or_else(|| root.clone());
+    let workdir = tasks::resolve_cwd(&root, task.cwd.as_deref());
+    if !workdir.is_dir() {
+        state.note_fault(format!("Working directory does not exist: {}", workdir.display()), None);
+        return;
+    }
+    let command = tasks::expand_vars(&task.command, &root);
+    let args: Vec<String> = task.args.iter().map(|a| tasks::expand_vars(a, &root)).collect();
     let mut envs = state.tasks.custom.env.clone();
-    envs.extend(task.env.clone());
+    envs.extend(task.env.iter().map(|(k, v)| (k.clone(), tasks::expand_vars(v, &root))));
 
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
-        c.arg("/C").arg(format!("{} {}", task.command, task.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")));
+        c.arg("/C").arg(format!("{} {}", command, args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")));
         c
     } else {
         let mut c = Command::new("sh");
-        c.arg("-c").arg(format!("{} {}", task.command, task.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")));
+        c.arg("-c").arg(format!("{} {}", command, args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")));
         c
     };
     cmd.current_dir(&workdir).envs(&envs).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -211,7 +217,7 @@ pub fn run(state: &mut State, task: &Task) {
                 }
                 wait_done.store(true, Ordering::Relaxed);
             });
-            let cmd_line = format!("{} {}", task.command, task.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
+            let cmd_line = format!("{} {}", command, args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
             state.tasks.history.insert(task.label.clone(), TaskHistory {
                 status: RunStatus::Running,
                 last_line: "Starting…".into(),
@@ -612,7 +618,20 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         s.touch_chrome();
                     })
                     .child(text(latest).font(LABEL).color(if expanded { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate_fade())
-                    .child(text(if expanded { "▾" } else { "▸" }).font(LABEL).color(p.faint)),
+                    .child(
+                        row()
+                            .key(format!("task-log-toggle-{idx}"))
+                            .h(20.0)
+                            .px(7.0)
+                            .gap(4.0)
+                            .center_y()
+                            .radius(5.0)
+                            .fill(p.layer2)
+                            .border(1.0, p.border)
+                            .hover(p.hover)
+                            .child(text(if expanded { crate::i18n::t("Collapse") } else { crate::i18n::t("Logs") }).font(UI).color(p.text))
+                            .child(text(if expanded { "▴" } else { "▾" }).font(UI).color(p.text)),
+                    ),
             );
         }
         card = card.child(
