@@ -505,25 +505,24 @@ fn copy_log(state: &mut State, label: &str, tx: &mut Tx) {
 pub fn panel(state: &State, p: &Pal) -> El {
     let ts = &state.tasks;
     let query = ts.filter.text.trim().to_lowercase();
-    let mut list = col().key("tasks-list").w_full().gap(3.0).padding(6.0);
+    let mut list = col().key("tasks-list").w_full().gap(2.0).padding(8.0);
 
     // Source filter as a compact dropdown select instead of a row of chips.
     let current_label = match ts.source_filter {
         None => crate::i18n::t("All"),
         Some(src) => crate::i18n::t(src.label()),
     };
-    let mut chips = row().key("tasks-source-filter").w_full().px(8.0).pb(4.0).gap(4.0).center_y();
+    let mut chips = row().key("tasks-source-filter").w_full().px(12.0).pb(6.0).gap(4.0).center_y();
     chips = chips.child(
         row()
             .key("tasks-source-select")
-            .h(24.0)
+            .h(26.0)
             .px(8.0)
-            .gap(6.0)
+            .gap(4.0)
             .center_y()
             .radius(6.0)
-            .fill(p.layer1)
-            .border(1.0, p.border)
-            .hover(p.hover)
+            .fill(p.layer2.alpha(0.55))
+            .hover(p.hover.alpha(0.6))
             .hit()
             .on_press(|s: &mut State, tx: &mut Tx| {
                 let mut menu = opencode_ui::popup::Menu::new(crate::i18n::t("Filter by source"));
@@ -555,16 +554,16 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 );
             })
             .child(text(current_label).font(UI).color(p.text))
-            .child(text("▾").font(LABEL).color(p.muted)),
+            .child(text("▾").font(LABEL).color(p.faint)),
     );
     chips = chips.child(el().grow(1.0));
     chips = chips.child(
         row()
             .key("tasks-sort")
-            .h(32.0)
-            .px(6.0)
+            .h(26.0)
+            .px(8.0)
             .center_y()
-            .radius(5.0)
+            .radius(6.0)
             .hover(p.hover)
             .hit()
             .on_press(|s: &mut State| { s.tasks.sort_by_source = !s.tasks.sort_by_source; s.touch_chrome(); })
@@ -573,36 +572,45 @@ pub fn panel(state: &State, p: &Pal) -> El {
     chips = chips.child(
         row()
             .key("tasks-reload")
-            .w(32.0)
-            .h(32.0)
+            .w(26.0)
+            .h(26.0)
             .justify_center()
             .center_y()
-            .radius(5.0)
+            .radius(6.0)
             .hover(p.hover)
             .hit()
             .on_press(|s: &mut State| { reload(s); s.touch_chrome(); })
             .child(text("↻").font(UI).color(p.muted)),
     );
 
-    let mut filter_bar = row().key("tasks-filter").w_full().px(8.0).pb(4.0).gap(6.0).center_y().child(
-        opencode_ui::style::field(&ts.filter, BODY)
-            .key("tasks-filter-input")
+    let mut filter_bar = row().key("tasks-filter").w_full().px(12.0).pb(6.0).gap(4.0).center_y().child(
+        row()
+            .h(28.0)
+            .px(8.0)
+            .radius(6.0)
+            .fill(p.layer2.alpha(0.45))
+            .center_y()
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .color(p.text)
-            .placeholder(crate::i18n::t("Filter tasks…"), p.faint)
-            .on_edit(|s: &mut State| &mut s.tasks.filter),
+            .child(
+                opencode_ui::style::field(&ts.filter, BODY)
+                    .key("tasks-filter-input")
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .color(p.text)
+                    .placeholder(crate::i18n::t("Filter tasks…"), p.faint)
+                    .on_edit(|s: &mut State| &mut s.tasks.filter),
+            ),
     );
     filter_bar = filter_bar.child(
         row()
             .key("tasks-env-top")
-            .h(24.0)
-            .px(7.0)
+            .h(28.0)
+            .px(8.0)
             .center_y()
-            .radius(5.0)
-            .fill(p.layer1)
-            .border(1.0, p.border)
+            .radius(6.0)
             .hover(p.hover)
             .hit()
             .on_press(|s: &mut State| {
@@ -615,15 +623,15 @@ pub fn panel(state: &State, p: &Pal) -> El {
     filter_bar = filter_bar.child(
         row()
             .key("tasks-new")
-            .w(26.0)
-            .h(24.0)
+            .w(28.0)
+            .h(28.0)
             .justify_center()
             .center_y()
-            .radius(5.0)
+            .radius(6.0)
             .hover(p.hover)
             .hit()
             .on_press(|s: &mut State| open_editor(s, None))
-            .child(text("+").font(UI).color(p.text)),
+            .child(text("+").font(UI).color(p.muted)),
     );
 
     if ts.all.is_empty() {
@@ -642,10 +650,10 @@ pub fn panel(state: &State, p: &Pal) -> El {
     }
     for (idx, task) in visible.iter().enumerate() {
         let badge_color = match task.source {
-            tasks::TaskSource::Zed => rune::Color::srgb_u8(168, 132, 240),
-            tasks::TaskSource::VsCode => rune::Color::srgb_u8(84, 158, 235),
-            tasks::TaskSource::Makefile => rune::Color::srgb_u8(224, 156, 72),
-            tasks::TaskSource::Custom => rune::Color::srgb_u8(92, 196, 128),
+            tasks::TaskSource::Zed => p.accent,
+            tasks::TaskSource::VsCode => p.info,
+            tasks::TaskSource::Makefile => p.warning,
+            tasks::TaskSource::Custom => p.success,
         };
         let history = ts.history.get(&task.label);
         let status = history.map(|h| h.status);
@@ -658,7 +666,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         let custom = task.source == tasks::TaskSource::Custom;
         let (status_text, status_color) = match status {
             Some(RunStatus::Running) => (crate::i18n::t("Running"), p.accent),
-            Some(RunStatus::Succeeded) => (crate::i18n::t("Succeeded"), rune::Color::srgb_u8(92, 196, 128)),
+            Some(RunStatus::Succeeded) => (crate::i18n::t("Succeeded"), p.success),
             Some(RunStatus::Failed) => (crate::i18n::t("Failed"), p.danger),
             None => (String::new(), p.faint),
         };
@@ -666,11 +674,11 @@ pub fn panel(state: &State, p: &Pal) -> El {
         let mut card = col()
             .key(format!("task-{idx}"))
             .w_full()
-            .padding(6.0)
-            .radius(6.0)
+            .padding(8.0)
+            .radius(8.0)
             .fill(if running { p.row_active.alpha(0.35) } else { rune::Color::TRANSPARENT })
-            .hover(p.hover.alpha(0.35))
-            .gap(3.0);
+            .hover(p.hover.alpha(0.4))
+            .gap(4.0);
         card = card.child(
             row()
                 .w_full()
@@ -692,19 +700,21 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .key(format!("task-badge-{idx}"))
                         .h(18.0)
                         .px(6.0)
+                        .gap(4.0)
                         .center_y()
                         .radius(4.0)
-                        .fill(badge_color.alpha(0.18))
-                        .child(text(crate::i18n::t(task.source.label())).font(LABEL).color(badge_color)),
+                        .fill(p.layer2.alpha(0.6))
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(badge_color))
+                        .child(text(crate::i18n::t(task.source.label())).font(LABEL).color(p.muted)),
                 )
                 .child(
                     row()
                         .key(format!("task-run-{idx}"))
-                        .w(32.0)
-                        .h(32.0)
+                        .w(26.0)
+                        .h(26.0)
                         .justify_center()
                         .center_y()
-                        .radius(4.0)
+                        .radius(6.0)
                         .hover(p.hover)
                         .hit()
                         .on_press(move |s: &mut State| {
@@ -732,21 +742,19 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         row()
                             .key(format!("task-log-toggle-{idx}"))
                             .h(20.0)
-                            .px(7.0)
-                            .gap(4.0)
+                            .px(6.0)
+                            .gap(3.0)
                             .center_y()
                             .radius(5.0)
-                            .fill(p.layer2)
-                            .border(1.0, p.border)
                             .hover(p.hover)
-                            .child(text(if expanded { crate::i18n::t("Collapse") } else { crate::i18n::t("Logs") }).font(UI).color(p.text))
-                            .child(text(if expanded { "▴" } else { "▾" }).font(UI).color(p.text)),
+                            .child(text(if expanded { crate::i18n::t("Collapse") } else { crate::i18n::t("Logs") }).font(LABEL).color(p.muted))
+                            .child(text(if expanded { "▴" } else { "▾" }).font(LABEL).color(p.faint)),
                     ),
             );
         }
         let l_term = label.clone();
         card = card.child(
-            row().w_full().gap(10.0).justify_end().center_y()
+            row().w_full().gap(8.0).pl(2.0).center_y()
                 .child(
                     row().key(format!("task-term-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
                         .on_press(move |s: &mut State| open_in_terminal(s, &l_term))

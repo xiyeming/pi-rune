@@ -206,6 +206,38 @@ pub fn run(dir: Option<PathBuf>) {
             s.identity.model = Some("kimi/kimi-for-coding".into());
             s.usage.open = true;
         }),
+        ("git-changes", |s| {
+            projects_scene(s);
+            s.git_panel.open = true;
+            s.git_panel.tab = crate::git_panel::Tab::Changes;
+            s.git_panel.is_repo = true;
+            s.git_panel.branch = "main".into();
+            s.git_panel.ahead = 1;
+            s.git_panel.behind = 2;
+            s.git_panel.changes = vec![
+                crate::git_panel::Change { path: "apps/desktop/src/git_panel.rs".into(), status: 'M', staged: true, conflict: false, added: 42, deleted: 8 },
+                crate::git_panel::Change { path: "apps/desktop/src/tasks_ui.rs".into(), status: 'M', staged: false, conflict: false, added: 18, deleted: 4 },
+                crate::git_panel::Change { path: "docs/pitfalls.md".into(), status: 'A', staged: false, conflict: false, added: 6, deleted: 0 },
+                crate::git_panel::Change { path: "old.rs".into(), status: 'D', staged: false, conflict: false, added: 0, deleted: 120 },
+            ];
+        }),
+        ("git-files", |s| {
+            projects_scene(s);
+            s.git_panel.open = true;
+            s.git_panel.tab = crate::git_panel::Tab::Files;
+            s.git_panel.is_repo = true;
+            s.git_panel.branch = "main".into();
+            s.cwd = Some("/home/u/src/pi-rune".into());
+            s.files = vec![
+                "apps/desktop/src/lib.rs".into(),
+                "apps/desktop/src/view.rs".into(),
+                "docs/pitfalls.md".into(),
+                "Cargo.toml".into(),
+                "README.md".into(),
+                "LICENSE".into(),
+            ];
+            crate::git_panel::rebuild_tree(s);
+        }),
         ("task-editor", |s| {
             projects_scene(s);
             s.git_panel.open = true;

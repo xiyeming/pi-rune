@@ -340,19 +340,26 @@ fn commit_box(state: &State, p: &Pal) -> El {
     col()
         .key("git-commit-box")
         .w_full()
-        .padding(6.0)
-        .gap(4.0)
-        .border(1.0, p.border)
+        .padding(10.0)
+        .gap(6.0)
         .child(
-            opencode_ui::style::field(&state.git_panel.commit_msg, BODY)
-                .key("git-commit-input")
+            col()
                 .w_full()
-                .min_h(30.0)
-                .return_inserts_newline(true)
-                .color(p.text)
-                .caret(p.text, p.selection)
-                .placeholder(crate::i18n::t("Commit message… (Ctrl+Enter to commit)"), p.faint)
-                .on_edit(|s: &mut State| &mut s.git_panel.commit_msg),
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(p.layer2.alpha(0.45))
+                .child(
+                    opencode_ui::style::field(&state.git_panel.commit_msg, BODY)
+                        .key("git-commit-input")
+                        .w_full()
+                        .min_h(30.0)
+                        .return_inserts_newline(true)
+                        .color(p.text)
+                        .caret(p.text, p.selection)
+                        .placeholder(crate::i18n::t("Commit message… (Ctrl+Enter to commit)"), p.faint)
+                        .on_edit(|s: &mut State| &mut s.git_panel.commit_msg),
+                ),
         )
         .child(
             row().w_full().justify_end().center_y().child(
@@ -382,27 +389,29 @@ fn submit_inline_commit(state: &mut State) {
 }
 fn status_color(p: &Pal, status: char) -> rune::Color {
     match status {
-        'M' => rune::Color::srgb_u8(214, 168, 66),
-        '!' => rune::Color::srgb_u8(214, 86, 86),
-        'A' => p.accent,
-        'D' => rune::Color::srgb_u8(214, 86, 86),
+        'M' => p.warning,
+        '!' => p.danger,
+        'A' => p.success,
+        'D' => p.danger,
         _ => p.muted,
     }
 }
 
 pub fn panel(state: &State, p: &Pal) -> El {
     let gp = &state.git_panel;
-    let mut tabs = row().key("git-tabs").gap(4.0).center_y();
+    let mut tabs = row().key("git-tabs").gap(2.0).center_y();
     for (label, tab) in [(crate::i18n::t("Changes"), Tab::Changes), (crate::i18n::t("Files"), Tab::Files), (crate::i18n::t("Run"), Tab::Run)] {
         let active = gp.tab == tab;
         tabs = tabs.child(
             text(label)
                 .font(if active { UI_MED } else { UI })
                 .color(if active { p.text } else { p.muted })
-                .padding(4.0)
-                .radius(5.0)
+                .h(26.0)
+                .px(8.0)
+                .center_y()
+                .radius(6.0)
                 .fill(if active { p.row_active.alpha(0.4) } else { rune::Color::TRANSPARENT })
-                .hover(p.hover.alpha(0.4))
+                .hover(p.hover.alpha(0.5))
                 .hit()
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     tx.instant();
@@ -414,7 +423,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         );
     }
 
-    let mut list = col().key("git-list").w_full().gap(1.0).padding(6.0);
+    let mut list = col().key("git-list").w_full().gap(1.0).padding(8.0);
     if gp.tab == Tab::Changes {
         if !gp.is_repo {
             list = list.child(text(crate::i18n::t("Not a git repository")).font(UI).color(p.muted).padding(8.0));
@@ -437,7 +446,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     2 => format!("{} ({staged_n})", crate::i18n::t("Staged")),
                     _ => format!("{} ({unstaged_n})", crate::i18n::t("Unstaged")),
                 };
-                list = list.child(row().w_full().h(22.0).pl(6.0).center_y().child(text(title).font(LABEL).color(if group == 1 { p.danger } else { p.muted })));
+                list = list.child(row().w_full().h(24.0).pl(8.0).center_y().child(text(title).font(LABEL).color(if group == 1 { p.danger } else { p.muted })));
             }
             let path = change.path.clone();
             let menu_path = path.clone();
@@ -446,12 +455,12 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 row()
                     .key(format!("git-change-{at}"))
                     .w_full()
-                    .h(32.0)
-                    .pl(6.0)
-                    .pr(6.0)
+                    .h(30.0)
+                    .pl(8.0)
+                    .pr(8.0)
                     .gap(6.0)
                     .center_y()
-                    .radius(5.0)
+                    .radius(6.0)
                     .hover(p.hover.alpha(0.4))
                     .hit()
                     .on_press(move |s: &mut State| open_diff(s, &path))
@@ -461,7 +470,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .child(text(if change.staged { format!("{}s", change.status) } else { change.status.to_string() }).font(LABEL).color(if change.conflict { p.danger } else { status_color(p, change.status) }).w(16.0))
                     .child(text(change.path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
                     .children((change.added > 0).then(|| text(format!("+{}", change.added)).font(LABEL).color(p.accent)))
-                    .children((change.deleted > 0).then(|| text(format!("−{}", change.deleted)).font(LABEL).color(rune::Color::srgb_u8(214, 86, 86)))),
+                    .children((change.deleted > 0).then(|| text(format!("−{}", change.deleted)).font(LABEL).color(p.danger))),
             );
         }
     } else {
@@ -476,11 +485,11 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     row()
                         .key(format!("git-filter-{hits}"))
                         .w_full()
-                        .h(26.0)
-                        .pl(6.0)
-                        .pr(6.0)
+                        .h(28.0)
+                        .pl(8.0)
+                        .pr(8.0)
                         .center_y()
-                        .radius(4.0)
+                        .radius(6.0)
                         .hover(p.hover.alpha(0.4))
                         .hit()
                         .on_press(move |s: &mut State| open_source(s, &target))
@@ -505,12 +514,12 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     row()
                         .key(format!("tree-row-{at}"))
                         .w_full()
-                        .h(26.0)
-                        .pl((6 + row_entry.depth * 16) as f32)
-                        .pr(6.0)
+                        .h(28.0)
+                        .pl((8 + row_entry.depth * 16) as f32)
+                        .pr(8.0)
                         .gap(4.0)
                         .center_y()
-                        .radius(4.0)
+                        .radius(6.0)
                         .hover(p.hover.alpha(0.4))
                         .hit()
                         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -529,7 +538,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                             crate::file_ops::open_menu(s, target.clone(), is_dir, [press.x, press.y], tx);
                         })
                         .child(text(arrow).font(UI).color(p.faint))
-                        .child(text(row_entry.name.clone()).font(UI).color(if is_dir { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate_fade()),
+                        .child(text(row_entry.name.clone()).font(if is_dir { UI_MED } else { UI }).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade()),
                 );
             }
         }
@@ -542,40 +551,59 @@ pub fn panel(state: &State, p: &Pal) -> El {
     );
     let branch_label = if gp.branch.is_empty() { crate::i18n::t("Files") } else { format!("⎇ {}{sync}", gp.branch) };
 
-    col()
+    // Same card surface as the session list and the session column (`bg_base`), so the right
+    // rail reads as a third card of the shell, not a lighter box beside it.
+    let (surface, blur) = crate::settings::panel_look(&state.prefs, p.bg_base);
+    let mut frame = col()
         .key("git-panel")
         .w(300.0)
         .h_full()
         .radius(10.0)
-        .fill(crate::settings::panel_look(&state.prefs, p.layer1).0)
-        .backdrop_blur(crate::settings::panel_look(&state.prefs, p.layer1).1)
+        .fill(surface)
         .border(1.0, p.border)
-        .clip_rounded(10.0)
+        .clip_rounded(10.0);
+    if blur > 0.0 {
+        frame = frame.backdrop_blur(blur);
+    }
+    frame
         .child(
             row()
                 .key("git-head")
                 .w_full()
-                .h(36.0)
-                .pl(10.0)
-                .pr(6.0)
-                .gap(6.0)
+                .h(40.0)
+                .pl(12.0)
+                .pr(8.0)
+                .gap(4.0)
                 .center_y()
                 .child(tabs)
                 .child(el().grow(1.0))
                 .children((gp.tab == Tab::Changes && gp.is_repo).then(|| {
-                    button(crate::i18n::t("History"), rune_kit::ButtonVariant::Ghost)
-                        .on_press(|s: &mut State| crate::git_history::open(s, None))
-                        .build(&opencode_ui::palette::kit(p))
+                    row()
                         .key("git-history-open")
+                        .h(26.0)
+                        .px(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(|s: &mut State| crate::git_history::open(s, None))
+                        .child(text(crate::i18n::t("History")).font(UI).color(p.muted))
                 }))
                 .children((gp.tab == Tab::Files).then(|| {
-                    button("+", rune_kit::ButtonVariant::Ghost)
+                    row()
+                        .key("git-new-item")
+                        .w(26.0)
+                        .h(26.0)
+                        .justify_center()
+                        .center_y()
+                        .radius(6.0)
+                        .hover(p.hover)
+                        .hit()
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             let cwd = s.cwd.clone().map(PathBuf::from).unwrap_or_default();
                             crate::file_ops::open_menu_anchored(s, cwd, true, popup::PopupAnchor::Key("git-new-item".into()), tx);
                         })
-                        .build(&opencode_ui::palette::kit(p))
-                        .key("git-new-item")
+                        .child(text("+").font(UI).color(p.muted))
                 }))
 
         )
@@ -583,36 +611,46 @@ pub fn panel(state: &State, p: &Pal) -> El {
             row()
                 .key("git-branch-bar")
                 .w_full()
-                .h(32.0)
-                .pl(8.0)
-                .pr(8.0)
+                .h(34.0)
+                .pl(12.0)
+                .pr(12.0)
                 .center_y()
                 .child(
                     row()
                         .key("git-branch-button")
                         .h(24.0)
-                        .px(6.0)
+                        .px(8.0)
                         .gap(4.0)
                         .center_y()
-                        .radius(5.0)
-                        .fill(if gp.is_repo { p.layer1.alpha(0.6) } else { rune::Color::TRANSPARENT })
-                        .border(1.0, if gp.is_repo { p.border } else { rune::Color::TRANSPARENT })
-                        .hover(if gp.is_repo { p.hover.alpha(0.5) } else { rune::Color::TRANSPARENT })
+                        .radius(6.0)
+                        .fill(if gp.is_repo { p.layer2.alpha(0.55) } else { rune::Color::TRANSPARENT })
+                        .hover(if gp.is_repo { p.hover.alpha(0.6) } else { rune::Color::TRANSPARENT })
                         .hit()
                         .on_press(|s: &mut State, tx: &mut Tx| if s.git_panel.is_repo { crate::git_ops::open_git_menu(s, tx) })
                         .child(text(branch_label).font(LABEL).color(if gp.is_repo { p.text } else { p.faint }))
-                        .children(gp.is_repo.then(|| text("▾").font(LABEL).color(p.muted))),
+                        .children(gp.is_repo.then(|| text("▾").font(LABEL).color(p.faint))),
                 )
         }))
         .children((gp.tab == Tab::Files).then(|| {
-            row().key("git-filter-bar").w_full().px(8.0).pb(4.0).child(
-                opencode_ui::style::field(&gp.filter, BODY)
-                    .key("git-filter-input")
+            row().key("git-filter-bar").w_full().px(12.0).pb(6.0).child(
+                row()
                     .w_full()
-                    .color(p.text)
-                    .caret(p.text, p.selection)
-                    .placeholder(crate::i18n::t("Filter files…"), p.faint)
-                    .on_edit(|s: &mut State| &mut s.git_panel.filter),
+                    .h(28.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(p.layer2.alpha(0.45))
+                    .center_y()
+                    .child(
+                        opencode_ui::style::field(&gp.filter, BODY)
+                            .key("git-filter-input")
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .color(p.text)
+                            .caret(p.text, p.selection)
+                            .placeholder(crate::i18n::t("Filter files…"), p.faint)
+                            .on_edit(|s: &mut State| &mut s.git_panel.filter),
+                    ),
             )
         }))
         .children((gp.tab == Tab::Run).then(|| crate::tasks_ui::panel(state, p)))
@@ -626,6 +664,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(list)
         }))
+        .children((gp.tab == Tab::Changes && gp.is_repo).then(|| el().w_full().h(1.0).fill(p.border.alpha(0.6))))
         .children((gp.tab == Tab::Changes && gp.is_repo).then(|| commit_box(state, p)))
 }
 
