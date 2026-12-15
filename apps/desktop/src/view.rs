@@ -769,14 +769,10 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
     let mut strip = row()
         .key("file-tab-strip")
         .w_full()
-        .h(38.0)
+        .h(34.0)
         .px(8.0)
         .gap(4.0)
-        .center_y()
-        .fill(p.layer1.alpha(0.45))
-        // `.scroll()` is vertical-only in Rune; tabs need two-axis scrolling to move sideways.
-        .scroll_xy()
-        .scroll(rune::ScrollSpec { stick_bottom: false });
+        .center_y();
     // The conversation itself is a pinned tab so the user can switch back from any file tab.
     strip = strip.child(
         row()
@@ -841,7 +837,22 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
                 ),
         );
     }
-    strip
+    row()
+        .key("file-tab-strip-bar")
+        .w_full()
+        .h(42.0)
+        .fill(p.layer1.alpha(0.45))
+        .child(
+            opencode_ui::scroller::scroller("file-tab-scroll")
+                .scroll_xy()
+                .bar(opencode_ui::scroller::Bar::ScrollView)
+                .always_visible()
+                .build::<State>(
+                    p,
+                    col().key("file-tab-viewport").w_full().h(38.0).grow(1.0).shrink().min_w(0.0),
+                    strip,
+                ),
+        )
 }
 
 pub fn welcome(state: &State, p: &Pal) -> El {
