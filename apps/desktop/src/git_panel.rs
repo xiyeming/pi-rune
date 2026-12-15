@@ -1,0 +1,392 @@
+//! Right-hand Files & Git panel: `git status` changes with a real `opencode-code-view`
+//! `DiffViewer`, plus a lazy workspace file tree.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use opencode_code_view::{DiffDocState, DiffViewer};
+use opencode_ui::dialog::DialogSize;
+use opencode_ui::palette::Pal;
+use opencode_ui::style::{UI, UI_MED};
+use opencode_ui::widgets::{Fit, LABEL, button, sized_modal};
+use rune::{Cx, El, Key, KeyEvent, Tx, col, el, row, text};
+use rune_kit::diff::FileDiff;
+
+use crate::state::State;
+
+const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "venv", "dist", ".next", "__pycache__"];
+const MAX_TREE_ROWS: usize = 1500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Changes,
+    Files,
+}
+
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub path: String,
+    pub status: char,
+}
+
+#[derive(Clone, Debug)]
+pub struct TreeRow {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+}
+
+pub struct GitPanel {
+    pub open: bool,
+    pub tab: Tab,
+    pub branch: String,
+    pub changes: Vec<Change>,
+    pub is_repo: bool,
+    pub expanded: HashSet<String>,
+    pub rows: Vec<TreeRow>,
+    pub diff: Option<DiffDocState>,
+    pub diff_title: String,
+    pub empty_diff: DiffDocState,
+}
+
+impl Default for GitPanel {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tab: Tab::Changes,
+            branch: String::new(),
+            changes: Vec::new(),
+            is_repo: true,
+            expanded: HashSet::new(),
+            rows: Vec::new(),
+            diff: None,
+            diff_title: String::new(),
+            empty_diff: DiffDocState::new(Vec::new()),
+        }
+    }
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn parse_status(raw: &str) -> (String, bool, Vec<Change>) {
+    let mut branch = String::new();
+    let mut is_repo = false;
+    let mut changes = Vec::new();
+    for line in raw.lines() {
+        if let Some(head) = line.strip_prefix("## ") {
+            is_repo = true;
+            let name = head.split("...").next().unwrap_or(head);
+            let name = name.strip_prefix("No commits yet on ").unwrap_or(name);
+            branch = name.to_owned();
+            continue;
+        }
+        if line.len() < 4 {
+            continue;
+        }
+        is_repo = true;
+        let mut chars = line.chars();
+        let x = chars.next().unwrap_or(' ');
+        let y = chars.next().unwrap_or(' ');
+        let status = if x != ' ' && x != '?' { x } else { y };
+        let path = line[3..].rsplit_once(" -> ").map(|(_, new)| new).unwrap_or(&line[3..]).trim_matches('"').to_owned();
+        changes.push(Change { path, status });
+    }
+    (branch, is_repo, changes)
+}
+
+pub fn refresh(state: &mut State) {
+    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
+    let raw = git(&cwd, &["status", "--porcelain=v1", "-b", "--untracked-files=normal"]);
+    let (branch, is_repo, changes) = match raw {
+        Some(out) => parse_status(&out),
+        None => (String::new(), false, Vec::new()),
+    };
+    let panel = &mut state.git_panel;
+    panel.branch = branch;
+    panel.is_repo = is_repo;
+    panel.changes = changes;
+}
+
+pub fn rebuild_tree(state: &mut State) {
+    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
+    let expanded = &state.git_panel.expanded;
+    let mut rows = Vec::new();
+    walk(&cwd, &cwd, expanded, 0, &mut rows);
+    state.git_panel.rows = rows;
+}
+
+fn walk(root: &Path, dir: &Path, expanded: &HashSet<String>, depth: usize, out: &mut Vec<TreeRow>) {
+    if out.len() >= MAX_TREE_ROWS || depth > 24 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = read.filter_map(Result::ok).collect();
+    entries.sort_by(|a, b| {
+        let da = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let db = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        db.cmp(&da).then_with(|| a.file_name().to_string_lossy().to_lowercase().cmp(&b.file_name().to_string_lossy().to_lowercase()))
+    });
+    for entry in entries {
+        if out.len() >= MAX_TREE_ROWS {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(ft) = entry.file_type() else { continue };
+        let is_dir = ft.is_dir();
+        if (is_dir && (SKIP_DIRS.contains(&name.as_str()) || name.starts_with('.'))) || name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let key = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+        out.push(TreeRow { path: path.clone(), name, is_dir, depth });
+        if is_dir && expanded.contains(&key) {
+            walk(root, &path, expanded, depth + 1, out);
+        }
+    }
+}
+
+pub fn toggle(state: &mut State) {
+    state.git_panel.open = !state.git_panel.open;
+    if state.git_panel.open {
+        refresh(state);
+        rebuild_tree(state);
+    } else {
+        state.git_panel.diff = None;
+    }
+    state.touch_chrome();
+}
+
+fn open_diff(state: &mut State, path: &str) {
+    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
+    let before = git(&cwd, &["show", &format!("HEAD:{path}")]).unwrap_or_default();
+    let after = std::fs::read_to_string(cwd.join(path)).unwrap_or_default();
+    let diff = FileDiff::between(Some(path.to_owned()), Some(path.to_owned()), &before, &after);
+    state.git_panel.diff = Some(DiffDocState::new(vec![diff]));
+    state.git_panel.diff_title = path.to_owned();
+    state.touch_chrome();
+}
+
+pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> Option<bool> {
+    if ev.key == Key::Escape && state.git_panel.diff.is_some() {
+        state.git_panel.diff = None;
+        state.touch_chrome();
+        return Some(true);
+    }
+    None
+}
+
+fn status_color(p: &Pal, status: char) -> rune::Color {
+    match status {
+        'M' => rune::Color::srgb_u8(214, 168, 66),
+        'A' => p.accent,
+        'D' => rune::Color::srgb_u8(214, 86, 86),
+        _ => p.muted,
+    }
+}
+
+pub fn panel(state: &State, p: &Pal) -> El {
+    let gp = &state.git_panel;
+    let mut tabs = row().key("git-tabs").gap(4.0).center_y();
+    for (label, tab) in [(crate::i18n::t("Changes"), Tab::Changes), (crate::i18n::t("Files"), Tab::Files)] {
+        let active = gp.tab == tab;
+        tabs = tabs.child(
+            text(label)
+                .font(if active { UI_MED } else { UI })
+                .color(if active { p.text } else { p.muted })
+                .padding(4.0)
+                .radius(5.0)
+                .fill(if active { p.row_active.alpha(0.4) } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.4))
+                .hit()
+                .on_press(move |s: &mut State| {
+                    s.git_panel.tab = tab;
+                    if tab == Tab::Files { rebuild_tree(s); }
+                    s.touch_chrome();
+                }),
+        );
+    }
+
+    let mut list = col().key("git-list").w_full().gap(1.0).padding(6.0);
+    if gp.tab == Tab::Changes {
+        if !gp.is_repo {
+            list = list.child(text(crate::i18n::t("Not a git repository")).font(UI).color(p.muted).padding(8.0));
+        } else if gp.changes.is_empty() {
+            list = list.child(text(crate::i18n::t("Working tree clean")).font(UI).color(p.muted).padding(8.0));
+        }
+        for (at, change) in gp.changes.iter().enumerate() {
+            let path = change.path.clone();
+            list = list.child(
+                row()
+                    .key(format!("git-change-{at}"))
+                    .w_full()
+                    .h(26.0)
+                    .pl(6.0)
+                    .pr(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover(p.hover.alpha(0.4))
+                    .hit()
+                    .on_press(move |s: &mut State| open_diff(s, &path))
+                    .child(text(change.status.to_string()).font(LABEL).color(status_color(p, change.status)).w(12.0))
+                    .child(text(change.path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade()),
+            );
+        }
+    } else {
+        for (at, row_entry) in gp.rows.iter().enumerate() {
+            let target = row_entry.path.clone();
+            let is_dir = row_entry.is_dir;
+            let arrow = if !is_dir { "  " } else if state.cwd.as_deref().map(Path::new).and_then(|root| target.strip_prefix(root).ok()).is_some_and(|rel| gp.expanded.contains(&rel.to_string_lossy().into_owned())) { "▾ " } else { "▸ " };
+            list = list.child(
+                row()
+                    .key(format!("tree-row-{at}"))
+                    .w_full()
+                    .h(24.0)
+                    .pl((6 + row_entry.depth * 12) as f32)
+                    .pr(6.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(4.0)
+                    .hover(p.hover.alpha(0.4))
+                    .hit()
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if is_dir {
+                            if let Some(rel) = s.cwd.as_deref().map(Path::new).and_then(|root| target.strip_prefix(root).ok()).map(|r| r.to_string_lossy().into_owned()) {
+                                if !s.git_panel.expanded.remove(&rel) {
+                                    s.git_panel.expanded.insert(rel);
+                                }
+                                rebuild_tree(s);
+                            }
+                        } else {
+                            let _ = tx.open_path(&target);
+                        }
+                        s.touch_chrome();
+                    })
+                    .child(text(arrow).font(UI).color(p.faint))
+                    .child(text(row_entry.name.clone()).font(UI).color(if is_dir { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate_fade()),
+            );
+        }
+    }
+
+    col()
+        .key("git-panel")
+        .w(300.0)
+        .h_full()
+        .radius(10.0)
+        .fill(crate::settings::panel_look(&state.prefs, p.layer1).0)
+        .backdrop_blur(crate::settings::panel_look(&state.prefs, p.layer1).1)
+        .border(1.0, p.border)
+        .clip_soft(0.0)
+        .child(
+            row()
+                .key("git-head")
+                .w_full()
+                .h(36.0)
+                .pl(10.0)
+                .pr(6.0)
+                .gap(6.0)
+                .center_y()
+                .child(tabs)
+                .child(el().grow(1.0))
+                .child(
+                    button(crate::i18n::t("Refresh"), rune_kit::ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| { refresh(s); rebuild_tree(s); s.touch_chrome(); })
+                        .build(&opencode_ui::palette::kit(p))
+                        .key("git-refresh"),
+                )
+                .child(
+                    text("×")
+                        .font(UI)
+                        .color(p.muted)
+                        .w(22.0)
+                        .h(22.0)
+                        .pl(5.0)
+                        .radius(5.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(|s: &mut State| toggle(s)),
+                ),
+        )
+        .child(
+            row().key("git-branch").w_full().h(22.0).pl(12.0).pr(10.0).child(
+                text(if gp.branch.is_empty() { crate::i18n::t("Files") } else { format!("⎇ {}", gp.branch) })
+                    .font(LABEL)
+                    .color(p.faint),
+            ),
+        )
+        .child(
+            col()
+                .key("git-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+}
+
+pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
+    state.git_panel.diff.as_ref()?;
+    let p = crate::view::palette();
+    let p = &*p;
+    let win = cx.layout_size("window").unwrap_or([1100.0, 760.0]);
+    let viewer = DiffViewer::new(
+        "git-panel-diff",
+        |s: &State| s.git_panel.diff.as_ref().unwrap_or(&s.git_panel.empty_diff),
+        |s: &mut State| s.git_panel.diff.as_mut().unwrap_or(&mut s.git_panel.empty_diff),
+    )
+    .build(state, p);
+    let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
+        .key("git-diff-card")
+        .role("dialog")
+        .label(state.git_panel.diff_title.clone())
+        .modal_tx(true, |s: &mut State, _tx: &mut Tx| {
+            s.git_panel.diff = None;
+            s.touch_chrome();
+        })
+        .child(
+            row()
+                .key("git-diff-head")
+                .w_full()
+                .h(36.0)
+                .pl(12.0)
+                .pr(12.0)
+                .gap(8.0)
+                .center_y()
+                .child(text(state.git_panel.diff_title.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().truncate_fade())
+                .child(text(crate::i18n::t("Esc close")).font(UI).color(p.faint)),
+        )
+        .child(col().key("git-diff-body").w_full().grow(1.0).shrink().min_h(0.0).child(viewer));
+    let children = sized_modal("git-diff-modal", p, DialogSize::XLarge, Fit::Fixed, win, card);
+    Some(
+        col()
+            .key("git-diff-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .children(children),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn porcelain_parses_branch_and_rename_target() {
+        let raw = "## main...origin/main [ahead 1]\n M src/view.rs\n?? new.rs\nR  old.rs -> new_name.rs\n";
+        let (branch, is_repo, changes) = super::parse_status(raw);
+        assert!(is_repo);
+        assert_eq!(branch, "main");
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].status, 'M');
+        assert_eq!(changes[1].status, '?');
+        assert_eq!(changes[2].path, "new_name.rs");
+    }
+}

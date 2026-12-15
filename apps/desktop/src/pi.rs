@@ -204,10 +204,16 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     let mut changed = session_view::poll(state, seconds, tx);
     changed |= clock_driven;
     // The terminal's VT advances only when its shell produced bytes: feed them, and repaint.
-    if let Some(term) = state.terminal.as_ref()
-        && term.tick()
-    {
-        changed = true;
+    if let Some(term) = state.terminal.as_ref() {
+        if term.tick() {
+            tx.instant();
+            changed = true;
+        }
+        // Keep a short tail of frames while the terminal is open: the VT worker parses output
+        // asynchronously, and a shell echo (or a blinking cursor) may land between frames.
+        if state.terminal_open {
+            tx.wake_after(std::time::Duration::from_millis(33));
+        }
     }
 
     let Some(supervisor) = state.supervisor.as_mut() else {

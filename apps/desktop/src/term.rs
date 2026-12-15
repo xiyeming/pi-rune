@@ -17,6 +17,7 @@ pub struct Terminal {
     session: TerminalSession,
     handle: StreamHandle,
     size: std::sync::Mutex<(u16, u16)>,
+    last_generation: std::sync::atomic::AtomicU64,
 }
 
 impl Terminal {
@@ -31,17 +32,53 @@ impl Terminal {
         let pty = Pty::spawn(None, cwd, cols, rows, cell, waker.clone())?;
         let config = TerminalConfig { cols, rows, cell_w_px: cell.0, cell_h_px: cell.1, ..TerminalConfig::default() };
         let (session, handle) = TerminalSession::spawn_stream(config, Some(RestoreState::default()), waker)?;
-        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)) })
+        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0) })
     }
 
-    /// Pumps shell output into the VT engine. Returns whether the screen changed.
+    /// Pumps shell output into the VT engine. Returns whether the published VT snapshot advanced.
+    ///
+    /// Feeding bytes returns *before* the worker has parsed them: the frame that feeds must not
+    /// claim the screen changed (it would draw the old snapshot), and the frame the worker's waker
+    /// triggers afterwards must see `generation` advance so Rune actually repaints.
     pub fn tick(&self) -> bool {
         let bytes = self.pty.take_output();
-        if bytes.is_empty() {
-            return false;
+        if !bytes.is_empty() {
+            self.handle.feed(&bytes);
         }
-        self.handle.feed(&bytes);
-        true
+        let generation = self.session.generation();
+        let last = self.last_generation.swap(generation, std::sync::atomic::Ordering::Relaxed);
+        generation != last
+    }
+
+    /// Writes pasted text straight to the shell PTY. `WorkerCmd::Paste` only fills the VT
+    /// worker's internal `out_bytes` (for server-owned PTYs), which goes nowhere in `spawn_stream`
+    /// mode — so we encode bracketed paste ourselves from the snapshot's mode flag.
+    pub fn paste(&self, text: &str) {
+        self.session.scroll(terminal::ScrollOp::Bottom);
+        let bracketed = self.session.snapshot().bracketed_paste;
+        if bracketed {
+            let _ = self.pty.write(b"\x1b[200~");
+        }
+        let _ = self.pty.write(text.as_bytes());
+        if bracketed {
+            let _ = self.pty.write(b"\x1b[201~");
+        }
+    }
+
+    pub fn select(&self, op: terminal::SelectionOp) {
+        self.session.select(op);
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.session.selected_text()
+    }
+
+    pub fn scroll(&self, op: terminal::ScrollOp) {
+        self.session.scroll(op);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.session.generation()
     }
 
     pub fn snapshot(&self) -> Arc<TerminalSnapshot> {
@@ -49,6 +86,7 @@ impl Terminal {
     }
 
     pub fn write(&self, text: &str) -> std::io::Result<()> {
+        self.session.scroll(terminal::ScrollOp::Bottom);
         self.pty.write(text.as_bytes())
     }
 
@@ -67,6 +105,7 @@ impl Terminal {
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.session.scroll(terminal::ScrollOp::Bottom);
         self.pty.write(bytes)
     }
 
@@ -92,6 +131,12 @@ pub fn toggle(state: &mut crate::state::State) {
     state.touch_chrome();
 }
 
+fn point_at(x: f32, y: f32, cell: (u32, u32), v_inset: f32, snap: &terminal::TerminalSnapshot) -> terminal::GridPoint {
+    let col = ((x - 8.0) / cell.0 as f32).floor().clamp(0.0, snap.cols.saturating_sub(1) as f32) as u16;
+    let row = ((y - v_inset) / cell.1 as f32).floor().clamp(0.0, snap.rows.saturating_sub(1) as f32) as u16;
+    terminal::GridPoint::Viewport { col, row }
+}
+
 /// The panel's view: one line per screen row, in the reference's monospace style.
 pub const CELL: (u32, u32) = (8, 18);
 
@@ -106,30 +151,72 @@ fn code_style(size_pt: f32) -> rune::TextStyle {
 }
 const PANEL_PAD: f32 = 16.0;
 
-pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f32; 2]) -> Option<rune::El> {
+pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f32; 2], cx: &mut rune::Cx<crate::state::State>) -> Option<rune::El> {
     if !state.terminal_open {
         return None;
     }
     let term = state.terminal.as_ref()?;
     // The panel's cell grid follows the panel's own size: side is a column of `terminal_width`,
     // bottom is the column's width over 220 pt.
-    let (w, h) = match state.prefs.terminal {
-        crate::settings::TerminalPlacement::Side => (state.prefs.terminal_width, win[1] - PANEL_PAD),
-        crate::settings::TerminalPlacement::Bottom => (win[0] - 240.0 - 32.0, 220.0),
+    // Measure the actual rows container instead of hardcoding 220 pt / sidebar widths: the panel
+    // is user-resizable, the sidebar may be collapsed, and the header takes 32.5 pt.
+    let fallback = match state.prefs.terminal {
+        crate::settings::TerminalPlacement::Side => [state.prefs.terminal_width - 6.0, win[1] - 64.5],
+        crate::settings::TerminalPlacement::Bottom => [win[0] - 260.0, state.prefs.terminal_height - 48.5],
     };
+    let [w, h] = cx.layout_size("terminal-viewport").unwrap_or(fallback);
     let cell = cell_size(state.prefs.terminal_font_size);
     let cols = (((w - PANEL_PAD) / cell.0 as f32).floor() as i64).clamp(8, 400) as u16;
-    let rows = (((h - PANEL_PAD) / cell.1 as f32).floor() as i64).clamp(2, 200) as u16;
+    let rows = (((h - 4.0) / cell.1 as f32).floor() as i64).clamp(2, 200) as u16;
     term.resize_if_changed(cols, rows, cell);
+    let ch = cell.1 as f32;
+    let v_inset = ((h - rows as f32 * ch) / 2.0).clamp(2.0, 12.0);
     let snap = term.snapshot();
     let mut body = rune::col()
         .key("terminal-rows")
         .w_full()
+        .h_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .padding(8.0)
-        .scroll(rune::ScrollSpec { stick_bottom: false });
+        .fill(snap.bg.to_rune())
+        .pl(8.0)
+        .pr(8.0)
+        .pt(v_inset)
+        .pb(v_inset)
+            // Mouse selection: drag = range, double-click = word, triple-click = line.
+            .on_drag(move |s: &mut crate::state::State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
+                let Some(term) = s.terminal.as_ref() else { return };
+                let snap = term.snapshot();
+                let cell = cell_size(s.prefs.terminal_font_size);
+                let start_pt = point_at(d.start_x, d.start_y, cell, v_inset, &snap);
+                let end_pt = point_at(d.x, d.y, cell, v_inset, &snap);
+                let terminal::GridPoint::Viewport { col: c0, row: r0 } = start_pt else { return };
+                let terminal::GridPoint::Viewport { col: c1, row: r1 } = end_pt else { return };
+                match d.phase {
+                    rune::Phase::Down => {
+                        s.terminal_focused = true;
+                        match d.clicks {
+                            2 => term.select(terminal::SelectionOp::Word(start_pt)),
+                            3.. => term.select(terminal::SelectionOp::Line(start_pt)),
+                            _ => {
+                                term.select(terminal::SelectionOp::Clear);
+                                s.terminal_sel_anchor = Some((c0, r0));
+                            }
+                        }
+                    }
+                    rune::Phase::Move => {
+                        if let Some((ac, ar)) = s.terminal_sel_anchor {
+                            term.select(terminal::SelectionOp::Range {
+                                start: terminal::GridPoint::Viewport { col: ac, row: ar },
+                                end: terminal::GridPoint::Viewport { col: c1, row: r1 },
+                                rectangular: false,
+                            });
+                        }
+                    }
+                    rune::Phase::Up => s.terminal_sel_anchor = None,
+                }
+            });
     // Per-cell colour, as the VT engine computed it: `row.cells[i].fg` as text spans, `row.bg_spans`
     // as blocks behind them, and the cursor's cell marked. Drawing the row as one string lost every
     // colour a prompt like powerlevel10k paints (pitfalls #119).
@@ -147,14 +234,27 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
             .iter()
             .rposition(|cell| !row.cell_string(cell).trim().is_empty())
             .map_or(0, |at| at + 1);
-        if last == 0 && !(cursor.visible && cursor.in_viewport && cursor.row as usize == at) {
-            continue;
-        }
+        // Keep the row's `ch` box even when blank: skipping blank rows packed later rows upward
+        // while the VT selection kept original row indices, shifting the highlight off the pointer.
         let mut row_el = rune::el()
             .key(format!("term-row-{at}"))
             .w_full()
             .h(ch)
             .fill(default_bg);
+        if last == 0 {
+            if cursor.visible && cursor.in_viewport && cursor.row as usize == at {
+                row_el = row_el.child(
+                    rune::el()
+                        .key("term-cursor")
+                        .absolute(cursor.col as f32 * cw, 0.0)
+                        .w(cw)
+                        .h(ch)
+                        .fill(snap.cursor_color.to_rune().alpha(0.45)),
+                );
+            }
+            body = body.child(row_el);
+            continue;
+        }
         for span in &row.bg_spans {
             if let Some(rgb) = span.color {
                 let colour = rgb.to_rune();
@@ -165,6 +265,25 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                         rune::el().absolute(start, 0.0).w(width).h(ch).fill(colour),
                     );
                 }
+            }
+        }
+        // Selection highlight from the VT engine's per-cell `selected` flag.
+        let mut sel_col = 0usize;
+        while sel_col < last {
+            if cells[sel_col].selected {
+                let start = sel_col;
+                while sel_col < last && cells[sel_col].selected {
+                    sel_col += 1;
+                }
+                row_el = row_el.child(
+                    rune::el()
+                        .absolute(start as f32 * cw, 0.0)
+                        .w((sel_col - start) as f32 * cw)
+                        .h(ch)
+                        .fill(p.selection),
+                );
+            } else {
+                sel_col += 1;
             }
         }
         // One run per stretch of single-width cells sharing a colour: a prompt has a handful of
@@ -220,6 +339,8 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
             .key("terminal-panel")
             .w_full()
             .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
             .radius(10.0)
             .fill(p.layer1.alpha(state.prefs.panel_alpha))
             // A press inside takes the keyboard; the ring says who has it.
@@ -229,6 +350,23 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                 s.touch_chrome();
             })
             // Paste goes straight to the shell while the terminal has the keyboard.
+            // Wheel scroll drives the VT scrollback buffer (not a DOM-style scroll of visible rows).
+            .on_wheel(|s: &mut crate::state::State, ev: rune::WheelEvent, tx: &mut rune::Tx| {
+                tx.instant();
+                let Some(term) = s.terminal.as_ref() else { return false };
+                let snap = term.snapshot();
+                if snap.mouse_tracking && !ev.mods.shift {
+                    return false;
+                }
+                let step = if ev.precise { 18.0 } else { 9.0 };
+                let accum = s.terminal_scroll_px + ev.dy;
+                let lines = (accum / step).trunc() as isize;
+                s.terminal_scroll_px = accum - (lines as f32) * step;
+                if lines != 0 {
+                    term.scroll(terminal::ScrollOp::Delta(-lines));
+                }
+                true
+            })
             .on_paste(|s: &mut crate::state::State, text: &str, _tx: &mut rune::Tx| {
                 if s.terminal_focused
                     && let Some(term) = s.terminal.as_ref()
@@ -267,7 +405,60 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                     ),
             )
             .child(rune::el().w_full().h(0.5).fill(p.border))
-            .child(body),
+            .child(
+                rune::row()
+                    .key("terminal-viewport")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .child(body)
+                    .children(scrollbar(&snap, p, (h - 56.0).max(0.0))),
+            ),
+    )
+}
+
+/// Scrollbar for the VT scrollback (`snapshot.scrollbar`): hidden when everything fits on screen.
+/// `viewport_h` is the measured height of the terminal rows area.
+fn scrollbar(snap: &terminal::TerminalSnapshot, p: &opencode_ui::palette::Pal, viewport_h: f32) -> Option<rune::El> {
+    let sb = snap.scrollbar;
+    if sb.total <= sb.len || sb.len == 0 || viewport_h <= 40.0 {
+        return None;
+    }
+    let thumb_h = (viewport_h * sb.len as f32 / sb.total as f32).clamp(24.0, viewport_h);
+    let travel = (viewport_h - thumb_h).max(1.0);
+    let max_offset = (sb.total - sb.len).max(1) as f32;
+    let thumb_y = travel * (sb.offset as f32 / max_offset).clamp(0.0, 1.0);
+    Some(
+        rune::el()
+            .key("terminal-scrollbar")
+            .w(6.0)
+            .h_full()
+            .fill(p.border.alpha(0.25))
+            .child(
+                rune::el()
+                    .key("terminal-scrollbar-thumb")
+                    .absolute(0.0, thumb_y)
+                    .w(6.0)
+                    .h(thumb_h)
+                    .radius(3.0)
+                    .fill(p.muted.alpha(0.7))
+                    .hover(p.accent)
+                    .hit()
+                    .on_drag(move |s: &mut crate::state::State, drag, tx: &mut rune::Tx| {
+                        tx.instant();
+                        if drag.phase == rune::Phase::Move
+                            && let Some(term) = s.terminal.as_ref()
+                        {
+                            let sb = term.snapshot().scrollbar;
+                            if sb.total > sb.len {
+                                let delta_rows = (drag.dy / travel * (sb.total - sb.len) as f32).round() as i64;
+                                let target = (sb.offset as i64 + delta_rows).clamp(0, (sb.total - sb.len) as i64) as u32;
+                                term.scroll(terminal::ScrollOp::Row(target as usize));
+                            }
+                        }
+                    }),
+            ),
     )
 }
 
@@ -295,6 +486,35 @@ mod tests {
         }
         assert_eq!(cols, 90, "the VT engine follows the panel's columns");
         assert!(text.contains("resized-marker-3"), "{text:?}");
+        let _ = term.write("stty size\n");
+        let mut out = String::new();
+        for _ in 0..300 {
+            term.tick();
+            let snap = term.snapshot();
+            out = snap.screen_rows.iter().map(|r| r.trimmed_text().to_owned()).collect::<Vec<_>>().join("\n");
+            if out.contains("30 90") { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(out.contains("30 90"), "shell sees 30 rows x 90 cols: {out:?}");
+    }
+
+    #[test]
+    fn changing_only_rows_updates_the_shell_winsize() {
+        let term = Terminal::start(Some(std::path::Path::new("/bin")), 60, 12, std::sync::Arc::new(|| {}) as rune::Waker).expect("a terminal");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        term.tick();
+        term.resize_if_changed(60, 31, CELL);
+        let _ = term.write("stty size\n");
+        let mut out = String::new();
+        for _ in 0..300 {
+            term.tick();
+            let snap = term.snapshot();
+            out = snap.screen_rows.iter().map(|r| r.trimmed_text().to_owned()).collect::<Vec<_>>().join("\n");
+            if out.contains("31 60") { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(term.snapshot().rows, 31);
+        assert!(out.contains("31 60"), "{out:?}");
     }
 
     #[test]

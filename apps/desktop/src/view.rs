@@ -167,7 +167,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .radius(PANEL_RADIUS)
         .fill(surface)
-        .clip_soft(PANEL_RADIUS);
+        .clip_soft(PANEL_RADIUS)
+        // Capture-phase key routing in `keys.rs` sends every key to the PTY while the terminal
+        // holds `terminal_focused`; release it on pointer-down in the session column so the
+        // composer receives keys again immediately (waiting for `composer_on_key` was too late).
+        .on_press(|s: &mut State| {
+            if s.terminal_focused {
+                s.terminal_focused = false;
+                s.terminal_sel_anchor = None;
+                s.touch_chrome();
+            }
+        });
     if blur > 0.0 {
         panel = panel.backdrop_blur(blur);
     }
@@ -242,7 +252,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                             .w_full()
                             .grow(1.0)
                             .shrink()
-                            .children(crate::term::panel(state, p, win)),
+                            .min_w(0.0)
+                            .min_h(0.0)
+                            .children(crate::term::panel(state, p, win, cx)),
                     ),
             )
     } else {
@@ -264,6 +276,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .gap(SHELL_INSET)
         .children(aside.then(|| sidebar(state, p)))
         .child(panel.grow(1.0).shrink().min_w(0.0))
+        .children(
+            (state.git_panel.open && state.settings_page.is_none()).then(|| crate::git_panel::panel(state, p)),
+        )
         .children(
             (state.terminal_open
                 && state.prefs.terminal == crate::settings::TerminalPlacement::Side)
@@ -306,7 +321,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                                 .shrink()
                                 .min_w(0.0)
                                 .h_full()
-                                .children(crate::term::panel(state, p, win)),
+                                .children(crate::term::panel(state, p, win, cx)),
                         )
                 }),
         );
@@ -363,6 +378,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // ⌘K's box sits under pi's own requests: a request is the task, the palette is a detour.
     let root = crate::palette::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::font_picker::layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::git_panel::diff_layer(state, cx).into_iter().fold(root, El::child);
     // The client's own confirmation card, over everything but the notices.
     let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
     // The narrow drawer, over the session column and under the menus.
@@ -949,6 +965,19 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
         // it sits here, so the click that closed it is the click that opens it.
         head = head
             .child(sidebar_toggle(state, p, narrow))
+            .child(
+                rune::el()
+                    .key("git-panel-toggle")
+                    .w(26.0)
+                    .h(26.0)
+                    .radius(6.0)
+                    .fill(if state.git_panel.open { p.row_active.alpha(0.5) } else { rune::Color::TRANSPARENT })
+                    .hover(p.hover)
+                    .hit()
+                    .center_y()
+                    .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 15.0).color(if state.git_panel.open { p.text } else { p.icon_muted }))
+                    .on_press(|s: &mut State| crate::git_panel::toggle(s)),
+            )
             .child(crate::project_ui::chip(state, p).shrink().min_w(0.0));
     }
     head = head.child(dot);

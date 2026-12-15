@@ -194,6 +194,8 @@ pub struct State {
     /// The terminal panel is shown.
     pub terminal_open: bool,
     /// Where the width drag on the terminal's splitter started.
+    pub terminal_sel_anchor: Option<(u16, u16)>,
+    pub terminal_scroll_px: f32,
     pub terminal_drag_start: Option<f32>,
     pub terminal_drag_start_h: Option<f32>,
     /// The terminal has the keyboard (a press inside the panel takes it; a key reaching the
@@ -223,6 +225,7 @@ pub struct State {
     /// ⌘K's box (client actions and pi's commands), when it is open.
     pub disabled_skills: std::collections::HashSet<String>,
     pub disabled_extensions: std::collections::HashSet<String>,
+    pub git_panel: crate::git_panel::GitPanel,
     pub font_picker: Option<crate::font_picker::FontPicker>,
     pub palette: Option<crate::palette::Palette>,
     /// The reference's popup menus (in-window `menu-v2` surfaces): a session row's context menu
@@ -310,6 +313,8 @@ impl Default for State {
             terminal: None,
             terminal_open: false,
             terminal_focused: false,
+            terminal_sel_anchor: None,
+            terminal_scroll_px: 0.0,
             terminal_drag_start: None,
             terminal_drag_start_h: None,
             settings_page: None,
@@ -324,6 +329,7 @@ impl Default for State {
             add_menu_open: false,
             disabled_skills: std::collections::HashSet::new(),
             disabled_extensions: std::collections::HashSet::new(),
+            git_panel: crate::git_panel::GitPanel::default(),
             font_picker: None,
             palette: None,
             popup: opencode_ui::popup::Popup::new(),

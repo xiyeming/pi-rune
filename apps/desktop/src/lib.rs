@@ -14,6 +14,7 @@ pub mod background;
 pub mod dialog;
 pub mod files;
 pub mod font_picker;
+pub mod git_panel;
 pub mod host;
 pub mod i18n;
 pub mod keys;
@@ -176,6 +177,10 @@ pub fn run(dir: Option<PathBuf>) {
             );
             s.window_title = Some("pi - named by an extension".into());
             s.touch_chrome();
+        }),
+        ("terminal", |s| {
+            projects_scene(s);
+            crate::term::toggle(s);
         }),
         ("settings", |s| {
             projects_scene(s);

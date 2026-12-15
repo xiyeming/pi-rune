@@ -54,6 +54,52 @@ fn terminal_bytes(ev: &KeyEvent) -> Option<Vec<u8>> {
 pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Ctrl+Shift+T: the terminal panel. Works even with a request up: it is the client's, not the
     // conversation's.
+    let is_c = match &ev.key {
+        Key::Command(c) => c.eq_ignore_ascii_case(&'c'),
+        Key::Text(t) => t.eq_ignore_ascii_case("c") || t == "\u{3}",
+        _ => false,
+    };
+    let copy_chord = (ev.mods.ctrl || ev.mods.cmd) && is_c;
+    if state.terminal_open
+        && copy_chord
+        && let Some(term) = state.terminal.as_ref()
+        && let Some(text) = term.selected_text().filter(|t| !t.is_empty())
+    {
+        tx.copy(text);
+        if !ev.mods.shift {
+            term.select(terminal::SelectionOp::Clear);
+        }
+        return true;
+    }
+    let is_v = match &ev.key {
+        Key::Command(c) => c.eq_ignore_ascii_case(&'v'),
+        Key::Text(t) => t.eq_ignore_ascii_case("v") || t == "\u{16}",
+        _ => false,
+    };
+    // `El::on_paste` only fires on focused text inputs; with the terminal holding the keyboard,
+    // Ctrl+V / Ctrl+Shift+V must read the clipboard explicitly (and never send ^V to readline).
+    if state.terminal_open
+        && state.terminal_focused
+        && (ev.mods.ctrl || ev.mods.cmd)
+        && is_v
+    {
+        tx.read_clipboard(|s: &mut State, content, _tx| {
+            let text = content.text();
+            if !text.is_empty()
+                && let Some(term) = s.terminal.as_ref()
+            {
+                term.paste(text);
+            }
+        });
+        return true;
+    }
+    if ctrl_shift(ev, 'g') {
+        crate::git_panel::toggle(state);
+        return true;
+    }
+    if let Some(handled) = crate::git_panel::keys(state, ev, tx) {
+        return handled;
+    }
     if ctrl_shift(ev, 't') {
         crate::term::toggle(state);
         return true;

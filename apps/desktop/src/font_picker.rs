@@ -81,9 +81,6 @@ fn filtered(kind: FontKind, query: &str) -> Vec<String> {
     for name in system_families() {
         if q.is_empty() || name.to_lowercase().contains(&q) {
             out.push(name.clone());
-            if out.len() >= 80 {
-                break;
-            }
         }
     }
     let _ = kind;
@@ -178,7 +175,15 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
             }
         });
 
-    let mut list = col().key("font-picker-list").w_full().gap(2.0);
+    // The scroll lives on the list itself (`max_h`, like the command palette), not on a fixed-height
+    // wrapper column: nested inside a `Fit::Content` modal the wrapper mis-measured the scroll extent.
+    let mut list = col()
+        .key("font-picker-list")
+        .w_full()
+        .gap(2.0)
+        .px(8.0)
+        .max_h(320.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false });
     let active = current(&state.prefs, kind);
     for (at, family) in rows.iter().enumerate() {
         let is_active = family.as_str() == active;
@@ -190,7 +195,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 .key(format!("font-option-{at}"))
                 .w_full()
                 .h(30.0)
-                .pl(10.0).pr(10.0).pt(4.0)
+                .pl(10.0).pr(10.0)
                 .center_y()
                 .radius(6.0)
                 .fill(if is_selected { p.row_active.alpha(0.5) } else { rune::Color::TRANSPARENT })
@@ -215,17 +220,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         .clip_soft(0.0)
         .modal_tx(true, |s: &mut State, _tx: &mut Tx| close(s))
         .child(row().key("font-picker-head").w_full().padding(12.0).child(search))
-        .child(
-            col()
-                .key("font-picker-scroll")
-                .w_full()
-                .h(320.0)
-                .shrink()
-                .min_h(0.0)
-                .pl(8.0).pr(8.0)
-                .scroll(rune::ScrollSpec { stick_bottom: false })
-                .child(list),
-        )
+        .child(list)
         .child(
             row()
                 .key("font-picker-foot")

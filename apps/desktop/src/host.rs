@@ -19,6 +19,12 @@ impl ComposerHost for State {
     }
 
     fn composer_edit_mut(&mut self) -> &mut rune::TextEdit {
+        // Called when the user clicks or edits the composer (`composer/view.rs` press/edit):
+        // hand the keyboard back from the terminal before its next keystroke.
+        if self.terminal_focused {
+            self.terminal_focused = false;
+            self.terminal_sel_anchor = None;
+        }
         &mut self.composer
     }
 

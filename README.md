@@ -101,7 +101,8 @@ theming, panel glass and background presets/media, extension UI surfaces.
 Recently landed:
 
 - **Terminal panel** — a real PTY + VT surface placed side or bottom, with drag-to-resize width/height,
-  per-cell colours and cursor, paste, and immediate echo driven by the frame waker.
+  per-cell colours and cursor, scrollback & scrollbar, drag/word selection with copy/paste, focus-aware keyboard routing, and waker-driven immediate echo.
+- **Files & Git panel** — right-hand lazy workspace tree and `git status` changes (`Ctrl+Shift+G`), with syntax-highlighted diffs via `opencode-code-view::DiffViewer`.
 - **MCP / extensions / skills toggles** — reads global and project config (project wins), writes pi's
   own files and calls `/reload` for instant effect.
 - **Prompt files** — edits global `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` and the project's
@@ -111,7 +112,6 @@ Recently landed:
 
 Next:
 
-- **Files & Git panel** — workspace tree, `git status` changes, diffs (via `opencode-code-view`), branch switch.
 - **Session tree** — `get_tree` / `get_fork_messages` with fork from any user message.
 - **Backgrounds, advanced** — shader fluid noise, constellation links, waves, cyber grid; per-preset intensity.
 - **Multi-process tabs** — one `pi` child per project, idle sleep, instant switching.
