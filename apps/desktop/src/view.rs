@@ -197,6 +197,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .w_full()
             .h_full()
             .child(file_tab_strip(state, p))
+            .child(rune::el().w_full().h(0.5).fill(p.border))
             .child(panel_body)
     } else {
         panel_body
@@ -772,8 +773,7 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
         .px(8.0)
         .gap(4.0)
         .center_y()
-        .shrink()
-        .min_w(0.0)
+        .fill(p.layer1.alpha(0.45))
         .scroll(rune::ScrollSpec { stick_bottom: false });
     // The conversation itself is a pinned tab so the user can switch back from any file tab.
     strip = strip.child(
