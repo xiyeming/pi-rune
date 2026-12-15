@@ -594,7 +594,7 @@ fn viewer_modal(
                         .child(text("×").font(UI).color(p.muted)),
                 ),
         )
-        .child(col().key(format!("{key}-body")).w_full().grow(1.0).shrink().min_h(0.0).child(body));
+        .child(col().key(format!("{key}-body")).w_full().grow(1.0).shrink().min_h(0.0).px(4.0).pb(4.0).child(body));
     let _ = state;
     let children = sized_modal(key, p, DialogSize::XLarge, Fit::Fixed, win, card);
     col()

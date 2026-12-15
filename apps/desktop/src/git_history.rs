@@ -197,7 +197,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                             .child(text("×").font(UI).color(p.muted)),
                     ),
             )
-            .child(col().key("history-diff-body").w_full().grow(1.0).shrink().min_h(0.0).child(viewer));
+            .child(col().key("history-diff-body").w_full().grow(1.0).shrink().min_h(0.0).px(4.0).pb(4.0).child(viewer));
         return Some(
             col().key("history-diff-overlay").absolute(0.0, 0.0).w_full().h_full().fill(p.bg_deep.alpha(0.5)).justify_center().center_y().child(card),
         );
