@@ -411,7 +411,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .filter(|t| query.is_empty() || t.label.to_lowercase().contains(&query) || t.command.to_lowercase().contains(&query))
         .collect();
     if ts.sort_by_source {
-        visible.sort_by(|a, b| (a.source as u8, a.label.to_lowercase()).cmp(&(b.source as u8, b.label.to_lowercase())));
+        visible.sort_by_key(|t| (t.source as u8, t.label.to_lowercase()));
     } else {
         visible.sort_by_key(|a| a.label.to_lowercase());
     }
@@ -423,8 +423,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
             tasks::TaskSource::Custom => rune::Color::srgb_u8(92, 196, 128),
         };
         let running = ts.running.as_ref().is_some_and(|r| !r.done.load(Ordering::Relaxed) && r.label == task.label);
-        let task_for_run = task.clone();
-        let task_for_edit = task.clone();
+        let task_for_run: Task = (*task).clone();
+        let task_for_edit: Task = (*task).clone();
         let label = task.label.clone();
         let custom = task.source == tasks::TaskSource::Custom;
         list = list.child(
