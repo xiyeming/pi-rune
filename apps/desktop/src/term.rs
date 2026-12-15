@@ -441,6 +441,13 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
             // Paste goes straight to the shell while the terminal has the keyboard.
             // Wheel scroll drives the VT scrollback buffer (not a DOM-style scroll of visible rows).
             .on_wheel(|s: &mut crate::state::State, ev: rune::WheelEvent, tx: &mut rune::Tx| {
+                // Leave wheel events over the header/tab strip to the tab strip's scroll viewport.
+                if let Some([_, hy, _, _]) = rune::memo::layout_with("terminal-header", |r| r)
+                    && ev.y >= hy
+                    && ev.y <= hy + 34.0
+                {
+                    return false;
+                }
                 tx.instant();
                 let Some(term) = s.terminals.active() else { return false };
                 let snap = term.snapshot();
@@ -579,7 +586,6 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
                 ),
         );
     }
-    let tab_count = state.terminals.tabs.len() as f32;
     rune::row()
         .key("terminal-tab-strip-slot")
         .h(30.0)
@@ -598,25 +604,7 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
                         .h(30.0)
                         .grow(1.0)
                         .shrink()
-                        .min_w(0.0)
-                        // Horizontal wheel / trackpad `dx` (and Shift+wheel `dy`) scrolls the tab strip,
-                        // matching the main-window file tab strip.
-                        .on_wheel(move |s: &mut crate::state::State, ev: rune::WheelEvent, tx: &mut rune::Tx| {
-                            let delta = ev.dx + if ev.mods.shift || ev.dx.abs() < 0.01 { ev.dy } else { 0.0 };
-                            if delta.abs() < 0.01 {
-                                return false;
-                            }
-                            let max_x = (tab_count * 96.0).max(0.0);
-                            let next = (s.terminal_tab_scroll_x + delta).clamp(0.0, max_x);
-                            if (next - s.terminal_tab_scroll_x).abs() < 0.01 {
-                                return false;
-                            }
-                            s.terminal_tab_scroll_x = next;
-                            tx.instant();
-                            tx.scroll_to_x("terminal-tab-viewport", next);
-                            tx.scroll_to_x("terminal-tab-scroll-scroll-area", next);
-                            true
-                        }),
+                        .min_w(0.0),
                     strip,
                 ),
         )
