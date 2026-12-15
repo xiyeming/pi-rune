@@ -229,7 +229,7 @@ pub fn confirm_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         .border(1.5, p.text.alpha(0.28))
         .key("confirm")
         .role("dialog")
-        .label(confirm.title.clone())
+        .label(crate::i18n::t(&confirm.title))
         .clip_soft(0.0)
         .modal_tx(true, |s: &mut State, _tx: &mut Tx| {
             s.confirm = None;
@@ -241,7 +241,7 @@ pub fn confirm_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 .w_full()
                 .padding(16.0)
                 .gap(4.0)
-                .child(text(confirm.title.clone()).font(opencode_ui::dialog::TITLE).color(p.text))
+                .child(text(crate::i18n::t(&confirm.title)).font(opencode_ui::dialog::TITLE).color(p.text))
                 .child(
                     text(confirm.subject.clone())
                         .font(BODY)
@@ -259,7 +259,7 @@ pub fn confirm_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         .min_w(0.0)
                 }))
                 .child(
-                    text(confirm.note.clone())
+                    text(crate::i18n::t(&confirm.note))
                         .font(opencode_ui::style::UI_SMALL)
                         .color(p.muted)
                         .wrap(),
@@ -272,8 +272,8 @@ pub fn confirm_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 .padding(16.0)
                 .gap(8.0)
                 .child(el().grow(1.0))
-                .child(button(p, "confirm-cancel", "Cancel", false, false))
-                .child(button(p, "confirm-ok", &confirm.ok, true, confirm.danger)),
+                .child(button(p, "confirm-cancel", &crate::i18n::t("Cancel"), false, false))
+                .child(button(p, "confirm-ok", &crate::i18n::t(&confirm.ok), true, confirm.danger)),
         );
 
     let children = sized_modal("confirm-modal", p, DialogSize::Normal, Fit::Content, win, card);

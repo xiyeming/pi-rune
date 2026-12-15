@@ -128,9 +128,9 @@ pub fn open(state: &mut State, path: PathBuf, id: String, title: String, at: [f3
         if matches!(row.action, Action::Hide) {
             menu = menu.separator();
         }
-        let mut item = Item::new(row.id, row.label);
+        let mut item = Item::new(row.id, crate::i18n::t(row.label));
         if !row.note.is_empty() {
-            item = item.note(row.note);
+            item = item.note(crate::i18n::t(row.note));
         }
         if matches!(row.action, Action::Delete) {
             item = item.danger(true);
@@ -152,15 +152,15 @@ pub fn open(state: &mut State, path: PathBuf, id: String, title: String, at: [f3
 pub fn open_sort_menu(state: &mut State, tx: &mut Tx) {
     use crate::sessions::SortKey;
     let sort = state.session_sort;
-    let mut menu = PopupMenu::new("Sort sessions");
+    let mut menu = PopupMenu::new(crate::i18n::t("Sort sessions"));
     for key in [SortKey::Name, SortKey::Created, SortKey::Updated] {
-        let mut item = Item::new(key.id(), key.label());
+        let mut item = Item::new(key.id(), crate::i18n::t(key.label()));
         item = item.checked(sort.key == key);
         menu = menu.item(item);
     }
     menu = menu.separator();
-    menu = menu.item(Item::new("asc", "Ascending").checked(sort.ascending));
-    menu = menu.item(Item::new("desc", "Descending").checked(!sort.ascending));
+    menu = menu.item(Item::new("asc", crate::i18n::t("Ascending")).checked(sort.ascending));
+    menu = menu.item(Item::new("desc", crate::i18n::t("Descending")).checked(!sort.ascending));
     popup::open_drawn(state, menu, PopupAnchor::Key("session-sort".into()), tx, |s, picked, _tx| {
         match picked {
             Some("asc") => crate::pi::set_sort(s, None, Some(true)),

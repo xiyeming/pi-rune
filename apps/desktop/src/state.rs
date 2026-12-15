@@ -629,11 +629,11 @@ impl State {
     /// A success notice, with the file it wrote one press away.
     pub fn note_written(&mut self, title: impl Into<String>, path: &std::path::Path) {
         let shown = path.to_string_lossy().into_owned();
-        let mut entry = opencode_ui::toast::Entry::new(title, Some(shown), false);
+        let mut entry = opencode_ui::toast::Entry::new(crate::i18n::t(&title.into()), Some(shown), false);
         entry.buttons = vec![
-            opencode_ui::toast::ToastButton::primary("Open", Notice::Open(path.to_path_buf())),
+            opencode_ui::toast::ToastButton::primary(crate::i18n::t("Open"), Notice::Open(path.to_path_buf())),
             opencode_ui::toast::ToastButton::secondary(
-                "Show in folder",
+                crate::i18n::t("Show in folder"),
                 Notice::Reveal(path.to_path_buf()),
             ),
         ];
@@ -666,7 +666,7 @@ impl State {
         if !self.prefs.notices {
             return;
         }
-        let mut entry = opencode_ui::toast::Entry::new(title, Some(description.into()), false);
+        let mut entry = opencode_ui::toast::Entry::new(crate::i18n::t(&title.into()), Some(crate::i18n::t(&description.into())), false);
         entry.action = None;
         opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
         self.touch_chrome();

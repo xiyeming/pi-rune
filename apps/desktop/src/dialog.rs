@@ -766,7 +766,7 @@ pub enum Answer {
 
 pub(crate) fn ghost(p: &Pal, key: &str, label: &str, answer: Answer, autofocus: bool) -> El {
     let k = kit(p);
-    let mut b = button(label, ButtonVariant::Ghost)
+    let mut b = button(crate::i18n::t(label).to_owned(), ButtonVariant::Ghost)
         .on_press(move |s: &mut State, tx: &mut Tx| crate::dialog::answer(s, answer.clone(), tx))
         .build(&k)
         .key(key);
@@ -778,7 +778,7 @@ pub(crate) fn ghost(p: &Pal, key: &str, label: &str, answer: Answer, autofocus: 
 
 pub(crate) fn filled(p: &Pal, key: &str, label: &str, answer: Answer) -> El {
     let k = kit(p);
-    button(label, ButtonVariant::Contrast)
+    button(crate::i18n::t(label).to_owned(), ButtonVariant::Contrast)
         .on_press(move |s: &mut State, tx: &mut Tx| crate::dialog::answer(s, answer.clone(), tx))
         .build(&k)
         .key(key)

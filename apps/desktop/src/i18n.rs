@@ -61,7 +61,7 @@ pub fn active() -> Language {
 }
 
 /// `t("Settings")` — the string in the active language, or the English one when untranslated.
-pub fn t(english: &'static str) -> String {
+pub fn t(english: &str) -> String {
     translate(active(), english).unwrap_or_else(|| english.to_owned())
 }
 
@@ -141,6 +141,44 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Import session…", "导入会话…"),
     ("Open project…", "打开项目…"),
     ("Open", "打开"),
+    ("Show in folder", "在文件夹中显示"),
+    ("Switch to this session", "切换到此会话"),
+    ("switch to this session", "切换到此会话"),
+    ("Rename…", "重命名…"),
+    ("the name pi's picker shows", "在 pi 会话选择器中显示的名称"),
+    ("Export HTML…", "导出 HTML…"),
+    ("write the transcript to a file", "将对话记录写入文件"),
+    ("Copy path", "复制路径"),
+    ("Path copied", "路径已复制"),
+    ("Remove from list", "从列表中移除"),
+    ("the file stays", "保留磁盘文件"),
+    ("Delete for good…", "彻底删除…"),
+    ("deletes the .jsonl", "删除 .jsonl 文件"),
+    ("Remove from the list?", "从列表中移除？"),
+    ("The session file stays on disk; Undo puts the row back.", "会话文件仍保留在磁盘上；可通过撤销恢复。"),
+    ("Delete this session for good?", "彻底删除此会话？"),
+    ("The .jsonl file is deleted. This cannot be undone.", ".jsonl 文件将被删除，此操作无法撤销。"),
+    ("Session deleted", "会话已删除"),
+    ("the file is gone", "文件已删除"),
+    ("Exported session", "会话已导出"),
+    ("Sort sessions", "会话排序"),
+    ("Updated", "按更新时间"),
+    ("Created", "按创建时间"),
+    ("Name", "按名称"),
+    ("Custom order", "自定义顺序"),
+    ("Ascending", "升序"),
+    ("Descending", "降序"),
+    ("Project not switched", "无法切换项目"),
+    ("Project not found", "项目不存在"),
+    ("Switched project", "已切换项目"),
+    ("Removed from list", "已从列表移除"),
+    ("Not left the project", "无法离开项目"),
+    ("Not restarted", "无法重启"),
+    ("No project to restart", "没有可重启的项目"),
+    ("Restarted", "已重启"),
+    ("Hidden sessions restored", "已恢复隐藏的会话"),
+    ("Esc the running turn first", "请先按 Esc 中断当前任务"),
+    ("pi is starting again", "pi 正在重新启动"),
     ("Close project", "关闭项目"),
     ("Reveal", "在文件管理器中显示"),
     ("Restore all", "全部恢复"),

@@ -129,13 +129,21 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                         .children(crate::menu::view(state, p))
                         // A docked request replaces the composer (`composer_face`), so answering it
                         // never covers the conversation.
-                        // The composer draws with the same palette as the column: its field and
-                        // chips are theme surfaces, and an opaque one would sit on the glass like
-                        // a sticker.
+                        // The timeline stage is translucent glass, but the composer is a reading
+                        // and typing surface: at `panel_alpha = 0.55` the shared palette washed out
+                        // the placeholder, model chip, `+` icon and hairline border over bright
+                        // wallpapers. Keep full-contrast ink/icons and a nearly opaque field with
+                        // its own visible outline, while keeping the backdrop blur.
                         .child(
                             {
-                                let composer = session_view::composer::request_dock(state, &session_pal)
-                                    .unwrap_or_else(|| session_view::composer::composer(state, &session_pal));
+                                let mut composer_pal = *p;
+                                if state.prefs.panel_alpha < 0.999 {
+                                    composer_pal.layer1 = p.layer1.alpha(0.80);
+                                    composer_pal.layer2 = p.layer2.alpha(0.80);
+                                }
+                                let composer = session_view::composer::request_dock(state, &composer_pal)
+                                    .unwrap_or_else(|| session_view::composer::composer(state, &composer_pal))
+                                    .border(1.0, p.muted.alpha(0.35));
                                 if composer_blur > 0.5 {
                                     composer.backdrop_blur(composer_blur)
                                 } else {
