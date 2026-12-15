@@ -206,56 +206,46 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let panel = if state.terminal_open
         && state.prefs.terminal == crate::settings::TerminalPlacement::Bottom
     {
-        // Drag the top edge of the bottom terminal to change its height; the grab strip
-        // overlaps the 8 pt gap (negative top margin) so the visible gap stays 8 pt.
-        let max_h = (win[1] - 240.0 - 2.0 * SHELL_INSET).max(164.5);
+        // `[session (grow) | 8 pt grab strip | terminal (fixed height)]`: no negative margins,
+        // so the terminal's bottom edge keeps the exact same 8 pt inset as the session card.
+        let max_h = (win[1] - 240.0 - 3.0 * SHELL_INSET).max(164.5);
         let term_h = state.prefs.terminal_height.clamp(164.5, max_h);
         col()
             .w_full()
             .h_full()
-            .gap(SHELL_INSET)
-            .child(panel.grow(1.0).shrink().min_w(0.0))
+            .gap(0.0)
+            .child(panel.grow(1.0).shrink().min_w(0.0).min_h(0.0))
+            .child(
+                rune::el()
+                    .key("terminal-splitter-h")
+                    .w_full()
+                    .h(SHELL_INSET)
+                    .hover(p.accent.alpha(0.45))
+                    .hit()
+                    .on_drag(move |s: &mut State, drag, _tx| match drag.phase {
+                        rune::Phase::Down => {
+                            s.terminal_drag_start_h = Some(term_h);
+                        }
+                        rune::Phase::Move => {
+                            if let Some(start) = s.terminal_drag_start_h {
+                                s.prefs.terminal_height =
+                                    (start - drag.dy).round().clamp(164.5, max_h);
+                                s.touch_chrome();
+                            }
+                        }
+                        rune::Phase::Up => {
+                            s.terminal_drag_start_h = None;
+                            crate::settings::save_prefs(s);
+                        }
+                    }),
+            )
             .child(
                 col()
                     .key("terminal-slot-bottom")
                     .w_full()
-                    .h(term_h + SHELL_INSET)
-                    .pb(SHELL_INSET)
-                    .child(
-                        rune::el()
-                            .key("terminal-splitter-h")
-                            .w_full()
-                            .h(8.0)
-                            .mt(-8.0)
-                            .hover(p.accent.alpha(0.45))
-                            .hit()
-                            .on_drag(|s: &mut State, drag, _tx| match drag.phase {
-                                rune::Phase::Down => {
-                                    s.terminal_drag_start_h = Some(s.prefs.terminal_height);
-                                }
-                                rune::Phase::Move => {
-                                    if let Some(start) = s.terminal_drag_start_h {
-                                        let max = 800.0f32;
-                                        s.prefs.terminal_height =
-                                            (start - drag.dy).round().clamp(164.5, max);
-                                        s.touch_chrome();
-                                    }
-                                }
-                                rune::Phase::Up => {
-                                    s.terminal_drag_start_h = None;
-                                    crate::settings::save_prefs(s);
-                                }
-                            }),
-                    )
-                    .child(
-                        col()
-                            .w_full()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .min_h(0.0)
-                            .children(crate::term::panel(state, p, win, cx)),
-                    ),
+                    .h(term_h)
+                    .min_h(0.0)
+                    .children(crate::term::panel(state, p, win, cx)),
             )
     } else {
         panel

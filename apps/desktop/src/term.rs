@@ -18,6 +18,7 @@ pub struct Terminal {
     handle: StreamHandle,
     size: std::sync::Mutex<(u16, u16)>,
     last_generation: std::sync::atomic::AtomicU64,
+    theme_dark: std::sync::atomic::AtomicBool,
 }
 
 impl Terminal {
@@ -32,7 +33,7 @@ impl Terminal {
         let pty = Pty::spawn(None, cwd, cols, rows, cell, waker.clone())?;
         let config = TerminalConfig { cols, rows, cell_w_px: cell.0, cell_h_px: cell.1, ..TerminalConfig::default() };
         let (session, handle) = TerminalSession::spawn_stream(config, Some(RestoreState::default()), waker)?;
-        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0) })
+        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true) })
     }
 
     /// Pumps shell output into the VT engine. Returns whether the published VT snapshot advanced.
@@ -63,6 +64,24 @@ impl Terminal {
         if bracketed {
             let _ = self.pty.write(b"\x1b[201~");
         }
+    }
+
+    fn sync_theme(&self, p: &opencode_ui::palette::Pal) {
+        use std::sync::atomic::Ordering;
+        if self.theme_dark.load(Ordering::Relaxed) == p.dark {
+            return;
+        }
+        self.theme_dark.store(p.dark, Ordering::Relaxed);
+        let base = if p.dark { terminal::TerminalTheme::opencode_dark() } else { terminal::TerminalTheme::opencode_light() };
+        let fg = terminal::Rgb::from_rune(p.term_fg);
+        self.session.set_theme(terminal::TerminalTheme {
+            dark: p.dark,
+            fg,
+            bg: terminal::Rgb::from_rune(p.bg_base),
+            cursor: fg,
+            selection_alpha: if p.dark { 0.25 } else { 0.20 },
+            ansi_base: base.ansi_base,
+        });
     }
 
     pub fn select(&self, op: terminal::SelectionOp) {
@@ -171,6 +190,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
     term.resize_if_changed(cols, rows, cell);
     let ch = cell.1 as f32;
     let v_inset = ((h - rows as f32 * ch) / 2.0).clamp(2.0, 12.0);
+    term.sync_theme(p);
     let snap = term.snapshot();
     let mut body = rune::col()
         .key("terminal-rows")
@@ -179,7 +199,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .fill(snap.bg.to_rune())
+        .fill(rune::Color::TRANSPARENT)
         .pl(8.0)
         .pr(8.0)
         .pt(v_inset)
@@ -223,7 +243,8 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
     let cell = cell_size(state.prefs.terminal_font_size);
     let term_font = code_style(state.prefs.terminal_font_size);
     let (cw, ch) = (cell.0 as f32, cell.1 as f32);
-    let default_bg = snap.bg.to_rune();
+    let term_bg = snap.bg.to_rune();
+    // Default cells stay transparent so the panel's glass shows through; only explicit bg spans paint.
     let cursor = &snap.cursor;
     for (at, row) in snap.screen_rows.iter().take(snap.rows as usize).enumerate() {
         // The last cell that has a glyph: trailing blanks need no nodes (the row's fill is the
@@ -240,7 +261,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
             .key(format!("term-row-{at}"))
             .w_full()
             .h(ch)
-            .fill(default_bg);
+            .fill(rune::Color::TRANSPARENT);
         if last == 0 {
             if cursor.visible && cursor.in_viewport && cursor.row as usize == at {
                 row_el = row_el.child(
@@ -258,7 +279,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
         for span in &row.bg_spans {
             if let Some(rgb) = span.color {
                 let colour = rgb.to_rune();
-                if colour != default_bg {
+                if colour != term_bg {
                     let start = span.start_col as f32 * cw;
                     let width = (span.end_col.saturating_sub(span.start_col)) as f32 * cw;
                     row_el = row_el.child(
@@ -323,28 +344,47 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
             );
         }
         if cursor.visible && cursor.in_viewport && cursor.row as usize == at {
-            row_el = row_el.child(
-                rune::el()
-                    .key("term-cursor")
-                    .absolute(cursor.col as f32 * cw, 0.0)
-                    .w(cw)
-                    .h(ch)
-                    .fill(snap.cursor_color.to_rune().alpha(0.45)),
-            );
+            let cur = snap.cursor_color.to_rune();
+            let cell_cur = rune::el()
+                .key("term-cursor")
+                .absolute(cursor.col as f32 * cw, 0.0)
+                .w(cw)
+                .h(ch);
+            row_el = row_el.child(if state.terminal_focused {
+                cell_cur.fill(cur.alpha(0.55))
+            } else {
+                cell_cur.border(1.0, cur.alpha(0.6))
+            });
         }
         body = body.child(row_el);
     }
+    // Focus is shown by the shell cursor (solid vs hollow), not by recolouring the card frame.
+    let border_w = 1.0f32;
+    let border_color = p.border;
     Some(
+        // Draw the 1 pt ring on an outer frame and clip the opaque terminal canvas inside it,
+        // so the canvas and scrollbar never paint over the left/bottom/right border.
+        rune::col()
+            .key("terminal-panel-frame")
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .radius(10.0)
+            .clip_rounded(10.0)
+            .padding(border_w)
+            .fill(border_color)
+            .child(
         rune::col()
             .key("terminal-panel")
             .w_full()
             .h_full()
             .min_w(0.0)
             .min_h(0.0)
-            .radius(10.0)
-            .fill(p.layer1.alpha(state.prefs.panel_alpha))
-            // A press inside takes the keyboard; the ring says who has it.
-            .border(if state.terminal_focused { 1.5 } else { 1.0 }, if state.terminal_focused { p.accent } else { p.border })
+            .radius(9.0)
+            .clip_rounded(9.0)
+            .fill(crate::settings::panel_look(&state.prefs, p.layer1).0)
+            .backdrop_blur(crate::settings::panel_look(&state.prefs, p.layer1).1)
             .on_press(|s: &mut crate::state::State| {
                 s.terminal_focused = true;
                 s.touch_chrome();
@@ -413,7 +453,8 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                     .shrink()
                     .min_h(0.0)
                     .child(body)
-                    .children(scrollbar(&snap, p, (h - 56.0).max(0.0))),
+                    .children(scrollbar(&snap, p, h)),
+            ),
             ),
     )
 }
