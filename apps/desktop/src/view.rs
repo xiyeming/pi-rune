@@ -802,116 +802,200 @@ fn file_tab_workspace(state: &State, p: &Pal, active: usize, cx: &mut Cx<State>)
 
 fn file_tab_strip(state: &State, p: &Pal) -> El {
     let active = state.active_file;
-    // Horizontally scrollable so many open tabs never overflow the session column.
-    let mut strip = row()
-        .key("file-tab-strip")
-        .w_full()
-        .h(34.0)
-        .px(8.0)
-        .gap(4.0)
-        .center_y();
-    // The conversation itself is a pinned tab so the user can switch back from any file tab.
-    strip = strip.child(
-        row()
-            .key("file-tab-session")
-            .h(26.0)
-            .px(10.0)
-            .center_y()
-            .radius(6.0)
-            .fill(if active.is_none() { p.layer2 } else { rune::Color::TRANSPARENT })
-            .hover(p.hover.alpha(0.5))
-            .hit()
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                tx.instant();
-                s.active_file = None;
-                s.touch_chrome();
-            })
-            .child(
-                text(crate::i18n::t("Session"))
-                    .font(if active.is_none() { opencode_ui::style::UI_MED } else { UI })
-                    .color(if active.is_none() { p.text } else { p.muted }),
-            ),
-    );
+    // Underline tabs (VS Code style): the Session tab is pinned on the left behind a hairline
+    // divider, file tabs scroll horizontally with a soft fade at the right edge, and the chevron
+    // menu lists every open file for quick jumps when the strip overflows.
+    let session_on = active.is_none();
+    let session_tab = col()
+        .key("file-tab-session")
+        .h_full()
+        .shrink()
+        .child(
+            row()
+                .h(32.0)
+                .px(12.0)
+                .center_y()
+                .hover(p.hover.alpha(0.45))
+                .hit()
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.active_file = None;
+                    s.touch_chrome();
+                })
+                .child(
+                    text(crate::i18n::t("Session"))
+                        .font(if session_on { opencode_ui::style::UI_MED } else { UI })
+                        .color(if session_on { p.text } else { p.muted }),
+                ),
+        )
+        .child(
+            el()
+                .key("file-tab-session-rule")
+                .w_full()
+                .h(2.0)
+                .fill(if session_on { p.accent } else { rune::Color::TRANSPARENT }),
+        );
+
+    let mut strip = row().key("file-tab-strip").h_full().gap(2.0).center_y();
     for (i, file) in state.open_files.iter().enumerate() {
         let on = active == Some(i);
         let name = file.rel.rsplit('/').next().unwrap_or(&file.rel).to_owned();
         let title = if file.is_dirty() { format!("{name} •") } else { name };
-        strip = strip.child(
-            row()
-                .key(format!("file-tab-{i}"))
-                .h(26.0)
-                .pl(10.0)
-                .pr(4.0)
-                .gap(4.0)
-                .center_y()
-                .radius(6.0)
-                .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
-                .hover(p.hover.alpha(0.5))
-                .hit()
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    tx.instant();
-                    s.active_file = Some(i);
+        let close = row()
+            .key(format!("file-tab-close-{i}"))
+            .w(18.0)
+            .h(18.0)
+            .justify_center()
+            .center_y()
+            .pb(2.0)
+            .radius(4.0)
+            .hover(p.hover)
+            .hit()
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                if i < s.open_files.len() {
+                    s.open_files.remove(i);
+                    s.active_file = match (s.open_files.len(), s.active_file) {
+                        (0, _) => None,
+                        (len, Some(cur)) if cur >= len => Some(len - 1),
+                        (_, cur) => cur,
+                    };
                     s.touch_chrome();
-                })
-                .child(text(title).font(if on { opencode_ui::style::UI_MED } else { UI }).color(if on { p.text } else { p.muted }))
+                }
+            })
+            .child(text("×").font(UI).color(p.faint));
+        // Close is always shown on the active tab and revealed on hover for the rest.
+        let close = if on { close } else { opencode_ui::style::hover_reveal(close) };
+        strip = strip.child(
+            col()
+                .key(format!("file-tab-{i}"))
+                .h_full()
+                .shrink()
                 .child(
-                    text("×")
-                        .font(UI)
-                        .color(p.faint)
-                        .px(4.0)
-                        .radius(4.0)
-                        .hover(p.hover)
+                    row()
+                        .h(32.0)
+                        .pl(10.0)
+                        .pr(4.0)
+                        .gap(4.0)
+                        .center_y()
+                        .hover(p.hover.alpha(0.45))
+                        .hover_group()
                         .hit()
+                        .help(file.rel.clone())
                         .on_press(move |s: &mut State, tx: &mut Tx| {
                             tx.instant();
-                            if i < s.open_files.len() {
-                                s.open_files.remove(i);
-                                s.active_file = match (s.open_files.len(), s.active_file) {
-                                    (0, _) => None,
-                                    (len, Some(cur)) if cur >= len => Some(len - 1),
-                                    (_, cur) => cur,
-                                };
-                                s.touch_chrome();
-                            }
-                        }),
+                            s.active_file = Some(i);
+                            tx.scroll_into_view_in("file-tab-strip-bar", format!("file-tab-{i}"));
+                            s.touch_chrome();
+                        })
+                        .child(
+                            text(title)
+                                .font(if on { opencode_ui::style::UI_MED } else { UI })
+                                .color(if on { p.text } else { p.muted }),
+                        )
+                        .child(close),
+                )
+                .child(
+                    el()
+                        .w_full()
+                        .h(2.0)
+                        .fill(if on { p.accent } else { rune::Color::TRANSPARENT }),
                 ),
         );
     }
+
+    let base = crate::settings::session_base(&state.prefs, p.bg_base);
+    let (surface, _) = crate::settings::panel_look(&state.prefs, base);
+    let fade = el()
+        .key("file-tab-fade")
+        .inert()
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .w(28.0)
+        .h_full()
+        .linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [(0.0, surface.alpha(0.0)), (1.0, surface)],
+        );
+
+    let viewport = col()
+        .key("file-tab-viewport")
+        .w_full()
+        .h_full()
+        .scroll_xy()
+        .on_wheel(|s: &mut State, ev: rune::WheelEvent, tx: &mut Tx| {
+            // Horizontal wheel / trackpad swipe (`dx`), or plain wheel, scrolls the strip.
+            let sign = if s.prefs.invert_horizontal_scroll { -1.0 } else { 1.0 };
+            let delta = sign * if ev.dx.abs() >= 0.01 { ev.dx } else { ev.dy };
+            if delta.abs() < 0.01 {
+                return false;
+            }
+            let next = (s.file_tab_scroll_x + delta).max(0.0);
+            if (next - s.file_tab_scroll_x).abs() < 0.01 {
+                return false;
+            }
+            s.file_tab_scroll_x = next;
+            tx.instant();
+            tx.scroll_to_x("file-tab-viewport", next);
+            true
+        })
+        .child(strip);
+
+    let more = row()
+        .key("file-tab-more")
+        .w(30.0)
+        .h_full()
+        .justify_center()
+        .center_y()
+        .hover(p.hover.alpha(0.45))
+        .hit()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            let mut menu = opencode_ui::popup::Menu::new(crate::i18n::t("Open files"));
+            for (i, file) in s.open_files.iter().enumerate() {
+                let name = file.rel.rsplit('/').next().unwrap_or(&file.rel).to_owned();
+                menu = menu.item(
+                    opencode_ui::popup::Item::new(format!("file-tab-pick-{i}"), name)
+                        .checked(s.active_file == Some(i)),
+                );
+            }
+            opencode_ui::popup::open_drawn(
+                s,
+                menu,
+                opencode_ui::popup::PopupAnchor::Key("file-tab-more".into()),
+                tx,
+                |s, picked, tx| {
+                    if let Some(i) = picked
+                        .and_then(|id| id.strip_prefix("file-tab-pick-"))
+                        .and_then(|n| n.parse::<usize>().ok())
+                        && i < s.open_files.len()
+                    {
+                        tx.instant();
+                        s.active_file = Some(i);
+                        tx.scroll_into_view_in("file-tab-strip-bar", format!("file-tab-{i}"));
+                        s.touch_chrome();
+                    }
+                },
+            );
+        })
+        .child(text("▾").font(LABEL).color(p.muted));
+
     row()
         .key("file-tab-strip-bar")
         .w_full()
-        .h(42.0)
-        .fill(p.layer1.alpha(0.45))
-        .child({
-            let tab_count = state.open_files.len() as f32 + 1.0;
-            opencode_ui::scroller::scroller("file-tab-scroll")
-                .scroll_xy()
-                .bar(opencode_ui::scroller::Bar::ScrollView)
-                .always_visible()
-                .build::<State>(
-                    p,
-                    col()
-                        .key("file-tab-viewport")
-                        .w_full()
-                        .h(38.0)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .on_wheel(move |s: &mut State, ev: rune::WheelEvent, tx: &mut Tx| {
-                            let max_x = (tab_count * 120.0 - 480.0).max(0.0);
-                            let sign = if s.prefs.invert_horizontal_scroll { -1.0 } else { 1.0 };
-                            let next = (s.file_tab_scroll_x + sign * (ev.dx + ev.dy)).clamp(0.0, max_x);
-                            if (next - s.file_tab_scroll_x).abs() < 0.01 {
-                                return false;
-                            }
-                            s.file_tab_scroll_x = next;
-                            tx.instant();
-                            tx.scroll_to_x("file-tab-viewport", next);
-                            true
-                        }),
-                    strip,
-                )
-        })
+        .h(34.0)
+        .center_y()
+        .child(session_tab)
+        .child(el().key("file-tab-divider").w(1.0).h(14.0).fill(p.border))
+        .child(
+            col()
+                .key("file-tab-viewport-wrap")
+                .h_full()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(viewport)
+                .child(fade),
+        )
+        .child(more)
 }
 
 pub fn welcome(state: &State, p: &Pal) -> El {

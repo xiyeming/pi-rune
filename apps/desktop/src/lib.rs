@@ -248,6 +248,25 @@ pub fn run(dir: Option<PathBuf>) {
             projects_scene(s);
             let _ = crate::file_viewer::open(s, "Cargo.lock");
         }),
+        ("file-tabs", |s| {
+            projects_scene(s);
+            // Scenes run before `setup`, so the cwd (which `file_viewer::open` resolves against)
+            // has to be set here.
+            s.cwd = Some(std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
+            s.prefs.file_open_mode = crate::settings::FileOpenMode::Tab;
+            // `pi::poll` clears open tabs when the project cwd changes; mark it as loaded.
+            s.git_panel.loaded_cwd = s.cwd.clone();
+            for path in [
+                "Cargo.toml",
+                "README.md",
+                "LICENSE",
+                "apps/desktop/src/state.rs",
+                "apps/desktop/src/git_panel.rs",
+                "apps/desktop/src/view.rs",
+            ] {
+                let _ = crate::file_viewer::open(s, path);
+            }
+        }),
         ("terminal", |s| {
             projects_scene(s);
             crate::term::toggle(s);

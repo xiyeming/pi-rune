@@ -211,6 +211,8 @@ pub struct State {
     /// Display-rate bindings for zero-rebuild terminal splitter drags.
     pub terminal_tab_scroll_x: f32,
     pub file_tab_scroll_x: f32,
+    /// Active file tab last revealed in the strip, so switching tabs scrolls it into view.
+    pub file_tab_active_seen: Option<usize>,
     pub terminal_w_live: rune::Live<f32>,
     pub terminal_h_live: rune::Live<f32>,
     pub terminal_drag_start_h: Option<f32>,
@@ -352,6 +354,7 @@ impl Default for State {
             terminal_drag_start: None,
             terminal_tab_scroll_x: 0.0,
             file_tab_scroll_x: 0.0,
+            file_tab_active_seen: None,
             terminal_w_live: rune::Live::new(420.0),
             terminal_h_live: rune::Live::new(264.5),
             terminal_drag_start_h: None,

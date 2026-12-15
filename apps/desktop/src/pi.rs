@@ -248,6 +248,13 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
+    // Opening or switching a file tab reveals it in the underline strip if the strip overflowed.
+    if state.file_tab_active_seen != state.active_file {
+        state.file_tab_active_seen = state.active_file;
+        if let Some(i) = state.active_file {
+            tx.scroll_into_view_in("file-tab-strip-bar", format!("file-tab-{i}"));
+        }
+    }
     if crate::git_ops::poll(state) {
         changed = true;
     }
