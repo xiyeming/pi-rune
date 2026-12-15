@@ -411,9 +411,9 @@ pub fn panel(state: &State, p: &Pal) -> El {
     for (label, tab) in [(crate::i18n::t("Changes"), Tab::Changes), (crate::i18n::t("Files"), Tab::Files), (crate::i18n::t("Run"), Tab::Run)] {
         let active = gp.tab == tab;
         tabs = tabs.child(
-            text(label)
-                .font(if active { UI_MED } else { UI })
-                .color(if active { p.text } else { p.muted })
+            // A row, not the text itself: `center_y` centres children, and a bare text leaf has
+            // none, so its glyphs sat at the top of the 26 pt pill instead of the middle.
+            row()
                 .h(26.0)
                 .px(8.0)
                 .center_y()
@@ -427,7 +427,12 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     if tab == Tab::Files { rebuild_tree(s); }
                     if tab == Tab::Run { s.tasks.ensure(s.cwd.as_deref()); }
                     s.touch_chrome();
-                }),
+                })
+                .child(
+                    text(label)
+                        .font(if active { UI_MED } else { UI })
+                        .color(if active { p.text } else { p.muted }),
+                ),
         );
     }
 
