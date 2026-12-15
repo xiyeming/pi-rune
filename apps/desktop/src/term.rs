@@ -587,8 +587,9 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
             p,
             rune::col()
                 .key("terminal-tab-viewport")
-                .w(280.0)
+                .w_full()
                 .h(30.0)
+                .grow(1.0)
                 .shrink()
                 .min_w(0.0),
             strip,
