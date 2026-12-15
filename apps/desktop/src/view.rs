@@ -1017,7 +1017,7 @@ fn file_tab_strip(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
         .child(context_meter(state, p))
         .child(status_chips(state, p))
         .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
-        .children((state.queue.len() > 0).then(|| {
+        .children((!state.queue.is_empty()).then(|| {
             text(format!("{} queued", state.queue.len())).font(UI).color(p.muted)
         }))
         .children((state.evicted > 0).then(|| {
