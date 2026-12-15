@@ -50,6 +50,7 @@ pub enum RunStatus {
 
 pub struct TaskEditor {
     pub editing_label: Option<String>,
+    pub source: tasks::TaskSource,
     pub label: TextEdit,
     pub command: TextEdit,
     pub args: TextEdit,
@@ -274,6 +275,7 @@ fn open_editor(state: &mut State, task: Option<&Task>) {
     state.tasks.editor = Some(match task {
         Some(t) => TaskEditor {
             editing_label: Some(t.label.clone()),
+            source: t.source,
             label: TextEdit::new(&t.label),
             command: TextEdit::new(&t.command),
             args: TextEdit::new(t.args.join(" ")),
@@ -283,6 +285,7 @@ fn open_editor(state: &mut State, task: Option<&Task>) {
         },
         None => TaskEditor {
             editing_label: None,
+            source: tasks::TaskSource::Custom,
             label: TextEdit::default(),
             command: TextEdit::default(),
             args: TextEdit::default(),
@@ -320,6 +323,19 @@ fn save_editor(state: &mut State) {
         env,
         source: tasks::TaskSource::Custom,
     };
+    if matches!(editor.source, tasks::TaskSource::Zed | tasks::TaskSource::VsCode)
+        && let (Some(root), Some(original)) = (state.cwd.as_deref().map(std::path::PathBuf::from), editor.editing_label.as_deref())
+    {
+        if let Err(err) = tasks::update_external_task(&root, editor.source, original, &task) {
+            state.note_fault(err, None);
+            return;
+        }
+        reload(state);
+        state.note_said("Task saved", label);
+        state.touch_chrome();
+        return;
+    }
+    // Custom and Makefile tasks live in .pi-rune/tasks.json (Makefile edits become an override).
     state.custom_tasks_mut().tasks.retain(|t| t.label != label && editor.editing_label.as_deref() != Some(t.label.as_str()));
     state.custom_tasks_mut().tasks.push(task);
     persist_custom(state);
@@ -402,7 +418,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
     // Source filter as a compact dropdown select instead of a row of chips.
     let current_label = match ts.source_filter {
         None => crate::i18n::t("All"),
-        Some(src) => src.label().to_owned(),
+        Some(src) => crate::i18n::t(src.label()),
     };
     let mut chips = row().key("tasks-source-filter").w_full().px(8.0).pb(4.0).gap(4.0).center_y();
     chips = chips.child(
@@ -427,7 +443,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     (crate::i18n::t("Custom"), Some(tasks::TaskSource::Custom)),
                 ] {
                     let id = src.map_or("all", |v| v.label());
-                    menu = menu.item(opencode_ui::popup::Item::new(id, label).checked(s.tasks.source_filter == src));
+                    menu = menu.item(opencode_ui::popup::Item::new(id, crate::i18n::t(&label)).checked(s.tasks.source_filter == src));
                 }
                 opencode_ui::popup::open_drawn(
                     s,
@@ -568,7 +584,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .center_y()
                         .radius(4.0)
                         .fill(badge_color.alpha(0.18))
-                        .child(text(task.source.label()).font(LABEL).color(badge_color)),
+                        .child(text(crate::i18n::t(task.source.label())).font(LABEL).color(badge_color)),
                 )
                 .child(
                     row()
@@ -636,12 +652,12 @@ pub fn panel(state: &State, p: &Pal) -> El {
         }
         card = card.child(
             row().w_full().gap(8.0).justify_end().center_y()
-                .children(custom.then(|| {
+                .child({
                     let t = task_for_edit.clone();
                     row().key(format!("task-edit-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
                         .on_press(move |s: &mut State| open_editor(s, Some(&t)))
                         .child(text(crate::i18n::t("Edit")).font(LABEL).color(p.muted))
-                }))
+                })
                 .children(custom.then(|| {
                     let l = label.clone();
                     row().key(format!("task-del-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()

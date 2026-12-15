@@ -677,7 +677,7 @@ impl Default for Prefs {
             theme: Theme::System,
             open_last_project: true,
             notices: true,
-            notice_seconds: 5.0,
+            notice_seconds: 3.0,
             language: crate::i18n::Language::English,
             terminal: TerminalPlacement::Side,
             terminal_width: 420.0,
@@ -738,7 +738,7 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         .get("notice_seconds")
         .and_then(serde_json::Value::as_f64)
         .filter(|seconds| (1.0..=30.0).contains(seconds))
-        .unwrap_or(5.0);
+        .unwrap_or(3.0);
     let language = value
         .get("language")
         .and_then(serde_json::Value::as_str)

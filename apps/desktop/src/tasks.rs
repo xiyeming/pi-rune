@@ -293,6 +293,44 @@ pub fn load_all(root: &Path) -> (Vec<Task>, CustomTasks) {
     (all, custom)
 }
 
+/// Updates a Zed or VS Code task in its `tasks.json` (matched by its original label).
+pub fn update_external_task(root: &Path, source: TaskSource, original_label: &str, task: &Task) -> Result<(), String> {
+    let rel = match source {
+        TaskSource::Zed => ".zed/tasks.json",
+        TaskSource::VsCode => ".vscode/tasks.json",
+        _ => return Err("not an external JSON task".into()),
+    };
+    let path = root.join(rel);
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut json: serde_json::Value = serde_json::from_str(&strip_jsonc(&raw)).map_err(|e| e.to_string())?;
+    let list = if source == TaskSource::Zed {
+        if json.is_array() { json.as_array_mut() } else { json.get_mut("tasks").and_then(serde_json::Value::as_array_mut) }
+    } else {
+        json.get_mut("tasks").and_then(serde_json::Value::as_array_mut)
+    }
+    .ok_or("tasks array not found")?;
+    let entry = list
+        .iter_mut()
+        .find(|item| item.get("label").and_then(serde_json::Value::as_str) == Some(original_label))
+        .ok_or_else(|| format!("task '{original_label}' not found"))?;
+    let obj = entry.as_object_mut().ok_or("task entry is not an object")?;
+    obj.insert("label".into(), serde_json::json!(task.label));
+    obj.insert("command".into(), serde_json::json!(task.command));
+    obj.insert("args".into(), serde_json::json!(task.args));
+    if source == TaskSource::Zed {
+        obj.insert("cwd".into(), serde_json::json!(task.cwd));
+        obj.insert("env".into(), serde_json::json!(task.env));
+    } else {
+        let mut opts = obj.get("options").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+        opts.insert("cwd".into(), serde_json::json!(task.cwd));
+        opts.insert("env".into(), serde_json::json!(task.env));
+        obj.insert("options".into(), serde_json::Value::Object(opts));
+    }
+    let tmp = path.with_extension("json.tmp");
+    let out = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, out).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string())
+}
+
 /// Expands VS Code / Zed variables (`${workspaceFolder}`, `${workspaceRoot}`,
 /// `${workspaceFolderBasename}`, `${userHome}`, `${env:NAME}`) against the project root.
 pub fn expand_vars(input: &str, root: &Path) -> String {
