@@ -37,7 +37,7 @@ jobs:
             os: windows-11-arm
             formats: nsis
           - name: macos-arm64
-            os: macos-14
+            os: macos-15
             formats: app,dmg
           - name: macos-x64
             os: macos-13
