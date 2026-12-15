@@ -57,7 +57,7 @@ fn env_rows_from(map: &std::collections::BTreeMap<String, String>) -> Vec<EnvRow
 
 fn rows_to_env(rows: &[EnvRow]) -> Result<std::collections::BTreeMap<String, String>, String> {
     let mut out = std::collections::BTreeMap::new();
-    for (idx, row) in rows.iter().enumerate() {
+    for (idx, env_row) in rows.iter().enumerate() {
         let k = row.key.text.trim();
         let v = row.value.text.trim();
         if k.is_empty() && v.is_empty() {
@@ -502,22 +502,22 @@ pub fn panel(state: &State, p: &Pal) -> El {
 fn env_rows_editor(rows: &[EnvRow], p: &Pal, in_task: bool) -> El {
     let mut col_el = col().key(if in_task { "task-env-rows" } else { "proj-env-rows" }).w_full().gap(6.0);
     col_el = col_el.child(text(crate::i18n::t("Environment variables")).font(LABEL).color(p.muted));
-    for (idx, row) in rows.iter().enumerate() {
+    for (idx, env_row) in rows.iter().enumerate() {
         let key_edit = if in_task {
-            boxed_field(&row.key, &format!("env-k-{idx}"), "KEY", p, move |s: &mut State| {
+            boxed_field(&env_row.key, &format!("env-k-{idx}"), "KEY", p, move |s: &mut State| {
                 s.tasks.editor.as_mut().and_then(|e| e.env_rows.get_mut(idx)).map(|r| &mut r.key)
             })
         } else {
-            boxed_field(&row.key, &format!("env-k-{idx}"), "KEY", p, move |s: &mut State| {
+            boxed_field(&env_row.key, &format!("env-k-{idx}"), "KEY", p, move |s: &mut State| {
                 s.tasks.env_rows.get_mut(idx).map(|r| &mut r.key)
             })
         };
         let val_edit = if in_task {
-            boxed_field(&row.value, &format!("env-v-{idx}"), "VALUE", p, move |s: &mut State| {
+            boxed_field(&env_row.value, &format!("env-v-{idx}"), "VALUE", p, move |s: &mut State| {
                 s.tasks.editor.as_mut().and_then(|e| e.env_rows.get_mut(idx)).map(|r| &mut r.value)
             })
         } else {
-            boxed_field(&row.value, &format!("env-v-{idx}"), "VALUE", p, move |s: &mut State| {
+            boxed_field(&env_row.value, &format!("env-v-{idx}"), "VALUE", p, move |s: &mut State| {
                 s.tasks.env_rows.get_mut(idx).map(|r| &mut r.value)
             })
         };
