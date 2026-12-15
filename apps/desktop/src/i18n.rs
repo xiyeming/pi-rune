@@ -107,6 +107,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Could not decode image", "无法解码图片"),
     ("Could not parse table", "无法解析表格"),
     ("Prompts", "提示词"),
+    ("Session", "会话"),
     ("Open files in", "文件打开方式"),
     ("Choose whether workspace files open in a resizable dialog or as tabs in the main window.", "选择工作区文件在可调整大小的弹窗中打开，还是以标签页在主窗口中打开。"),
     ("Modal", "弹窗"),

@@ -209,11 +209,23 @@ pub fn body(view: &FileView, p: &Pal) -> El {
             .h_full()
             .padding(6.0)
             .child(
-                rune_kit::code_editor::CodeEditor::new(&view.edit)
-                    .tab_width(4)
-                    .indent_with_tab(true)
-                    .highlight_active_line(true)
-                    .build(&kit),
+                {
+                    let mut editor = rune_kit::code_editor::CodeEditor::new(&view.edit)
+                        .tab_width(4)
+                        .indent_with_tab(true)
+                        .highlight_active_line(true)
+                        .on_edit_opt(|s: &mut State| {
+                            if let Some(i) = s.active_file {
+                                s.open_files.get_mut(i).map(|v| &mut v.edit)
+                            } else {
+                                s.file_view.as_mut().map(|v| &mut v.edit)
+                            }
+                        });
+                    if let Some(lang) = rune_kit::syntax::lang_for_path(&view.rel) {
+                        editor = editor.language(lang);
+                    }
+                    editor.build(&kit)
+                },
             ),
     }
 }

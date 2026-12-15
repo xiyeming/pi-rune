@@ -639,15 +639,19 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         row()
                             .key("file-view-resize")
                             .w_full()
-                            .h(10.0)
+                            .h(16.0)
                             .justify_end()
                             .child(
-                                el()
-                                    .w(18.0)
-                                    .h(10.0)
-                                    .fill(p.border)
-                                    .hover(p.accent)
+                                row()
+                                    .w(20.0)
+                                    .h(14.0)
+                                    .justify_end()
+                                    .center_y()
+                                    .pr(3.0)
+                                    .radius(3.0)
+                                    .hover(p.hover)
                                     .hit()
+                                    .child(text("◢").font(LABEL).color(p.muted))
                                     .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
                                         tx.instant();
                                         let max_w = (win[0] - 24.0).max(420.0);

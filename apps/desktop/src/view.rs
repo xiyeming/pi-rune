@@ -734,6 +734,22 @@ fn relative(at: std::time::SystemTime) -> String {
 fn file_tab_workspace(state: &State, p: &Pal, active: usize) -> El {
     let view = &state.open_files[active];
     let mut strip = row().key("file-tab-strip").w_full().h(34.0).px(8.0).gap(4.0).center_y();
+    // The conversation itself is a pinned tab so the user can switch back from any file tab.
+    strip = strip.child(
+        row()
+            .key("file-tab-session")
+            .h(26.0)
+            .px(10.0)
+            .center_y()
+            .radius(6.0)
+            .hover(p.hover.alpha(0.5))
+            .hit()
+            .on_press(|s: &mut State| {
+                s.active_file = None;
+                s.touch_chrome();
+            })
+            .child(text(crate::i18n::t("Session")).font(UI).color(p.muted)),
+    );
     for (i, file) in state.open_files.iter().enumerate() {
         let on = i == active;
         let name = file.rel.rsplit('/').next().unwrap_or(&file.rel).to_owned();

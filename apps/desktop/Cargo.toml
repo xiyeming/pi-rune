@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 rune = { workspace = true }
-rune-kit = { workspace = true, features = ["code-editor"] }
+rune-kit = { workspace = true, features = ["code-editor", "syntax"] }
 rune-theme-opencode = { workspace = true }
 # OpenCode's own design system and dialog code (MIT, sibling checkout): the dialog is not
 # re-implemented here, it is their `dialog_card`/`sized_modal` with pi's content in it.
