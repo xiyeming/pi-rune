@@ -145,8 +145,9 @@ fn code_surface(view: &FileView, p: &Pal, state: &State, content: El) -> El {
     surface
 }
 
-pub fn body(view: &FileView, p: &Pal, state: &State) -> El {
+pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -> El {
     let kit = opencode_ui::palette::kit(p);
+    let editor_h = cx.layout_size("file-code-surface").map_or(460.0, |size| (size[1] - 12.0).max(120.0));
     let src = view.edit.text.as_str();
     match view.kind {
         Kind::Image => {
@@ -236,6 +237,7 @@ pub fn body(view: &FileView, p: &Pal, state: &State) -> El {
             .child(
                 {
                     let mut editor = rune_kit::code_editor::CodeEditor::new(&view.edit)
+                        .height(editor_h)
                         .wrap(true)
                         .tab_width(4)
                         .indent_with_tab(true)

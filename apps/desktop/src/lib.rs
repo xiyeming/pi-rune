@@ -179,6 +179,10 @@ pub fn run(dir: Option<PathBuf>) {
             s.window_title = Some("pi - named by an extension".into());
             s.touch_chrome();
         }),
+        ("file-code", |s| {
+            projects_scene(s);
+            let _ = crate::file_viewer::open(s, "Cargo.lock");
+        }),
         ("terminal", |s| {
             projects_scene(s);
             crate::term::toggle(s);

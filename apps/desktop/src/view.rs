@@ -161,7 +161,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let panel_body = if state.settings_page.is_some() {
         crate::settings::view(state, p, win)
     } else if let Some(at) = state.active_file.filter(|&i| i < state.open_files.len()) {
-        file_tab_workspace(state, p, at)
+        file_tab_workspace(state, p, at, cx)
     } else {
         col()
             .key("session-column")
@@ -741,7 +741,7 @@ fn relative(at: std::time::SystemTime) -> String {
 /// corners, so it has to be exactly header-shaped: one row, 48 tall, 16 in from the sides.
 /// The welcome page: what this window is, and the three ways to start.
 /// Main-window file tabs (`Settings › General › Open files in: Main window tab`).
-fn file_tab_workspace(state: &State, p: &Pal, active: usize) -> El {
+fn file_tab_workspace(state: &State, p: &Pal, active: usize, cx: &mut Cx<State>) -> El {
     let view = &state.open_files[active];
     let mut actions = crate::file_viewer::header_actions(view, p);
     let head = row()
@@ -762,7 +762,7 @@ fn file_tab_workspace(state: &State, p: &Pal, active: usize) -> El {
         .min_h(0.0)
         .child(head)
         .child(rune::el().w_full().h(0.5).fill(p.border))
-        .child(col().key("file-tab-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(view, p, state)))
+        .child(col().key("file-tab-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(view, p, state, cx)))
 }
 
 fn file_tab_strip(state: &State, p: &Pal) -> El {

@@ -635,7 +635,7 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                     .grow(1.0)
                     .shrink()
                     .min_h(0.0)
-                    .child(crate::file_viewer::body(view, p, state))
+                    .child(crate::file_viewer::body(view, p, state, cx))
                     .child(
                         // Bottom-right resize grip (also the bottom edge stays inside the window).
                         row()
