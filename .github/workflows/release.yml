@@ -81,6 +81,17 @@ jobs:
         with:
           path: ~/.cache/seer/ghostty-vt
           key: ghostty-vt-${{ matrix.name }}-${{ hashFiles('ToolsProjects/pi-rune/opencode-rune/crates/terminal/build.rs') }}
+      - name: Pre-seed AppImage AppRun (0755)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # cargo-packager 0.11.8 downloads AppRun with mode 0764; current appimagetool rejects
+          # anything not executable for other users. Seed the tool cache with a 0755 copy.
+          arch="$(uname -m)"
+          mkdir -p "$HOME/.cache/.cargo-packager/AppImage"
+          curl -fsSL "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${arch}" \
+            -o "$HOME/.cache/.cargo-packager/AppImage/AppRun-${arch}"
+          chmod 755 "$HOME/.cache/.cargo-packager/AppImage/AppRun-${arch}"
       - name: Build release binary
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo build --release -p pi-client-desktop
@@ -117,13 +128,14 @@ jobs:
           rm -rf dist/pi-rune.app
       - name: Archive Windows portable zip
         if: runner.os == 'Windows'
-        shell: bash
+        shell: pwsh
         working-directory: ToolsProjects/pi-rune/pi-client
         run: |
-          mkdir -p portable
-          cp target/release/pi-client.exe portable/
-          cp apps/desktop/assets/icon.png portable/
-          (cd portable && zip -q "../dist/pi-rune-${VERSION}-${{ matrix.name }}-portable.zip" pi-client.exe icon.png)
+          New-Item -ItemType Directory -Force portable | Out-Null
+          Copy-Item target/release/pi-client.exe portable/
+          Copy-Item apps/desktop/assets/icon.png portable/
+          Compress-Archive -Path portable/pi-client.exe, portable/icon.png `
+            -DestinationPath "dist/pi-rune-$env:VERSION-${{ matrix.name }}-portable.zip" -Force
       - name: Rename artifacts with platform and version
         shell: bash
         working-directory: ToolsProjects/pi-rune/pi-client
