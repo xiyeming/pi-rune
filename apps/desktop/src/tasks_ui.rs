@@ -22,12 +22,30 @@ pub struct TasksState {
     pub custom: tasks::CustomTasks,
     pub loaded_cwd: Option<String>,
     pub running: Option<RunningTask>,
+    pub history: std::collections::HashMap<String, TaskHistory>,
+    pub expanded_log: Option<String>,
+    pub log_modal: Option<String>,
     pub editor: Option<TaskEditor>,
     pub env_editor: bool,
     pub env_rows: Vec<EnvRow>,
     pub show_log: bool,
     pub source_filter: Option<tasks::TaskSource>,
     pub sort_by_source: bool,
+}
+
+#[derive(Clone)]
+pub struct TaskHistory {
+    pub status: RunStatus,
+    pub last_line: String,
+    pub output: Arc<Mutex<Vec<String>>>,
+    pub command_line: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStatus {
+    Running,
+    Succeeded,
+    Failed,
 }
 
 pub struct TaskEditor {
@@ -94,7 +112,9 @@ fn boxed_field(edit: &TextEdit, key: &str, hint: &str, p: &Pal, on_edit: impl Fn
 }
 
 pub struct RunningTask {
+    pub id: String,
     pub label: String,
+    pub command_line: String,
     pub output: Arc<Mutex<Vec<String>>>,
     pub child: Arc<Mutex<Option<std::process::Child>>>,
     pub done: Arc<AtomicBool>,
@@ -191,7 +211,16 @@ pub fn run(state: &mut State, task: &Task) {
                 }
                 wait_done.store(true, Ordering::Relaxed);
             });
+            let cmd_line = format!("{} {}", task.command, task.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
+            state.tasks.history.insert(task.label.clone(), TaskHistory {
+                status: RunStatus::Running,
+                last_line: "Starting…".into(),
+                output: output.clone(),
+                command_line: cmd_line.clone(),
+            });
             state.tasks.running = Some(RunningTask {
+                id: task.id.clone(),
+                command_line: cmd_line,
                 label: task.label.clone(),
                 output,
                 child: handle,
@@ -317,6 +346,45 @@ pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+
+pub fn sync_history(state: &mut State) {
+    let Some(running) = state.tasks.running.as_ref() else { return };
+    let done = running.done.load(Ordering::Relaxed);
+    let ok = running.ok.load(Ordering::Relaxed);
+    let status = if !done { RunStatus::Running } else if ok { RunStatus::Succeeded } else { RunStatus::Failed };
+    let lines = running.output.lock().unwrap_or_else(|e| e.into_inner());
+    let last = lines.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
+    if let Some(h) = state.tasks.history.get_mut(&running.label) {
+        h.status = status;
+        if !last.is_empty() {
+            h.last_line = last;
+        }
+    }
+}
+
+fn open_in_terminal(state: &mut State, label: &str) {
+    let cmd = state.tasks.history.get(label).map(|h| h.command_line.clone()).or_else(|| {
+        state.tasks.all.iter().find(|t| t.label == label).map(|t| format!("{} {}", t.command, t.args.join(" ")))
+    });
+    let Some(cmd) = cmd else { return };
+    if !state.terminal_open {
+        crate::term::toggle(state);
+    }
+    if let Some(term) = state.terminal.as_ref() {
+        let _ = term.write(&format!("{cmd}\n"));
+        state.terminal_focused = true;
+        state.note_said("Opened in terminal", label.to_owned());
+    }
+    state.touch_chrome();
+}
+
+fn copy_log(state: &mut State, label: &str, tx: &mut Tx) {
+    let text = state.tasks.history.get(label).map(|h| h.output.lock().unwrap_or_else(|e| e.into_inner()).join("\n")).unwrap_or_default();
+    let count = text.lines().count();
+    tx.copy(text);
+    state.note_said("Log copied", format!("{count} lines"));
 }
 
 /// The Run tab body inside the right-hand panel.
@@ -447,139 +515,191 @@ pub fn panel(state: &State, p: &Pal) -> El {
             tasks::TaskSource::Makefile => rune::Color::srgb_u8(224, 156, 72),
             tasks::TaskSource::Custom => rune::Color::srgb_u8(92, 196, 128),
         };
-        let running = ts.running.as_ref().is_some_and(|r| !r.done.load(Ordering::Relaxed) && r.label == task.label);
-        let task_for_run: Task = (*task).clone();
-        let task_for_edit: Task = (*task).clone();
+        let history = ts.history.get(&task.label);
+        let status = history.map(|h| h.status);
+        let latest = history.map(|h| h.last_line.clone()).unwrap_or_default();
+        let running = status == Some(RunStatus::Running);
+        let task_for_run = (*task).clone();
+        let task_for_edit = (*task).clone();
         let label = task.label.clone();
         let custom = task.source == tasks::TaskSource::Custom;
-        list = list.child(
-            col()
-                .key(format!("task-{idx}"))
+        let (status_text, status_color) = match status {
+            Some(RunStatus::Running) => (crate::i18n::t("Running"), p.accent),
+            Some(RunStatus::Succeeded) => (crate::i18n::t("Succeeded"), rune::Color::srgb_u8(92, 196, 128)),
+            Some(RunStatus::Failed) => (crate::i18n::t("Failed"), p.danger),
+            None => (String::new(), p.faint),
+        };
+        let expanded = ts.expanded_log.as_deref() == Some(task.label.as_str());
+        let mut card = col()
+            .key(format!("task-{idx}"))
+            .w_full()
+            .padding(6.0)
+            .radius(6.0)
+            .fill(if running { p.row_active.alpha(0.35) } else { rune::Color::TRANSPARENT })
+            .hover(p.hover.alpha(0.35))
+            .gap(3.0);
+        card = card.child(
+            row()
                 .w_full()
-                .padding(6.0)
-                .radius(6.0)
-                .fill(if running { p.row_active.alpha(0.35) } else { rune::Color::TRANSPARENT })
-                .hover(p.hover.alpha(0.35))
-                .gap(2.0)
+                .gap(6.0)
+                .center_y()
+                .child(text(task.label.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                .children((!status_text.is_empty()).then(|| {
+                    row()
+                        .key(format!("task-status-{idx}"))
+                        .h(18.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(4.0)
+                        .fill(status_color.alpha(0.16))
+                        .child(text(status_text).font(LABEL).color(status_color))
+                }))
                 .child(
                     row()
-                        .w_full()
-                        .gap(6.0)
+                        .key(format!("task-badge-{idx}"))
+                        .h(18.0)
+                        .px(6.0)
                         .center_y()
-                        .child(text(task.label.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
-                        .child(
-                            row()
-                                .key(format!("task-badge-{idx}"))
-                                .h(18.0)
-                                .px(6.0)
-                                .center_y()
-                                .radius(4.0)
-                                .fill(badge_color.alpha(0.18))
-                                .child(text(task.source.label()).font(LABEL).color(badge_color)),
-                        )
-                        .child(
-                            row()
-                                .key(format!("task-run-{idx}"))
-                                .w(24.0)
-                                .h(22.0)
-                                .justify_center()
-                                .center_y()
-                                .radius(4.0)
-                                .hover(p.hover)
-                                .hit()
-                                .on_press(move |s: &mut State| {
-                                    if running { request_stop(s); } else { run(s, &task_for_run); }
-                                })
-                                .child(text(if running { "■" } else { "▶" }).font(LABEL).color(if running { p.danger } else { p.accent })),
-                        ),
+                        .radius(4.0)
+                        .fill(badge_color.alpha(0.18))
+                        .child(text(task.source.label()).font(LABEL).color(badge_color)),
                 )
                 .child(
                     row()
-                        .w_full()
-                        .gap(6.0)
+                        .key(format!("task-term-{idx}"))
+                        .w(22.0)
+                        .h(22.0)
+                        .justify_center()
                         .center_y()
-                        .child(text(format!("{} {}", task.command, task.args.join(" "))).font(LABEL).color(p.muted).grow(1.0).shrink().min_w(0.0).truncate_fade())
-                        .children(custom.then(|| {
-                            let t = task_for_edit.clone();
-                            row().key(format!("task-edit-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
-                                .on_press(move |s: &mut State| open_editor(s, Some(&t)))
-                                .child(text(crate::i18n::t("Edit")).font(LABEL).color(p.muted))
-                        }))
-                        .children(custom.then(|| {
+                        .radius(4.0)
+                        .hover(p.hover)
+                        .hit()
+                        .help(crate::i18n::t("Open in terminal"))
+                        .on_press({
                             let l = label.clone();
-                            row().key(format!("task-del-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
-                                .on_press(move |s: &mut State| {
-                                    s.confirm = Some(crate::state::Confirm {
-                                        title: "Delete this task?".to_owned(),
-                                        subject: l.clone(),
-                                        detail: String::new(),
-                                        note: "The custom task is removed from .pi-rune/tasks.json.".to_owned(),
-                                        ok: "Delete".to_owned(),
-                                        danger: true,
-                                        action: crate::state::ConfirmAction::DeleteTask(l.clone()),
-                                    });
-                                    s.touch_chrome();
-                                })
-                                .child(text("×").font(UI).color(p.faint))
-                        })),
+                            move |s: &mut State| open_in_terminal(s, &l)
+                        })
+                        .child(text("›_").font(LABEL).color(p.muted)),
+                )
+                .child(
+                    row()
+                        .key(format!("task-run-{idx}"))
+                        .w(22.0)
+                        .h(22.0)
+                        .justify_center()
+                        .center_y()
+                        .radius(4.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(move |s: &mut State| {
+                            if running { request_stop(s); } else { run(s, &task_for_run); }
+                        })
+                        .child(text(if running { "■" } else { "▶" }).font(LABEL).color(if running { p.danger } else { p.accent })),
                 ),
         );
-    }
-
-    let mut bottom = col().key("tasks-bottom").w_full();
-    if let Some(running) = ts.running.as_ref() {
-        let done = running.done.load(Ordering::Relaxed);
-        let ok = running.ok.load(Ordering::Relaxed);
-        let status = if !done { "●" } else if ok { "✓" } else { "✗" };
-        let color = if !done || ok { p.accent } else { p.danger };
-        bottom = bottom.child(
-            row().key("tasks-run-status").w_full().h(28.0).px(10.0).gap(6.0).center_y()
-                .child(text(status).font(UI).color(color))
-                .child(text(running.label.clone()).font(UI).color(p.text).grow(1.0).shrink().truncate())
-                .child(
-                    row().key("tasks-toggle-log").px(6.0).radius(4.0).hover(p.hover).hit()
-                        .on_press(|s: &mut State| { s.tasks.show_log = !s.tasks.show_log; s.touch_chrome(); })
-                        .child(text(crate::i18n::t("Log")).font(LABEL).color(p.muted)),
-                )
-                .children((!done).then(|| {
-                    row().key("tasks-stop").px(6.0).radius(4.0).hover(p.hover).hit()
-                        .on_press(|s: &mut State| request_stop(s))
-                        .child(text(crate::i18n::t("Stop")).font(LABEL).color(p.danger))
-                })),
-        );
-        if ts.show_log {
-            let lines = running.output.lock().unwrap_or_else(|e| e.into_inner());
-            let tail: Vec<String> = lines.iter().rev().take(120).rev().cloned().collect();
-            let mut log = col().key("tasks-log-lines").w_full().padding(8.0).gap(1.0);
-            for line in &tail {
-                log = log.child(text(line.clone()).font(opencode_ui::style::CODE).color(p.muted));
-            }
-            bottom = bottom.child(
-                col().key("tasks-log").w_full().max_h(180.0).fill(p.bg_base.alpha(0.6))
-                    .scroll(rune::ScrollSpec { stick_bottom: true })
-                    .child(log),
+        // Subtitle: latest log line only (never the raw command).
+        if !latest.is_empty() {
+            let l = label.clone();
+            card = card.child(
+                row()
+                    .key(format!("task-latest-{idx}"))
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .hit()
+                    .on_press(move |s: &mut State| {
+                        s.tasks.expanded_log = if s.tasks.expanded_log.as_deref() == Some(&l) { None } else { Some(l.clone()) };
+                        s.touch_chrome();
+                    })
+                    .child(text(latest).font(LABEL).color(if expanded { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                    .child(text(if expanded { "▾" } else { "▸" }).font(LABEL).color(p.faint)),
             );
         }
-    } else {
-        bottom = bottom.child(
-            row().key("tasks-env-open").w_full().h(28.0).px(10.0).center_y().child(
-                text(crate::i18n::t("Project environment variables…"))
-                    .font(LABEL)
-                    .color(p.muted)
-                    .px(6.0)
-                    .radius(4.0)
-                    .hover(p.hover)
-                    .hit()
-                    .on_press(|s: &mut State| {
-                        let lines = tasks::env_to_lines(&s.tasks.custom.env);
-                        let _ = lines;
-                        s.tasks.env_rows = env_rows_from(&s.tasks.custom.env);
-                        s.tasks.env_editor = true;
-                        s.touch_chrome();
-                    }),
-            ),
+        card = card.child(
+            row().w_full().gap(8.0).justify_end().center_y()
+                .children(custom.then(|| {
+                    let t = task_for_edit.clone();
+                    row().key(format!("task-edit-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
+                        .on_press(move |s: &mut State| open_editor(s, Some(&t)))
+                        .child(text(crate::i18n::t("Edit")).font(LABEL).color(p.muted))
+                }))
+                .children(custom.then(|| {
+                    let l = label.clone();
+                    row().key(format!("task-del-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
+                        .on_press(move |s: &mut State| {
+                            s.confirm = Some(crate::state::Confirm {
+                                title: "Delete this task?".to_owned(),
+                                subject: l.clone(),
+                                detail: String::new(),
+                                note: "The custom task is removed from .pi-rune/tasks.json.".to_owned(),
+                                ok: "Delete".to_owned(),
+                                danger: true,
+                                action: crate::state::ConfirmAction::DeleteTask(l.clone()),
+                            });
+                            s.touch_chrome();
+                        })
+                        .child(text("×").font(UI).color(p.faint))
+                })),
         );
+        // Inline collapsible log under the task row: wrapped, selectable lines + actions.
+        if expanded && let Some(h) = history {
+            let lines = h.output.lock().unwrap_or_else(|e| e.into_inner());
+            let tail: Vec<String> = lines.iter().rev().take(80).rev().cloned().collect();
+            let mut log_col = col().key(format!("task-inline-log-{idx}")).w_full().gap(1.0).max_h(220.0).scroll(rune::ScrollSpec { stick_bottom: true });
+            for (li, line) in tail.iter().enumerate() {
+                log_col = log_col.child(
+                    text(line.clone())
+                        .font(opencode_ui::style::CODE)
+                        .color(p.muted)
+                        .key(format!("inline-log-line-{li}"))
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+            let l1 = label.clone();
+            let l2 = label.clone();
+            card = card.child(
+                col()
+                    .key(format!("task-log-box-{idx}"))
+                    .w_full()
+                    .radius(6.0)
+                    .fill(p.bg_base.alpha(0.65))
+                    .border(1.0, p.border)
+                    .padding(6.0)
+                    .gap(4.0)
+                    .child(
+                        row().w_full().gap(8.0).justify_end().center_y()
+                            .child(
+                                row().key(format!("log-copy-all-{idx}")).px(6.0).radius(4.0).hover(p.hover).hit()
+                                    .on_press(move |s: &mut State, tx: &mut Tx| copy_log(s, &l1, tx))
+                                    .child(text(crate::i18n::t("Copy all")).font(LABEL).color(p.text)),
+                            )
+                            .child(
+                                row().key(format!("log-open-modal-{idx}")).px(6.0).radius(4.0).hover(p.hover).hit()
+                                    .on_press(move |s: &mut State| { s.tasks.log_modal = Some(l2.clone()); s.touch_chrome(); })
+                                    .child(text(crate::i18n::t("Expand")).font(LABEL).color(p.muted)),
+                            ),
+                    )
+                    .child(log_col),
+            );
+        }
+        list = list.child(card);
     }
+
+    let bottom = row().key("tasks-bottom").w_full().h(28.0).px(10.0).center_y().child(
+        text(crate::i18n::t("Project environment variables…"))
+            .font(LABEL)
+            .color(p.muted)
+            .px(6.0)
+            .radius(4.0)
+            .hover(p.hover)
+            .hit()
+            .on_press(|s: &mut State| {
+                s.tasks.env_rows = env_rows_from(&s.tasks.custom.env);
+                s.tasks.env_editor = true;
+                s.touch_chrome();
+            }),
+    );
 
     col()
         .key("tasks-panel")
@@ -682,9 +802,80 @@ fn env_rows_editor(rows: &[EnvRow], p: &Pal, in_task: bool) -> El {
     )
 }
 
+
+fn log_modal_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
+    let label = state.tasks.log_modal.as_ref()?;
+    let history = state.tasks.history.get(label)?;
+    let pal = crate::view::palette();
+    let p: &Pal = &pal;
+    let win = cx.layout_size("window").unwrap_or([1000.0, 760.0]);
+    let w = (win[0] * 0.78).clamp(520.0, 1000.0);
+    let h = (win[1] * 0.78).clamp(360.0, 720.0);
+    let lines = history.output.lock().unwrap_or_else(|e| e.into_inner());
+    let mut body = col().key("log-modal-lines").w_full().gap(2.0).padding(10.0);
+    for (i, line) in lines.iter().enumerate() {
+        body = body.child(
+            text(line.clone())
+                .font(opencode_ui::style::CODE)
+                .color(p.text)
+                .key(format!("modal-log-line-{i}"))
+                .selectable(true)
+                .wrap(),
+        );
+    }
+    let l1 = label.clone();
+    let l2 = label.clone();
+    let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
+        .key("task-log-modal-card")
+        .w(w)
+        .h(h)
+        .border(1.0, p.border)
+        .clip_rounded(12.0)
+        .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.log_modal = None; s.touch_chrome(); })
+        .child(
+            row().key("task-log-modal-head").w_full().h(38.0).pl(12.0).pr(8.0).gap(8.0).center_y()
+                .child(text(label.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().truncate_fade())
+                .child(
+                    button(crate::i18n::t("Copy all"), rune_kit::ButtonVariant::Ghost)
+                        .on_press(move |s: &mut State, tx: &mut Tx| copy_log(s, &l1, tx))
+                        .build(&opencode_ui::palette::kit(p)),
+                )
+                .child(
+                    button(crate::i18n::t("Open in terminal"), rune_kit::ButtonVariant::Ghost)
+                        .on_press(move |s: &mut State| { open_in_terminal(s, &l2); s.tasks.log_modal = None; })
+                        .build(&opencode_ui::palette::kit(p)),
+                )
+                .child(
+                    row().key("task-log-modal-close").w(22.0).h(22.0).justify_center().center_y().pb(3.0).radius(5.0).hover(p.hover).hit()
+                        .on_press(|s: &mut State| { s.tasks.log_modal = None; s.touch_chrome(); })
+                        .child(text("×").font(UI).color(p.muted)),
+                ),
+        )
+        .child(
+            opencode_ui::scroller::scroller("task-log-modal-scroll")
+                .bar(opencode_ui::scroller::Bar::ScrollView)
+                .always_visible()
+                .build::<State>(p, col().key("task-log-modal-vp").w_full().grow(1.0).shrink().min_h(0.0), body),
+        );
+    Some(
+        col()
+            .key("task-log-modal-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(p.bg_deep.alpha(0.45))
+            .justify_center()
+            .center_y()
+            .child(card),
+    )
+}
+
 pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let pal = crate::view::palette();
     let p: &Pal = &pal;
+    if let Some(layer) = log_modal_layer(state, cx) {
+        return Some(layer);
+    }
     let win = cx.layout_size("window").unwrap_or([1000.0, 760.0]);
     if let Some(editor) = state.tasks.editor.as_ref() {
         let title = if editor.editing_label.is_some() { crate::i18n::t("Edit task") } else { crate::i18n::t("New task") };
