@@ -439,10 +439,26 @@ mod tests {
 #[cfg(test)]
 mod repo_fixture_test {
     #[test]
-    fn repo_custom_tasks_load_with_env() {
-        let custom = super::load_custom(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").as_path());
-        assert_eq!(custom.env.get("APP_ENV").map(String::as_str), Some("project-dev"));
-        assert!(custom.tasks.len() >= 3);
-        assert_eq!(custom.tasks[0].env.get("APP_ENV").map(String::as_str), Some("task-override"));
+    fn custom_tasks_round_trip_project_and_task_env() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-tasks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut custom = super::CustomTasks::default();
+        custom.env.insert("APP_ENV".into(), "project-dev".into());
+        let mut task_env = std::collections::BTreeMap::new();
+        task_env.insert("APP_ENV".into(), "task-override".into());
+        custom.tasks.push(super::Task {
+            id: "custom:test".into(),
+            label: "test".into(),
+            command: "echo".into(),
+            args: vec!["$APP_ENV".into()],
+            cwd: None,
+            env: task_env,
+            source: super::TaskSource::Custom,
+        });
+        super::save_custom(&dir, &custom).unwrap();
+        let loaded = super::load_custom(&dir);
+        assert_eq!(loaded.env.get("APP_ENV").map(String::as_str), Some("project-dev"));
+        assert_eq!(loaded.tasks[0].env.get("APP_ENV").map(String::as_str), Some("task-override"));
+        std::fs::remove_dir_all(dir).ok();
     }
 }

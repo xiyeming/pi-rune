@@ -374,7 +374,14 @@ impl opencode_ui::toast::ToastHost for State {
 
     /// The session column's composer sits at the bottom, so a notice steps above it.
     fn composer_clearance(&self) -> opencode_ui::toast::ComposerClearance {
-        opencode_ui::toast::ComposerClearance::Session
+        // With a bottom terminal open, the session's composer is no longer at the window's
+        // bottom edge; keep notices anchored at the window bottom-right instead of lifting
+        // them above the composer (which left a large gap above the terminal panel).
+        if self.terminal_open && self.prefs.terminal == crate::settings::TerminalPlacement::Bottom {
+            opencode_ui::toast::ComposerClearance::None
+        } else {
+            opencode_ui::toast::ComposerClearance::Session
+        }
     }
 
     fn custom_action_meta(&self, action: &Self::CustomAction) -> opencode_ui::toast::ActionMeta {
