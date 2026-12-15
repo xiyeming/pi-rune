@@ -469,7 +469,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                     .child(
                         col().key("task-env").w_full().gap(3.0)
                             .child(text(crate::i18n::t("Environment variables (KEY=VALUE per line)")).font(LABEL).color(p.muted))
-                            .child(opencode_ui::style::field(&editor.env, BODY).key("task-env-in").w_full().min_h(72.0).return_inserts_newline(true).color(p.text).placeholder("RUST_LOG=info", p.faint).on_edit(|s: &mut State| &mut s.tasks.editor.as_mut().unwrap().env)),
+                            .child(opencode_ui::style::field(&editor.env, BODY).key("task-env-in").w_full().min_h(72.0).return_inserts_newline(true).color(p.text).placeholder("RUST_LOG=info", p.faint).on_edit_opt(|s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.env))),
                     )
                     .children(editor.error.as_ref().map(|e| text(e.clone()).font(UI).color(p.danger)))
                     .child(
@@ -491,7 +491,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 col().key("task-env-body").w_full().padding(16.0).gap(10.0)
                     .child(text(crate::i18n::t("Project environment variables")).font(opencode_ui::dialog::TITLE).color(p.text))
                     .child(text(crate::i18n::t("Applied to every task; per-task variables override these.")).font(UI).color(p.muted))
-                    .child(opencode_ui::style::field(env_edit, BODY).key("task-env-global-in").w_full().min_h(120.0).return_inserts_newline(true).color(p.text).placeholder("RUST_LOG=debug", p.faint).on_edit(|s: &mut State| s.tasks.env_editor.as_mut().unwrap()))
+                    .child(opencode_ui::style::field(env_edit, BODY).key("task-env-global-in").w_full().min_h(120.0).return_inserts_newline(true).color(p.text).placeholder("RUST_LOG=debug", p.faint).on_edit_opt(|s: &mut State| s.tasks.env_editor.as_mut()))
                     .child(
                         row().key("task-env-foot").w_full().gap(8.0).justify_end()
                             .child(button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost).on_press(|s: &mut State| { s.tasks.env_editor = None; s.touch_chrome(); }).build(&opencode_ui::palette::kit(p)))
