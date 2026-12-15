@@ -201,7 +201,7 @@ pub struct State {
     /// The settings screen, when it is open, and which page it shows.
     pub settings_page: Option<crate::settings::Page>,
     /// The terminal panel: a local shell in the reference's VT engine.
-    pub terminal: Option<crate::term::Terminal>,
+    pub terminals: crate::term::TerminalTabs,
     /// The terminal panel is shown.
     pub terminal_open: bool,
     /// Where the width drag on the terminal's splitter started.
@@ -335,7 +335,7 @@ impl Default for State {
             prompts: crate::prompts::Drafts::default(),
             prefs: crate::settings::Prefs::default(),
             background_media: None,
-            terminal: None,
+            terminals: crate::term::TerminalTabs::default(),
             terminal_open: false,
             terminal_focused: false,
             terminal_sel_anchor: None,

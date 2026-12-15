@@ -1136,6 +1136,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             })
             .child(status_chips(state, p))
             .child(context_meter(state, p))
+            .child(terminal_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p));
     } else {
@@ -1150,6 +1151,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(el().grow(1.0))
             .child(context_meter(state, p))
             .child(status_chips(state, p))
+            .child(terminal_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p))
             .child(if queued > 0 {
@@ -1299,6 +1301,26 @@ fn session_sort_button(state: &State, p: &Pal) -> El {
 /// glyph, filled when the list is open and outlined when it is closed. It is the same control in
 /// the aside's header and in the head of a window without an aside, so the click that closes the
 /// list is the click that opens it again.
+fn terminal_toggle(state: &State, p: &Pal) -> El {
+    let tip = crate::i18n::t(if state.terminal_open { "Hide terminal" } else { "Show terminal (Ctrl+Shift+T)" });
+    el()
+        .key("terminal-quick-toggle")
+        .role("button")
+        .label(tip.clone())
+        .help(tip)
+        .size(28.0, 28.0)
+        .radius(6.0)
+        .center()
+        .fill(if state.terminal_open { p.row_active.alpha(0.35) } else { rune::Color::TRANSPARENT })
+        .hover(p.hover)
+        .hit()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            crate::term::toggle(s);
+        })
+        .child(text("›_").font(opencode_ui::style::UI_MED).color(if state.terminal_open { p.text } else { p.icon_muted }))
+}
+
 fn session_tree_toggle(state: &State, p: &Pal) -> El {
     let tip = crate::i18n::t("Session tree");
     el()

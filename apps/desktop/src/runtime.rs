@@ -52,7 +52,7 @@ pub struct ProjectSnapshot {
     pub statuses: std::collections::BTreeMap<String, String>,
     pub widgets: std::collections::BTreeMap<String, crate::state::Widget>,
     pub window_title: Option<String>,
-    pub terminal: Option<crate::term::Terminal>,
+    pub terminals: crate::term::TerminalTabs,
     pub terminal_open: bool,
     pub terminal_focused: bool,
 }
@@ -103,7 +103,7 @@ impl ProjectSnapshot {
             statuses: std::mem::take(&mut state.statuses),
             widgets: std::mem::take(&mut state.widgets),
             window_title: state.window_title.take(),
-            terminal: state.terminal.take(),
+            terminals: std::mem::take(&mut state.terminals),
             terminal_open: std::mem::replace(&mut state.terminal_open, false),
             terminal_focused: std::mem::replace(&mut state.terminal_focused, false),
         }
@@ -147,7 +147,7 @@ impl ProjectSnapshot {
         state.statuses = self.statuses;
         state.widgets = self.widgets;
         state.window_title = self.window_title;
-        state.terminal = self.terminal;
+        state.terminals = self.terminals;
         state.terminal_open = self.terminal_open;
         state.terminal_focused = self.terminal_focused;
     }

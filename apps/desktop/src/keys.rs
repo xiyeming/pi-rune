@@ -62,7 +62,7 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let copy_chord = (ev.mods.ctrl || ev.mods.cmd) && is_c;
     if state.terminal_open
         && copy_chord
-        && let Some(term) = state.terminal.as_ref()
+        && let Some(term) = state.terminals.active()
         && let Some(text) = term.selected_text().filter(|t| !t.is_empty())
     {
         tx.copy(text);
@@ -86,7 +86,7 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.read_clipboard(|s: &mut State, content, _tx| {
             let text = content.text();
             if !text.is_empty()
-                && let Some(term) = s.terminal.as_ref()
+                && let Some(term) = s.terminals.active()
             {
                 term.paste(text);
             }
@@ -128,7 +128,7 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if let Some(bytes) = terminal_bytes(ev)
-            && let Some(term) = state.terminal.as_ref()
+            && let Some(term) = state.terminals.active()
         {
             let _ = term.write_bytes(&bytes);
         }
@@ -327,8 +327,8 @@ mod tests {
     #[test]
     fn a_focused_terminal_receives_typing_enter_and_arrows_and_escape_gives_it_back() {
         let mut state = State::default();
-        state.terminal = crate::term::Terminal::start(None, 60, 12, std::sync::Arc::new(|| {}) as rune::Waker).ok();
-        assert!(state.terminal.is_some(), "a shell");
+        state.terminals.new_tab(None, std::sync::Arc::new(|| {}) as rune::Waker).ok();
+        assert!(state.terminals.active().is_some(), "a shell");
         state.terminal_open = true;
         state.terminal_focused = true;
         let mut tx = Tx::default();

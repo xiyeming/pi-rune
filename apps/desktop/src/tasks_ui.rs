@@ -418,12 +418,12 @@ fn open_in_terminal(state: &mut State, label: &str) {
             let pairs = envs.iter().map(|(k, v)| format!("{k}={}", quote(v))).collect::<Vec<_>>().join(" ");
             if pairs.is_empty() { format!("{cd} && {cmd}\n") } else { format!("{cd} && env {pairs} {cmd}\n") }
         };
-        if let Some(term) = state.terminal.as_ref() {
+        if let Some(term) = state.terminals.active() {
             let _ = term.write(&full);
             state.terminal_focused = true;
             state.note_said("Opened in terminal", label.to_owned());
         }
-    } else if let Some(term) = state.terminal.as_ref() {
+    } else if let Some(term) = state.terminals.active() {
         let _ = term.write(&format!("{cmd}\n"));
         state.terminal_focused = true;
         state.note_said("Opened in terminal", label.to_owned());

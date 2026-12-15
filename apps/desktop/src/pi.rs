@@ -218,7 +218,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     let mut changed = session_view::poll(state, seconds, tx);
     changed |= clock_driven;
     // The terminal's VT advances only when its shell produced bytes: feed them, and repaint.
-    if let Some(term) = state.terminal.as_ref() {
+    if let Some(term) = state.terminals.active() {
         if term.tick() {
             tx.instant();
             changed = true;

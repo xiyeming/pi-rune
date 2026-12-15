@@ -133,18 +133,67 @@ impl Terminal {
     }
 }
 
+
+/// One terminal tab: a shell + VT engine with its own scrollback and title.
+pub struct TerminalTab {
+    pub id: u64,
+    pub title: String,
+    pub term: Terminal,
+}
+
+/// Multiple terminal tabs; hiding the panel keeps every shell alive in the background.
+#[derive(Default)]
+pub struct TerminalTabs {
+    pub tabs: Vec<TerminalTab>,
+    pub active: usize,
+    pub next_id: u64,
+}
+
+impl TerminalTabs {
+    pub fn active(&self) -> Option<&Terminal> {
+        self.tabs.get(self.active).map(|t| &t.term)
+    }
+
+    pub fn new_tab(&mut self, cwd: Option<&std::path::Path>, waker: rune::Waker) -> Result<(), String> {
+        let term = Terminal::start(cwd, 80, 20, waker)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs.push(TerminalTab { id, title: format!("Terminal {id}"), term });
+        self.active = self.tabs.len() - 1;
+        Ok(())
+    }
+
+    pub fn ensure_started(&mut self, cwd: Option<&std::path::Path>, waker: rune::Waker) -> Result<(), String> {
+        if self.tabs.is_empty() {
+            self.new_tab(cwd, waker)?;
+        }
+        Ok(())
+    }
+
+    pub fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+    }
+}
+
 /// Shows or hides the terminal panel; the first show starts the shell.
 pub fn toggle(state: &mut crate::state::State) {
     state.terminal_open = !state.terminal_open;
-    if state.terminal_open && state.terminal.is_none() {
+    if state.terminal_open {
         let cwd = state.cwd.clone().map(std::path::PathBuf::from);
         let waker = state
             .pi_waker
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
-        match Terminal::start(cwd.as_deref(), 80, 20, waker) {
-            Ok(term) => state.terminal = Some(term),
-            Err(error) => state.note_fault(format!("terminal: {error}"), None),
+        if let Err(error) = state.terminals.ensure_started(cwd.as_deref(), waker) {
+            state.note_fault(format!("terminal: {error}"), None);
         }
     }
     state.touch_chrome();
@@ -174,7 +223,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
     if !state.terminal_open {
         return None;
     }
-    let term = state.terminal.as_ref()?;
+    let term = state.terminals.active()?;
     // The panel's cell grid follows the panel's own size: side is a column of `terminal_width`,
     // bottom is the column's width over 220 pt.
     // Measure the actual rows container instead of hardcoding 220 pt / sidebar widths: the panel
@@ -206,7 +255,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
         .pb(v_inset)
             // Mouse selection: drag = range, double-click = word, triple-click = line.
             .on_drag(move |s: &mut crate::state::State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
-                let Some(term) = s.terminal.as_ref() else { return };
+                let Some(term) = s.terminals.active() else { return };
                 let snap = term.snapshot();
                 let cell = cell_size(s.prefs.terminal_font_size);
                 let start_pt = point_at(d.start_x, d.start_y, cell, v_inset, &snap);
@@ -393,7 +442,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
             // Wheel scroll drives the VT scrollback buffer (not a DOM-style scroll of visible rows).
             .on_wheel(|s: &mut crate::state::State, ev: rune::WheelEvent, tx: &mut rune::Tx| {
                 tx.instant();
-                let Some(term) = s.terminal.as_ref() else { return false };
+                let Some(term) = s.terminals.active() else { return false };
                 let snap = term.snapshot();
                 if snap.mouse_tracking && !ev.mods.shift {
                     return false;
@@ -409,7 +458,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
             })
             .on_paste(|s: &mut crate::state::State, text: &str, _tx: &mut rune::Tx| {
                 if s.terminal_focused
-                    && let Some(term) = s.terminal.as_ref()
+                    && let Some(term) = s.terminals.active()
                 {
                     let _ = term.write(text);
                 }
@@ -427,8 +476,30 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                     .child(
                         rune::text(crate::i18n::t("Terminal"))
                             .font(opencode_ui::style::UI_MED)
-                            .color(p.muted)
-                            .grow(1.0),
+                            .color(p.muted),
+                    )
+                    .child(tab_strip(state, p))
+                    .child(rune::el().grow(1.0))
+                    .child(
+                        rune::row()
+                            .key("terminal-new-tab")
+                            .w(24.0)
+                            .h(24.0)
+                            .justify_center()
+                            .center_y()
+                            .radius(6.0)
+                            .hover(p.hover)
+                            .hit()
+                            .on_press(|s: &mut crate::state::State, _tx: &mut rune::Tx| {
+                                let cwd = s.cwd.clone().map(std::path::PathBuf::from);
+                                let waker = s.pi_waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
+                                if let Err(err) = s.terminals.new_tab(cwd.as_deref(), waker) {
+                                    s.note_fault(err, None);
+                                }
+                                s.terminal_focused = true;
+                                s.touch_chrome();
+                            })
+                            .child(rune::text("+").font(opencode_ui::style::UI).color(p.muted)),
                     )
                     .child(
                         rune::row()
@@ -458,6 +529,60 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
             ),
             ),
     )
+}
+
+
+fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune::El {
+    let mut strip = rune::row()
+        .key("terminal-tab-strip")
+        .gap(3.0)
+        .center_y()
+        .max_w(320.0)
+        .scroll_xy();
+    for (i, tab) in state.terminals.tabs.iter().enumerate() {
+        let on = i == state.terminals.active;
+        strip = strip.child(
+            rune::row()
+                .key(format!("terminal-tab-{}", tab.id))
+                .h(24.0)
+                .pl(8.0)
+                .pr(3.0)
+                .gap(3.0)
+                .center_y()
+                .radius(5.0)
+                .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.5))
+                .hit()
+                .on_press(move |s: &mut crate::state::State| {
+                    s.terminals.active = i;
+                    s.terminal_focused = true;
+                    s.touch_chrome();
+                })
+                .child(rune::text(tab.title.clone()).font(opencode_ui::style::UI_SMALL).color(if on { p.text } else { p.muted }))
+                .child(
+                    rune::row()
+                        .key(format!("terminal-tab-close-{}", tab.id))
+                        .w(16.0)
+                        .h(16.0)
+                        .justify_center()
+                        .center_y()
+                        .pb(2.0)
+                        .radius(4.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(move |s: &mut crate::state::State| {
+                            s.terminals.close_tab(i);
+                            if s.terminals.tabs.is_empty() {
+                                s.terminal_open = false;
+                                s.terminal_focused = false;
+                            }
+                            s.touch_chrome();
+                        })
+                        .child(rune::text("×").font(opencode_ui::style::UI_SMALL).color(p.faint)),
+                ),
+        );
+    }
+    strip
 }
 
 /// Scrollbar for the VT scrollback (`snapshot.scrollbar`): hidden when everything fits on screen.
@@ -490,7 +615,7 @@ fn scrollbar(snap: &terminal::TerminalSnapshot, p: &opencode_ui::palette::Pal, v
                     .on_drag(move |s: &mut crate::state::State, drag, tx: &mut rune::Tx| {
                         tx.instant();
                         if drag.phase == rune::Phase::Move
-                            && let Some(term) = s.terminal.as_ref()
+                            && let Some(term) = s.terminals.active()
                         {
                             let sb = term.snapshot().scrollbar;
                             if sb.total > sb.len {
