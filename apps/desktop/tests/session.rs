@@ -387,6 +387,58 @@ fn the_send_button_sits_at_the_toolbar_s_right_edge() {
 }
 
 #[test]
+fn deleting_a_non_empty_env_var_asks_first() {
+    let mut state = state_with(Vec::new());
+    state.tasks.env_editor = true;
+    state.tasks.env_rows = vec![
+        pi_client_desktop::tasks_ui::EnvRow {
+            key: rune::TextEdit::new("FOO"),
+            value: rune::TextEdit::new("bar"),
+        },
+        pi_client_desktop::tasks_ui::EnvRow::default(),
+    ];
+    let mut rt = runtime_at(state, (900.0, 720.0));
+    rt.frame(0.0);
+    rt.click("env-del-0");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert_eq!(s.tasks.env_rows.len(), 2, "non-empty row was removed without asking");
+        assert!(matches!(
+            s.confirm.as_ref().map(|c| &c.action),
+            Some(pi_client_desktop::state::ConfirmAction::DeleteEnvVar { in_task: false, index: 0 })
+        ));
+    });
+    rt.update(|s, _| pi_client_desktop::project_ui::confirm(s));
+    rt.frame(0.0);
+    // The remaining row is empty, so deleting it needs no confirmation.
+    rt.click("env-del-0");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert!(s.tasks.env_rows.is_empty());
+        assert!(s.confirm.is_none());
+    });
+}
+
+#[test]
+fn panel_resize_handles_sit_in_the_gaps_with_a_resize_cursor() {
+    let mut state = state_with(Vec::new());
+    state.git_panel.open = true;
+    let mut rt = runtime_at(state, (900.0, 720.0));
+    rt.frame(0.0);
+    let (sidebar, _) = rt.presented("sidebar").expect("sidebar");
+    let (left, _) = rt.presented("sidebar-resize").expect("left resize handle");
+    let (right, _) = rt.presented("side-panel-resize").expect("right resize handle");
+    assert!(
+        (left[0] - (sidebar[0] + sidebar[2] - 8.0)).abs() < 1.0,
+        "left handle {left:?} is not at the sidebar's inner edge {sidebar:?}"
+    );
+    rt.pointer_move(left[0] + 4.0, left[1] + 20.0);
+    assert_eq!(rt.cursor(), rune::Cursor::ResizeColumn);
+    rt.pointer_move(right[0] + 4.0, right[1] + 20.0);
+    assert_eq!(rt.cursor(), rune::Cursor::ResizeColumn);
+}
+
+#[test]
 fn open_file_tabs_do_not_push_the_composer_past_the_panel() {
     // The tab strip sits above the session column: if that column keeps a full 100% height it
     // overflows by the strip's 34.5 pt and clips the composer at the panel's bottom edge.

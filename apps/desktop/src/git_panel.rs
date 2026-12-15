@@ -405,7 +405,7 @@ fn status_color(p: &Pal, status: char) -> rune::Color {
     }
 }
 
-pub fn panel(state: &State, p: &Pal) -> El {
+pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
     let gp = &state.git_panel;
     let mut tabs = row().key("git-tabs").gap(2.0).center_y();
     for (label, tab) in [(crate::i18n::t("Changes"), Tab::Changes), (crate::i18n::t("Files"), Tab::Files), (crate::i18n::t("Run"), Tab::Run)] {
@@ -569,7 +569,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
     let (surface, blur) = crate::settings::panel_look(&state.prefs, p.bg_base);
     let mut frame = col()
         .key("git-panel")
-        .w(300.0)
+        .live_width(&state.side_panel_w_live)
         .h_full()
         .radius(10.0)
         .fill(surface)
@@ -578,6 +578,33 @@ pub fn panel(state: &State, p: &Pal) -> El {
     if blur > 0.0 {
         frame = frame.backdrop_blur(blur);
     }
+    // Left-edge drag handle: dragging left widens the panel (`-dx`), with a resize cursor and no
+    // hover highlight, matching the shell's left sidebar handle.
+    frame = frame.child(
+        rune::el()
+            .key("side-panel-resize")
+            .pin(Some(0.0), Some(0.0), None, Some(0.0))
+            .w(8.0)
+            .h_full()
+            .cursor(rune::Cursor::ResizeColumn)
+            .hit()
+            .on_drag(move |s: &mut State, drag, tx: &mut Tx| match drag.phase {
+                rune::Phase::Down => s.side_panel_drag_start = Some(s.side_panel_w_live.get()),
+                rune::Phase::Move => {
+                    if let Some(start) = s.side_panel_drag_start {
+                        let w = (start - drag.dx).round().clamp(240.0, side_max);
+                        s.side_panel_w_live.set(w);
+                        tx.live_only();
+                    }
+                }
+                rune::Phase::Up => {
+                    s.side_panel_drag_start = None;
+                    s.prefs.side_panel_width = s.side_panel_w_live.get();
+                    crate::settings::save_prefs(s);
+                    s.touch_chrome();
+                }
+            }),
+    );
     frame
         .child(
             row()

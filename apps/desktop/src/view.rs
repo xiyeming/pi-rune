@@ -79,6 +79,30 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // lives behind a drawer and the header carries the way in.
     let aside = !narrow && !state.sidebar_collapsed;
     let has_tabs = !state.open_files.is_empty() && state.settings_page.is_none();
+    let side_open = state.git_panel.open && state.settings_page.is_none();
+    // Panel widths: clamped every frame so the session column keeps MIN_SESSION_W, while the
+    // handles drag the Live values without rebuilding the view.
+    let side_max = (win[0] - MIN_SESSION_W - 3.0 * SHELL_INSET - if aside { 240.0 } else { 0.0 })
+        .clamp(240.0, 520.0);
+    let side_w = if side_open {
+        state.prefs.side_panel_width.clamp(240.0, side_max)
+    } else {
+        0.0
+    };
+    let sidebar_max = (win[0] - MIN_SESSION_W - 3.0 * SHELL_INSET - side_w).clamp(180.0, 420.0);
+    let sidebar_w = if aside {
+        state.prefs.sidebar_width.clamp(180.0, sidebar_max)
+    } else {
+        SIDEBAR_W
+    };
+    if state.side_panel_drag_start.is_none() {
+        state
+            .side_panel_w_live
+            .set(if side_open { side_w } else { state.prefs.side_panel_width.clamp(240.0, 520.0) });
+    }
+    if state.sidebar_drag_start.is_none() {
+        state.sidebar_w_live.set(sidebar_w);
+    }
     // With file tabs open the tab strip doubles as the session header: stacking the usual 48 pt
     // header overlay above it pushed the conversation down for an almost empty band.
     let header = (!has_tabs).then(|| header(state, p, narrow, aside));
@@ -251,7 +275,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .key("terminal-splitter-h")
                     .w_full()
                     .h(SHELL_INSET)
-                    .hover(p.accent.alpha(0.45))
+                    .cursor(rune::Cursor::ResizeRow)
                     .hit()
                     .on_drag(move |s: &mut State, drag, tx: &mut Tx| match drag.phase {
                         rune::Phase::Down => {
@@ -286,8 +310,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // against the window, not this row, and dragging it did nothing. Drag right -> narrower.
     // Clamp on every frame, not only inside the drag handler: opening the terminal with a saved
     // width, or shrinking the window, must not squeeze the conversation column below MIN_SESSION_W.
-    let aside_w = if aside { SIDEBAR_W } else { 0.0 };
-    let term_room = (win[0] - aside_w - MIN_SESSION_W - 3.0 * SHELL_INSET).clamp(200.0, 720.0);
+    let aside_w = if aside { sidebar_w } else { 0.0 };
+    let term_room = (win[0] - aside_w - side_w - MIN_SESSION_W - 3.0 * SHELL_INSET).clamp(200.0, 720.0);
     let term_w = state.prefs.terminal_width.clamp(200.0, term_room);
     if state.terminal_drag_start.is_none() {
         state.terminal_w_live.set(term_w);
@@ -299,11 +323,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         // Two cards side by side, not one card with a seam: the inset that separates them from
         // the window is the same 8 pt that separates them from each other.
         .gap(SHELL_INSET)
-        .children(aside.then(|| sidebar(state, p)))
+        .children(aside.then(|| sidebar(state, p, Some(sidebar_max))))
         .child(panel.grow(1.0).shrink().min_w(0.0))
-        .children(
-            (state.git_panel.open && state.settings_page.is_none()).then(|| crate::git_panel::panel(state, p)),
-        )
+        .children(side_open.then(|| crate::git_panel::panel(state, p, side_max)))
         .children(
             (state.terminal_open
                 && state.prefs.terminal == crate::settings::TerminalPlacement::Side)
@@ -321,7 +343,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                                 .w(8.0)
                                 .ml(-8.0)
                                 .h_full()
-                                .hover(p.accent.alpha(0.45))
+                                .cursor(rune::Cursor::ResizeColumn)
                                 .hit()
                                 .on_drag(move |s: &mut State, drag, tx: &mut Tx| match drag.phase {
                                     rune::Phase::Down => {
@@ -486,7 +508,7 @@ pub fn filtered_sessions(state: &State) -> Vec<&crate::sessions::Session> {
         .collect()
 }
 
-fn sidebar(state: &State, p: &Pal) -> El {
+fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
     // `sessions` is the content; the bar belongs to the reference's scroller, kept visible so
     // "are there more?" is answerable without a wheel.
     let mut list = col().key("sessions").w_full().gap(2.0);
@@ -645,7 +667,7 @@ fn sidebar(state: &State, p: &Pal) -> El {
     let (surface, blur) = crate::settings::panel_look(&state.prefs, p.bg_base);
     let mut card = col()
         .key("sidebar")
-        .w(SIDEBAR_W)
+        .live_width(&state.sidebar_w_live)
         .h_full()
         // A card like the session column: all four corners and a hairline, not a bare column that
         // runs off the bottom edge of the window.
@@ -656,7 +678,7 @@ fn sidebar(state: &State, p: &Pal) -> El {
     if blur > 0.0 {
         card = card.backdrop_blur(blur);
     }
-    card
+    let mut card = card
         .padding(8.0)
         .gap(8.0)
         .child(
@@ -744,7 +766,35 @@ fn sidebar(state: &State, p: &Pal) -> El {
                     rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 16.0).color(p.icon_muted),
                 )
                 .child(text(crate::i18n::t("Settings")).font(UI).color(p.muted)),
-        )
+        );
+    if let Some(max_w) = max_w {
+        card = card.child(
+            el()
+                .key("sidebar-resize")
+                .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                .w(8.0)
+                .h_full()
+                .cursor(rune::Cursor::ResizeColumn)
+                .hit()
+                .on_drag(move |s: &mut State, drag, tx: &mut Tx| match drag.phase {
+                    rune::Phase::Down => s.sidebar_drag_start = Some(s.sidebar_w_live.get()),
+                    rune::Phase::Move => {
+                        if let Some(start) = s.sidebar_drag_start {
+                            let w = (start + drag.dx).round().clamp(180.0, max_w);
+                            s.sidebar_w_live.set(w);
+                            tx.live_only();
+                        }
+                    }
+                    rune::Phase::Up => {
+                        s.sidebar_drag_start = None;
+                        s.prefs.sidebar_width = s.sidebar_w_live.get();
+                        crate::settings::save_prefs(s);
+                        s.touch_chrome();
+                    }
+                }),
+        );
+    }
+    card
 }
 
 /// "now", "5m", "3h", "2d" — the sidebar's trailing stamp.
@@ -1291,7 +1341,7 @@ pub fn drawer(state: &State, p: &Pal, narrow: bool) -> Option<El> {
                     .absolute(SHELL_INSET, SHELL_INSET)
                     .w(SIDEBAR_W)
                     .h_full()
-                    .child(sidebar(state, p).box_shadow(opencode_ui::palette::Pal::ring_out(p.ring))),
+                    .child(sidebar(state, p, None).box_shadow(opencode_ui::palette::Pal::ring_out(p.ring))),
             ),
     )
 }
@@ -1568,7 +1618,10 @@ fn terminal_toggle(state: &State, p: &Pal) -> El {
             tx.instant();
             crate::term::toggle(s);
         })
-        .child(text("›_").font(opencode_ui::style::UI_MED).color(if state.terminal_open { p.text } else { p.icon_muted }))
+        .child(
+            rune::icon(&rune_theme_opencode::icons::TERMINAL, 16.0)
+                .color(if state.terminal_open { p.text } else { p.icon_muted }),
+        )
 }
 
 fn session_tree_toggle(state: &State, p: &Pal) -> El {

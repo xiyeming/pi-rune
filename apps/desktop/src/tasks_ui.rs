@@ -874,6 +874,8 @@ fn env_rows_editor(rows: &[EnvRow], p: &Pal, in_task: bool) -> El {
                 s.tasks.env_rows.get_mut(idx).map(|r| &mut r.value)
             })
         };
+        let key_now = env_row.key.text.trim().to_owned();
+        let value_now = env_row.value.text.trim().to_owned();
         col_el = col_el.child(
             row()
                 .key(format!("env-row-{idx}"))
@@ -894,7 +896,26 @@ fn env_rows_editor(rows: &[EnvRow], p: &Pal, in_task: bool) -> El {
                         .hover(p.hover)
                         .hit()
                         .on_press(move |s: &mut State| {
-                            if in_task {
+                            // A non-empty variable is real data: confirm before discarding it.
+                            let has_data = !key_now.is_empty() || !value_now.is_empty();
+                            if has_data {
+                                let subject = if value_now.is_empty() {
+                                    key_now.clone()
+                                } else if key_now.is_empty() {
+                                    value_now.clone()
+                                } else {
+                                    format!("{key_now}={value_now}")
+                                };
+                                s.confirm = Some(crate::state::Confirm {
+                                    title: crate::i18n::t("Delete this environment variable?"),
+                                    subject,
+                                    detail: String::new(),
+                                    note: crate::i18n::t("The variable is removed from this environment."),
+                                    ok: crate::i18n::t("Delete"),
+                                    danger: true,
+                                    action: crate::state::ConfirmAction::DeleteEnvVar { in_task, index: idx },
+                                });
+                            } else if in_task {
                                 if let Some(e) = s.tasks.editor.as_mut() {
                                     e.env_rows.remove(idx);
                                 }

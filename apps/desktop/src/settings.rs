@@ -172,6 +172,10 @@ pub struct Prefs {
     pub background_media: Option<String>,
     /// The terminal panel's width when it sits at the side.
     pub terminal_width: f32,
+    /// Left session list width in points (dragged handle; default 240).
+    pub sidebar_width: f32,
+    /// Right Files & Git panel width in points (dragged handle; default 300).
+    pub side_panel_width: f32,
     /// Whether workspace files open in a modal or as main-window tabs.
     pub file_open_mode: FileOpenMode,
     /// Inverts horizontal wheel / trackpad direction on horizontal tab strips.
@@ -716,6 +720,8 @@ impl Default for Prefs {
             language: crate::i18n::Language::English,
             terminal: TerminalPlacement::Side,
             terminal_width: 420.0,
+            sidebar_width: 240.0,
+            side_panel_width: 300.0,
             file_open_mode: FileOpenMode::Modal,
             invert_horizontal_scroll: false,
             auto_compact: true,
@@ -891,6 +897,16 @@ pub fn load(dir: &std::path::Path) -> Prefs {
             .and_then(serde_json::Value::as_f64)
             .map(|width| width.clamp(240.0, 720.0) as f32)
             .unwrap_or(380.0),
+        sidebar_width: value
+            .get("sidebar_width")
+            .and_then(serde_json::Value::as_f64)
+            .map(|w| (w as f32).clamp(180.0, 420.0))
+            .unwrap_or(240.0),
+        side_panel_width: value
+            .get("side_panel_width")
+            .and_then(serde_json::Value::as_f64)
+            .map(|w| (w as f32).clamp(240.0, 520.0))
+            .unwrap_or(300.0),
         system_prompt_override: value.get("system_prompt_override").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         system_prompt_append: value.get("system_prompt_append").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         terminal_font_size: value
@@ -950,6 +966,8 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "panel_blur": prefs.panel_blur,
         "background_media": prefs.background_media,
         "terminal_width": prefs.terminal_width,
+        "sidebar_width": prefs.sidebar_width,
+        "side_panel_width": prefs.side_panel_width,
         "file_open_mode": prefs.file_open_mode.id(),
         "invert_horizontal_scroll": prefs.invert_horizontal_scroll,
         "auto_compact": prefs.auto_compact,
@@ -2255,6 +2273,8 @@ mod tests {
             session_surface: Surface::Solid,
             session_hex: "#101820".to_owned(),
             terminal_width: 420.0,
+            sidebar_width: 240.0,
+            side_panel_width: 300.0,
             file_open_mode: FileOpenMode::Modal,
             invert_horizontal_scroll: false,
             auto_compact: true,

@@ -91,6 +91,8 @@ pub enum ConfirmAction {
     TrashFile(std::path::PathBuf),
     /// Remove a custom task from .pi-rune/tasks.json.
     DeleteTask(String),
+    /// Remove an environment-variable row (task editor or project env editor).
+    DeleteEnvVar { in_task: bool, index: usize },
     /// Terminate the running task's child process.
     StopTask(u64),
     GitDeleteBranch(String),
@@ -213,6 +215,10 @@ pub struct State {
     pub file_tab_scroll_x: f32,
     /// Active file tab last revealed in the strip, so switching tabs scrolls it into view.
     pub file_tab_active_seen: Option<usize>,
+    pub sidebar_w_live: rune::Live<f32>,
+    pub sidebar_drag_start: Option<f32>,
+    pub side_panel_w_live: rune::Live<f32>,
+    pub side_panel_drag_start: Option<f32>,
     pub terminal_w_live: rune::Live<f32>,
     pub terminal_h_live: rune::Live<f32>,
     pub terminal_drag_start_h: Option<f32>,
@@ -355,6 +361,10 @@ impl Default for State {
             terminal_tab_scroll_x: 0.0,
             file_tab_scroll_x: 0.0,
             file_tab_active_seen: None,
+            sidebar_w_live: rune::Live::new(240.0),
+            sidebar_drag_start: None,
+            side_panel_w_live: rune::Live::new(300.0),
+            side_panel_drag_start: None,
             terminal_w_live: rune::Live::new(420.0),
             terminal_h_live: rune::Live::new(264.5),
             terminal_drag_start_h: None,

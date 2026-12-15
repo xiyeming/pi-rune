@@ -5,6 +5,8 @@
 //! * [`pi`] — the child process wiring (`setup` starts it, `poll` drains it).
 //! * [`view`] — the window.
 
+#![recursion_limit = "256"]
+
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 

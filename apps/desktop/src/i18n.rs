@@ -327,6 +327,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("The task's child process will be terminated.", "将终止该任务的子进程。"),
     ("Stop task", "停止任务"),
     ("Delete this task?", "删除此任务？"),
+    ("Delete this environment variable?", "删除这个环境变量？"),
+    ("The variable is removed from this environment.", "该变量将从当前环境中移除。"),
     ("The custom task is removed from .pi-rune/tasks.json.", "将从 .pi-rune/tasks.json 中移除此自定义任务。"),
     ("Close project?", "关闭项目？"),
     ("pi stops and the window returns to the home page. The project and its sessions stay in the list.", "pi 将停止，窗口返回首页。项目及其会话仍保留在列表中。"),
