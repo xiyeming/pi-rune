@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.0.1)"
+        required: false
+        default: "0.0.1"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-24.04
+            formats: deb,appimage,pacman
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            formats: deb,appimage,pacman
+          - name: windows-x64
+            os: windows-latest
+            formats: nsis,wix
+          - name: windows-arm64
+            os: windows-11-arm
+            formats: nsis
+          - name: macos-arm64
+            os: macos-14
+            formats: app,dmg
+          - name: macos-x64
+            os: macos-13
+            formats: app,dmg
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Resolve version
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=${{ inputs.version || '0.0.1' }}" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          path: ToolsProjects/pi-rune/pi-client
+      - uses: actions/checkout@v4
+        with:
+          repository: anomalyco/opencode-rune
+          path: ToolsProjects/pi-rune/opencode-rune
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config nasm \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev \
+            rpm squashfs-tools desktop-file-utils libarchive-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ToolsProjects/pi-rune/pi-client
+          key: ${{ matrix.name }}
+      - name: Cache ghostty-vt Zig toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/seer/ghostty-vt
+          key: ghostty-vt-${{ matrix.name }}-${{ hashFiles('ToolsProjects/pi-rune/opencode-rune/crates/terminal/build.rs') }}
+      - name: Build release binary
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: cargo build --release -p pi-client-desktop
+      - name: Prepare packaging config
+        shell: bash
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: |
+          sed "s/^version = .*/version = \"${VERSION}\"/" apps/desktop/Packager.toml > Packager.toml
+          printf '\nicons = ["apps/desktop/assets/icon.png"]\n' >> Packager.toml
+      - name: Install cargo-packager
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: cargo install cargo-packager --locked
+      - name: Package
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: cargo packager --manifest-path Cargo.toml --release --formats ${{ matrix.formats }}
+      - name: Build macOS .pkg installer
+        if: runner.os == 'macOS'
+        shell: bash
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: |
+          pkgbuild --component "dist/pi-rune.app" \
+            --install-location /Applications \
+            --identifier com.xiyeming.pi-rune \
+            --version "${VERSION}" \
+            "dist/pi-rune-${VERSION}-${{ matrix.name }}.pkg"
+      - name: Archive Windows portable zip
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: |
+          mkdir -p portable
+          cp target/release/pi-client.exe portable/
+          cp apps/desktop/assets/icon.png portable/
+          (cd portable && zip -q "../dist/pi-rune-${VERSION}-${{ matrix.name }}-portable.zip" pi-client.exe icon.png)
+      - name: Rename artifacts with platform and version
+        shell: bash
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: |
+          shopt -s nullglob
+          for f in dist/*; do
+            base=$(basename "$f")
+            if [[ "$base" != *"${VERSION}"* ]]; then
+              ext="${base##*.}"
+              stem="${base%.*}"
+              # keep compound extensions like .tar.gz / .pkg.tar.zst intact
+              if [[ "$base" == *.pkg.tar.zst ]]; then ext="pkg.tar.zst"; stem="${base%.pkg.tar.zst}"; fi
+              if [[ "$base" == *.tar.gz ]]; then ext="tar.gz"; stem="${base%.tar.gz}"; fi
+              mv "$f" "dist/${stem}-${VERSION}-${{ matrix.name }}.${ext}"
+            fi
+          done
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-rune-${{ matrix.name }}
+          path: ToolsProjects/pi-rune/pi-client/dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pi-rune-*
+          path: release-assets
+          merge-multiple: true
+      - name: Create or update release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', inputs.version) }}
+          name: pi-rune ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', inputs.version) }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: release-assets/*

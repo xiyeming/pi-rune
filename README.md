@@ -43,6 +43,10 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 - A sibling checkout of [opencode-rune](https://github.com/anomalyco/opencode-rune) at `../opencode-rune` — the desktop crate takes its UI crates by path
 - Linux (Wayland/X11) tested; macOS/Windows follow Rune itself
 
+## Download
+
+Prebuilt packages for **Linux** (`.deb`, `.AppImage`, `.pkg.tar.zst`), **Windows** (`.exe` / `.msi` / portable `.zip`) and **macOS** (`.dmg` / `.pkg`), on both **x86_64** and **arm64**, are published on [GitHub Releases](https://github.com/xiyeming/pi-rune/releases). Note that a local `pi` installation is required at runtime.
+
 ## Build & run
 
 ```sh

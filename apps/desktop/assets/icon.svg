@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="#1e1e24"/>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="106.5" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="3"/>
+  <text x="256" y="356" font-family="Georgia, 'Times New Roman', serif" font-size="300" font-weight="700" fill="#e8e6f5" text-anchor="middle">π</text>
+  <rect x="104" y="392" width="304" height="14" rx="7" fill="#7c7cf4"/>
+</svg>

@@ -43,6 +43,10 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 - 在 `../opencode-rune` 有一份 [opencode-rune](https://github.com/anomalyco/opencode-rune) 的同级 checkout —— 桌面 crate 以 path 依赖它的 UI crate
 - 在 Linux（Wayland/X11）测过；macOS/Windows 跟随 Rune 本身
 
+## 下载
+
+[GitHub Releases](https://github.com/xiyeming/pi-rune/releases) 提供 **Linux**（`.deb` / `.AppImage` / `.pkg.tar.zst`）、**Windows**（`.exe` / `.msi` / 便携 `.zip`）和 **macOS**（`.dmg` / `.pkg`）安装包，覆盖 **x86_64** 与 **arm64**。运行时需要本机已安装 `pi`。
+
 ## 构建与运行
 
 ```sh

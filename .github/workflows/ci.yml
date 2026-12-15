@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ToolsProjects/pi-rune/pi-client
+      - uses: actions/checkout@v4
+        with:
+          repository: anomalyco/opencode-rune
+          path: ToolsProjects/pi-rune/opencode-rune
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config nasm \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ToolsProjects/pi-rune/pi-client
+      - name: Test
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: cargo test
+      - name: Clippy
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: cargo clippy --all-targets
