@@ -132,7 +132,7 @@ fn code_base(state: &State, p: &Pal) -> rune::Color {
     }
 }
 
-fn code_surface(view: &FileView, p: &Pal, state: &State, content: El) -> El {
+fn code_surface(view: &FileView, state: &State, content: El) -> El {
     let mut surface = col()
         .key("file-code-surface")
         .w_full()
@@ -175,7 +175,7 @@ pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -
                 None => canvas.child(text(crate::i18n::t("Could not decode image")).font(UI).color(p.muted)),
             }
         }
-        Kind::Markdown if view.preview => code_surface(view, p, state,
+        Kind::Markdown if view.preview => code_surface(view, state,
             opencode_ui::scroller::scroller("file-md-scroll")
                 .bar(opencode_ui::scroller::Bar::ScrollView)
                 .always_visible()
@@ -237,7 +237,7 @@ pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -
             .gap(6.0)
             .child(text(crate::i18n::t("Binary file")).font(UI_MED).color(p.text))
             .child(text(format!("{} bytes", view.bytes)).font(UI).color(p.muted)),
-        _ => code_surface(view, p, state,
+        _ => code_surface(view, state,
             col()
             .key("file-code-editor")
             .w_full()
