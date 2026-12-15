@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{CODE, UI, UI_MED};
-use opencode_ui::widgets::{LABEL, button};
+use opencode_ui::widgets::LABEL;
 use pi_protocol::response::SessionStats;
 use rune::{Cx, El, Key, KeyEvent, Tx, col, el, row, text};
 
@@ -554,9 +554,7 @@ fn ledger_group(p: &Pal, blocks: &[Block], setup: bool) -> El {
 }
 
 pub fn open(state: &mut State) {
-    state.git_panel.open = true;
-    state.git_panel.tab = crate::git_panel::Tab::Context;
-    state.usage.open = false;
+    state.usage.open = true;
     if let Some(sup) = state.supervisor.as_mut() {
         sup.send("stats", &pi_protocol::Command::GetSessionStats);
         sup.send("messages", &pi_protocol::Command::GetMessages);
@@ -704,35 +702,6 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         );
     }
 
-    // 3) Grouped ledger cards ("Setup & rules" vs "Session") with 3 pt mini-bars.
-    let ledger_card = |title: &str, setup: bool| {
-        let mut card = col().key(format!("ledger-{title}")).w_full().fill(p.layer1).radius(8.0).padding(8.0).gap(4.0);
-        let group_sum: u64 = blocks.iter().filter(|b| setup_categories(b.category) == setup && b.category != Category::Free).map(|b| b.tokens).sum::<u64>().max(1);
-        card = card.child(
-            row().w_full().h(20.0).center_y()
-                .child(text(crate::i18n::t(title)).font(UI_MED).color(p.text).grow(1.0))
-                .child(text(fmt_tokens(group_sum)).font(LABEL).color(p.muted)),
-        );
-        for b in blocks.iter().filter(|b| setup_categories(b.category) == setup && b.category != Category::Free).take(8) {
-            let ratio = (b.tokens as f32 / group_sum as f32).clamp(0.0, 1.0);
-            let tint = b.category.color(p);
-            card = card.child(
-                row()
-                    .key(format!("ledger-row-{}", b.label))
-                    .w_full()
-                    .h(24.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(el().size(7.0, 7.0).radius(2.0).fill(tint))
-                    .child(text(b.label.clone()).font(UI).color(p.text).w(168.0).truncate_fade())
-                    .child(el().grow(1.0).h(3.0).radius(1.5).fill(p.layer2).child(el().w_frac(ratio).h(3.0).radius(1.5).fill(tint)))
-                    .child(text(fmt_tokens(b.tokens)).font(CODE).color(p.text).w(58.0))
-                    .child(text(format!("{:.0}%", ratio * 100.0)).font(LABEL).color(p.faint).w(36.0)),
-            );
-        }
-        card
-    };
-
     let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
         .key("usage-card")
         .w(w)
@@ -741,112 +710,105 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         .clip_rounded(12.0)
         .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.usage.open = false; s.touch_chrome(); })
         .child(
-            col().key("usage-body").w_full().h_full().padding(18.0).gap(12.0)
-                // Header + summary row
+            col().key("usage-body").w_full().h_full().px(18.0).pt(12.0).pb(16.0).gap(9.0)
+                // 1. Header: `○ 74% · 148k / 200k` + model + Raw + close
                 .child(
-                    row().w_full().center_y()
-                        .child(text(crate::i18n::t("Context window")).font(opencode_ui::dialog::TITLE).color(p.text))
+                    row().w_full().h(28.0).gap(8.0).center_y()
+                        .child(el().size(14.0, 14.0).radius(7.0).border(1.5, bar_ink))
+                        .child(text(format!("{percent:.0}%")).font(opencode_ui::dialog::TITLE).color(p.text))
+                        .child(text(format!("· {} / {}", fmt_tokens(used), if window > 0 { fmt_tokens(window) } else { "—".into() })).font(UI).color(p.muted).grow(1.0))
                         .children((percent >= 80.0).then(|| text(crate::i18n::t("Nearly full")).font(LABEL).color(p.warning).px(6.0)))
-                        .child(el().grow(1.0))
-                        .child(text(state.identity.model.clone().unwrap_or_else(|| crate::i18n::t("Unknown model"))).font(UI).color(p.muted))
+                        .child(text(state.identity.model.clone().unwrap_or_else(|| crate::i18n::t("Unknown model"))).font(LABEL).color(p.faint))
+                        .child(
+                            row().key("usage-raw").h(26.0).px(8.0).center_y().radius(5.0).fill(p.layer1).border(1.0, p.border).hover(p.hover).hit()
+                                .on_press(|s: &mut State, tx: &mut Tx| copy_all(s, tx))
+                                .child(text("Raw").font(LABEL).color(p.muted)),
+                        )
                         .child(
                             row().key("usage-close").w(32.0).h(32.0).justify_center().center_y().pb(4.0).radius(6.0).hover(p.hover).hit()
                                 .on_press(|s: &mut State| { s.usage.open = false; s.touch_chrome(); })
                                 .child(text("×").font(UI).color(p.muted)),
                         ),
                 )
-                .child(text(crate::i18n::t("Used context")).font(LABEL).color(p.muted))
-                .child(seg_bar)
-                .children(reconcile_note.map(|note| text(note).font(LABEL).color(p.faint)))
+                // 2. Thin 4 pt rail + cache hit rate row
+                .child(el().w_full().h(4.0).radius(2.0).fill(p.layer2).child(el().w_frac((percent as f32 / 100.0).clamp(0.0, 1.0)).h(4.0).radius(2.0).fill(bar_ink)))
                 .child(
-                    row().w_full().center_y()
-                        .child(text(crate::i18n::t("Added over time")).font(LABEL).color(p.muted).grow(1.0))
-                        .children([(0u8, "Added"), (1, "Total"), (2, "Cache")].iter().map(|&(mode, label)| {
-                            let on = state.usage.temporal == mode;
-                            row().key(format!("temporal-{mode}")).h(20.0).px(6.0).center_y().radius(4.0)
-                                .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
-                                .hover(p.hover).hit()
-                                .on_press(move |s: &mut State| { s.usage.temporal = mode; s.touch_chrome(); })
-                                .child(text(crate::i18n::t(label)).font(LABEL).color(if on { p.text } else { p.muted }))
-                        })),
+                    row().w_full().h(22.0).gap(8.0).center_y()
+                        .child(text(crate::i18n::t("Prompt cache hit")).font(LABEL).color(p.muted))
+                        .child(text(format!("{cache_hit:.2}%")).font(LABEL).color(rune::Color::srgb_u8(120, 200, 150)))
+                        .child(el().w(120.0).h(4.0).radius(2.0).fill(p.layer2).child(el().w_frac((cache_hit as f32 / 100.0).clamp(0.0, 1.0)).h(4.0).radius(2.0).fill(rune::Color::srgb_u8(120, 200, 150))))
+                        .child(el().grow(1.0))
+                        .child(text(format!("{} · {} · {} / {}", crate::i18n::t("Messages"), s.total_messages, crate::i18n::t("Tool calls"), s.tool_calls)).font(LABEL).color(p.faint)),
                 )
-                .child(temporal)
+                // 3. Scrollable content: map -> drift note -> temporal -> Session -> Setup & rules
                 .child(
-                    row().w_full().gap(24.0)
+                    col().key("usage-scroll").w_full().grow(1.0).shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).gap(9.0)
+                        .child(row().w_full().h(18.0).center_y().child(text(crate::i18n::t("Used context")).font(LABEL).color(p.muted)))
+                        .child(canvas)
                         .child(
-                            col().w(250.0).gap(4.0)
-                                .child(text(crate::i18n::t("Context used")).font(LABEL).color(p.muted))
+                            row().w_full().h(16.0).gap(10.0).center_y()
+                                .children(totals.iter().map(|(cat, tokens)| {
+                                    row().key(format!("legend-{}", cat.label())).gap(4.0).center_y()
+                                        .child(el().size(7.0, 7.0).radius(2.0).fill(cat.color(p)))
+                                        .child(text(format!("{} {}", crate::i18n::t(cat.label()), fmt_tokens(*tokens))).font(LABEL).color(p.muted))
+                                })),
+                        )
+                        .children(reconcile_note.map(|note| text(note).font(LABEL).color(p.faint).wrap()))
+                        .child(
+                            col().key("usage-temporal-sec").w_full().gap(4.0)
                                 .child(
-                                    row().gap(6.0).center_y()
-                                        .child(text(fmt_tokens(used)).font(opencode_ui::dialog::TITLE).color(p.text))
-                                        .child(text(format!("/ {} token", if window > 0 { fmt_tokens(window) } else { "—".into() })).font(UI).color(p.faint)),
+                                    row().w_full().h(18.0).center_y()
+                                        .child(text(crate::i18n::t("Added over time")).font(LABEL).color(p.muted).grow(1.0))
+                                        .children([(0u8, "Added"), (1, "Total"), (2, "Cache")].iter().map(|&(mode, label)| {
+                                            let on = state.usage.temporal == mode;
+                                            row().key(format!("temporal-{mode}")).h(18.0).px(6.0).center_y().radius(4.0)
+                                                .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
+                                                .hover(p.hover).hit()
+                                                .on_press(move |s: &mut State| { s.usage.temporal = mode; s.touch_chrome(); })
+                                                .child(text(crate::i18n::t(label)).font(LABEL).color(if on { p.text } else { p.muted }))
+                                        })),
                                 )
-                                .child(text(format!("{} {:.0}%", crate::i18n::t("Used"), percent)).font(LABEL).color(bar_ink)),
+                                .child(temporal),
                         )
-                        .child(
-                            col().grow(1.0).gap(4.0)
-                                .child(text(crate::i18n::t("Prompt cache hit")).font(LABEL).color(p.muted))
-                                .child(text(format!("{cache_hit:.2}%")).font(UI_MED).color(p.text))
-                                .child(el().w_full().h(6.0).radius(3.0).fill(p.layer2).child(el().w_frac((cache_hit as f32 / 100.0).clamp(0.0, 1.0)).h(6.0).radius(3.0).fill(rune::Color::srgb_u8(120, 200, 150)))),
-                        ),
-                )
-                .child(canvas)
-                // Legend
-                .child(
-                    row().key("usage-legend").w_full().gap(12.0).center_y().scroll_xy()
-                        .children(totals.iter().map(|(cat, tokens)| {
-                            row().key(format!("legend-{}", cat.label())).gap(5.0).center_y()
-                                .child(el().size(8.0, 8.0).radius(2.0).fill(cat.color(p)))
-                                .child(text(format!("{} {}", crate::i18n::t(cat.label()), fmt_tokens(*tokens))).font(LABEL).color(p.muted))
-                        })),
-                )
-                // Breakdown list with category filter
-                .child(
-                    row().w_full().gap(6.0).center_y()
-                        .child(text(crate::i18n::t("Contents")).font(LABEL).color(p.muted).grow(1.0))
-                        .child(
-                            row().key("usage-filter-all").h(22.0).px(8.0).center_y().radius(4.0)
-                                .fill(if state.usage.filter.is_none() { p.layer2 } else { rune::Color::TRANSPARENT })
-                                .hover(p.hover).hit()
-                                .on_press(|s: &mut State| { s.usage.filter = None; s.touch_chrome(); })
-                                .child(text(crate::i18n::t("All")).font(LABEL).color(p.text)),
-                        )
-                        .children([Category::ToolResults, Category::Conversation, Category::Files, Category::ToolCalls, Category::System].iter().map(|&cat| {
-                            let on = state.usage.filter == Some(cat);
-                            row().key(format!("usage-filter-{}", cat.label())).h(22.0).px(8.0).center_y().radius(4.0)
-                                .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
-                                .hover(p.hover).hit()
-                                .on_press(move |s: &mut State| { s.usage.filter = Some(cat); s.touch_chrome(); })
-                                .child(text(crate::i18n::t(cat.label())).font(LABEL).color(if on { p.text } else { p.muted }))
-                        })),
-                )
-                .child(
-                    col().key("usage-ledgers").w_full().grow(1.0).shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).gap(10.0)
-                        .child(ledger_card("Setup & rules", true))
-                        .child(ledger_card("Session", false)),
-                )
-                .child(
-                    row().w_full().gap(8.0).justify_end()
-                        .child(
-                            button(crate::i18n::t("Refresh"), rune_kit::ButtonVariant::Ghost)
-                                .on_press(|s: &mut State| {
-                                    if let Some(sup) = s.supervisor.as_mut() {
-                                        sup.send("stats", &pi_protocol::Command::GetSessionStats);
-                                    }
-                                })
-                                .build(&opencode_ui::palette::kit(p)),
-                        )
-                        .child(
-                            button(crate::i18n::t("Copy summary"), rune_kit::ButtonVariant::Neutral)
-                                .on_press(|s: &mut State, tx: &mut Tx| copy_all(s, tx))
-                                .build(&opencode_ui::palette::kit(p)),
-                        ),
+                        .child(ledger_section(p, "Session", &blocks, false))
+                        .child(ledger_section(p, "Setup & rules", &blocks, true)),
                 ),
         );
-
     Some(
-        col().key("usage-overlay").absolute(0.0, 0.0).w_full().h_full().fill(p.bg_deep.alpha(0.45)).justify_center().center_y().child(card),
+        col()
+            .key("usage-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(p.bg_deep.alpha(0.45))
+            .justify_center()
+            .center_y()
+            .child(card),
     )
+}
+
+fn ledger_section(p: &Pal, title: &str, blocks: &[Block], setup: bool) -> El {
+    let sum: u64 = blocks.iter().filter(|b| setup_categories(b.category) == setup && b.category != Category::Free).map(|b| b.tokens).sum::<u64>().max(1);
+    let mut card = col().key(format!("ledger-card-{title}")).w_full().fill(p.layer1).radius(6.0).border(1.0, p.border).padding(8.0).gap(4.0);
+    for b in blocks.iter().filter(|b| setup_categories(b.category) == setup && b.category != Category::Free).take(10) {
+        let ratio = (b.tokens as f32 / sum as f32).clamp(0.0, 1.0);
+        let tint = b.category.color(p);
+        card = card.child(
+            row().key(format!("ledger-row-{title}-{}", b.label)).w_full().h(24.0).gap(8.0).center_y()
+                .child(el().size(8.0, 8.0).radius(2.0).fill(tint))
+                .child(text(b.label.clone()).font(UI).color(p.text).w(196.0).truncate_fade())
+                .child(el().grow(1.0).h(3.0).radius(1.5).fill(p.layer2).child(el().w_frac(ratio).h(3.0).radius(1.5).fill(tint)))
+                .child(text(fmt_tokens(b.tokens)).font(CODE).color(p.text).w(58.0))
+                .child(text(format!("{:.1}%", ratio * 100.0)).font(LABEL).color(p.faint).w(42.0)),
+        );
+    }
+    col().key(format!("ledger-sec-{title}")).w_full().gap(4.0)
+        .child(
+            row().w_full().h(18.0).center_y()
+                .child(text(crate::i18n::t(title)).font(LABEL).color(p.muted).grow(1.0))
+                .child(text(fmt_tokens(sum)).font(LABEL).color(p.faint)),
+        )
+        .child(card)
 }
 
 #[cfg(test)]
