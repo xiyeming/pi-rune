@@ -224,9 +224,10 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             true
         }
         Some("stats") => {
-            let Some(parsed) = response.into_parsed::<response::SessionStats>() else {
+            let Some(parsed) = response.clone().into_parsed::<response::SessionStats>() else {
                 return false;
             };
+            state.session_stats = Some(parsed.clone());
             state.identity.context_percent = parsed.context_usage.and_then(|c| c.percent);
             state.identity.cost = Some(parsed.cost);
             state.touch_chrome();

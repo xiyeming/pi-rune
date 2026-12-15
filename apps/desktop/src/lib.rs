@@ -33,6 +33,7 @@ pub mod shader_bg;
 pub mod pi;
 pub mod pty;
 pub mod tasks;
+pub mod usage;
 pub mod tasks_ui;
 pub mod term;
 pub mod toggle;
@@ -187,6 +188,23 @@ pub fn run(dir: Option<PathBuf>) {
             );
             s.window_title = Some("pi - named by an extension".into());
             s.touch_chrome();
+        }),
+        ("usage", |s| {
+            projects_scene(s);
+            s.session_stats = Some(pi_protocol::response::SessionStats {
+                user_messages: 12,
+                assistant_messages: 14,
+                tool_calls: 38,
+                total_messages: 64,
+                cost: 0.4821,
+                tokens: pi_protocol::response::Tokens { input: 184_200, output: 9_420, cache_read: 82_000, cache_write: 12_400, total: 288_020 },
+                context_usage: Some(pi_protocol::response::ContextUsage { tokens: Some(148_000), context_window: Some(200_000), percent: Some(74.0) }),
+                ..Default::default()
+            });
+            s.identity.context_percent = Some(74.0);
+            s.identity.cost = Some(0.4821);
+            s.identity.model = Some("kimi/kimi-for-coding".into());
+            s.usage.open = true;
         }),
         ("task-editor", |s| {
             projects_scene(s);

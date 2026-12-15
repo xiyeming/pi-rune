@@ -408,6 +408,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::git_history::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::session_tree::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::diagnostics::layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::usage::layer(state, cx).into_iter().fold(root, El::child);
     // The client's own confirmation card, over everything but the notices.
     let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
     // The narrow drawer, over the session column and under the menus.
@@ -1450,10 +1451,16 @@ fn context_meter(state: &State, p: &Pal) -> El {
 
     row()
         .key("context-meter")
-        .role("meter")
-        .label(format!("Context {percent:.0}%"))
+        .role("button")
+        .label(format!("Context {percent:.0}% — click for context & cost details"))
+        .help(crate::i18n::t("Context & cost details"))
         .gap(6.0)
         .center_y()
+        .padding(4.0)
+        .radius(6.0)
+        .hover(p.hover)
+        .hit()
+        .on_press(|s: &mut State| crate::usage::open(s))
         .child(
             el()
                 .w(40.0)
