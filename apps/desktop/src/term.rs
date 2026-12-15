@@ -479,7 +479,6 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                             .color(p.muted),
                     )
                     .child(tab_strip(state, p))
-                    .child(rune::el().grow(1.0))
                     .child(
                         rune::row()
                             .key("terminal-new-tab")
@@ -580,19 +579,27 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
                 ),
         );
     }
-    opencode_ui::scroller::scroller("terminal-tab-scroll")
-        .scroll_xy()
-        .bar(opencode_ui::scroller::Bar::ScrollView)
-        .build::<crate::state::State>(
-            p,
-            rune::col()
-                .key("terminal-tab-viewport")
-                .w_full()
-                .h(30.0)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-            strip,
+    rune::row()
+        .key("terminal-tab-strip-slot")
+        .h(30.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            opencode_ui::scroller::scroller("terminal-tab-scroll")
+                .scroll_xy()
+                .bar(opencode_ui::scroller::Bar::ScrollView)
+                .build::<crate::state::State>(
+                    p,
+                    rune::col()
+                        .key("terminal-tab-viewport")
+                        .w_full()
+                        .h(30.0)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                    strip,
+                ),
         )
 }
 
