@@ -87,7 +87,11 @@ pub fn build(session: &str, entries: &[Entry<'_>]) -> Result<(Transcript, Report
         let role = entry.message.get("role").and_then(Value::as_str).unwrap_or_default();
         match role {
             "user" => {
-                let text = user_text(entry.message);
+                let raw_text = user_text(entry.message);
+                let (text, images) = user_images_and_text(entry.message, &raw_text);
+                if !images.is_empty() {
+                    opencode_kit::model::set_user_files(entry.id, images);
+                }
                 messages.push(Message::User {
                     id: entry.id.to_owned(),
                     text: ProseText::settled(&text),
@@ -155,6 +159,68 @@ fn tool_call_id(message: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+
+/// Extracts image attachments from pi's `{ "type": "image", "data", "mimeType" }` blocks and from
+/// standalone image-path lines (`@/tmp/shot.png`), returning the cleaned text and attachments.
+fn user_images_and_text(message: &Value, raw_text: &str) -> (String, Vec<opencode_kit::model::Attachment>) {
+    use base64::Engine as _;
+    let mut files = Vec::new();
+    let mut strip_paths = std::collections::HashSet::new();
+    if let Some(Value::Array(blocks)) = message.get("content") {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("image") {
+                continue;
+            }
+            let Some(data) = block.get("data").and_then(Value::as_str) else { continue };
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.trim()) else { continue };
+            if bytes.is_empty() {
+                continue;
+            }
+            let mime = block.get("mimeType").or_else(|| block.get("mime_type")).and_then(Value::as_str).unwrap_or("image/png");
+            let ext = mime.rsplit('/').next().unwrap_or("png");
+            files.push(opencode_kit::model::Attachment {
+                mime: mime.to_owned(),
+                name: format!("pasted-{}.{}", files.len() + 1, ext),
+                bytes: bytes.into(),
+                media: None,
+            });
+        }
+    }
+    for line in raw_text.lines() {
+        let candidate = line.trim().strip_prefix('@').unwrap_or(line.trim());
+        if !candidate.starts_with('/') {
+            continue;
+        }
+        let path = std::path::Path::new(candidate);
+        let is_image = path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+            matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
+        });
+        if !is_image || !path.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(path)
+            && !bytes.is_empty()
+        {
+            let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase().as_str() {
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                "bmp" => "image/bmp",
+                _ => "image/png",
+            };
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image.png".into());
+            files.push(opencode_kit::model::Attachment { mime: mime.to_owned(), name, bytes: bytes.into(), media: None });
+            strip_paths.insert(line.to_owned());
+        }
+    }
+    let text = if strip_paths.is_empty() {
+        raw_text.to_owned()
+    } else {
+        raw_text.lines().filter(|l| !strip_paths.contains(*l)).collect::<Vec<_>>().join("\n")
+    };
+    (text, files)
+}
+
 fn user_text(message: &Value) -> String {
     match message.get("content") {
         Some(Value::String(text)) => text.clone(),
@@ -162,7 +228,6 @@ fn user_text(message: &Value) -> String {
             .iter()
             .filter_map(|block| match block.get("type").and_then(Value::as_str) {
                 Some("text") => block.get("text").and_then(Value::as_str),
-                Some("image") => Some("[image]"),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -352,5 +417,26 @@ mod tests {
     #[test]
     fn an_empty_page_says_so() {
         assert!(matches!(build("s1", &[]), Err(AdapterError::NothingMapped { .. })));
+    }
+}
+
+#[cfg(test)]
+mod user_image_tests {
+    #[test]
+    fn decodes_inline_image_blocks_and_strips_missing_paths() {
+        use base64::Engine as _;
+        let png = [137u8, 80, 78, 71, 13, 10, 26, 10];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+        let msg = serde_json::json!({
+            "role": "user",
+            "content": [
+                { "type": "image", "data": b64, "mimeType": "image/png" },
+                { "type": "text", "text": "/tmp/definitely-missing.png\n看看这个" }
+            ]
+        });
+        let (text, files) = super::user_images_and_text(&msg, "/tmp/definitely-missing.png\n看看这个");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].bytes.as_ref(), png);
+        assert_eq!(text, "/tmp/definitely-missing.png\n看看这个");
     }
 }
