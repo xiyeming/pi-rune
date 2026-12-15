@@ -1292,7 +1292,7 @@ fn right_sidebar_toggle(state: &State, p: &Pal) -> El {
     let tip = crate::i18n::t(if open { "Collapse the side panel" } else { "Show the side panel" });
     el()
         .key("right-sidebar-toggle")
-        .mr(-8.0)
+        .mr(-14.0)
         .role("button")
         .label(tip.clone())
         .help(tip)

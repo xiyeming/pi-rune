@@ -467,20 +467,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .build(&opencode_ui::palette::kit(p))
                         .key("git-new-item")
                 }))
-                .child(
-                    row()
-                        .key("git-close")
-                        .w(22.0)
-                        .h(22.0)
-                        .justify_center()
-                        .center_y()
-                        .pb(3.0)
-                        .radius(5.0)
-                        .hover(p.hover)
-                        .hit()
-                        .on_press(|s: &mut State| toggle(s))
-                        .child(text("×").font(UI).color(p.muted)),
-                ),
+
         )
         .child(
             row().key("git-branch-bar").w_full().h(26.0).pl(8.0).pr(8.0).center_y().child(
