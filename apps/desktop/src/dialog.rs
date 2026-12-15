@@ -404,8 +404,8 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<Vec<El>> {
     if docked(request) {
         return None;
     }
-    let dark = cx.system_dark();
-    let palette = pal(dark);
+    let pal = crate::view::palette();
+    let palette = &*pal;
     let p: &Pal = &palette;
     // The window in points. Our shell has no zoom transform, so the root's laid-out size is it.
     // The first frame has no measurement yet: `sized_modal` clamps against whatever it gets.

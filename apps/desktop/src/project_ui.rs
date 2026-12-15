@@ -219,8 +219,7 @@ pub fn chip(state: &State, p: &Pal) -> El {
 /// does ("Remove" keeps the file, "Delete" does not).
 pub fn confirm_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let confirm = state.confirm.as_ref()?;
-    let dark = cx.system_dark();
-    let colors = opencode_ui::palette::pal(dark);
+    let colors = *crate::view::palette();
     let p: &Pal = &colors;
     let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
     let win = [win[0].max(0.0), win[1].max(0.0)];

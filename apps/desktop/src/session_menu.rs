@@ -349,8 +349,7 @@ pub fn submit_rename(state: &mut State) {
 /// The rename card. A field needs the keyboard, so it is a dialog and not a menu row.
 pub fn rename_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let rename = state.rename.as_ref()?;
-    let dark = cx.system_dark();
-    let colors = opencode_ui::palette::pal(dark);
+    let colors = *crate::view::palette();
     let p: &Pal = &colors;
     let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
     let win = [win[0].max(0.0), win[1].max(0.0)];
