@@ -19,7 +19,7 @@
 //! writes a `cancelled` response: pi blocks the extension on that id.
 
 use opencode_ui::dialog::{DialogSize, TITLE};
-use opencode_ui::palette::{kit, pal, Pal};
+use opencode_ui::palette::{kit, Pal};
 use opencode_ui::style::UI;
 use opencode_ui::widgets::{button, dialog_card, sized_modal, DialogKind, Fit, BODY, LABEL};
 use pi_protocol::ui::{UiBody, UiRequest};
@@ -406,7 +406,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<Vec<El>> {
     }
     let pal = crate::view::palette();
     let palette = &*pal;
-    let p: &Pal = &palette;
+    let p: &Pal = palette;
     // The window in points. Our shell has no zoom transform, so the root's laid-out size is it.
     // The first frame has no measurement yet: `sized_modal` clamps against whatever it gets.
     let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
