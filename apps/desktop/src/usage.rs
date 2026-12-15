@@ -286,7 +286,9 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let total_all: u64 = blocks.iter().map(|b| b.tokens).sum::<u64>().max(1);
     let content_w = ((total_content as f32 / total_all as f32) * (w - 48.0)).max(80.0);
     let free_w = ((w - 48.0) - content_w).max(0.0);
-    let split_at = {
+    let split_at = if content_blocks.is_empty() {
+        0
+    } else {
         let half = total_content / 2;
         let mut acc = 0u64;
         let mut idx = 0usize;
