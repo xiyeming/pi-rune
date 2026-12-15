@@ -108,6 +108,7 @@ Recently landed:
   per-cell colours and cursor, scrollback & scrollbar, drag/word selection with copy/paste, focus-aware keyboard routing, and waker-driven immediate echo.
 - **Run panel** — task runner tab reading `.zed/tasks.json`, `.vscode/tasks.json` (JSONC), `Makefile` targets and custom `.pi-rune/tasks.json`, with filtering, project + per-task env vars, live output log, and confirmed stop/delete.
 - **Files & Git panel** — right-hand lazy workspace tree and `git status` changes (`Ctrl+Shift+G`), with syntax-highlighted diffs via `opencode-code-view::DiffViewer`, plus a commit history viewer and Git operation menus (commit, pull/push, branch/tag management, rollback).
+- **Session tree & fork** — header tree button showing `get_tree` branches and the active path, with `fork` from any user message (original prompt restored to the composer) and `clone`.
 - **MCP / extensions / skills toggles** — reads global and project config (project wins), writes pi's
   own files and calls `/reload` for instant effect.
 - **Prompt files** — edits global `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` and the project's
@@ -117,7 +118,6 @@ Recently landed:
 
 Next:
 
-- **Session tree** — `get_tree` / `get_fork_messages` with fork from any user message.
 - **Backgrounds, advanced** — shader fluid noise, constellation links, waves, cyber grid; per-preset intensity.
 - **Multi-process tabs** — one `pi` child per project, idle sleep, instant switching.
 - **Engineering** — zero-rebuild terminal drag (`Live`), `LICENSE`, CI, `pi-client` → `pi-rune` config migration.

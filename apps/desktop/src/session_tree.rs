@@ -1,0 +1,342 @@
+//! Session tree viewer (`get_tree`) with branch forking (`fork`) and branch cloning (`clone`).
+//!
+//! pi stores a session as an append-only tree of entries: forking an earlier user message creates
+//! a sibling branch while keeping the old one intact.
+
+use opencode_ui::palette::Pal;
+use opencode_ui::style::{CODE, UI, UI_MED};
+use opencode_ui::widgets::{LABEL, button};
+use pi_protocol::Response;
+use pi_protocol::response::{ForkResult, Tree, TreeNode};
+use rune::{Cx, El, Key, KeyEvent, Tx, col, el, row, text};
+
+use crate::state::State;
+
+#[derive(Default)]
+pub struct SessionTreeState {
+    pub open: bool,
+    pub tree: Vec<TreeNode>,
+    pub leaf_id: Option<String>,
+    pub selected: Option<String>,
+}
+
+pub fn open(state: &mut State) {
+    state.session_tree.open = true;
+    state.session_tree.selected = None;
+    if let Some(supervisor) = state.supervisor.as_mut() {
+        supervisor.send("get_tree", &pi_protocol::Command::GetTree);
+    } else {
+        state.note_fault("pi is not running", None);
+    }
+    state.touch_chrome();
+}
+
+fn refresh_active(state: &mut State) {
+    state.session_tree.tree.clear();
+    if let Some(supervisor) = state.supervisor.as_mut() {
+        supervisor.send("get_tree", &pi_protocol::Command::GetTree);
+        supervisor.send("state", &pi_protocol::Command::GetState);
+        supervisor.send("messages", &pi_protocol::Command::GetMessages);
+    }
+}
+
+/// Handles `get_tree`, `fork` and `clone` responses. Returns whether `state` changed.
+pub fn apply_response(state: &mut State, response: &Response) -> bool {
+    match response.command.as_str() {
+        "get_tree" => {
+            let Some(data) = response.data.clone() else { return false };
+            let Ok(tree) = serde_json::from_value::<Tree>(data) else { return false };
+            state.session_tree.leaf_id = tree.leaf_id;
+            state.session_tree.tree = tree.tree;
+            if state.session_tree.selected.is_none()
+                && let Some(leaf) = state.session_tree.leaf_id.clone()
+            {
+                state.session_tree.selected = Some(leaf);
+            }
+            true
+        }
+        "fork" => {
+            let Some(data) = response.data.clone() else { return false };
+            let Ok(result) = serde_json::from_value::<ForkResult>(data) else { return false };
+            state.session_tree.open = false;
+            if result.cancelled {
+                state.note_said("Fork cancelled", "an extension cancelled the fork");
+            } else {
+                if let Some(text) = result.text.filter(|t| !t.is_empty()) {
+                    state.composer = rune::TextEdit::new(text);
+                }
+                refresh_active(state);
+                state.note_said("Forked session", "edit the prompt and send to continue on the new branch");
+            }
+            true
+        }
+        "clone" => {
+            state.session_tree.open = false;
+            refresh_active(state);
+            state.note_said("Cloned branch", "continuing in the duplicated branch");
+            true
+        }
+        _ => false,
+    }
+}
+
+fn active_path(node: &TreeNode, leaf: Option<&str>, out: &mut std::collections::HashSet<String>) -> bool {
+    let here = node.entry.id == leaf.unwrap_or("");
+    let mut child_active = false;
+    for child in &node.children {
+        if active_path(child, leaf, out) {
+            child_active = true;
+        }
+    }
+    if here || child_active {
+        out.insert(node.entry.id.clone());
+        return true;
+    }
+    false
+}
+
+fn node_preview(node: &TreeNode) -> (String, &str) {
+    let msg = node.entry.message.as_ref();
+    let role = msg.and_then(|m| m.get("role")).and_then(|v| v.as_str()).unwrap_or(node.entry.kind.as_str());
+    let text = match msg.and_then(|m| m.get("content")) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| match b.get("type").and_then(|v| v.as_str()) {
+                Some("text") => b.get("text").and_then(|v| v.as_str()),
+                Some("thinking") => b.get("thinking").and_then(|v| v.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => node.entry.custom_type.clone().unwrap_or_default(),
+    };
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = if flat.is_empty() { "(empty)".to_owned() } else { flat.chars().take(90).collect() };
+    let icon = match role {
+        "user" => "●",
+        "assistant" => "π",
+        "toolResult" => "⚙",
+        _ => "·",
+    };
+    (format!("{icon}  {preview}"), role)
+}
+
+pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if state.session_tree.open && ev.key == Key::Escape {
+        state.session_tree.open = false;
+        state.touch_chrome();
+        return true;
+    }
+    false
+}
+
+pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
+    if !state.session_tree.open {
+        return None;
+    }
+    let pal = crate::view::palette();
+    let p: &Pal = &pal;
+    let win = cx.layout_size("window").unwrap_or([1100.0, 760.0]);
+    let w = (win[0] * 0.84).clamp(640.0, 1060.0);
+    let h = (win[1] * 0.80).clamp(360.0, 740.0);
+
+    let mut active = std::collections::HashSet::new();
+    for root in &state.session_tree.tree {
+        active_path(root, state.session_tree.leaf_id.as_deref(), &mut active);
+    }
+
+    let mut rows_col = col().key("session-tree-rows").w_full().gap(1.0).padding(6.0);
+    if state.session_tree.tree.is_empty() {
+        rows_col = rows_col.child(text(crate::i18n::t("No entries yet")).font(UI).color(p.muted).padding(10.0));
+    }
+    fn render_nodes(
+        nodes: &[TreeNode],
+        depth: usize,
+        active: &std::collections::HashSet<String>,
+        leaf: Option<&str>,
+        selected: Option<&str>,
+        p: &Pal,
+        out: &mut El,
+    ) {
+        for node in nodes {
+            let id = node.entry.id.clone();
+            let on_path = active.contains(&id);
+            let is_leaf = leaf == Some(id.as_str());
+            let is_sel = selected == Some(id.as_str());
+            let (preview, role) = node_preview(node);
+            let color = if is_sel || on_path { p.text } else { p.faint };
+            let forkable = role == "user";
+            let mut line = row()
+                .key(format!("tree-node-{}", node.entry.id))
+                .w_full()
+                .h(26.0)
+                .pl((6 + depth * 16) as f32)
+                .pr(6.0)
+                .gap(6.0)
+                .center_y()
+                .radius(5.0)
+                .fill(if is_sel { p.row_active.alpha(0.5) } else if on_path { p.layer1.alpha(0.35) } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.4))
+                .hit()
+                .on_press(move |s: &mut State| {
+                    s.session_tree.selected = Some(id.clone());
+                    s.touch_chrome();
+                })
+                .child(
+                    text(preview)
+                        .font(if is_sel || forkable { UI_MED } else { UI })
+                        .color(color)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate_fade(),
+                )
+                .children(is_leaf.then(|| text(crate::i18n::t("Current")).font(LABEL).color(p.accent)))
+                .children((!is_leaf && forkable).then(|| text("⑂").font(UI).color(p.muted)));
+            if let Some(label) = node.label.as_ref().filter(|l| !l.is_empty()) {
+                line = line.child(text(label.clone()).font(LABEL).color(p.muted));
+            }
+            *out = out.clone().child(line);
+            render_nodes(&node.children, depth + 1, active, leaf, selected, p, out);
+        }
+    }
+    let mut tree_el = rows_col;
+    render_nodes(
+        &state.session_tree.tree,
+        0,
+        &active,
+        state.session_tree.leaf_id.as_deref(),
+        state.session_tree.selected.as_deref(),
+        p,
+        &mut tree_el,
+    );
+
+    let detail = if let Some(sel) = state.session_tree.selected.as_ref() {
+        fn find<'a>(nodes: &'a [TreeNode], id: &str) -> Option<&'a TreeNode> {
+            for n in nodes {
+                if n.entry.id == id {
+                    return Some(n);
+                }
+                if let Some(f) = find(&n.children, id) {
+                    return Some(f);
+                }
+            }
+            None
+        }
+        let found = find(&state.session_tree.tree, sel);
+        if let Some(node) = found {
+            let full = match node.entry.message.as_ref().and_then(|m| m.get("content")) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Array(blocks)) => blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").or_else(|| b.get("thinking")).and_then(|v| v.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                _ => String::new(),
+            };
+            let is_user = node.entry.message.as_ref().and_then(|m| m.get("role")).and_then(|v| v.as_str()) == Some("user");
+            let eid = node.entry.id.clone();
+            col()
+                .key("session-tree-detail")
+                .w(300.0)
+                .h_full()
+                .padding(14.0)
+                .gap(8.0)
+                .child(text(format!("ID: {}", node.entry.id)).font(CODE).color(p.faint))
+                .children(node.entry.timestamp.as_ref().map(|t| text(t.clone()).font(LABEL).color(p.muted)))
+                .child(
+                    col().key("session-tree-detail-text").w_full().grow(1.0).shrink().min_h(0.0).fill(p.layer1).radius(6.0).padding(10.0).scroll(rune::ScrollSpec { stick_bottom: false })
+                        .child(text(if full.is_empty() { node.entry.kind.clone() } else { full }).font(UI).color(p.text).wrap().selectable(true)),
+                )
+                .children(is_user.then(|| {
+                    col().key("session-tree-fork-box").w_full().gap(6.0)
+                        .child(text(crate::i18n::t("Fork from this user message into a new branch; the original prompt is placed in the composer for editing.")).font(LABEL).color(p.muted).wrap())
+                        .child(
+                            button(crate::i18n::t("Fork from here"), rune_kit::ButtonVariant::Contrast)
+                                .on_press(move |s: &mut State| {
+                                    if let Some(sup) = s.supervisor.as_mut() {
+                                        sup.send("fork", &pi_protocol::Command::fork(&eid));
+                                    }
+                                })
+                                .build(&opencode_ui::palette::kit(p)),
+                        )
+                }))
+        } else {
+            col().w(280.0).h_full()
+        }
+    } else {
+        col().w(280.0).h_full().center().child(text(crate::i18n::t("Select a node")).font(UI).color(p.muted))
+    };
+
+    let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
+        .key("session-tree-card")
+        .w(w)
+        .h(h)
+        .border(1.0, p.border)
+        .clip_rounded(12.0)
+        .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.session_tree.open = false; s.touch_chrome(); })
+        .child(
+            row().key("session-tree-head").w_full().h(40.0).pl(14.0).pr(8.0).gap(8.0).center_y()
+                .child(text(crate::i18n::t("Session tree")).font(UI_MED).color(p.text))
+                .child(el().grow(1.0))
+                .child(
+                    button(crate::i18n::t("Refresh"), rune_kit::ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| {
+                            if let Some(sup) = s.supervisor.as_mut() {
+                                sup.send("get_tree", &pi_protocol::Command::GetTree);
+                            }
+                        })
+                        .build(&opencode_ui::palette::kit(p)),
+                )
+                .child(
+                    button(crate::i18n::t("Clone branch"), rune_kit::ButtonVariant::Neutral)
+                        .on_press(|s: &mut State| {
+                            if let Some(sup) = s.supervisor.as_mut() {
+                                sup.send("clone", &pi_protocol::Command::Clone);
+                            }
+                        })
+                        .build(&opencode_ui::palette::kit(p)),
+                )
+                .child(
+                    row().key("session-tree-close").w(22.0).h(22.0).justify_center().center_y().pb(3.0).radius(5.0).hover(p.hover).hit()
+                        .on_press(|s: &mut State| { s.session_tree.open = false; s.touch_chrome(); })
+                        .child(text("×").font(UI).color(p.muted)),
+                ),
+        )
+        .child(
+            row().key("session-tree-split").w_full().grow(1.0).shrink().min_h(0.0)
+                .child(
+                    col().key("session-tree-list").w(420.0).h_full().border(1.0, p.border)
+                        .child(col().key("session-tree-scroll").w_full().grow(1.0).shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(tree_el)),
+                )
+                .child(detail),
+        );
+
+    Some(
+        col().key("session-tree-overlay").absolute(0.0, 0.0).w_full().h_full().fill(p.bg_deep.alpha(0.45)).justify_center().center_y().child(card),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn active_path_marks_ancestors_of_leaf_only() {
+        let leaf = pi_protocol::response::TreeNode {
+            entry: pi_protocol::response::Entry { id: "c".into(), ..Default::default() },
+            ..Default::default()
+        };
+        let sibling = pi_protocol::response::TreeNode {
+            entry: pi_protocol::response::Entry { id: "b".into(), ..Default::default() },
+            ..Default::default()
+        };
+        let root = pi_protocol::response::TreeNode {
+            entry: pi_protocol::response::Entry { id: "a".into(), ..Default::default() },
+            children: vec![sibling, leaf],
+            ..Default::default()
+        };
+        let mut set = std::collections::HashSet::new();
+        assert!(super::active_path(&root, Some("c"), &mut set));
+        assert!(set.contains("a") && set.contains("c") && !set.contains("b"));
+    }
+}

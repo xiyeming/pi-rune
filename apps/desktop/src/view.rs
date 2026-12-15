@@ -394,6 +394,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::tasks_ui::editor_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::git_ops::prompt_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::git_history::layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::session_tree::layer(state, cx).into_iter().fold(root, El::child);
     // The client's own confirmation card, over everything but the notices.
     let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
     // The narrow drawer, over the session column and under the menus.
@@ -1123,6 +1124,8 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             })
             .child(status_chips(state, p))
             .child(context_meter(state, p))
+            .child(session_tree_toggle(state, p))
+            .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p));
     } else {
         head = head
@@ -1136,6 +1139,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(el().grow(1.0))
             .child(context_meter(state, p))
             .child(status_chips(state, p))
+            .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p))
             .child(if queued > 0 {
                 text(format!("{queued} queued")).font(UI).color(p.muted)
@@ -1284,6 +1288,23 @@ fn session_sort_button(state: &State, p: &Pal) -> El {
 /// glyph, filled when the list is open and outlined when it is closed. It is the same control in
 /// the aside's header and in the head of a window without an aside, so the click that closes the
 /// list is the click that opens it again.
+fn session_tree_toggle(state: &State, p: &Pal) -> El {
+    let tip = crate::i18n::t("Session tree");
+    el()
+        .key("session-tree-toggle")
+        .role("button")
+        .label(tip.clone())
+        .help(tip)
+        .size(28.0, 28.0)
+        .radius(6.0)
+        .center()
+        .fill(if state.session_tree.open { p.row_active.alpha(0.35) } else { rune::Color::TRANSPARENT })
+        .hover(p.hover)
+        .hit()
+        .on_press(|s: &mut State| crate::session_tree::open(s))
+        .child(text("⑂").font(opencode_ui::style::UI_MED).color(if state.session_tree.open { p.text } else { p.icon_muted }))
+}
+
 /// Collapses or expands the right-hand Files & Git panel, mirroring the left sidebar toggle.
 fn right_sidebar_toggle(state: &State, p: &Pal) -> El {
     let open = state.git_panel.open;

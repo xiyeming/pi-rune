@@ -57,6 +57,7 @@ fn apply_response(state: &mut State, response: Response) -> bool {
         // `export_html` answers with the path it wrote. The client has no toast surface of its
         // own, so the notice rides the fault strip — it is one line, above the composer, and it
         // clears itself.
+        Some("get_tree" | "fork" | "clone") => crate::session_tree::apply_response(state, &response),
         Some("export") => {
             let path = response
                 .data

@@ -26,6 +26,7 @@ pub mod mcp;
 pub mod menu;
 pub mod palette;
 pub mod session_menu;
+pub mod session_tree;
 pub mod settings;
 pub mod pi;
 pub mod pty;
