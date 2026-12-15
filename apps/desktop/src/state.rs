@@ -225,6 +225,7 @@ pub struct State {
     /// ⌘K's box (client actions and pi's commands), when it is open.
     pub disabled_skills: std::collections::HashSet<String>,
     pub disabled_extensions: std::collections::HashSet<String>,
+    pub file_view: Option<crate::file_viewer::FileView>,
     pub git_panel: crate::git_panel::GitPanel,
     pub font_picker: Option<crate::font_picker::FontPicker>,
     pub palette: Option<crate::palette::Palette>,
@@ -329,6 +330,7 @@ impl Default for State {
             add_menu_open: false,
             disabled_skills: std::collections::HashSet::new(),
             disabled_extensions: std::collections::HashSet::new(),
+            file_view: None,
             git_panel: crate::git_panel::GitPanel::default(),
             font_picker: None,
             palette: None,

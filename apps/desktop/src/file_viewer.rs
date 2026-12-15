@@ -1,0 +1,254 @@
+//! In-app workspace file viewer: rendered Markdown & CSV tables with a source toggle, image/SVG
+//! preview, an editable `CodeEditor` with save (`Ctrl+S`), and a graceful binary placeholder.
+
+use std::path::{Path, PathBuf};
+
+use opencode_code_view::data::delimited::Table;
+use opencode_ui::palette::Pal;
+use opencode_ui::style::{UI, UI_MED};
+use rune::{El, SurfaceFit, TextEdit, col, el, row, text};
+
+use crate::state::State;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Markdown,
+    Csv,
+    Image,
+    Text,
+    Binary,
+}
+
+pub struct FileView {
+    pub rel: String,
+    pub abs: PathBuf,
+    pub kind: Kind,
+    pub edit: TextEdit,
+    pub saved_text: String,
+    pub preview: bool,
+    pub image: Option<rune::Image>,
+    pub bytes: usize,
+}
+
+impl FileView {
+    pub fn is_dirty(&self) -> bool {
+        self.edit.text != self.saved_text
+    }
+}
+
+pub fn classify(path: &Path, utf8: bool) -> Kind {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg" | "avif" => Kind::Image,
+        "md" | "markdown" if utf8 => Kind::Markdown,
+        "csv" | "tsv" if utf8 => Kind::Csv,
+        _ if utf8 => Kind::Text,
+        _ => Kind::Binary,
+    }
+}
+
+pub fn open(state: &mut State, rel: &str) -> Result<(), String> {
+    let cwd = state.cwd.as_deref().map(PathBuf::from).ok_or("no project open")?;
+    let abs = cwd.join(rel);
+    let bytes = std::fs::read(&abs).map_err(|e| format!("{rel}: {e}"))?;
+    let text = std::str::from_utf8(&bytes).ok();
+    let kind = classify(&abs, text.is_some());
+    let image = if kind == Kind::Image {
+        let cache = state.view.media.image_cache();
+        Some(cache.file(&abs, 1024.0, 1.0))
+    } else {
+        None
+    };
+    let preview = matches!(kind, Kind::Markdown | Kind::Csv);
+    state.file_view = Some(FileView {
+        rel: rel.to_owned(),
+        abs,
+        kind,
+        saved_text: text.unwrap_or_default().to_owned(),
+        edit: TextEdit::new(text.unwrap_or_default()),
+        preview,
+        image,
+        bytes: bytes.len(),
+    });
+    state.touch_chrome();
+    Ok(())
+}
+
+pub fn save(state: &mut State) {
+    let Some(view) = state.file_view.as_mut() else { return };
+    if !view.is_dirty() || matches!(view.kind, Kind::Image | Kind::Binary) {
+        return;
+    }
+    let tmp = view.abs.with_extension("pi-rune-edit.tmp");
+    let result = std::fs::write(&tmp, view.edit.text.as_bytes()).and_then(|()| std::fs::rename(&tmp, &view.abs));
+    match result {
+        Ok(()) => {
+            view.saved_text = view.edit.text.clone();
+            let rel = view.rel.clone();
+            crate::git_panel::refresh(state);
+            state.note_said("File saved", rel);
+        }
+        Err(err) => state.note_fault(format!("save: {err}"), None),
+    }
+    state.touch_chrome();
+}
+
+pub fn body(state: &State, p: &Pal) -> El {
+    let Some(view) = state.file_view.as_ref() else {
+        return el().w_full().h_full();
+    };
+    let kit = opencode_ui::palette::kit(p);
+    let src = view.edit.text.as_str();
+    match view.kind {
+        Kind::Image => {
+            let canvas = row().w_full().h_full().justify_center().center_y();
+            match view.image.as_ref() {
+                Some(image) => canvas.child(
+                    el()
+                        .key("file-image")
+                        .w_full()
+                        .h_full()
+                        .padding(12.0)
+                        .pixels_fit(image.pixels(), SurfaceFit::Fit),
+                ),
+                None => canvas.child(text(crate::i18n::t("Could not decode image")).font(UI).color(p.muted)),
+            }
+        }
+        Kind::Markdown if view.preview => col()
+            .key("file-md-preview")
+            .w_full()
+            .h_full()
+            .scroll(rune::ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .w_full()
+                    .max_w(760.0)
+                    .px(28.0)
+                    .py(20.0)
+                    .child(rune_kit::markdown::Markdown::borrowed().build_str(&kit, src)),
+            ),
+        Kind::Csv if view.preview => match Table::parse(&view.rel, src) {
+            Some(table) => {
+                let widths = table.widths();
+                let mut grid = col().key("file-csv-grid").gap(0.0).padding(10.0);
+                let rows = table.shown().min(500);
+                for r in 0..rows {
+                    let mut line = row().key(format!("csv-r-{r}")).gap(0.0);
+                    for c in 0..table.columns {
+                        let w = (widths.get(c).copied().unwrap_or(12) as f32 * 7.5).clamp(72.0, 260.0);
+                        let header = r == 0;
+                        line = line.child(
+                            el()
+                                .key(format!("csv-c-{r}-{c}"))
+                                .w(w)
+                                .min_h(26.0)
+                                .px(8.0)
+                                .py(4.0)
+                                .fill(if header { p.layer2 } else if r % 2 == 0 { p.layer1.alpha(0.4) } else { rune::Color::TRANSPARENT })
+                                .border(0.5, p.border)
+                                .child(
+                                    text(table.cell(r, c).unwrap_or(""))
+                                        .font(if header { UI_MED } else { UI })
+                                        .color(if header { p.text } else { p.muted })
+                                        .wrap(),
+                                ),
+                        );
+                    }
+                    grid = grid.child(line);
+                }
+                col()
+                    .key("file-csv-preview")
+                    .w_full()
+                    .h_full()
+                    .scroll(rune::ScrollSpec { stick_bottom: false })
+                    .child(grid)
+            }
+            None => text(crate::i18n::t("Could not parse table")).font(UI).color(p.muted).padding(16.0),
+        },
+        Kind::Binary => col()
+            .key("file-binary")
+            .w_full()
+            .h_full()
+            .justify_center()
+            .items_center()
+            .gap(6.0)
+            .child(text(crate::i18n::t("Binary file")).font(UI_MED).color(p.text))
+            .child(text(format!("{} bytes", view.bytes)).font(UI).color(p.muted)),
+        _ => col()
+            .key("file-code-editor")
+            .w_full()
+            .h_full()
+            .padding(6.0)
+            .child(
+                rune_kit::code_editor::CodeEditor::new(&view.edit)
+                    .tab_width(4)
+                    .indent_with_tab(true)
+                    .highlight_active_line(true)
+                    .build(&kit),
+            ),
+    }
+}
+
+pub fn header_actions(state: &State, p: &Pal) -> Vec<El> {
+    let Some(view) = state.file_view.as_ref() else { return Vec::new() };
+    let mut out = Vec::new();
+    if matches!(view.kind, Kind::Markdown | Kind::Csv) {
+        let preview = view.preview;
+        out.push(
+            row()
+                .key("file-view-mode")
+                .h(26.0)
+                .px(10.0)
+                .center_y()
+                .radius(6.0)
+                .fill(p.layer2)
+                .border(1.0, p.border)
+                .hover(p.hover)
+                .hit()
+                .on_press(|s: &mut State| {
+                    if let Some(v) = s.file_view.as_mut() {
+                        v.preview = !v.preview;
+                    }
+                    s.touch_chrome();
+                })
+                .child(text(if preview { crate::i18n::t("Source") } else { crate::i18n::t("Preview") }).font(UI).color(p.text)),
+        );
+    }
+    if !matches!(view.kind, Kind::Image | Kind::Binary) {
+        let dirty = view.is_dirty();
+        out.push(
+            row()
+                .key("file-save")
+                .h(26.0)
+                .px(10.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if dirty { p.accent } else { p.layer2 })
+                .hover(p.hover)
+                .hit()
+                .on_press(|s: &mut State| save(s))
+                .child(
+                    text(if dirty { crate::i18n::t("Save (Ctrl+S)") } else { crate::i18n::t("Saved") })
+                        .font(UI)
+                        .color(if dirty { p.bg_base } else { p.muted }),
+                ),
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn classifies_markdown_csv_images_and_binary() {
+        use super::Kind;
+        assert_eq!(super::classify(Path::new("a.md"), true), Kind::Markdown);
+        assert_eq!(super::classify(Path::new("a.csv"), true), Kind::Csv);
+        assert_eq!(super::classify(Path::new("a.svg"), true), Kind::Image);
+        assert_eq!(super::classify(Path::new("a.png"), false), Kind::Image);
+        assert_eq!(super::classify(Path::new("a.rs"), true), Kind::Text);
+        assert_eq!(super::classify(Path::new("a.zip"), false), Kind::Binary);
+    }
+}

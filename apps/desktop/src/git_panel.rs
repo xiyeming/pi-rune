@@ -226,14 +226,9 @@ pub fn toggle(state: &mut State) {
 }
 
 fn open_source(state: &mut State, rel: &str) {
-    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
-    let Ok(content) = std::fs::read_to_string(cwd.join(rel)) else {
-        state.note_fault(format!("Cannot read {rel} as text"), None);
-        return;
-    };
-    state.git_panel.source = Some(CodeDocState::new(rel.to_owned(), &content));
-    state.git_panel.source_title = rel.to_owned();
-    state.touch_chrome();
+    if let Err(err) = crate::file_viewer::open(state, rel) {
+        state.note_fault(err, None);
+    }
 }
 
 fn open_diff(state: &mut State, path: &str) {
@@ -274,7 +269,17 @@ fn switch_branch(state: &mut State, tx: &mut Tx) {
 }
 
 pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> Option<bool> {
+    let is_s = matches!(&ev.key, Key::Command('s')) || matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("s"));
+    if ev.mods.ctrl && is_s && state.file_view.is_some() {
+        crate::file_viewer::save(state);
+        return Some(true);
+    }
     if ev.key == Key::Escape {
+        if state.file_view.is_some() {
+            state.file_view = None;
+            state.touch_chrome();
+            return Some(true);
+        }
         if state.git_panel.source.is_some() {
             state.git_panel.source = None;
             state.touch_chrome();
@@ -562,6 +567,54 @@ fn viewer_modal(
 }
 
 pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
+    if let Some(view) = state.file_view.as_ref() {
+        let pal = crate::view::palette();
+        let p = &*pal;
+        let win = cx.layout_size("window").unwrap_or([1100.0, 760.0]);
+        let title = if view.is_dirty() { format!("{} •", view.rel) } else { view.rel.clone() };
+        let mut actions = crate::file_viewer::header_actions(state, p);
+        actions.push(
+            row()
+                .key("file-view-close")
+                .w(22.0)
+                .h(22.0)
+                .justify_center()
+                .center_y()
+                .pb(3.0)
+                .radius(5.0)
+                .hover(p.hover)
+                .hit()
+                .on_press(|s: &mut State| { s.file_view = None; s.touch_chrome(); })
+                .child(text("×").font(UI).color(p.muted)),
+        );
+        let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
+            .key("file-view-card")
+            .role("dialog")
+            .label(title.clone())
+            .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.file_view = None; s.touch_chrome(); })
+            .child(
+                row()
+                    .key("file-view-head")
+                    .w_full()
+                    .h(38.0)
+                    .pl(12.0)
+                    .pr(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(text(title).font(UI_MED).color(p.text).grow(1.0).shrink().truncate_fade())
+                    .children(actions),
+            )
+            .child(col().key("file-view-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(state, p)));
+        let children = sized_modal("file-view-modal", p, DialogSize::XLarge, Fit::Fixed, win, card);
+        return Some(
+            col()
+                .key("file-view-overlay")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .children(children),
+        );
+    }
     if let Some(doc) = state.git_panel.source.as_ref() {
         let viewer = CodeViewer::new(
             "git-source-viewer",
