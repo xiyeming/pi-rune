@@ -384,7 +384,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.note_fault(format!("cannot write to pi: {error}"), retry_in);
             }
             Note::FrameRejected { error } | Note::RecordRejected { error } => {
-                state.note_fault(format!("bad record: {error}"), None);
+                state.note_fault(format!("{}: {error}", crate::i18n::t("bad record")), None);
             }
         }
     }

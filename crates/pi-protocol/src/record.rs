@@ -97,7 +97,11 @@ impl Response {
 /// [ProtocolError::Json] means the pipe carried something that is not JSON at all — a real fault,
 /// so it is reported rather than skipped. Everything that *is* JSON ends up in a variant.
 pub fn decode(line: &str) -> Result<Record, ProtocolError> {
-    let value: Value = serde_json::from_str(line).map_err(|e| ProtocolError::Json(e.to_string()))?;
+    // Tool results from MCP servers or nested JSON payloads can exceed serde_json's default
+    // 128-level recursion limit; lift it for wire decoding.
+    let mut de = serde_json::Deserializer::from_str(line);
+    de.disable_recursion_limit();
+    let value: Value = Value::deserialize(&mut de).map_err(|e| ProtocolError::Json(e.to_string()))?;
     if !value.is_object() {
         return Err(ProtocolError::NotObject);
     }
@@ -174,5 +178,18 @@ mod tests {
         let Record::ExtensionUi(req) = r else { panic!("not a ui request") };
         assert_eq!(req.id, "u1");
         assert_eq!(req.method, crate::ui::UiMethod::Confirm);
+    }
+}
+
+#[cfg(test)]
+mod deep_nesting_tests {
+    #[test]
+    fn decodes_records_nested_beyond_128_levels() {
+        let mut nested = serde_json::json!("leaf");
+        for _ in 0..200 {
+            nested = serde_json::json!({ "child": nested });
+        }
+        let line = serde_json::json!({ "type": "message_start", "message": { "role": "assistant", "content": nested } }).to_string();
+        assert!(super::decode(&line).is_ok());
     }
 }
