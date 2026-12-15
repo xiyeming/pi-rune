@@ -47,7 +47,9 @@ pub const COMMAND_QUEUE: usize = 256;
 
 /// Worker threads do no deep recursion (a read loop, a write loop, a `try_wait` poll), so they do
 /// not need the 2 MiB default stack.
-const THREAD_STACK: usize = 256 * 1024;
+// 8 MiB: the stdout reader recursively deserializes (and drops) nested JSON records;
+// 256 KiB overflowed the stack on deep records in debug builds.
+const THREAD_STACK: usize = 8 * 1024 * 1024;
 
 /// How many lifecycle notes may wait for the UI thread.
 ///

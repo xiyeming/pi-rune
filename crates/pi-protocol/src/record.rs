@@ -97,8 +97,38 @@ impl Response {
 /// [ProtocolError::Json] means the pipe carried something that is not JSON at all — a real fault,
 /// so it is reported rather than skipped. Everything that *is* JSON ends up in a variant.
 pub fn decode(line: &str) -> Result<Record, ProtocolError> {
-    // Tool results from MCP servers or nested JSON payloads can exceed serde_json's default
-    // 128-level recursion limit; lift it for wire decoding.
+    // Tool results from MCP servers can exceed serde_json's default 128-level recursion limit,
+    // but unbounded recursion overflows the reader thread's stack. Bound nesting to a safe depth
+    // before lifting serde_json's limit.
+    const MAX_DEPTH: usize = 512;
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' | '[' => {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+                if max_depth > MAX_DEPTH {
+                    return Err(ProtocolError::Json("nested JSON exceeds depth limit".into()));
+                }
+            }
+            '}' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
     let mut de = serde_json::Deserializer::from_str(line);
     de.disable_recursion_limit();
     let value: Value = Value::deserialize(&mut de).map_err(|e| ProtocolError::Json(e.to_string()))?;
@@ -183,6 +213,16 @@ mod tests {
 
 #[cfg(test)]
 mod deep_nesting_tests {
+    #[test]
+    fn rejects_pathological_nesting_without_overflowing() {
+        let mut nested = serde_json::json!("leaf");
+        for _ in 0..600 {
+            nested = serde_json::json!({ "c": nested });
+        }
+        let line = serde_json::json!({ "type": "message_start", "message": nested }).to_string();
+        assert!(super::decode(&line).is_err());
+    }
+
     #[test]
     fn decodes_records_nested_beyond_128_levels() {
         let mut nested = serde_json::json!("leaf");
