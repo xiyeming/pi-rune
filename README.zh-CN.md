@@ -17,7 +17,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | **会话时间线** | 复用 OpenCode 自己的 `session-view`：流式排字、折叠、工具行、压缩/重试/中断行、用量脚注、跳到底部 |
 | **输入框** | 参考实现的 composer：附件 chip、路径 pill、`/` `@` `+` 菜单、`!` shell 模式、模型与推理档选择器 |
 | **会话列表** | 扫描 `~/.pi/agent/sessions/--<cwd>--`：筛选、排序（更新时间/创建时间/名称 × 正序倒序）、拖动排序、右键菜单（打开、重命名、导出 HTML、复制路径、隐藏、删除）、隐藏可 Undo |
-| **项目** | `pi` 子进程的 `cwd` 就是项目；切换即重启子进程；列表存 `~/.config/pi-client/projects.json`；没有项目时是欢迎页 |
+| **项目** | `pi` 子进程的 `cwd` 就是项目；切换即重启子进程；列表存 `~/.config/pi-rune/projects.json`；没有项目时是欢迎页 |
 | **扩展 UI** | `confirm`/`select`/`input`/`editor` 对话框（可用按钮回答的进 dock），以及 fire-and-forget 的 `notify` → 通知、`setStatus` → 表头 chip、`setWidget` → 输入框上下卡片、`setTitle`、`set_editor_text` |
 | **通知** | 参考实现的通知栈，按钮可直接打开导出的文件（`tx.open_path`）、恢复被隐藏的会话 |
 | **命令面板** | ⌘K / ⇧⌘P：客户端动作 + pi 的 `get_commands`，带排序（前缀 > 词首 > 紧凑子序列） |
@@ -112,7 +112,6 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 
 接下来：
 
-- **工程化** —— 终端拖动零重建（`Live`）、`LICENSE`、CI、`pi-client` → `pi-rune` 配置目录迁移。
 
 ## 文档
 
@@ -121,3 +120,7 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 - [docs/dialog.md](docs/dialog.md) · [中文](docs/dialog.zh-CN.md) —— dock 与对话框的设计
 - [docs/memory.md](docs/memory.md) —— 有界容器与它们的守卫
 - [docs/projects-plan.md](docs/projects-plan.md) —— 项目功能的设计草图与后续设置中心计划
+
+## License / 许可证
+
+[MIT](LICENSE) © 2026 xiyeming. Reused `opencode-rune` crates are MIT licensed.

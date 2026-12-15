@@ -66,14 +66,38 @@ impl Projects {
     }
 }
 
-/// Where the list lives: `$XDG_CONFIG_HOME/pi-client/projects.json`, else under `~/.config`.
+/// Where client configuration lives: `$XDG_CONFIG_HOME/pi-rune`, else `~/.config/pi-rune`.
+/// On first launch after the rename, copies files from the legacy `pi-client` directory
+/// (leaving the legacy directory intact so older builds still find their settings).
 pub fn config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_default();
-    base.join("pi-client")
+    let next = base.join("pi-rune");
+    let legacy = base.join("pi-client");
+    if !next.exists() && legacy.is_dir() {
+        let _ = migrate_config_dir(&legacy, &next);
+    }
+    next
+}
+
+fn migrate_config_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".tmp") || name.ends_with(".bad") {
+                continue;
+            }
+            std::fs::copy(&path, to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn path_in(dir: &Path) -> PathBuf {
@@ -270,5 +294,23 @@ mod tests {
         assert!(error.contains("not a directory"), "{error}");
         assert!(check_dir(&dir).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod config_migration_tests {
+    #[test]
+    fn copies_settings_but_skips_temp_files() {
+        let base = std::env::temp_dir().join(format!("pi-rune-cfg-{}", std::process::id()));
+        let from = base.join("pi-client");
+        let to = base.join("pi-rune");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("settings.json"), "{}").unwrap();
+        std::fs::write(from.join("settings.json.tmp"), "partial").unwrap();
+        super::migrate_config_dir(&from, &to).unwrap();
+        assert!(to.join("settings.json").is_file());
+        assert!(!to.join("settings.json.tmp").exists());
+        assert!(from.join("settings.json").is_file(), "legacy directory is left intact");
+        std::fs::remove_dir_all(base).ok();
     }
 }

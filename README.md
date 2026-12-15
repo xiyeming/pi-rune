@@ -17,7 +17,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | **Transcript** | OpenCode's own `session-view` timeline: streamed reveal, disclosures, tool rows, compaction/retry/interrupt rows, usage footer, jump-to-latest |
 | **Composer** | the reference's composer: attachment chips, path pills, `/` and `@` and `+` menus, `!` shell mode, model & thinking-level pickers |
 | **Sessions** | swimlane over `~/.pi/agent/sessions/--<cwd>--`: filter, sort (updated / created / name × ascent), drag to reorder, right-click menu (open, rename, export HTML, copy path, hide, delete), hide with Undo |
-| **Projects** | the `pi` child's `cwd` is the project; switch restarts the child; list remembered in `~/.config/pi-client/projects.json`; welcome page when none is open |
+| **Projects** | the `pi` child's `cwd` is the project; switch restarts the child; list remembered in `~/.config/pi-rune/projects.json`; welcome page when none is open |
 | **Extension UI** | `confirm`/`select`/`input`/`editor` dialogs (docks for answerable ones), plus fire-and-forget `notify` → notices, `setStatus` → header chips, `setWidget` → cards above/below the composer, `setTitle`, `set_editor_text` |
 | **Notices** | the reference's toast stack, with notice buttons that open exported files (`tx.open_path`) and restore hidden rows |
 | **Command palette** | ⌘K / ⇧⌘P: client actions + pi's `get_commands`, ranked (prefix > word start > tight subsequence) |
@@ -120,7 +120,6 @@ Recently landed:
 
 Next:
 
-- **Engineering** — zero-rebuild terminal drag (`Live`), `LICENSE`, CI, `pi-client` → `pi-rune` config migration.
 
 ## Docs
 
@@ -128,3 +127,7 @@ Next:
 - [docs/reuse.md](docs/reuse.md) · [中文](docs/reuse.zh-CN.md) — what is reused from opencode-rune and why
 - [docs/dialog.md](docs/dialog.md) · [中文](docs/dialog.zh-CN.md) — the dock/dialog design
 - [docs/memory.md](docs/memory.md) — bounded containers and their guards (中文)
+
+## License / 许可证
+
+[MIT](LICENSE) © 2026 xiyeming. Reused `opencode-rune` crates are MIT licensed.

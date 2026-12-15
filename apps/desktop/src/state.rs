@@ -208,6 +208,9 @@ pub struct State {
     pub terminal_sel_anchor: Option<(u16, u16)>,
     pub terminal_scroll_px: f32,
     pub terminal_drag_start: Option<f32>,
+    /// Display-rate bindings for zero-rebuild terminal splitter drags.
+    pub terminal_w_live: rune::Live<f32>,
+    pub terminal_h_live: rune::Live<f32>,
     pub terminal_drag_start_h: Option<f32>,
     /// The terminal has the keyboard (a press inside the panel takes it; a key reaching the
     /// composer hands it back).
@@ -338,6 +341,8 @@ impl Default for State {
             terminal_sel_anchor: None,
             terminal_scroll_px: 0.0,
             terminal_drag_start: None,
+            terminal_w_live: rune::Live::new(420.0),
+            terminal_h_live: rune::Live::new(264.5),
             terminal_drag_start_h: None,
             settings_page: None,
             session_sort: crate::sessions::Sort::default(),

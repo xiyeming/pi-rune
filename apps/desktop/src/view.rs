@@ -231,6 +231,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         // so the terminal's bottom edge keeps the exact same 8 pt inset as the session card.
         let max_h = (win[1] - 240.0 - 3.0 * SHELL_INSET).max(164.5);
         let term_h = state.prefs.terminal_height.clamp(164.5, max_h);
+        if state.terminal_drag_start_h.is_none() {
+            state.terminal_h_live.set(term_h);
+        }
         col()
             .w_full()
             .h_full()
@@ -243,20 +246,22 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .h(SHELL_INSET)
                     .hover(p.accent.alpha(0.45))
                     .hit()
-                    .on_drag(move |s: &mut State, drag, _tx| match drag.phase {
+                    .on_drag(move |s: &mut State, drag, tx: &mut Tx| match drag.phase {
                         rune::Phase::Down => {
-                            s.terminal_drag_start_h = Some(term_h);
+                            s.terminal_drag_start_h = Some(s.terminal_h_live.get());
                         }
                         rune::Phase::Move => {
                             if let Some(start) = s.terminal_drag_start_h {
-                                s.prefs.terminal_height =
-                                    (start - drag.dy).round().clamp(164.5, max_h);
-                                s.touch_chrome();
+                                let h = (start - drag.dy).round().clamp(164.5, max_h);
+                                s.terminal_h_live.set(h);
+                                tx.live_only();
                             }
                         }
                         rune::Phase::Up => {
                             s.terminal_drag_start_h = None;
+                            s.prefs.terminal_height = s.terminal_h_live.get();
                             crate::settings::save_prefs(s);
+                            s.touch_chrome();
                         }
                     }),
             )
@@ -264,8 +269,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 col()
                     .key("terminal-slot-bottom")
                     .w_full()
-                    .h(term_h)
-                    .min_h(0.0)
+                    .live_height(&state.terminal_h_live)
                     .children(crate::term::panel(state, p, win, cx)),
             )
     } else {
@@ -278,6 +282,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let aside_w = if aside { SIDEBAR_W } else { 0.0 };
     let term_room = (win[0] - aside_w - MIN_SESSION_W - 3.0 * SHELL_INSET).clamp(200.0, 720.0);
     let term_w = state.prefs.terminal_width.clamp(200.0, term_room);
+    if state.terminal_drag_start.is_none() {
+        state.terminal_w_live.set(term_w);
+    }
     let shell = row()
         .key("shell")
         .w_full()
@@ -299,7 +306,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                         // Overlap the grab strip into the gap so the visible gap between the
                         // session column and the terminal is the same 8 pt as between sidebar
                         // and session column (it used to be 8 + 8 = 16 pt).
-                        .w(term_w)
+                        .live_width(&state.terminal_w_live)
                         .h_full()
                         .child(
                             rune::el()
@@ -309,20 +316,23 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                                 .h_full()
                                 .hover(p.accent.alpha(0.45))
                                 .hit()
-                                .on_drag(move |s: &mut State, drag, _tx| match drag.phase {
+                                .on_drag(move |s: &mut State, drag, tx: &mut Tx| match drag.phase {
                                     rune::Phase::Down => {
-                                        s.terminal_drag_start = Some(term_w);
+                                        s.terminal_drag_start = Some(s.terminal_w_live.get());
                                     }
                                     rune::Phase::Move => {
                                         if let Some(start) = s.terminal_drag_start {
-                                            s.prefs.terminal_width =
-                                                (start - drag.dx).round().clamp(200.0, term_room);
-                                            s.touch_chrome();
+                                            // Live width + `live_only`: zero `view()` rebuilds per pixel.
+                                            let w = (start - drag.dx).round().clamp(200.0, term_room);
+                                            s.terminal_w_live.set(w);
+                                            tx.live_only();
                                         }
                                     }
                                     rune::Phase::Up => {
                                         s.terminal_drag_start = None;
+                                        s.prefs.terminal_width = s.terminal_w_live.get();
                                         crate::settings::save_prefs(s);
+                                        s.touch_chrome();
                                     }
                                 }),
                         )
