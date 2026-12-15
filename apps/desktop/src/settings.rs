@@ -1426,28 +1426,55 @@ fn appearance(state: &State, p: &Pal) -> El {
         ));
     }
 
-    let mut backgrounds = row().key("background-chips").gap(4.0).center_y();
-    for mode in Background::ALL {
-        backgrounds = backgrounds.child(chip(
-            p,
-            &format!("background-{}", mode.id()),
-            &crate::i18n::t(mode.label()),
-            state.prefs.background == mode,
-            move |s, _tx| {
-                s.prefs.background = mode;
-                // Background presets and custom image/video media are mutually exclusive:
-                // picking a preset stops and clears any media ground so it cannot cover the shader.
-                if s.prefs.background_media.is_some() || s.background_media.is_some() {
-                    s.prefs.background_media = None;
-                    crate::background::clear(s);
-                }
-                crate::settings::save_prefs(s);
-                s.touch_chrome();
-            },
-        ));
-    }
+    // Eleven presets do not fit as chips in a settings row; the current one opens a menu.
+    let backgrounds = row()
+        .key("background-select")
+        .role("button")
+        .label(crate::i18n::t("Background"))
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(6.0)
+        .fill(p.layer2.alpha(0.55))
+        .hover(p.hover)
+        .hit()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            let mut menu = opencode_ui::popup::Menu::new(crate::i18n::t("Background"));
+            for mode in Background::ALL {
+                menu = menu.item(
+                    opencode_ui::popup::Item::new(mode.id(), crate::i18n::t(mode.label()))
+                        .checked(s.prefs.background == mode),
+                );
+            }
+            opencode_ui::popup::open_drawn(
+                s,
+                menu,
+                opencode_ui::popup::PopupAnchor::Key("background-select".into()),
+                tx,
+                |s, picked, _tx| {
+                    let Some(mode) = picked.and_then(Background::parse) else {
+                        return;
+                    };
+                    if s.prefs.background == mode {
+                        return;
+                    }
+                    s.prefs.background = mode;
+                    // Background presets and custom image/video media are mutually exclusive:
+                    // picking a preset stops and clears any media ground so it cannot cover the shader.
+                    if s.prefs.background_media.is_some() || s.background_media.is_some() {
+                        s.prefs.background_media = None;
+                        crate::background::clear(s);
+                    }
+                    crate::settings::save_prefs(s);
+                    s.touch_chrome();
+                },
+            );
+        })
+        .child(text(crate::i18n::t(state.prefs.background.label())).font(opencode_ui::style::UI).color(p.text))
+        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 14.0).color(p.muted));
 
-    let mut rows = vec![
+    let mut theme_rows = vec![
         setting(
             p,
             "theme",
@@ -1465,19 +1492,20 @@ fn appearance(state: &State, p: &Pal) -> El {
             backgrounds,
         ),
     ];
+    let mut display_rows = Vec::new();
     let font_button = |key: &'static str, kind: crate::font_picker::FontKind, current: &str| {
         let label = if current.is_empty() { "Default".to_owned() } else { current.to_owned() };
         chip(p, key, &format!("{label} ▾"), true, move |s, _tx| crate::font_picker::open(s, kind))
     };
-    rows.push(setting(p, "ui-font", &crate::i18n::t("Interface font"), &crate::i18n::t("Customises the font used across the interface."),
+    display_rows.push(setting(p, "ui-font", &crate::i18n::t("Interface font"), &crate::i18n::t("Customises the font used across the interface."),
         font_button("ui-font", crate::font_picker::FontKind::Ui, &state.prefs.ui_font)));
-    rows.push(setting(p, "code-font", &crate::i18n::t("Code font"), &crate::i18n::t("Customises the font used for code blocks and tool output."),
+    display_rows.push(setting(p, "code-font", &crate::i18n::t("Code font"), &crate::i18n::t("Customises the font used for code blocks and tool output."),
         font_button("code-font", crate::font_picker::FontKind::Code, &state.prefs.code_font)));
-    rows.push(setting(p, "terminal-font", &crate::i18n::t("Terminal font"), &crate::i18n::t("Customises the font used by the terminal panel."),
+    display_rows.push(setting(p, "terminal-font", &crate::i18n::t("Terminal font"), &crate::i18n::t("Customises the font used by the terminal panel."),
         font_button("terminal-font", crate::font_picker::FontKind::Terminal, &state.prefs.terminal_font)));
     let kit = opencode_ui::palette::kit(p);
     let size = state.prefs.terminal_font_size;
-    rows.push(setting(
+    display_rows.push(setting(
         p,
         "terminal-font-size",
         &crate::i18n::t("Terminal font size"),
@@ -1501,8 +1529,9 @@ fn appearance(state: &State, p: &Pal) -> El {
             s.touch_chrome();
         }));
     }
-    rows.push(setting(p, "ui-zoom", &crate::i18n::t("Zoom"), &crate::i18n::t("Scales text and controls throughout the app."), zoom_chips));
+    display_rows.push(setting(p, "ui-zoom", &crate::i18n::t("Zoom"), &crate::i18n::t("Scales text and controls throughout the app."), zoom_chips));
     let kit = opencode_ui::palette::kit(p);
+    let mut code_rows = Vec::new();
     let mut follow_chips = row().key("code-follow-theme").gap(4.0).center_y();
     for on in [true, false] {
         follow_chips = follow_chips.child(chip(p, &format!("code-follow-{on}"), &crate::i18n::t(if on { "Follow theme" } else { "Custom colour" }), state.prefs.code_follow_theme == on, move |s, _tx| {
@@ -1511,7 +1540,7 @@ fn appearance(state: &State, p: &Pal) -> El {
             s.touch_chrome();
         }));
     }
-    rows.push(setting(p, "code-follow-theme", &crate::i18n::t("Code background"), &crate::i18n::t("Follow the light/dark theme, or pick a custom code surface below."), follow_chips));
+    code_rows.push(setting(p, "code-follow-theme", &crate::i18n::t("Code background"), &crate::i18n::t("Follow the light/dark theme, or pick a custom code surface below."), follow_chips));
     if !state.prefs.code_follow_theme {
         let mut swatches = row().key("code-hex-chips").gap(4.0).center_y();
         for hex in ["#1e1e24", "#0d1117", "#f8f8f2", "#ffffff"] {
@@ -1522,7 +1551,7 @@ fn appearance(state: &State, p: &Pal) -> El {
                 s.touch_chrome();
             }));
         }
-        rows.push(setting(p, "code-hex", &crate::i18n::t("Code colour"), &crate::i18n::t("Custom background colour for the file and code viewer."), swatches));
+        code_rows.push(setting(p, "code-hex", &crate::i18n::t("Code colour"), &crate::i18n::t("Custom background colour for the file and code viewer."), swatches));
     }
     let code_slider = |key: &'static str, v: f32, range: std::ops::RangeInclusive<f32>, unit: &'static str, set: fn(&mut State, f32)| {
         rune_kit::Slider::new(key, v)
@@ -1533,8 +1562,8 @@ fn appearance(state: &State, p: &Pal) -> El {
             .on_change(move |s: &mut State, val, _| { set(s, val); crate::settings::save_prefs(s); s.touch_chrome(); })
             .build(&kit)
     };
-    rows.push(setting(p, "code-alpha", &crate::i18n::t("Code opacity"), &crate::i18n::t("Opacity of the file and code viewer surface."), code_slider("code-alpha", state.prefs.code_alpha, 0.3..=1.0, "%", |s, v| s.prefs.code_alpha = v)));
-    rows.push(setting(p, "code-blur", &crate::i18n::t("Code backdrop blur"), &crate::i18n::t("Backdrop blur behind the file and code viewer."), code_slider("code-blur", state.prefs.code_blur, 0.0..=40.0, "", |s, v| s.prefs.code_blur = v)));
+    code_rows.push(setting(p, "code-alpha", &crate::i18n::t("Code opacity"), &crate::i18n::t("Opacity of the file and code viewer surface."), code_slider("code-alpha", state.prefs.code_alpha, 0.3..=1.0, "%", |s, v| s.prefs.code_alpha = v)));
+    code_rows.push(setting(p, "code-blur", &crate::i18n::t("Code backdrop blur"), &crate::i18n::t("Backdrop blur behind the file and code viewer."), code_slider("code-blur", state.prefs.code_blur, 0.0..=40.0, "", |s, v| s.prefs.code_blur = v)));
     if state.prefs.background.is_effect() {
         let kit = opencode_ui::palette::kit(p);
         let fx_slider = |key: &'static str, v: f32, range: std::ops::RangeInclusive<f32>, set: fn(&mut State, f32)| {
@@ -1546,8 +1575,8 @@ fn appearance(state: &State, p: &Pal) -> El {
                 .on_change(move |s: &mut State, val, _| { set(s, val); crate::settings::save_prefs(s); s.touch_chrome(); })
                 .build(&kit)
         };
-        rows.push(setting(p, "effect-speed", &crate::i18n::t("Effect speed"), &crate::i18n::t("Animation speed multiplier for the selected background preset."), fx_slider("effect-speed", state.prefs.effect_speed, 0.0..=3.0, |s, v| s.prefs.effect_speed = v)));
-        rows.push(setting(p, "effect-intensity", &crate::i18n::t("Effect intensity"), &crate::i18n::t("Colour and contrast strength of the selected background preset."), fx_slider("effect-intensity", state.prefs.effect_intensity, 0.1..=1.5, |s, v| s.prefs.effect_intensity = v)));
+        theme_rows.push(setting(p, "effect-speed", &crate::i18n::t("Effect speed"), &crate::i18n::t("Animation speed multiplier for the selected background preset."), fx_slider("effect-speed", state.prefs.effect_speed, 0.0..=3.0, |s, v| s.prefs.effect_speed = v)));
+        theme_rows.push(setting(p, "effect-intensity", &crate::i18n::t("Effect intensity"), &crate::i18n::t("Colour and contrast strength of the selected background preset."), fx_slider("effect-intensity", state.prefs.effect_intensity, 0.1..=1.5, |s, v| s.prefs.effect_intensity = v)));
     }
     if matches!(state.prefs.background, Background::Starfield | Background::Warp) {
         let kit = opencode_ui::palette::kit(p);
@@ -1564,21 +1593,21 @@ fn appearance(state: &State, p: &Pal) -> El {
                 })
                 .build(&kit)
         };
-        rows.push(setting(
+        theme_rows.push(setting(
             p,
             "star-hue",
             &crate::i18n::t("Star hue"),
             &crate::i18n::t("0 red · 30 orange · 60 yellow · 120 green · 180 cyan · 217 blue · 270 purple · 330 pink"),
             slider("star-hue", hue, 0.0..=360.0, 1.0, "°", |s, v| s.prefs.star_hue = v),
         ));
-        rows.push(setting(
+        theme_rows.push(setting(
             p,
             "star-sat",
             &crate::i18n::t("Saturation"),
             &crate::i18n::t("How colourful the stars are."),
             slider("star-sat", state.prefs.star_sat, 0.0..=100.0, 1.0, "%", |s, v| s.prefs.star_sat = v),
         ));
-        rows.push(setting(
+        theme_rows.push(setting(
             p,
             "star-light",
             &crate::i18n::t("Lightness"),
@@ -1586,7 +1615,7 @@ fn appearance(state: &State, p: &Pal) -> El {
             slider("star-light", state.prefs.star_light, 0.0..=100.0, 1.0, "%", |s, v| s.prefs.star_light = v),
         ));
         if state.prefs.background == Background::Warp {
-            rows.push(setting(
+            theme_rows.push(setting(
                 p,
                 "star-zoom",
                 &crate::i18n::t("Zoom speed"),
@@ -1595,26 +1624,8 @@ fn appearance(state: &State, p: &Pal) -> El {
             ));
         }
     }
-    let dim = state.prefs.background_dim;
-    let dim_slider = rune_kit::Slider::new("background-dim", dim * 100.0)
-        .range(0.0..=(BACKGROUND_DIM_MAX * 100.0))
-        .step(1.0)
-        .width(220.0)
-        .value_text(format!("{:.0}%", dim * 100.0))
-        .on_change(|s: &mut State, value, _committed| {
-            s.prefs.background_dim = value / 100.0;
-            crate::settings::save_prefs(s);
-        })
-        .build(&opencode_ui::palette::kit(p));
-    rows.push(setting(
-        p,
-        "background-dim",
-        &crate::i18n::t("Dim the background"),
-        &crate::i18n::t("Darkens the ground under the panels so text keeps its contrast."),
-        dim_slider,
-    ));
     if state.prefs.background != Background::Theme {
-        rows.push(setting(
+        theme_rows.push(setting(
             p,
             "background-colour",
             &crate::i18n::t(if state.prefs.background == Background::Gradient
@@ -1633,7 +1644,7 @@ fn appearance(state: &State, p: &Pal) -> El {
     if state.prefs.background == Background::Gradient
         || state.prefs.background == Background::Pulse
     {
-        rows.push(setting(
+        theme_rows.push(setting(
             p,
             "background-to",
             &crate::i18n::t("Bottom colour"),
@@ -1658,7 +1669,7 @@ fn appearance(state: &State, p: &Pal) -> El {
                 crate::settings::save_prefs(s);
             })
             .build(&opencode_ui::palette::kit(p));
-        rows.push(setting(
+        theme_rows.push(setting(
             p,
             "background-angle",
             &crate::i18n::t("Gradient direction"),
@@ -1681,7 +1692,7 @@ fn appearance(state: &State, p: &Pal) -> El {
                 crate::settings::save_prefs(s);
             })
             .build(&opencode_ui::palette::kit(p));
-        rows.push(setting(
+        theme_rows.push(setting(
             p,
             "background-speed",
             &crate::i18n::t("Breathing speed"),
@@ -1689,6 +1700,24 @@ fn appearance(state: &State, p: &Pal) -> El {
             speed,
         ));
     }
+    let dim = state.prefs.background_dim;
+    let dim_slider = rune_kit::Slider::new("background-dim", dim * 100.0)
+        .range(0.0..=(BACKGROUND_DIM_MAX * 100.0))
+        .step(1.0)
+        .width(220.0)
+        .value_text(format!("{:.0}%", dim * 100.0))
+        .on_change(|s: &mut State, value, _committed| {
+            s.prefs.background_dim = value / 100.0;
+            crate::settings::save_prefs(s);
+        })
+        .build(&opencode_ui::palette::kit(p));
+    theme_rows.push(setting(
+        p,
+        "background-dim",
+        &crate::i18n::t("Dim the background"),
+        &crate::i18n::t("Darkens the ground under the panels so text keeps its contrast."),
+        dim_slider,
+    ));
     let alpha = state.prefs.panel_alpha;
     let blur = state.prefs.panel_blur;
     let kit = opencode_ui::palette::kit(p);
@@ -1812,7 +1841,7 @@ fn appearance(state: &State, p: &Pal) -> El {
             frosted,
         ),
     ];
-    rows.push(setting(
+    theme_rows.push(setting(
         p,
         "background-media",
         &crate::i18n::t("Background image or video"),
@@ -1822,17 +1851,20 @@ fn appearance(state: &State, p: &Pal) -> El {
         },
         media_controls,
     ));
+    let mut all_panel_rows = surface_rows;
+    all_panel_rows.extend(panel_rows);
     col()
         .key("appearance")
         .w_full()
         .gap(22.0)
-        .child(section(p, &crate::i18n::t("Theme"), list(p, "theme", rows)))
+        .child(section(p, &crate::i18n::t("Theme"), list(p, "theme", theme_rows)))
         .child(section(
             p,
-            &crate::i18n::t("Session column"),
-            list(p, "session-surface", surface_rows),
+            &crate::i18n::t("Fonts & display"),
+            list(p, "display", display_rows),
         ))
-        .child(section(p, &crate::i18n::t("Panels"), list(p, "panels", panel_rows)))
+        .child(section(p, &crate::i18n::t("Code & files"), list(p, "code", code_rows)))
+        .child(section(p, &crate::i18n::t("Panels"), list(p, "panels", all_panel_rows)))
 }
 
 /// The reference's `ColorPicker` (`rune_kit::ColorPicker`), inline in the row: dragging it sets the

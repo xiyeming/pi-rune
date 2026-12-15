@@ -8,23 +8,33 @@ pi runs as a child process over its documented RPC protocol (`pi --mode rpc`, JS
 
 The UI is built on the reference implementation of OpenCode Desktop for Rune: `session-view` (the transcript timeline, composer, model picker), `opencode-ui` (palette, dialogs, popups, toasts, widgets), `opencode-kit` (model types) and `rune-theme-opencode` (icons) are consumed **by path** rather than re-implemented.
 
-![pi client](docs/screenshots/main.png)
+![pi-rune main window](docs/screenshots/main.png)
 
 ## Features
 
 | | |
 |---|---|
 | **Transcript** | OpenCode's own `session-view` timeline: streamed reveal, disclosures, tool rows, compaction/retry/interrupt rows, usage footer, jump-to-latest |
-| **Composer** | the reference's composer: attachment chips, path pills, `/` and `@` and `+` menus, `!` shell mode, model & thinking-level pickers |
-| **Sessions** | swimlane over `~/.pi/agent/sessions/--<cwd>--`: filter, sort (updated / created / name × ascent), drag to reorder, right-click menu (open, rename, export HTML, copy path, hide, delete), hide with Undo |
-| **Projects** | the `pi` child's `cwd` is the project; switch restarts the child; list remembered in `~/.config/pi-rune/projects.json`; welcome page when none is open |
+| **Composer** | the reference's composer: attachment chips, path pills, `/` `@` `+` menus, `!` shell mode, model & thinking-level pickers |
+| **Sessions** | swimlane over `~/.pi/agent/sessions/--<cwd>--`: filter, sort (updated / created / name × ascending), drag to reorder, right-click menu (open, rename, export HTML, copy path, hide, delete), hide with Undo, localised relative times (刚刚 / N秒 / N分 / N小时 / N天) |
+| **Projects** | the `pi` child's `cwd` is the project; switch parks the whole child + view state so returning is instant; list in `~/.config/pi-rune/projects.json`; welcome page with recent projects when none is open; idle children sleep after 10 minutes |
 | **Extension UI** | `confirm`/`select`/`input`/`editor` dialogs (docks for answerable ones), plus fire-and-forget `notify` → notices, `setStatus` → header chips, `setWidget` → cards above/below the composer, `setTitle`, `set_editor_text` |
-| **Notices** | the reference's toast stack, with notice buttons that open exported files (`tx.open_path`) and restore hidden rows |
+| **Notices** | the reference's toast stack: exported files open with `tx.open_path`, hidden sessions restore with Undo, update notices open the release page |
 | **Command palette** | ⌘K / ⇧⌘P: client actions + pi's `get_commands`, ranked (prefix > word start > tight subsequence) |
 | **Localisation** | English + 简体中文 (`i18n.rs`), English source strings as keys, untranslated strings fall back to English |
-| **Settings** | a panel-level screen in the reference's grammar: General, Appearance, Projects, Extensions, Notifications, Shortcuts, About |
-| **Appearance** | theme (System/Dark/Light), panel opacity + frosted glass, background presets (**Theme / Solid / Gradient / Pulse / Aurora / Spotlight / Starfield / Warp**) with hue/saturation/lightness, direction and speed, optional **image / animated GIF / video** background, and a background dim slider |
-| **Extensions page** | what this project's pi can load: skills and extensions from `get_commands`, MCP servers seen in the transcript |
+| **Settings** | a panel-level screen in the reference's grammar: General, Appearance, Projects, Extensions, Notifications, Shortcuts, About (diagnostics + update check) |
+| **Appearance** | theme (System / Dark / Light); 11 background presets — **Theme / Solid / Gradient / Pulse / Aurora / Spotlight / Starfield / Warp / Fluid noise / Waves / Cyber grid** — as a dropdown, with palette pickers, star hue/saturation/lightness/speed, gradient direction, breathing speed, effect speed/intensity, dim; optional **image / animated GIF / video** background; panel opacity + frosted glass; session-column surface; UI/code/terminal fonts, terminal font size and whole-window zoom; code/file viewer background, opacity and blur |
+| **Files & Git panel** | resizable right rail with three tabs: **Changes** (conflicts/staged/unstaged groups, inline commit box, `opencode-code-view::DiffViewer` diffs, git history viewer with commit file diffs, full Git menu: commit, pull/push, branches, tags, rollback, discard), **Files** (lazy workspace tree, filter, new file/folder, rename, move to trash, copy path / relative path, add to `.gitignore`, expand/collapse all), and **Run** |
+| **Run panel** | task runner reading `.zed/tasks.json`, `.vscode/tasks.json` (JSONC), `Makefile` targets and custom `.pi-rune/tasks.json`: filter, source dropdown, sort by name/source, parallel runs, per-project and per-task env vars (deleting a non-empty variable asks first), collapsible logs, task editor dialogs, open in terminal |
+| **File viewer & tabs** | files open in a modal or as main-window tabs; underline tab strip with pinned Session tab, hover close buttons, overflow fade + horizontal scrolling + open-files dropdown, right-click close current/others/left/right/all; Markdown and CSV previews, image/SVG viewer, syntax-highlighted editable code (`Ctrl+S`), saved badge, resizable panels |
+| **Terminal** | real PTY + Ghostty VT surface placed side or bottom: multi-tab with smart titles (directory or shell name, numeric suffixes, rename dialog), unread-output dots, underline tabs with hover close buttons and right-click menu (rename, close current/others/left/right/all), tab dropdown, scrollback + scrollbar, drag/word/line selection, copy/paste, per-cell colours and cursor, drag-to-resize with resize-cursor splitters |
+| **Session tree & fork** | header tree button showing `get_tree` branches and the active path; `fork` from any user message (prompt restored to the composer) and `clone` |
+| **Context & cost popup** | header context meter opens a popup with the context treemap, cache-hit row, “Added over time” bars, and Session / Setup & rules ledgers (ported from `opencode-rune/plugins/context`) |
+| **Auto-compaction** | toggle plus a 50–95% threshold slider; an idle session at or above the threshold triggers `pi compact` once per crossing |
+| **Diagnostics** | panel listing pi's stderr tail and client faults (including bad protocol records), with copy-all |
+| **MCP / extensions / skills** | reads global and project config (project wins), inline switches write pi's own files and call `/reload` for instant effect |
+| **Prompt files** | edits global `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` and the project's `.pi/` copies with atomic writes |
+| **Update check** | checks `xiyeming/pi-rune` GitHub Releases at startup and every 24 h; a newer version shows an in-app notice with **Open release**, and Settings › About shows status with **Check now** |
 
 ### Screenshots
 
@@ -33,8 +43,14 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | ![Command palette](docs/screenshots/palette.png) **Command palette** (⇧⌘P) | ![Ask dock](docs/screenshots/ask-dock.png) **Question dock** (`ask_user` multi + free text) |
 | ![Session menu](docs/screenshots/session-menu.png) **Session context menu** | ![Notices](docs/screenshots/notices.png) **Notices with actions** |
 | ![Extension UI](docs/screenshots/extension-ui.png) **Extension chrome** (status, widget, title) | ![Settings](docs/screenshots/settings-appearance.png) **Appearance settings** |
-| ![Welcome page](docs/screenshots/home.png) **Welcome page** (no project) | ![Close confirm](docs/screenshots/close-confirm.png) **Close project** confirm |
+| ![Shortcuts](docs/screenshots/settings-shortcuts.png) **Shortcut reference** | ![About](docs/screenshots/settings-about.png) **About** (updates, diagnostics, paths) |
+| ![Welcome page](docs/screenshots/home.png) **Welcome page** (recent projects) | ![Close confirm](docs/screenshots/close-confirm.png) **Close project** confirm |
+| ![Terminal](docs/screenshots/terminal.png) **Terminal panel** (multi-tab, smart titles, unread dots) | ![Files panel](docs/screenshots/files.png) **Files panel** (workspace tree + filter) |
+| ![Changes panel](docs/screenshots/changes.png) **Changes panel** (staged/unstaged, commit box) | ![Run panel](docs/screenshots/tasks.png) **Run panel** + task editor |
+| ![File tabs](docs/screenshots/file-tabs.png) **File tabs + code editor** | ![Context & cost](docs/screenshots/usage.png) **Context & cost treemap popup** |
 | ![Starfield](docs/screenshots/starfield.png) **Starfield** background | ![Warp](docs/screenshots/warp.png) **Warp** background |
+| ![Fluid noise](docs/screenshots/fluid.png) **Fluid noise** WGSL shader | ![Waves](docs/screenshots/waves.png) **Waves** WGSL shader |
+| ![Cyber grid](docs/screenshots/cybergrid.png) **Cyber grid** WGSL shader | ![Main](docs/screenshots/main.png) **Session timeline** |
 
 ## Requirements
 
@@ -45,7 +61,13 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 
 ## Download
 
-Prebuilt packages for **Linux** (`.deb`, `.AppImage`, `.pkg.tar.zst`), **Windows** (`.exe` / `.msi` / portable `.zip`) and **macOS** (`.dmg` / `.pkg`), on both **x86_64** and **arm64**, are published on [GitHub Releases](https://github.com/xiyeming/pi-rune/releases). Note that a local `pi` installation is required at runtime.
+Prebuilt packages on both **x86_64** and **arm64** are published on [GitHub Releases](https://github.com/xiyeming/pi-rune/releases):
+
+- **Linux**: `.deb`, `.rpm`, `.AppImage`, `.tar.gz` + `PKGBUILD` (Arch/Omarchy)
+- **Windows**: NSIS `.exe` installer, `.msi` (x64), portable `.zip`
+- **macOS**: `.dmg`, `.pkg`, zipped `.app`
+
+A local `pi` installation is required at runtime.
 
 ## Build & run
 
@@ -68,10 +90,12 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 demonstrates `/ui-status`, `/ui-widget`, `/ui-notify`, `/ui-title`, `/ui-clear`, the ask tools, and
 a destructive-bash permission gate).
 
+Screenshots are regenerated from the headless scenes with `scripts/screenshots.sh`.
+
 ## Tests
 
 ```sh
-cargo test                       # 258 tests: protocol framing, supervisor, reducer, layout geometry
+cargo test                       # 297 tests: protocol framing, supervisor, reducer, layout geometry
 cargo clippy --all-targets       # clean (the one deprecation warning is a dependency's)
 ```
 
@@ -84,7 +108,8 @@ not by "the text is somewhere in the tree".
 crates/pi-protocol    wire types + JSONL framing (LF-only, 64 MiB cap, split UTF-8, U+2028-safe)
 crates/pi-supervisor  spawns pi, pumps stdout/stdin/stderr, restart ladder, bounded queue
 crates/pi-adapter     persisted pi messages -> opencode-kit's model (history pages)
-apps/desktop          the Rune window: state, reducer, view, dialogs, palette, settings, backgrounds
+apps/desktop          the Rune window: state, reducer, view, dialogs, palette, settings, backgrounds, panels
+scripts/              screenshot + RPM packaging helpers
 test/fixtures         an optional pi extension used to exercise the UI paths
 docs/                 pitfalls (100+ entries), reuse notes, dialog notes, memory audit, screenshots
 ```
@@ -102,25 +127,22 @@ Done (M0–M3): protocol, supervision, timeline/composer via the reference, dial
 list (filter/sort/drag/menu), projects + welcome page, palette, i18n (en/zh), settings screen,
 theming, panel glass and background presets/media, extension UI surfaces.
 
-Recently landed:
+Landed since:
 
-- **Terminal panel** — a real PTY + VT surface placed side or bottom, with drag-to-resize width/height,
-  per-cell colours and cursor, scrollback & scrollbar, drag/word selection with copy/paste, focus-aware keyboard routing, and waker-driven immediate echo.
-- **Run panel** — task runner tab reading `.zed/tasks.json`, `.vscode/tasks.json` (JSONC), `Makefile` targets and custom `.pi-rune/tasks.json`, with filtering, project + per-task env vars, parallel task runs, live output log, and confirmed stop/delete.
-- **Files & Git panel** — right-hand lazy workspace tree and `git status` changes (`Ctrl+Shift+G`), with syntax-highlighted diffs via `opencode-code-view::DiffViewer`, plus a commit history viewer and Git operation menus (commit, pull/push, branch/tag management, rollback).
-- **GPU shader backgrounds** — WGSL fragment-shader presets (fluid noise, waves, cyber grid) plus speed and intensity sliders for every animated preset.
-- **Multi-process projects** — switching projects parks the `pi` child and full view state (draft, terminal, file tabs), so returning is instant and background turns keep running; idle children sleep after 10 min and resume their last session.
-- **Session tree & fork** — header tree button showing `get_tree` branches and the active path, with `fork` from any user message (original prompt restored to the composer) and `clone`.
-- **Configurable auto-compaction** — toggle auto-compaction and set the context threshold slider (50–95%); idle sessions at or above the threshold trigger `pi compact` automatically.
-- **MCP / extensions / skills toggles** — reads global and project config (project wins), writes pi's
-  own files and calls `/reload` for instant effect.
-- **Prompt files** — edits global `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` and the project's
-  `.pi/` files directly, with atomic writes and hot reload.
-- **Fonts & zoom** — system font scan with a searchable picker (UI / code / terminal), independent
-  terminal font size, and whole-window zoom (`cx.zoom`).
+- **Terminal panel**, **Run panel**, **Files & Git panel**, **File viewer & tabs** and **Session tree / fork**.
+- **GPU shader backgrounds** (Fluid noise / Waves / Cyber grid) with speed and intensity sliders.
+- **Context & cost popup** (treemap, cache hit, ledger), **diagnostics panel**, **auto-compaction threshold**.
+- **Multi-process projects** (parking, 10-minute idle sleep, background runs).
+- **MCP / extensions / skills toggles** and **prompt files** (global + project).
+- **Fonts & zoom** (system font scan, per-role fonts, terminal font size, whole-window zoom).
+- **Resizable panels** (left sidebar, right Files/Git panel, terminal) with resize cursors.
+- **GitHub release update check** and **RPM packages** for Linux x64/arm64.
 
 Next:
 
+- richer Git flows (inline blame, guided merge/rebase conflict resolution)
+- timeline refinements (inline fork button on user messages, custom extension entries)
+- platform polish on macOS and Windows
 
 ## Docs
 
@@ -128,6 +150,7 @@ Next:
 - [docs/reuse.md](docs/reuse.md) · [中文](docs/reuse.zh-CN.md) — what is reused from opencode-rune and why
 - [docs/dialog.md](docs/dialog.md) · [中文](docs/dialog.zh-CN.md) — the dock/dialog design
 - [docs/memory.md](docs/memory.md) — bounded containers and their guards (中文)
+- [docs/projects-plan.md](docs/projects-plan.md) — project feature plan and settings centre notes
 
 ## License / 许可证
 

@@ -16,15 +16,25 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 |---|---|
 | **会话时间线** | 复用 OpenCode 自己的 `session-view`：流式排字、折叠、工具行、压缩/重试/中断行、用量脚注、跳到底部 |
 | **输入框** | 参考实现的 composer：附件 chip、路径 pill、`/` `@` `+` 菜单、`!` shell 模式、模型与推理档选择器 |
-| **会话列表** | 扫描 `~/.pi/agent/sessions/--<cwd>--`：筛选、排序（更新时间/创建时间/名称 × 正序倒序）、拖动排序、右键菜单（打开、重命名、导出 HTML、复制路径、隐藏、删除）、隐藏可 Undo |
-| **项目** | `pi` 子进程的 `cwd` 就是项目；切换即重启子进程；列表存 `~/.config/pi-rune/projects.json`；没有项目时是欢迎页 |
+| **会话列表** | 扫描 `~/.pi/agent/sessions/--<cwd>--`：筛选、排序（更新时间/创建时间/名称 × 正序倒序）、拖动排序、右键菜单（打开、重命名、导出 HTML、复制路径、隐藏、删除）、隐藏可 Undo、中文相对时间（刚刚 / N秒 / N分 / N小时 / N天） |
+| **项目** | `pi` 子进程的 `cwd` 就是项目；切换时停泊整个子进程与界面状态，切回瞬时恢复；列表存 `~/.config/pi-rune/projects.json`；没有项目时是欢迎页并列出最近项目；空闲 10 分钟自动休眠 |
 | **扩展 UI** | `confirm`/`select`/`input`/`editor` 对话框（可用按钮回答的进 dock），以及 fire-and-forget 的 `notify` → 通知、`setStatus` → 表头 chip、`setWidget` → 输入框上下卡片、`setTitle`、`set_editor_text` |
-| **通知** | 参考实现的通知栈，按钮可直接打开导出的文件（`tx.open_path`）、恢复被隐藏的会话 |
+| **通知** | 参考实现的通知栈：可打开导出文件、Undo 恢复被隐藏会话、更新提示可打开发布页 |
 | **命令面板** | ⌘K / ⇧⌘P：客户端动作 + pi 的 `get_commands`，带排序（前缀 > 词首 > 紧凑子序列） |
 | **多语言** | English + 简体中文（`i18n.rs`），以英文原文作键，未翻译回落英文 |
-| **设置** | 按参考风格做的面板级设置页：通用、外观、项目、扩展、通知、快捷键、关于 |
-| **外观** | 主题（系统/深色/浅色）、面板透明度与毛玻璃、背景预设（**主题 / 纯色 / 渐变 / 呼吸 / 极光 / 聚光 / 星空 / 星际穿越**）含色相/饱和度/亮度、方向与速度，可选**图片 / 动图 GIF / 视频**作为背景，以及背景压暗滑块 |
-| **扩展页** | 本项目 pi 能加载的东西：`get_commands` 里的技能与扩展，以及从会话记录里读到的 MCP 服务 |
+| **设置** | 按参考风格做的面板级设置页：通用、外观、项目、扩展、通知、快捷键、关于（诊断 + 检查更新） |
+| **外观** | 主题（系统/深色/浅色）；11 种背景预设——**主题 / 纯色 / 渐变 / 呼吸 / 极光 / 聚光 / 星空 / 星际穿越 / 流体噪声 / 波浪 / 赛博网格**——以下拉框选择，含调色、星空色相/饱和/亮度/缩放速度、渐变方向、呼吸速度、动效速度/强度、背景压暗；可选**图片 / 动图 GIF / 视频**背景；面板透明度 + 毛玻璃；会话列表面板底色；界面/代码/终端字体、终端字号与全局缩放；代码/文件查看器背景、透明度与毛玻璃 |
+| **文件与 Git 面板** | 可调宽的右侧栏三个标签页：**变更**（冲突/已暂存/未暂存分组、内联提交框、`opencode-code-view::DiffViewer` 语法高亮 diff、提交历史查看器与提交文件 diff、完整 Git 菜单：提交、拉取/推送、分支、标签、回滚、放弃改动）、**文件**（懒加载工作区树、过滤、新建文件/文件夹、重命名、移到回收站、复制路径/相对路径、加入 `.gitignore`、展开/折叠全部）和**运行** |
+| **运行面板** | 任务运行器：读取 `.zed/tasks.json`、`.vscode/tasks.json`（JSONC）、`Makefile` 目标及自定义 `.pi-rune/tasks.json`；过滤、来源下拉、按名称/来源排序、多任务并行、项目级与任务级环境变量（删除非空变量需确认）、可折叠日志、任务编辑弹窗、在终端中打开 |
+| **文件查看器与标签** | 文件可在弹窗或主窗口标签页打开：下划线标签条 + 固定「会话」标签、hover 显示关闭按钮、溢出渐隐 + 横向滚动 + 已打开文件下拉、右键关闭当前/其他/左边/右边/全部；Markdown 与 CSV 预览、图片/SVG 查看、语法高亮可编辑代码（`Ctrl+S`）、已保存徽标、面板可调宽 |
+| **终端** | 真实 PTY + Ghostty VT 表面，侧边或底部放置：多标签智能标题（目录名或 shell 名，重名自动编号，支持重命名弹窗）、后台输出未读圆点、下划线标签 + hover 关闭按钮 + 右键菜单（重命名、关闭当前/其他/左边/右边/全部）、标签下拉、滚轮回滚与滚动条、拖选/双击选词/三击选行、复制粘贴、逐格颜色与光标、带调整光标的拖拽边框 |
+| **会话树与分叉** | 表头「会话树」按钮查看 `get_tree` 分支结构与活跃路径；可从任意用户消息 `fork`（原文回到输入框）或 `clone` 克隆分支 |
+| **上下文与费用弹窗** | 表头上下文条打开弹窗：上下文 Treemap、缓存命中行、「Added over time」柱状图，以及 Session / Setup & rules 账本（移植自 `opencode-rune/plugins/context`） |
+| **自动压缩** | 开关 + 50%–95% 阈值滑块；空闲会话上下文达到阈值时自动触发一次 `pi compact`，回落后解锁 |
+| **诊断** | 面板列出 pi stderr 尾部与客户端故障（含坏协议记录），支持一键复制全部 |
+| **MCP / 扩展 / 技能开关** | 读取全局与项目配置（项目优先去重），行内开关直接写入 pi 配置并 `/reload` 即时生效 |
+| **提示词文件** | 直接编辑全局 `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` 与项目 `.pi/` 同名文件，原子写入并热重载 |
+| **更新检查** | 启动时以及之后每 24 小时检查 `xiyeming/pi-rune` GitHub Releases；发现新版本时弹出应用内通知并带「打开发布页」，设置 → 关于显示状态与「立即检查」 |
 
 ### 截图
 
@@ -33,8 +43,14 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | ![命令面板](docs/screenshots/palette.png) **命令面板**（⇧⌘P） | ![提问 dock](docs/screenshots/ask-dock.png) **提问 dock**（`ask_user` 多选 + 补充） |
 | ![会话右键菜单](docs/screenshots/session-menu.png) **会话右键菜单** | ![通知](docs/screenshots/notices.png) **带动作的通知** |
 | ![扩展 UI](docs/screenshots/extension-ui.png) **扩展 chrome**（状态、widget、标题） | ![设置](docs/screenshots/settings-appearance.png) **外观设置** |
-| ![欢迎页](docs/screenshots/home.png) **欢迎页**（无项目） | ![关闭确认](docs/screenshots/close-confirm.png) **关闭项目确认** |
-| ![星空](docs/screenshots/starfield.png) **星空背景** | ![星际穿越](docs/screenshots/warp.png) **星际穿越背景** |
+| ![快捷键](docs/screenshots/settings-shortcuts.png) **快捷键一览** | ![关于](docs/screenshots/settings-about.png) **关于**（更新、诊断、路径） |
+| ![欢迎页](docs/screenshots/home.png) **欢迎页**（最近项目） | ![关闭确认](docs/screenshots/close-confirm.png) **关闭项目确认** |
+| ![终端](docs/screenshots/terminal.png) **终端面板**（多标签、智能标题、未读点） | ![文件面板](docs/screenshots/files.png) **文件面板**（工作区树 + 过滤） |
+| ![变更面板](docs/screenshots/changes.png) **变更面板**（暂存/未暂存、提交框） | ![运行面板](docs/screenshots/tasks.png) **运行面板** + 任务编辑 |
+| ![文件标签](docs/screenshots/file-tabs.png) **文件标签 + 代码编辑器** | ![上下文与费用](docs/screenshots/usage.png) **上下文与费用 Treemap 弹窗** |
+| ![星空](docs/screenshots/starfield.png) **星空**背景 | ![星际穿越](docs/screenshots/warp.png) **星际穿越**背景 |
+| ![流体噪声](docs/screenshots/fluid.png) **流体噪声** WGSL 着色器 | ![波浪](docs/screenshots/waves.png) **波浪** WGSL 着色器 |
+| ![赛博网格](docs/screenshots/cybergrid.png) **赛博网格** WGSL 着色器 | ![主界面](docs/screenshots/main.png) **会话时间线** |
 
 ## 环境要求
 
@@ -45,7 +61,13 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 
 ## 下载
 
-[GitHub Releases](https://github.com/xiyeming/pi-rune/releases) 提供 **Linux**（`.deb` / `.AppImage` / `.pkg.tar.zst`）、**Windows**（`.exe` / `.msi` / 便携 `.zip`）和 **macOS**（`.dmg` / `.pkg`）安装包，覆盖 **x86_64** 与 **arm64**。运行时需要本机已安装 `pi`。
+[GitHub Releases](https://github.com/xiyeming/pi-rune/releases) 提供 **x86_64** 与 **arm64** 两种架构的预构建包：
+
+- **Linux**：`.deb`、`.rpm`、`.AppImage`、`.tar.gz` + `PKGBUILD`（Arch/Omarchy）
+- **Windows**：NSIS `.exe` 安装包、`.msi`（x64）、便携 `.zip`
+- **macOS**：`.dmg`、`.pkg`、压缩的 `.app`
+
+运行时需要本机已安装 `pi`。
 
 ## 构建与运行
 
@@ -67,10 +89,12 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 `PI_CLIENT_PI_ARGS="-e test/fixtures/dock-demo.ts"` 为单次运行追加 pi 参数（这个 fixture 演示
 `/ui-status`、`/ui-widget`、`/ui-notify`、`/ui-title`、`/ui-clear`，ask 工具，以及一条危险命令的权限门）。
 
+截图可用 `scripts/screenshots.sh` 从无头场景重新生成。
+
 ## 测试
 
 ```sh
-cargo test                       # 258 个测试：协议分帧、进程监护、reducer、布局几何
+cargo test                       # 297 个测试：协议分帧、进程监护、reducer、布局几何
 cargo clippy --all-targets       # 0 warning（唯一一条弃用提示来自依赖）
 ```
 
@@ -82,7 +106,8 @@ cargo clippy --all-targets       # 0 warning（唯一一条弃用提示来自依
 crates/pi-protocol    线上类型 + JSONL 分帧（只按 LF、64 MiB 上限、跨块 UTF-8、U+2028 安全）
 crates/pi-supervisor  起 pi、泵 stdout/stdin/stderr、重启阶梯、有界队列
 crates/pi-adapter     持久化的 pi 消息 -> opencode-kit 模型（历史页）
-apps/desktop          Rune 窗口：状态、reducer、视图、对话框、命令面板、设置、背景
+apps/desktop          Rune 窗口：状态、reducer、视图、对话框、命令面板、设置、背景、面板
+scripts/              截图与 RPM 打包辅助脚本
 test/fixtures         一个可选的 pi 扩展，用来走通 UI 各条路径
 docs/                 踩坑记录（100+ 条）、复用说明、对话框说明、内存审计、截图
 ```
@@ -98,21 +123,22 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 
 已完成（M0–M3）：协议、进程监护、复用参考的时间线与输入框、对话框/dock、会话列表（筛选/排序/拖动/右键）、项目与欢迎页、命令面板、多语言（en/zh）、设置页、主题、面板玻璃与背景预设/媒体、扩展 UI 各面。
 
-近期完成：
+之后完成：
 
-- **终端面板** —— 真实 PTY + VT 表面，支持侧边/底部放置、拖拽调宽调高度、逐格前景/背景色与光标、滚轮回滚与滚动条、拖选/双击选词与复制粘贴、随 Rune 焦点切换、即时回显（waker 驱动）。
-- **运行面板** —— 右侧新增「运行」标签页：读取 `.zed/tasks.json`、`.vscode/tasks.json`（JSONC）、`Makefile` 目标及自定义 `.pi-rune/tasks.json`，支持过滤、项目级与任务级多环境变量、多任务并行运行、实时日志、停止/删除确认及新增/编辑/删除。
-- **文件与 Git 面板** —— 右侧工作区懒加载文件树与 `git status` 变更列表（`Ctrl+Shift+G`），点击变更用 `opencode-code-view::DiffViewer` 查看语法高亮 diff；支持提交历史查看器与完整 Git 操作菜单（提交、拉取/推送、分支/标签管理、回滚、暂存/放弃改动）。
-- **GPU 着色器背景** —— 新增 WGSL 片元着色器预设：流体噪声、波浪、赛博网格；所有动效预设支持「速度 / 强度」独立滑块。
-- **多进程多项目** —— 切换项目时停泊当前 `pi` 子进程与全部界面状态（草稿、终端、文件标签），切回瞬时恢复且后台任务继续运行；空闲 10 分钟自动休眠，切回自动恢复会话。
-- **会话树与分叉** —— 表头「会话树」按钮查看 `get_tree` 分支结构、当前活跃路径，可从任意用户消息 `fork` 分叉（原文回到输入框）或 `clone` 克隆分支。
-- **自动压缩阈值** —— 设置中可开关自动压缩并调整触发刻度（50%–95%），空闲时上下文达到阈值即自动调用 pi compact。
-- **MCP / 扩展 / 技能开关** —— 读取全局与项目配置（项目优先去重），行内开关直接写入 pi 配置并 `/reload` 即时生效。
-- **提示词文件** —— 直接编辑全局 `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` 与项目 `.pi/` 同名文件，原子写入并热重载。
-- **字体与缩放** —— 扫描系统字体、可搜索下拉（界面/代码/终端）、终端独立字号、全局缩放（`cx.zoom`）。
+- **终端面板**、**运行面板**、**文件与 Git 面板**、**文件查看器与标签**、**会话树与 fork / clone**。
+- **GPU 着色器背景**（流体噪声 / 波浪 / 赛博网格），带速度与强度滑块。
+- **上下文与费用弹窗**（Treemap、缓存命中、账本）、**诊断面板**、**自动压缩阈值**。
+- **多进程多项目**（停泊、空闲 10 分钟休眠、后台运行）。
+- **MCP / 扩展 / 技能开关**与**提示词文件**（全局 + 项目）。
+- **字体与缩放**（系统字体扫描、分角色字体、终端独立字号、全局缩放）。
+- **可调宽面板**（左侧会话栏、右侧文件/Git 面板、终端），分割条显示调整光标。
+- **GitHub 发布更新检查**与 Linux x64/arm64 的 **RPM 安装包**。
 
 接下来：
 
+- 更丰富的 Git 流程（行内 blame、Merge/Rebase 冲突引导）
+- 时间线细节（用户消息行内分叉按钮、扩展自定义条目渲染）
+- macOS / Windows 平台打磨
 
 ## 文档
 

@@ -1523,7 +1523,7 @@ fn the_appearance_page_picks_a_background_and_shows_the_colour_only_when_it_matt
     let mut state = project_state();
     state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
     let rt = runtime_home(state);
-    assert!(rt.presented("background-chips").is_some());
+    assert!(rt.presented("background-select").is_some());
     assert!(rt.presented("theme-chips").is_some());
     assert!(
         rt.presented("background-picker").is_none(),

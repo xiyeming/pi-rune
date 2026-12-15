@@ -141,6 +141,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Session tree", "会话树"),
     ("Tab actions", "标签页操作"),
     ("Updates", "更新"),
+    ("Fonts & display", "字体与显示"),
+    ("Code & files", "代码与文件"),
     ("Not checked yet", "尚未检查"),
     ("Checking for updates…", "正在检查更新…"),
     ("Up to date", "已是最新版本"),
