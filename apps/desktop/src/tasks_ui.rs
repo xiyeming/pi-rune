@@ -23,7 +23,8 @@ pub struct TasksState {
     pub loaded_cwd: Option<String>,
     pub running: Option<RunningTask>,
     pub editor: Option<TaskEditor>,
-    pub env_editor: Option<TextEdit>,
+    pub env_editor: bool,
+    pub env_rows: Vec<EnvRow>,
     pub show_log: bool,
 }
 
@@ -33,8 +34,61 @@ pub struct TaskEditor {
     pub command: TextEdit,
     pub args: TextEdit,
     pub cwd: TextEdit,
-    pub env: TextEdit,
+    pub env_rows: Vec<EnvRow>,
     pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct EnvRow {
+    pub key: TextEdit,
+    pub value: TextEdit,
+}
+
+fn env_rows_from(map: &std::collections::BTreeMap<String, String>) -> Vec<EnvRow> {
+    let mut rows: Vec<EnvRow> = map
+        .iter()
+        .map(|(k, v)| EnvRow { key: TextEdit::new(k), value: TextEdit::new(v) })
+        .collect();
+    if rows.is_empty() {
+        rows.push(EnvRow::default());
+    }
+    rows
+}
+
+fn rows_to_env(rows: &[EnvRow]) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let k = row.key.text.trim();
+        let v = row.value.text.trim();
+        if k.is_empty() && v.is_empty() {
+            continue;
+        }
+        if k.is_empty() {
+            return Err(format!("Row {}: key is required", idx + 1));
+        }
+        out.insert(k.to_owned(), v.to_owned());
+    }
+    Ok(out)
+}
+
+fn boxed_field(edit: &TextEdit, key: &str, hint: &str, p: &Pal, on_edit: impl Fn(&mut State) -> Option<&mut TextEdit> + 'static) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .radius(6.0)
+        .fill(p.layer1)
+        .border(1.0, p.border)
+        .px(8.0)
+        .py(4.0)
+        .child(
+            opencode_ui::style::field(edit, BODY)
+                .key(format!("{key}-input"))
+                .w_full()
+                .color(p.text)
+                .caret(p.text, p.selection)
+                .placeholder(hint.to_owned(), p.faint)
+                .on_edit_opt(on_edit),
+        )
 }
 
 pub struct RunningTask {
@@ -187,7 +241,7 @@ fn open_editor(state: &mut State, task: Option<&Task>) {
             command: TextEdit::new(&t.command),
             args: TextEdit::new(t.args.join(" ")),
             cwd: TextEdit::new(t.cwd.as_deref().unwrap_or("")),
-            env: TextEdit::new(tasks::env_to_lines(&t.env)),
+            env_rows: env_rows_from(&t.env),
             error: None,
         },
         None => TaskEditor {
@@ -196,7 +250,7 @@ fn open_editor(state: &mut State, task: Option<&Task>) {
             command: TextEdit::default(),
             args: TextEdit::default(),
             cwd: TextEdit::default(),
-            env: TextEdit::default(),
+            env_rows: vec![EnvRow::default()],
             error: None,
         },
     });
@@ -212,7 +266,7 @@ fn save_editor(state: &mut State) {
         state.touch_chrome();
         return;
     }
-    let env = match tasks::parse_env_lines(&editor.env.text) {
+    let env = match rows_to_env(&editor.env_rows) {
         Ok(env) => env,
         Err(err) => {
             state.tasks.editor = Some(TaskEditor { error: Some(err), ..editor });
@@ -254,9 +308,9 @@ pub fn delete(state: &mut State, label: &str) {
 }
 
 pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    if (state.tasks.editor.is_some() || state.tasks.env_editor.is_some()) && ev.key == Key::Escape {
+    if (state.tasks.editor.is_some() || state.tasks.env_editor) && ev.key == Key::Escape {
         state.tasks.editor = None;
-        state.tasks.env_editor = None;
+        state.tasks.env_editor = false;
         state.touch_chrome();
         return true;
     }
@@ -416,7 +470,9 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .hit()
                     .on_press(|s: &mut State| {
                         let lines = tasks::env_to_lines(&s.tasks.custom.env);
-                        s.tasks.env_editor = Some(TextEdit::new(lines));
+                        let _ = lines;
+                        s.tasks.env_rows = env_rows_from(&s.tasks.custom.env);
+                        s.tasks.env_editor = true;
                         s.touch_chrome();
                     }),
             ),
@@ -443,6 +499,86 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .child(bottom)
 }
 
+fn env_rows_editor(rows: &[EnvRow], p: &Pal, in_task: bool) -> El {
+    let mut col_el = col().key(if in_task { "task-env-rows" } else { "proj-env-rows" }).w_full().gap(6.0);
+    col_el = col_el.child(text(crate::i18n::t("Environment variables")).font(LABEL).color(p.muted));
+    for (idx, row) in rows.iter().enumerate() {
+        let key_edit = if in_task {
+            boxed_field(&row.key, &format!("env-k-{idx}"), "KEY", p, move |s: &mut State| {
+                s.tasks.editor.as_mut().and_then(|e| e.env_rows.get_mut(idx)).map(|r| &mut r.key)
+            })
+        } else {
+            boxed_field(&row.key, &format!("env-k-{idx}"), "KEY", p, move |s: &mut State| {
+                s.tasks.env_rows.get_mut(idx).map(|r| &mut r.key)
+            })
+        };
+        let val_edit = if in_task {
+            boxed_field(&row.value, &format!("env-v-{idx}"), "VALUE", p, move |s: &mut State| {
+                s.tasks.editor.as_mut().and_then(|e| e.env_rows.get_mut(idx)).map(|r| &mut r.value)
+            })
+        } else {
+            boxed_field(&row.value, &format!("env-v-{idx}"), "VALUE", p, move |s: &mut State| {
+                s.tasks.env_rows.get_mut(idx).map(|r| &mut r.value)
+            })
+        };
+        col_el = col_el.child(
+            row()
+                .key(format!("env-row-{idx}"))
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(col().w(120.0).shrink().min_w(0.0).child(key_edit))
+                .child(col().grow(1.0).shrink().min_w(0.0).child(val_edit))
+                .child(
+                    row()
+                        .key(format!("env-del-{idx}"))
+                        .w(22.0)
+                        .h(24.0)
+                        .justify_center()
+                        .center_y()
+                        .pb(3.0)
+                        .radius(4.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(move |s: &mut State| {
+                            if in_task {
+                                if let Some(e) = s.tasks.editor.as_mut() {
+                                    e.env_rows.remove(idx);
+                                }
+                            } else {
+                                s.tasks.env_rows.remove(idx);
+                            }
+                            s.touch_chrome();
+                        })
+                        .child(text("×").font(UI).color(p.faint)),
+                ),
+        );
+    }
+    col_el.child(
+        row()
+            .key("env-add-row")
+            .h(26.0)
+            .px(10.0)
+            .center_y()
+            .radius(6.0)
+            .fill(p.layer1)
+            .border(1.0, p.border)
+            .hover(p.hover)
+            .hit()
+            .on_press(move |s: &mut State| {
+                if in_task {
+                    if let Some(e) = s.tasks.editor.as_mut() {
+                        e.env_rows.push(EnvRow::default());
+                    }
+                } else {
+                    s.tasks.env_rows.push(EnvRow::default());
+                }
+                s.touch_chrome();
+            })
+            .child(text(format!("+ {}", crate::i18n::t("Add variable"))).font(UI).color(p.text)),
+    )
+}
+
 pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let pal = crate::view::palette();
     let p: &Pal = &pal;
@@ -452,7 +588,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         let input = |key: &'static str, label: &str, edit: &TextEdit, hint: &str, f: fn(&mut State) -> Option<&mut TextEdit>| {
             col().key(key).w_full().gap(3.0)
                 .child(text(label.to_owned()).font(LABEL).color(p.muted))
-                .child(opencode_ui::style::field(edit, BODY).key(format!("{key}-in")).w_full().color(p.text).caret(p.text, p.selection).placeholder(hint.to_owned(), p.faint).on_edit_opt(f))
+                .child(boxed_field(edit, &format!("{key}-box"), hint, p, f))
         };
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
             .key("task-editor-card")
@@ -466,11 +602,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                     .child(input("task-cmd", &crate::i18n::t("Command"), &editor.command, "cargo / npm / make", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.command)))
                     .child(input("task-args", &crate::i18n::t("Arguments"), &editor.args, "build --release", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.args)))
                     .child(input("task-cwd", &crate::i18n::t("Working directory (optional)"), &editor.cwd, "crates/core", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.cwd)))
-                    .child(
-                        col().key("task-env").w_full().gap(3.0)
-                            .child(text(crate::i18n::t("Environment variables (KEY=VALUE per line)")).font(LABEL).color(p.muted))
-                            .child(opencode_ui::style::field(&editor.env, BODY).key("task-env-in").w_full().min_h(72.0).return_inserts_newline(true).color(p.text).placeholder("RUST_LOG=info", p.faint).on_edit_opt(|s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.env))),
-                    )
+                    .child(env_rows_editor(&editor.env_rows, p, true))
                     .children(editor.error.as_ref().map(|e| text(e.clone()).font(UI).color(p.danger)))
                     .child(
                         row().key("task-editor-foot").w_full().gap(8.0).justify_end()
@@ -481,26 +613,24 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         let children = sized_modal("task-editor-modal", p, DialogSize::Normal, Fit::Content, win, card);
         return Some(col().key("task-editor-overlay").absolute(0.0, 0.0).w_full().h_full().children(children));
     }
-    if let Some(env_edit) = state.tasks.env_editor.as_ref() {
+    if state.tasks.env_editor {
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
             .key("task-env-card")
-            .w(420.0)
+            .w(460.0)
             .border(1.0, p.border)
-            .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.env_editor = None; s.touch_chrome(); })
+            .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.env_editor = false; s.touch_chrome(); })
             .child(
                 col().key("task-env-body").w_full().padding(16.0).gap(10.0)
                     .child(text(crate::i18n::t("Project environment variables")).font(opencode_ui::dialog::TITLE).color(p.text))
                     .child(text(crate::i18n::t("Applied to every task; per-task variables override these.")).font(UI).color(p.muted))
-                    .child(opencode_ui::style::field(env_edit, BODY).key("task-env-global-in").w_full().min_h(120.0).return_inserts_newline(true).color(p.text).placeholder("RUST_LOG=debug", p.faint).on_edit_opt(|s: &mut State| s.tasks.env_editor.as_mut()))
+                    .child(env_rows_editor(&state.tasks.env_rows, p, false))
                     .child(
                         row().key("task-env-foot").w_full().gap(8.0).justify_end()
-                            .child(button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost).on_press(|s: &mut State| { s.tasks.env_editor = None; s.touch_chrome(); }).build(&opencode_ui::palette::kit(p)))
+                            .child(button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost).on_press(|s: &mut State| { s.tasks.env_editor = false; s.touch_chrome(); }).build(&opencode_ui::palette::kit(p)))
                             .child(button(crate::i18n::t("Save"), rune_kit::ButtonVariant::Contrast).on_press(|s: &mut State| {
-                                if let Some(edit) = s.tasks.env_editor.take() {
-                                    match tasks::parse_env_lines(&edit.text) {
-                                        Ok(env) => { s.tasks.custom.env = env; persist_custom(s); }
-                                        Err(err) => { s.tasks.env_editor = Some(edit); s.note_fault(err, None); }
-                                    }
+                                match rows_to_env(&s.tasks.env_rows) {
+                                    Ok(env) => { s.tasks.custom.env = env; s.tasks.env_editor = false; persist_custom(s); }
+                                    Err(err) => s.note_fault(err, None),
                                 }
                                 s.touch_chrome();
                             }).build(&opencode_ui::palette::kit(p))),
