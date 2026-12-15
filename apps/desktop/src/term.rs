@@ -438,8 +438,9 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                             .radius(6.0)
                             .hover(p.hover)
                             .hit()
-                            .pl(5.0)
-                            .pt(0.0)
+                            .justify_center()
+                            .center_y()
+                            .pb(3.0)
                             .child(rune::text("×").font(opencode_ui::style::UI).color(p.muted))
                             .on_press(|s: &mut crate::state::State| toggle(s)),
                     ),

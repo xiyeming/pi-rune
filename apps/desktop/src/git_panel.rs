@@ -302,13 +302,14 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .key("git-refresh"),
                 )
                 .child(
-                    text("×")
-                        .font(UI)
-                        .color(p.muted)
+                    row()
+                        .key("git-close")
                         .w(22.0)
                         .h(22.0)
-                        .pl(5.0)
+                        .justify_center()
+                        .center_y()
                         .radius(5.0)
+                        .child(text("×").font(UI).color(p.muted))
                         .hover(p.hover)
                         .hit()
                         .on_press(|s: &mut State| toggle(s)),

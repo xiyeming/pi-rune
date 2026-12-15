@@ -226,6 +226,7 @@ pub fn confirm_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let win = [win[0].max(0.0), win[1].max(0.0)];
 
     let card = dialog_card(p, DialogKind::Form)
+        .border(1.5, p.text.alpha(0.28))
         .key("confirm")
         .role("dialog")
         .label(confirm.title.clone())

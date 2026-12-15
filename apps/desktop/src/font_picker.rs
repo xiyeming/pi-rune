@@ -214,6 +214,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     }
 
     let card = dialog_card(p, DialogKind::List)
+        .border(1.5, p.text.alpha(0.28))
         .key("font-picker")
         .role("dialog")
         .label(crate::i18n::t(kind.label()))

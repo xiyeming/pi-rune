@@ -92,7 +92,7 @@ pub fn face(state: &State, p: &Pal) -> Option<Vec<El>> {
             )
             .children(match &request.body {
                 UiBody::Confirm { message, .. } if !message.is_empty() => {
-                    Some(text(message.clone()).font(BODY).color(p.muted).wrap().w_full())
+                    Some(text(message.clone()).font(BODY).color(p.text).wrap().w_full())
                 }
                 _ => None,
             }),
@@ -414,6 +414,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<Vec<El>> {
     let (size, fit) = size(request);
 
     let card = dialog_card(p, kind(request))
+        .border(1.5, p.text.alpha(0.28))
         .key("pi-dialog")
         .role("dialog")
         .label(request.heading().to_owned())
@@ -434,7 +435,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<Vec<El>> {
                         .padding(16.0)
                         .gap(4.0)
                         .child(text(request.heading().to_owned()).font(TITLE).color(p.text))
-                        .child(text(message.clone()).font(BODY).color(p.muted).wrap().w_full()),
+                        .child(text(message.clone()).font(BODY).color(p.text).wrap().w_full()),
                 )
             };
             card.child(

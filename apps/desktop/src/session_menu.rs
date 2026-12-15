@@ -369,6 +369,7 @@ pub fn rename_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         .on_submit(|s: &mut State, _tx: &mut Tx| submit_rename(s));
 
     let card = dialog_card(p, DialogKind::Form)
+        .border(1.5, p.text.alpha(0.28))
         .key("rename")
         .role("dialog")
         .label("Rename session")
