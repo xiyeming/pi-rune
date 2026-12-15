@@ -90,7 +90,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 demonstrates `/ui-status`, `/ui-widget`, `/ui-notify`, `/ui-title`, `/ui-clear`, the ask tools, and
 a destructive-bash permission gate).
 
-Screenshots are regenerated from the headless scenes with `scripts/screenshots.sh`.
+Screenshots are regenerated from the headless scenes with `scripts/screenshots.sh` (run it with `SHADER_SHOTS=1` on Hyprland to also recapture the WGSL shader backgrounds, which briefly opens three real windows).
 
 ## Tests
 

@@ -88,16 +88,24 @@ capture_live() { # outfile
   wait "$pid" 2>/dev/null || true
 }
 
-if command -v hyprctl >/dev/null 2>&1 && command -v grim >/dev/null 2>&1; then
-  for spec in \
-    "fluid|#6d4aff|#00c2ff|1.4" \
-    "waves|#00c6ff|#7c3aed|1.2" \
-    "cybergrid|#ff4fd8|#00e5ff|1.2"; do
-    IFS='|' read -r bg from to intensity <<<"$spec"
-    dir="$ROOT_CFG/$bg"
-    write_cfg "$dir" "{\"background\":\"$bg\",\"background_dim\":0.0,\"background_hex\":\"$from\",\"background_to_hex\":\"$to\",\"effect_intensity\":$intensity,\"panel_alpha\":0.35,\"panel_blur\":0}"
-    XDG_CONFIG_HOME="$dir" capture_live "$bg"
-  done
+# Opt-in only: this opens three temporary real windows (fluid / waves / cybergrid) on the
+# desktop until grim captures each one. Pass SHADER_SHOTS=1 when the shader screenshots need
+# regenerating; the normal run leaves the committed PNGs alone and pops up nothing.
+if [ "${SHADER_SHOTS:-0}" = "1" ]; then
+  if command -v hyprctl >/dev/null 2>&1 && command -v grim >/dev/null 2>&1; then
+    echo "capturing shader backgrounds from three temporary windows (SHADER_SHOTS=1)…"
+    for spec in \
+      "fluid|#6d4aff|#00c2ff|1.4" \
+      "waves|#00c6ff|#7c3aed|1.2" \
+      "cybergrid|#ff4fd8|#00e5ff|1.2"; do
+      IFS='|' read -r bg from to intensity <<<"$spec"
+      dir="$ROOT_CFG/$bg"
+      write_cfg "$dir" "{\"background\":\"$bg\",\"background_dim\":0.0,\"background_hex\":\"$from\",\"background_to_hex\":\"$to\",\"effect_intensity\":$intensity,\"panel_alpha\":0.35,\"panel_blur\":0}"
+      XDG_CONFIG_HOME="$dir" capture_live "$bg"
+    done
+  else
+    echo "SHADER_SHOTS=1 needs Hyprland (hyprctl) + grim; skipping shader captures" >&2
+  fi
 fi
 
 echo "wrote $(ls "$OUT" | wc -l) screenshots to $OUT"

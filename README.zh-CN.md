@@ -89,7 +89,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 `PI_CLIENT_PI_ARGS="-e test/fixtures/dock-demo.ts"` 为单次运行追加 pi 参数（这个 fixture 演示
 `/ui-status`、`/ui-widget`、`/ui-notify`、`/ui-title`、`/ui-clear`，ask 工具，以及一条危险命令的权限门）。
 
-截图可用 `scripts/screenshots.sh` 从无头场景重新生成。
+截图可用 `scripts/screenshots.sh` 从无头场景重新生成（如需重拍 WGSL 着色器背景，在 Hyprland 上以 `SHADER_SHOTS=1` 运行，它会短暂打开三个真实窗口抓图）。
 
 ## 测试
 
