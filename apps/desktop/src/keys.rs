@@ -121,6 +121,9 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(handled) = crate::git_panel::keys(state, ev, tx) {
         return handled;
     }
+    if crate::term::keys(state, ev, tx) {
+        return true;
+    }
     if ctrl_shift(ev, 't') {
         crate::term::toggle(state);
         return true;

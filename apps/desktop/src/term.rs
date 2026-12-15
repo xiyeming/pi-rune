@@ -131,6 +131,11 @@ impl Terminal {
     pub fn alive(&self) -> bool {
         self.pty.alive()
     }
+
+    /// Whether the shell produced output that has not been fed into the VT yet.
+    pub fn has_pending_output(&self) -> bool {
+        self.pty.has_pending()
+    }
 }
 
 
@@ -138,7 +143,15 @@ impl Terminal {
 pub struct TerminalTab {
     pub id: u64,
     pub title: String,
+    /// New output arrived while this tab was in the background.
+    pub unread: bool,
     pub term: Terminal,
+}
+
+/// Inline rename card for a terminal tab.
+pub struct RenamePrompt {
+    pub id: u64,
+    pub name: rune::TextEdit,
 }
 
 /// Multiple terminal tabs; hiding the panel keeps every shell alive in the background.
@@ -147,6 +160,7 @@ pub struct TerminalTabs {
     pub tabs: Vec<TerminalTab>,
     pub active: usize,
     pub next_id: u64,
+    pub rename: Option<RenamePrompt>,
 }
 
 impl TerminalTabs {
@@ -158,9 +172,60 @@ impl TerminalTabs {
         let term = Terminal::start(cwd, 80, 20, waker)?;
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs.push(TerminalTab { id, title: format!("Terminal {id}"), term });
+        // Smart default title: the folder's name, else the shell's (`zsh`, `bash`, …). Duplicates
+        // get a numeric suffix so two tabs in the same directory stay distinguishable.
+        let base = cwd
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .or_else(|| {
+                std::env::var("SHELL").ok().and_then(|shell| {
+                    std::path::Path::new(&shell)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+            })
+            .unwrap_or_else(|| "Terminal".to_owned());
+        let title = if self.tabs.iter().all(|tab| tab.title != base) {
+            base
+        } else {
+            (2..)
+                .map(|n| format!("{base} {n}"))
+                .find(|candidate| self.tabs.iter().all(|tab| &tab.title != candidate))
+                .unwrap_or(base)
+        };
+        self.tabs.push(TerminalTab { id, title, unread: false, term });
         self.active = self.tabs.len() - 1;
         Ok(())
+    }
+
+    /// Activates a tab and clears its unread marker.
+    pub fn switch(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active = index;
+            self.tabs[index].unread = false;
+        }
+    }
+
+    /// Closes every tab matching the predicate and falls back to the nearest remaining tab.
+    pub fn close_where(&mut self, should_close: impl Fn(usize, usize) -> bool) {
+        let len = self.tabs.len();
+        let active = self.active;
+        let mut kept = Vec::with_capacity(len);
+        let mut active_new = None;
+        for (i, tab) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
+            if should_close(i, len) {
+                continue;
+            }
+            if i == active {
+                active_new = Some(kept.len());
+            }
+            kept.push(tab);
+        }
+        if active_new.is_none() && !kept.is_empty() {
+            active_new = Some(active.min(kept.len() - 1));
+        }
+        self.tabs = kept;
+        self.active = active_new.unwrap_or(0);
     }
 
     pub fn ensure_started(&mut self, cwd: Option<&std::path::Path>, waker: rune::Waker) -> Result<(), String> {
@@ -174,12 +239,7 @@ impl TerminalTabs {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
-        if self.tabs.is_empty() {
-            self.active = 0;
-        } else if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
-        }
+        self.close_where(|i, _| i == index);
     }
 }
 
@@ -470,54 +530,76 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                     let _ = term.write(text);
                 }
             })
-            // 32 pt header: title + close, then the grid. Clicking close hides the panel and
-            // hands the keyboard back to the composer.
+            // 34 pt header: pinned Terminal label, underline tabs centred in the strip, then the
+            // overflow list, new-tab and close controls. Closing hides the panel and hands the
+            // keyboard back to the composer.
             .child(
                 rune::row()
                     .key("terminal-header")
                     .w_full()
-                    .h(32.0)
-                    .pl(12.0).pr(8.0)
-                    .gap(8.0)
+                    .h(34.0)
+                    .pl(12.0)
+                    .pr(6.0)
+                    .gap(0.0)
                     .center_y()
                     .child(
                         rune::text(crate::i18n::t("Terminal"))
                             .font(opencode_ui::style::UI_MED)
-                            .color(p.muted),
+                            .color(p.text)
+                            .pr(10.0),
                     )
-                    .child(tab_strip(state, p))
+                    .child(rune::el().key("terminal-header-rule").w(1.0).h(14.0).fill(p.border))
+                    .child(tab_strip(state, p, cx))
+                    .child(
+                        rune::row()
+                            .key("terminal-tab-more")
+                            .w(30.0)
+                            .h(34.0)
+                            .justify_center()
+                            .center_y()
+                            .hover(p.hover.alpha(0.45))
+                            .hit()
+                            .on_press(|s: &mut crate::state::State, tx: &mut rune::Tx| {
+                                open_tab_list(s, tx);
+                            })
+                            .child(
+                                rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 16.0)
+                                    .color(p.muted),
+                            ),
+                    )
                     .child(
                         rune::row()
                             .key("terminal-new-tab")
-                            .w(24.0)
-                            .h(24.0)
+                            .w(28.0)
+                            .h(34.0)
                             .justify_center()
                             .center_y()
-                            .radius(6.0)
-                            .hover(p.hover)
+                            .hover(p.hover.alpha(0.45))
                             .hit()
-                            .on_press(|s: &mut crate::state::State, _tx: &mut rune::Tx| {
+                            .on_press(|s: &mut crate::state::State, tx: &mut rune::Tx| {
                                 let cwd = s.cwd.clone().map(std::path::PathBuf::from);
                                 let waker = s.pi_waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
                                 if let Err(err) = s.terminals.new_tab(cwd.as_deref(), waker) {
                                     s.note_fault(err, None);
                                 }
+                                if let Some(id) = s.terminals.tabs.last().map(|tab| tab.id) {
+                                    tx.scroll_into_view_in("terminal-tab-area", format!("terminal-tab-{id}"));
+                                }
                                 s.terminal_focused = true;
                                 s.touch_chrome();
                             })
-                            .child(rune::text("+").font(opencode_ui::style::UI).color(p.muted)),
+                            .child(rune::text("+").font(opencode_ui::style::UI_MED).color(p.muted)),
                     )
                     .child(
                         rune::row()
                             .key("terminal-close")
-                            .w(24.0)
-                            .h(24.0)
-                            .radius(6.0)
-                            .hover(p.hover)
-                            .hit()
+                            .w(28.0)
+                            .h(34.0)
                             .justify_center()
                             .center_y()
-                            .pb(4.0)
+                            .pb(3.0)
+                            .hover(p.hover.alpha(0.45))
+                            .hit()
                             .child(rune::text("×").font(opencode_ui::style::UI).color(p.muted))
                             .on_press(|s: &mut crate::state::State| toggle(s)),
                     ),
@@ -538,72 +620,129 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
 }
 
 
-fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune::El {
-    let mut strip = rune::row()
-        .key("terminal-tab-strip")
-        .gap(3.0)
-        .center_y();
+fn tab_strip(
+    state: &crate::state::State,
+    p: &opencode_ui::palette::Pal,
+    cx: &mut rune::Cx<crate::state::State>,
+) -> rune::El {
+    let active = state.terminals.active;
+    let mut strip = rune::row().key("terminal-tab-strip").h_full().gap(2.0).center_y();
     for (i, tab) in state.terminals.tabs.iter().enumerate() {
-        let on = i == state.terminals.active;
+        let on = i == active;
+        let tab_id = tab.id;
+        let title = tab.title.clone();
+        let close = rune::row()
+            .key(format!("terminal-tab-close-{}", tab.id))
+            .w(18.0)
+            .h(18.0)
+            .justify_center()
+            .center_y()
+            .pb(2.0)
+            .radius(4.0)
+            .hover(p.hover)
+            .hit()
+            .on_press(move |s: &mut crate::state::State, _tx: &mut rune::Tx| {
+                s.terminals.close_tab(i);
+                if s.terminals.tabs.is_empty() {
+                    s.terminal_open = false;
+                    s.terminal_focused = false;
+                }
+                s.touch_chrome();
+            })
+            .child(rune::text("×").font(opencode_ui::style::UI_SMALL).color(p.faint));
+        // Close is always shown on the active tab and revealed on hover for the rest.
+        let close = if on { close } else { opencode_ui::style::hover_reveal(close) };
+        let unread = tab.unread && !on;
         strip = strip.child(
-            rune::row()
+            rune::col()
                 .key(format!("terminal-tab-{}", tab.id))
-                .h(24.0)
-                .pl(8.0)
-                .pr(3.0)
-                .gap(3.0)
-                .center_y()
-                .radius(5.0)
-                .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
-                .hover(p.hover.alpha(0.5))
-                .hit()
-                .on_press(move |s: &mut crate::state::State| {
-                    s.terminals.active = i;
-                    s.terminal_focused = true;
-                    s.touch_chrome();
-                })
-                .child(rune::text(tab.title.clone()).font(opencode_ui::style::UI_SMALL).color(if on { p.text } else { p.muted }))
+                .h_full()
+                .shrink()
                 .child(
                     rune::row()
-                        .key(format!("terminal-tab-close-{}", tab.id))
-                        .w(16.0)
-                        .h(16.0)
-                        .justify_center()
+                        .h(32.0)
+                        .pl(10.0)
+                        .pr(4.0)
+                        .gap(4.0)
                         .center_y()
-                        .pb(2.0)
-                        .radius(4.0)
-                        .hover(p.hover)
+                        .hover(p.hover.alpha(0.45))
+                        .hover_group()
                         .hit()
-                        .on_press(move |s: &mut crate::state::State| {
-                            s.terminals.close_tab(i);
-                            if s.terminals.tabs.is_empty() {
-                                s.terminal_open = false;
-                                s.terminal_focused = false;
-                            }
+                        .help(title.clone())
+                        .on_press(move |s: &mut crate::state::State, tx: &mut rune::Tx| {
+                            tx.instant();
+                            s.terminals.switch(i);
+                            s.terminal_focused = true;
+                            tx.scroll_into_view_in(
+                                "terminal-tab-area",
+                                format!("terminal-tab-{tab_id}"),
+                            );
                             s.touch_chrome();
                         })
-                        .child(rune::text("×").font(opencode_ui::style::UI_SMALL).color(p.faint)),
+                        .on_secondary_press(move |s: &mut crate::state::State, press, tx: &mut rune::Tx| {
+                            open_tab_menu(s, i, [press.x, press.y], tx);
+                        })
+                        .child(
+                            rune::text(tab.title.clone())
+                                .font(if on { opencode_ui::style::UI_MED } else { opencode_ui::style::UI })
+                                .color(if on { p.text } else { p.muted }),
+                        )
+                        .children(unread.then(|| {
+                            rune::el()
+                                .key(format!("terminal-tab-unread-{}", tab.id))
+                                .size(6.0, 6.0)
+                                .radius(3.0)
+                                .fill(p.accent)
+                        }))
+                        .child(close),
+                )
+                .child(
+                    rune::el()
+                        .w_full()
+                        .h(2.0)
+                        .fill(if on { p.accent } else { rune::Color::TRANSPARENT }),
                 ),
         );
     }
-    let tab_count = state.terminals.tabs.len() as f32;
-    rune::col()
+    // Centre the tabs when they fit; when they overflow, fall back to a left-aligned scrollable
+    // strip so the first tab never becomes unreachable. Widths come from the previous frame.
+    let viewport_w = cx.layout_size("terminal-tab-viewport").map(|r| r[0]).unwrap_or(0.0);
+    let strip_w = cx.layout_size("terminal-tab-strip").map(|r| r[0]).unwrap_or(0.0);
+    let overflow = viewport_w > 0.0 && strip_w > viewport_w + 0.5;
+    let content = if overflow {
+        strip
+    } else {
+        rune::row()
+            .key("terminal-tab-center")
+            .w_full()
+            .h_full()
+            .justify_center()
+            .child(strip)
+    };
+    let base = crate::settings::panel_look(&state.prefs, p.layer1).0;
+    let fade = rune::el()
+        .key("terminal-tab-fade")
+        .inert()
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .w(24.0)
+        .h_full()
+        .linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [(0.0, base.alpha(0.0)), (1.0, base)],
+        );
+    let viewport = rune::col()
         .key("terminal-tab-viewport")
         .w_full()
-        .h(30.0)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
+        .h_full()
         .scroll_xy()
-        .on_wheel(move |s: &mut crate::state::State, ev: rune::WheelEvent, tx: &mut rune::Tx| {
-            // Horizontal wheel / trackpad swipe (`dx`), or Shift+wheel (`dy`), scrolls the strip.
+        .on_wheel(|s: &mut crate::state::State, ev: rune::WheelEvent, tx: &mut rune::Tx| {
+            // Horizontal wheel / trackpad swipe (`dx`), or plain wheel, scrolls the strip.
             let sign = if s.prefs.invert_horizontal_scroll { -1.0 } else { 1.0 };
             let delta = sign * if ev.dx.abs() >= 0.01 { ev.dx } else { ev.dy };
             if delta.abs() < 0.01 {
                 return false;
             }
-            let max_x = (tab_count * 96.0).max(0.0);
-            let next = (s.terminal_tab_scroll_x + delta).clamp(0.0, max_x);
+            let next = (s.terminal_tab_scroll_x + delta).max(0.0);
             if (next - s.terminal_tab_scroll_x).abs() < 0.01 {
                 return false;
             }
@@ -612,7 +751,198 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
             tx.scroll_to_x("terminal-tab-viewport", next);
             true
         })
-        .child(strip)
+        .child(content);
+    rune::col()
+        .key("terminal-tab-area")
+        .h_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(viewport)
+        .child(fade)
+}
+
+/// The `▾` dropdown listing every terminal tab for quick jumps.
+fn open_tab_list(state: &mut crate::state::State, tx: &mut rune::Tx) {
+    use opencode_ui::popup::{Item, Menu, PopupAnchor};
+    let mut menu = Menu::new(crate::i18n::t("Terminal tabs"));
+    for (i, tab) in state.terminals.tabs.iter().enumerate() {
+        menu = menu.item(
+            Item::new(format!("terminal-pick-{i}"), tab.title.clone())
+                .checked(i == state.terminals.active),
+        );
+    }
+    opencode_ui::popup::open_drawn(
+        state,
+        menu,
+        PopupAnchor::Key("terminal-tab-more".into()),
+        tx,
+        |s, picked, tx| {
+            if let Some(i) = picked
+                .and_then(|id| id.strip_prefix("terminal-pick-"))
+                .and_then(|n| n.parse::<usize>().ok())
+                && i < s.terminals.tabs.len()
+            {
+                tx.instant();
+                let id = s.terminals.tabs[i].id;
+                s.terminals.switch(i);
+                s.terminal_focused = true;
+                tx.scroll_into_view_in("terminal-tab-area", format!("terminal-tab-{id}"));
+                s.touch_chrome();
+            }
+        },
+    );
+}
+
+/// Right-click menu for a terminal tab: rename, close current/others/left/right/all.
+fn open_tab_menu(state: &mut crate::state::State, index: usize, at: [f32; 2], tx: &mut rune::Tx) {
+    use opencode_ui::popup::{Item, Menu, PopupAnchor};
+    let len = state.terminals.tabs.len();
+    let mut menu = Menu::new(crate::i18n::t("Tab actions"));
+    menu = menu.item(Item::new("rename", crate::i18n::t("Rename…")));
+    menu = menu.separator();
+    menu = menu.item(Item::new("close-current", crate::i18n::t("Close current")));
+    menu = menu.item(Item::new("close-others", crate::i18n::t("Close others")).enabled(len > 1));
+    menu = menu.item(Item::new("close-left", crate::i18n::t("Close to the left")).enabled(index > 0));
+    menu = menu.item(Item::new("close-right", crate::i18n::t("Close to the right")).enabled(index + 1 < len));
+    menu = menu.item(Item::new("close-all", crate::i18n::t("Close all")));
+    opencode_ui::popup::open_drawn(state, menu, PopupAnchor::Point(at[0], at[1]), tx, move |s, picked, _tx| {
+        match picked {
+            Some("rename") => {
+                if let Some(tab) = s.terminals.tabs.get(index) {
+                    s.terminals.rename = Some(RenamePrompt {
+                        id: tab.id,
+                        name: rune::TextEdit::new(tab.title.clone()),
+                    });
+                    s.touch_chrome();
+                }
+            }
+            Some("close-current") => close_tabs_where(s, |i, _| i == index),
+            Some("close-others") => close_tabs_where(s, |i, _| i != index),
+            Some("close-left") => close_tabs_where(s, |i, _| i < index),
+            Some("close-right") => close_tabs_where(s, |i, _| i > index),
+            Some("close-all") => close_tabs_where(s, |_, _| true),
+            _ => {}
+        }
+    });
+}
+
+fn close_tabs_where(state: &mut crate::state::State, should_close: impl Fn(usize, usize) -> bool) {
+    state.terminals.close_where(should_close);
+    if state.terminals.tabs.is_empty() {
+        state.terminal_open = false;
+        state.terminal_focused = false;
+    }
+    state.touch_chrome();
+}
+
+/// Keys for the rename card: Enter saves, Escape cancels.
+pub fn keys(state: &mut crate::state::State, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
+    if state.terminals.rename.is_none() {
+        return false;
+    }
+    match ev.key {
+        rune::Key::Enter => {
+            submit_rename(state);
+            true
+        }
+        rune::Key::Escape => {
+            state.terminals.rename = None;
+            state.touch_chrome();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn submit_rename(state: &mut crate::state::State) {
+    let Some(prompt) = state.terminals.rename.take() else {
+        return;
+    };
+    let title = prompt.name.text.trim().to_owned();
+    if !title.is_empty()
+        && let Some(tab) = state.terminals.tabs.iter_mut().find(|tab| tab.id == prompt.id)
+    {
+        tab.title = title;
+    }
+    state.touch_chrome();
+}
+
+/// The rename card, drawn over the window like the file-name prompt.
+pub fn rename_layer(state: &crate::state::State, cx: &mut rune::Cx<crate::state::State>) -> Option<rune::El> {
+    use opencode_ui::dialog::DialogSize;
+    use opencode_ui::palette::Pal;
+    use opencode_ui::widgets::{BODY, Fit, button, sized_modal};
+    let prompt = state.terminals.rename.as_ref()?;
+    let pal = crate::view::palette();
+    let p: &Pal = &pal;
+    let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
+    let input = opencode_ui::style::field(&prompt.name, BODY)
+        .key("terminal-rename-input")
+        .w_full()
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .placeholder(crate::i18n::t("Tab name"), p.faint)
+        .on_edit_opt(|s: &mut crate::state::State| {
+            s.terminals.rename.as_mut().map(|r| &mut r.name)
+        })
+        .on_submit(|s: &mut crate::state::State, _tx: &mut rune::Tx| submit_rename(s));
+    let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
+        .key("terminal-rename-card")
+        .w(340.0)
+        .border(1.0, p.border)
+        .modal_tx(true, |s: &mut crate::state::State, _tx: &mut rune::Tx| {
+            s.terminals.rename = None;
+            s.touch_chrome();
+        })
+        .child(
+            rune::col()
+                .key("terminal-rename-body")
+                .w_full()
+                .padding(16.0)
+                .gap(8.0)
+                .child(
+                    rune::text(crate::i18n::t("Rename terminal tab"))
+                        .font(opencode_ui::dialog::TITLE)
+                        .color(p.text),
+                )
+                .child(input)
+                .child(
+                    rune::row()
+                        .w_full()
+                        .gap(8.0)
+                        .justify_end()
+                        .child(
+                            button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost)
+                                .on_press(|s: &mut crate::state::State| {
+                                    s.terminals.rename = None;
+                                    s.touch_chrome();
+                                })
+                                .build(&opencode_ui::palette::kit(p)),
+                        )
+                        .child(
+                            button(crate::i18n::t("Confirm"), rune_kit::ButtonVariant::Contrast)
+                                .on_press(|s: &mut crate::state::State| submit_rename(s))
+                                .build(&opencode_ui::palette::kit(p)),
+                        ),
+                ),
+        );
+    let children = sized_modal(
+        "terminal-rename-modal",
+        p,
+        DialogSize::Normal,
+        Fit::Content,
+        win,
+        card,
+    );
+    Some(
+        rune::col()
+            .key("terminal-rename-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .children(children),
+    )
 }
 
 /// Scrollbar for the VT scrollback (`snapshot.scrollbar`): hidden when everything fits on screen.

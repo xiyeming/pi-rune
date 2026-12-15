@@ -218,8 +218,13 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     let mut changed = session_view::poll(state, seconds, tx);
     changed |= clock_driven;
     // The terminal's VT advances only when its shell produced bytes: feed them, and repaint.
-    if let Some(term) = state.terminals.active() {
-        if term.tick() {
+    let active_tab = state.terminals.tabs.get(state.terminals.active).map(|tab| tab.id);
+    if let Some(tab) = state.terminals.tabs.get_mut(state.terminals.active) {
+        if tab.unread {
+            tab.unread = false;
+            changed = true;
+        }
+        if tab.term.tick() {
             tx.instant();
             changed = true;
         }
@@ -227,6 +232,13 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         // asynchronously, and a shell echo (or a blinking cursor) may land between frames.
         if state.terminal_open {
             tx.wake_after(std::time::Duration::from_millis(33));
+        }
+    }
+    // Background tabs: flag output that arrived while they were hidden so the tab shows a dot.
+    for tab in &mut state.terminals.tabs {
+        if !tab.unread && Some(tab.id) != active_tab && tab.term.has_pending_output() {
+            tab.unread = true;
+            changed = true;
         }
     }
 

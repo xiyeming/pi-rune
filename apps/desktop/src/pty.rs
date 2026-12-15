@@ -113,6 +113,12 @@ impl Pty {
         })
     }
 
+    /// Whether output has arrived since the last [`Self::take_output`] (used for unread dots on
+    /// background terminal tabs without draining the buffer).
+    pub fn has_pending(&self) -> bool {
+        !self.buffer.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// Takes the bytes that arrived since the last call — what the VT engine is fed.
     pub fn take_output(&self) -> Vec<u8> {
         let mut guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
