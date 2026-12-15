@@ -24,6 +24,7 @@ pub enum Tab {
     Changes,
     Files,
     Run,
+    Context,
 }
 
 #[derive(Clone, Debug)]
@@ -393,7 +394,7 @@ fn status_color(p: &Pal, status: char) -> rune::Color {
 pub fn panel(state: &State, p: &Pal) -> El {
     let gp = &state.git_panel;
     let mut tabs = row().key("git-tabs").gap(4.0).center_y();
-    for (label, tab) in [(crate::i18n::t("Changes"), Tab::Changes), (crate::i18n::t("Files"), Tab::Files), (crate::i18n::t("Run"), Tab::Run)] {
+    for (label, tab) in [(crate::i18n::t("Changes"), Tab::Changes), (crate::i18n::t("Files"), Tab::Files), (crate::i18n::t("Run"), Tab::Run), (crate::i18n::t("Context"), Tab::Context)] {
         let active = gp.tab == tab;
         tabs = tabs.child(
             text(label)
@@ -409,6 +410,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     s.git_panel.tab = tab;
                     if tab == Tab::Files { rebuild_tree(s); }
                     if tab == Tab::Run { s.tasks.ensure(s.cwd.as_deref()); }
+                    if tab == Tab::Context { crate::usage::open(s); }
                     s.touch_chrome();
                 }),
         );
@@ -616,6 +618,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
             )
         }))
         .children((gp.tab == Tab::Run).then(|| crate::tasks_ui::panel(state, p)))
+        .children((gp.tab == Tab::Context).then(|| crate::usage::context_panel(state, p)))
         .children((gp.tab != Tab::Run).then(|| {
             col()
                 .key("git-scroll")

@@ -111,13 +111,54 @@ pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<
                 .join("\n")
         })
         .unwrap_or_default();
-    let sys_tokens = 900 + estimate_tokens(&global_agents) + estimate_tokens(&project_agents);
     raw.push(Block {
-        label: crate::i18n::t("Agent instructions"),
+        label: crate::i18n::t("Base system prompt"),
         detail: "system".into(),
         category: Category::System,
-        tokens: sys_tokens.max(200),
+        tokens: 900,
     });
+    if !global_agents.trim().is_empty() {
+        raw.push(Block {
+            label: crate::i18n::t("AGENTS.md (global)"),
+            detail: "rules".into(),
+            category: Category::System,
+            tokens: estimate_tokens(&global_agents),
+        });
+    }
+    if !project_agents.trim().is_empty() {
+        raw.push(Block {
+            label: crate::i18n::t("AGENTS.md (project)"),
+            detail: "rules".into(),
+            category: Category::System,
+            tokens: estimate_tokens(&project_agents),
+        });
+    }
+    let mcp_count = ["read", "fetch", "playwright", "chrome-devtools"]
+        .iter()
+        .filter(|name| {
+            state
+                .commands
+                .iter()
+                .any(|c| c.name.contains(**name))
+        })
+        .count() as u64;
+    if mcp_count > 0 {
+        raw.push(Block {
+            label: crate::i18n::t("MCP instructions"),
+            detail: format!("{mcp_count} servers"),
+            category: Category::System,
+            tokens: mcp_count * 110,
+        });
+    }
+    let skill_count = state.commands.iter().filter(|c| c.source.as_deref() == Some("skill")).count() as u64;
+    if skill_count > 0 {
+        raw.push(Block {
+            label: crate::i18n::t("Skills"),
+            detail: format!("{skill_count} skills"),
+            category: Category::System,
+            tokens: skill_count * 130,
+        });
+    }
 
     for (idx, msg) in state.transcript.messages.iter().enumerate() {
         match msg {
@@ -206,14 +247,13 @@ pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<
             tokens: tokens.max(8),
         });
     }
-    for name in tool_defs {
-        raw.push(Block {
-            label: name,
-            detail: "tool".into(),
-            category: Category::ToolCalls,
-            tokens: 160,
-        });
-    }
+    let tool_count = tool_defs.len();
+    raw.push(Block {
+        label: format!("{} ({tool_count})", crate::i18n::t("Tool catalog")),
+        detail: "tools".into(),
+        category: Category::ToolCalls,
+        tokens: (tool_count as u64) * 160,
+    });
     for (_, (label, tokens)) in file_groups {
         raw.push(Block {
             label,
@@ -402,6 +442,22 @@ pub fn turn_deltas(state: &State) -> Vec<u64> {
     out.split_off(start)
 }
 
+
+/// Cache hit rate of the most recent assistant turn (`lastRead / (lastIn + lastRead + lastWrite)`),
+/// matching `plugins/context/analyze.js` rather than the whole-session sum.
+pub fn last_turn_cache_hit(state: &State) -> Option<f64> {
+    for msg in state.transcript.messages.iter().rev() {
+        if let opencode_kit::model::Message::Assistant(a) = msg
+            && let Some(t) = a.tokens()
+        {
+            let denom = t.input + t.cache_read + t.cache_write;
+            if denom > 0 {
+                return Some(t.cache_read as f64 * 100.0 / denom as f64);
+            }
+        }
+    }
+    None
+}
 fn setup_categories(cat: Category) -> bool {
     matches!(cat, Category::System | Category::ToolCalls)
 }
@@ -416,8 +472,91 @@ pub fn category_totals(blocks: &[Block]) -> Vec<(Category, u64)> {
         .collect()
 }
 
+
+/// Embedded Context tab view (mirrors `opencode-rune/plugins/context`'s right-hand tab).
+pub fn context_panel(state: &State, p: &Pal) -> El {
+    let s: SessionStats = state.session_stats.clone().unwrap_or_default();
+    let cu = s.context_usage.unwrap_or_default();
+    let used = cu.tokens.unwrap_or(0);
+    let window = cu.context_window.unwrap_or(0);
+    let percent = cu.percent.or(state.identity.context_percent).unwrap_or(0.0);
+    let blocks = build_blocks(state, used, window);
+    let est_sum: u64 = blocks.iter().filter(|b| b.category != Category::Free).map(|b| b.tokens).sum();
+    let (_, note) = reconcile(used, est_sum);
+    let seg_total = est_sum.max(1) as f32;
+    let cache_hit = last_turn_cache_hit(state).unwrap_or(0.0);
+
+    let mut seg = row().w_full().h(28.0).gap(2.0);
+    for (i, b) in blocks.iter().filter(|b| b.category != Category::Free).take(5).enumerate() {
+        let tint = b.category.color(p);
+        seg = seg.child(
+            col()
+                .key(format!("ctx-seg-{i}"))
+                .w_frac((b.tokens as f32 / seg_total).clamp(0.02, 1.0))
+                .h_full()
+                .fill(tint.alpha(0.28))
+                .border(1.0, tint.alpha(0.5))
+                .padding(3.0)
+                .child(text(format!("{} {}", b.label, fmt_tokens(b.tokens))).font(LABEL).color(p.text).truncate_fade()),
+        );
+    }
+    let deltas = turn_deltas(state);
+    let max_d = deltas.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let mut strip = row().key("ctx-temporal").w_full().h(32.0).gap(1.5).items_end();
+    for (i, &d) in deltas.iter().enumerate() {
+        strip = strip.child(el().key(format!("ctx-bar-{i}")).w(5.0).h(((d as f32 / max_d) * 24.0).clamp(2.0, 24.0)).radius(1.0).fill(p.accent.alpha(0.7)));
+    }
+    col()
+        .key("context-tab-panel")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .padding(8.0)
+        .gap(10.0)
+        .child(
+            row().w_full().center_y()
+                .child(text(format!("{}%", percent.round())).font(UI_MED).color(p.text))
+                .child(text(format!("· {} / {}", fmt_tokens(used), if window > 0 { fmt_tokens(window) } else { "—".into() })).font(UI).color(p.muted).grow(1.0))
+                .child(text(format!("{} {:.1}%", crate::i18n::t("Cache"), cache_hit)).font(LABEL).color(rune::Color::srgb_u8(120, 200, 150))),
+        )
+        .child(seg)
+        .children(note.map(|n| text(n).font(LABEL).color(p.faint).wrap()))
+        .child(text(crate::i18n::t("Added over time")).font(LABEL).color(p.muted))
+        .child(strip)
+        .child(ledger_group(p, &blocks, true))
+        .child(ledger_group(p, &blocks, false))
+}
+
+fn ledger_group(p: &Pal, blocks: &[Block], setup: bool) -> El {
+    let title = if setup { "Setup & rules" } else { "Session" };
+    let sum: u64 = blocks.iter().filter(|b| setup_categories(b.category) == setup && b.category != Category::Free).map(|b| b.tokens).sum::<u64>().max(1);
+    let mut card = col().key(format!("ctx-ledger-{title}")).w_full().fill(p.layer1).radius(8.0).padding(8.0).gap(4.0);
+    card = card.child(
+        row().w_full().h(20.0).center_y()
+            .child(text(crate::i18n::t(title)).font(UI_MED).color(p.text).grow(1.0))
+            .child(text(fmt_tokens(sum)).font(LABEL).color(p.muted)),
+    );
+    for b in blocks.iter().filter(|b| setup_categories(b.category) == setup && b.category != Category::Free) {
+        let ratio = (b.tokens as f32 / sum as f32).clamp(0.0, 1.0);
+        let tint = b.category.color(p);
+        card = card.child(
+            row().key(format!("ctx-lr-{}", b.label)).w_full().h(22.0).gap(6.0).center_y()
+                .child(el().size(6.0, 6.0).radius(2.0).fill(tint))
+                .child(text(b.label.clone()).font(UI).color(p.text).w(108.0).truncate_fade())
+                .child(el().grow(1.0).h(3.0).radius(1.5).fill(p.layer2).child(el().w_frac(ratio).h(3.0).radius(1.5).fill(tint)))
+                .child(text(fmt_tokens(b.tokens)).font(CODE).color(p.text).w(48.0))
+                .child(text(format!("{:.0}%", ratio * 100.0)).font(LABEL).color(p.faint).w(32.0)),
+        );
+    }
+    card
+}
+
 pub fn open(state: &mut State) {
-    state.usage.open = true;
+    state.git_panel.open = true;
+    state.git_panel.tab = crate::git_panel::Tab::Context;
+    state.usage.open = false;
     if let Some(sup) = state.supervisor.as_mut() {
         sup.send("stats", &pi_protocol::Command::GetSessionStats);
         sup.send("messages", &pi_protocol::Command::GetMessages);
