@@ -179,6 +179,9 @@ pub struct Prefs {
     pub code_hex: String,
     pub code_alpha: f32,
     pub code_blur: f32,
+    /// Speed and intensity multipliers for animated background presets.
+    pub effect_speed: f32,
+    pub effect_intensity: f32,
     /// The terminal panel's height when it sits at the bottom.
     pub terminal_height: f32,
     /// Terminal character size in points (independent of whole-window zoom).
@@ -255,10 +258,16 @@ pub enum Background {
     Starfield,
     /// Warp: stars flying past the viewer (the article's `zoom` effect).
     Warp,
+    /// Fluid: domain-warped fbm noise flowing on the GPU (WGSL).
+    Fluid,
+    /// Waves: layered sine ribbons drifting across the window (WGSL).
+    Waves,
+    /// CyberGrid: a retro perspective neon grid scrolling toward the viewer (WGSL).
+    CyberGrid,
 }
 
 impl Background {
-    pub const ALL: [Background; 8] = [
+    pub const ALL: [Background; 11] = [
         Background::Theme,
         Background::Solid,
         Background::Gradient,
@@ -267,13 +276,16 @@ impl Background {
         Background::Spotlight,
         Background::Starfield,
         Background::Warp,
+        Background::Fluid,
+        Background::Waves,
+        Background::CyberGrid,
     ];
 
     /// Whether this mode paints layers of its own on top of the two-stop gradient.
     pub fn is_effect(self) -> bool {
         matches!(
             self,
-            Background::Aurora | Background::Spotlight | Background::Starfield | Background::Warp
+            Background::Aurora | Background::Spotlight | Background::Starfield | Background::Warp | Background::Fluid | Background::Waves | Background::CyberGrid
         )
     }
 
@@ -287,6 +299,9 @@ impl Background {
             Background::Spotlight => "spotlight",
             Background::Starfield => "starfield",
             Background::Warp => "warp",
+            Background::Fluid => "fluid",
+            Background::Waves => "waves",
+            Background::CyberGrid => "cybergrid",
         }
     }
 
@@ -302,6 +317,9 @@ impl Background {
             "spotlight" => Background::Spotlight,
             "starfield" => Background::Starfield,
             "warp" => Background::Warp,
+            "fluid" => Background::Fluid,
+            "waves" => Background::Waves,
+            "cybergrid" => Background::CyberGrid,
             _ => return None,
         })
     }
@@ -316,6 +334,9 @@ impl Background {
             Background::Spotlight => "Spotlight",
             Background::Starfield => "Starfield",
             Background::Warp => "Warp",
+            Background::Fluid => "Fluid",
+            Background::Waves => "Waves",
+            Background::CyberGrid => "Cyber grid",
         }
     }
 }
@@ -373,7 +394,10 @@ pub fn effect_layers(state: &State, p: &Pal, win: [f32; 2]) -> Vec<El> {
     if !mode.is_effect() {
         return Vec::new();
     }
-    let t = state.clock;
+    if matches!(mode, Background::Fluid | Background::Waves | Background::CyberGrid) {
+        return vec![crate::shader_bg::layer(mode, &state.prefs, p)];
+    }
+    let t = state.clock * state.prefs.effect_speed.clamp(0.0, 3.0) as f64;
     let from = parse_hex(&state.prefs.background_hex).unwrap_or(p.accent);
     let to = parse_hex(&state.prefs.background_to_hex).unwrap_or(p.accent);
     let (w, h) = (win[0].max(1.0), win[1].max(1.0));
@@ -505,6 +529,9 @@ pub fn animates(mode: Background) -> bool {
             | Background::Spotlight
             | Background::Starfield
             | Background::Warp
+            | Background::Fluid
+            | Background::Waves
+            | Background::CyberGrid
     )
 }
 
@@ -592,7 +619,10 @@ pub fn ground(
         Background::Aurora
         | Background::Spotlight
         | Background::Starfield
-        | Background::Warp => (from, to),
+        | Background::Warp
+        | Background::Fluid
+        | Background::Waves
+        | Background::CyberGrid => (from, to),
         Background::Pulse => {
             // Both stops breathe, out of phase: the ground drifts between the two colours instead
             // of pulsing in one direction, at whatever speed the preference asks for.
@@ -686,6 +716,8 @@ impl Default for Prefs {
             code_hex: "#1e1e24".to_owned(),
             code_alpha: 0.70,
             code_blur: 12.0,
+            effect_speed: 1.0,
+            effect_intensity: 1.0,
             terminal_height: 264.5,
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),
@@ -835,6 +867,8 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         code_follow_theme: value.get("code_follow_theme").and_then(serde_json::Value::as_bool).unwrap_or(true),
         code_hex: value.get("code_hex").and_then(serde_json::Value::as_str).unwrap_or("#1e1e24").to_owned(),
         code_alpha: value.get("code_alpha").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.3, 1.0)).unwrap_or(0.70),
+        effect_speed: value.get("effect_speed").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.0, 3.0)).unwrap_or(1.0),
+        effect_intensity: value.get("effect_intensity").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.1, 1.5)).unwrap_or(1.0),
         code_blur: value.get("code_blur").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.0, 40.0)).unwrap_or(12.0),
         file_open_mode: value
             .get("file_open_mode")
@@ -910,6 +944,8 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "code_hex": prefs.code_hex,
         "code_alpha": prefs.code_alpha,
         "code_blur": prefs.code_blur,
+        "effect_speed": prefs.effect_speed,
+        "effect_intensity": prefs.effect_intensity,
         "terminal_height": prefs.terminal_height,
         "terminal_font_size": prefs.terminal_font_size,
         "system_prompt_override": prefs.system_prompt_override,
@@ -1413,6 +1449,20 @@ fn appearance(state: &State, p: &Pal) -> El {
     };
     rows.push(setting(p, "code-alpha", &crate::i18n::t("Code opacity"), &crate::i18n::t("Opacity of the file and code viewer surface."), code_slider("code-alpha", state.prefs.code_alpha, 0.3..=1.0, "%", |s, v| s.prefs.code_alpha = v)));
     rows.push(setting(p, "code-blur", &crate::i18n::t("Code backdrop blur"), &crate::i18n::t("Backdrop blur behind the file and code viewer."), code_slider("code-blur", state.prefs.code_blur, 0.0..=40.0, "", |s, v| s.prefs.code_blur = v)));
+    if state.prefs.background.is_effect() {
+        let kit = opencode_ui::palette::kit(p);
+        let fx_slider = |key: &'static str, v: f32, range: std::ops::RangeInclusive<f32>, set: fn(&mut State, f32)| {
+            rune_kit::Slider::new(key, v)
+                .range(range)
+                .step(0.05)
+                .width(220.0)
+                .value_text(format!("{v:.2}×"))
+                .on_change(move |s: &mut State, val, _| { set(s, val); crate::settings::save_prefs(s); s.touch_chrome(); })
+                .build(&kit)
+        };
+        rows.push(setting(p, "effect-speed", &crate::i18n::t("Effect speed"), &crate::i18n::t("Animation speed multiplier for the selected background preset."), fx_slider("effect-speed", state.prefs.effect_speed, 0.0..=3.0, |s, v| s.prefs.effect_speed = v)));
+        rows.push(setting(p, "effect-intensity", &crate::i18n::t("Effect intensity"), &crate::i18n::t("Colour and contrast strength of the selected background preset."), fx_slider("effect-intensity", state.prefs.effect_intensity, 0.1..=1.5, |s, v| s.prefs.effect_intensity = v)));
+    }
     if matches!(state.prefs.background, Background::Starfield | Background::Warp) {
         let kit = opencode_ui::palette::kit(p);
         let hue = state.prefs.star_hue;
@@ -2135,6 +2185,8 @@ mod tests {
             code_hex: "#1e1e24".to_owned(),
             code_alpha: 0.70,
             code_blur: 12.0,
+            effect_speed: 1.0,
+            effect_intensity: 1.0,
             terminal_height: 264.5,
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),

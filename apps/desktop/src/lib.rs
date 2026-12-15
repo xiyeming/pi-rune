@@ -28,6 +28,7 @@ pub mod palette;
 pub mod session_menu;
 pub mod session_tree;
 pub mod settings;
+pub mod shader_bg;
 pub mod pi;
 pub mod pty;
 pub mod tasks;
