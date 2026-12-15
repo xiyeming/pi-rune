@@ -367,8 +367,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         );
     }
     // Effect presets paint their own layers over that ground.
-    for layer in crate::settings::effect_layers(state, p, win) {
-        root = root.child(layer);
+    if state.background_media.is_none() {
+        for layer in crate::settings::effect_layers(state, p, win) {
+            root = root.child(layer);
+        }
     }
     // An image or video replaces the colour ground (the gradient stays underneath, so a decode
     // that is still running shows the colour rather than a hole).

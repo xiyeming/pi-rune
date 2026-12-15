@@ -118,6 +118,7 @@ pub fn layer(mode: Background, prefs: &Prefs, p: &Pal) -> El {
     let scale = if mode == Background::Fluid { 2.4 } else { 1.0 };
     rune::el()
         .key(format!("shader-ground-{}", mode.id()))
+        .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .shader(
