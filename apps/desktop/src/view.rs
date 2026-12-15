@@ -169,7 +169,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         col()
             .key("session-column")
             .w_full()
-            .h_full()
+            // Fill the panel body below the tab strip, rather than a full 100% height that ignores
+            // the strip and pushes the composer 34.5 pt past the panel's bottom edge.
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
             .child(session.grow(1.0).shrink().min_h(0.0))
             .child(dock)
     };

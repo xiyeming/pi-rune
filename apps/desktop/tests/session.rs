@@ -10,6 +10,7 @@ use opencode_kit::model::{
     Assistant, Message, OptTimestamp, Part, Parts, ProseText, ToolPayload, ToolStatus,
 };
 use pi_client_desktop::apply::apply;
+use pi_client_desktop::file_viewer::{FileView, Kind};
 use pi_client_desktop::state::State;
 use pi_client_desktop::view::view;
 use pi_protocol::event::Event;
@@ -382,6 +383,33 @@ fn the_send_button_sits_at_the_toolbar_s_right_edge() {
         send > add[0] + 200.0,
         "send at {send}, + at {}: send is not at the far edge",
         add[0]
+    );
+}
+
+#[test]
+fn open_file_tabs_do_not_push_the_composer_past_the_panel() {
+    // The tab strip sits above the session column: if that column keeps a full 100% height it
+    // overflows by the strip's 34.5 pt and clips the composer at the panel's bottom edge.
+    let mut state = state_with(Vec::new());
+    state.open_files.push(FileView {
+        rel: "a.rs".into(),
+        abs: std::path::PathBuf::from("/ws/a.rs"),
+        kind: Kind::Text,
+        edit: Default::default(),
+        saved_text: String::new(),
+        preview: false,
+        image: None,
+        bytes: 0,
+    });
+    let mut rt = runtime_at(state, (900.0, 720.0));
+    rt.frame(0.0);
+    let (composer, _) = rt.presented("composer").expect("the composer");
+    let (panel, _) = rt.presented("panel-frame").expect("the session card");
+    let composer_bottom = composer[1] + composer[3];
+    let panel_bottom = panel[1] + panel[3];
+    assert!(
+        composer_bottom <= panel_bottom + 0.5,
+        "composer bottom {composer_bottom} exceeds panel bottom {panel_bottom}"
     );
 }
 
