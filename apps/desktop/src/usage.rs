@@ -98,7 +98,7 @@ pub fn layer(state: &State, _cx: &mut Cx<State>) -> Option<El> {
     let cu = s.context_usage.unwrap_or_default();
     let used = cu.tokens.unwrap_or(0);
     let window = cu.context_window.unwrap_or(0);
-    let percent = cu.percent.unwrap_or_else(|| {
+    let percent = cu.percent.or(state.identity.context_percent).unwrap_or_else(|| {
         if window == 0 { 0.0 } else { used as f64 * 100.0 / window as f64 }
     });
     let remaining = window.saturating_sub(used);

@@ -1437,17 +1437,15 @@ fn sidebar_toggle(state: &State, p: &Pal, narrow: bool) -> El {
 }
 
 fn context_meter(state: &State, p: &Pal) -> El {
-    let Some(percent) = state.identity.context_percent else {
-        return el().size(0.0, 0.0);
-    };
+    // Always visible, even before the first turn or right after compaction (`None` usage).
+    let percent = state.identity.context_percent.unwrap_or(0.0);
     let filled = (percent as f32 / 100.0).clamp(0.0, 1.0);
     let ink = if percent >= 80.0 { p.warning } else { p.muted };
     let cost = state
         .identity
         .cost
-        .filter(|cost| *cost > 0.0)
         .map(|cost| format!(" · ${cost:.2}"))
-        .unwrap_or_default();
+        .unwrap_or_else(|| " · $0.00".to_owned());
 
     row()
         .key("context-meter")

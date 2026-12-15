@@ -104,6 +104,7 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             state.streaming = parsed.is_streaming;
             state.identity_loaded = true;
             state.clear_faults();
+            request_stats(state);
             state.touch_chrome();
             true
         }
