@@ -97,6 +97,9 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         crate::git_panel::toggle(state);
         return true;
     }
+    if crate::file_ops::keys(state, ev, tx) {
+        return true;
+    }
     if let Some(handled) = crate::git_panel::keys(state, ev, tx) {
         return handled;
     }

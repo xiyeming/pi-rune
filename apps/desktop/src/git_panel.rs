@@ -364,6 +364,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
             for path in state.files.iter().filter(|f| f.to_lowercase().contains(&query)).take(MAX_FILTER_ROWS) {
                 hits += 1;
                 let target = path.clone();
+                let menu_target = target.clone();
                 list = list.child(
                     row()
                         .key(format!("git-filter-{hits}"))
@@ -376,6 +377,10 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .hover(p.hover.alpha(0.4))
                         .hit()
                         .on_press(move |s: &mut State| open_source(s, &target))
+                        .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
+                            let full = s.cwd.as_deref().map(PathBuf::from).map(|c| c.join(&menu_target)).unwrap_or_else(|| PathBuf::from(&menu_target));
+                            crate::file_ops::open_menu(s, full, false, [press.x, press.y], tx);
+                        })
                         .child(text(path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade()),
                 );
             }
@@ -412,6 +417,9 @@ pub fn panel(state: &State, p: &Pal) -> El {
                             }
                             s.touch_chrome();
                         })
+                        .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
+                            crate::file_ops::open_menu(s, target.clone(), is_dir, [press.x, press.y], tx);
+                        })
                         .child(text(arrow).font(UI).color(p.faint))
                         .child(text(row_entry.name.clone()).font(UI).color(if is_dir { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate_fade()),
                 );
@@ -446,6 +454,15 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .center_y()
                 .child(tabs)
                 .child(el().grow(1.0))
+                .children((gp.tab == Tab::Files).then(|| {
+                    button("+", rune_kit::ButtonVariant::Ghost)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let cwd = s.cwd.clone().map(PathBuf::from).unwrap_or_default();
+                            crate::file_ops::open_menu(s, cwd, true, [420.0, 120.0], tx);
+                        })
+                        .build(&opencode_ui::palette::kit(p))
+                        .key("git-new-item")
+                }))
                 .child(
                     button(crate::i18n::t("Refresh"), rune_kit::ButtonVariant::Ghost)
                         .on_press(|s: &mut State| { refresh(s); rebuild_tree(s); s.touch_chrome(); })

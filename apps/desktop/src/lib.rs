@@ -12,6 +12,7 @@ pub mod apply;
 pub mod attach;
 pub mod background;
 pub mod dialog;
+pub mod file_ops;
 pub mod file_viewer;
 pub mod files;
 pub mod font_picker;

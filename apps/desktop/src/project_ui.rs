@@ -313,6 +313,7 @@ pub fn confirm(state: &mut State) {
         crate::state::ConfirmAction::ForgetProject(path) => crate::pi::forget_project(state, &path),
         crate::state::ConfirmAction::HideSession(path) => crate::pi::hide_session(state, &path),
         crate::state::ConfirmAction::DeleteSession(path) => crate::pi::delete_session(state, &path),
+        crate::state::ConfirmAction::TrashFile(path) => crate::file_ops::trash(state, &path),
         crate::state::ConfirmAction::CloseProject => crate::pi::go_home(state),
     }
 }
