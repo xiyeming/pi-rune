@@ -315,6 +315,7 @@ pub fn confirm(state: &mut State) {
         crate::state::ConfirmAction::DeleteTask(label) => crate::tasks_ui::delete(state, &label),
         crate::state::ConfirmAction::StopTask => crate::tasks_ui::stop(state),
         crate::state::ConfirmAction::GitDeleteBranch(name) => crate::git_ops::run_async(state, "git branch -d", vec!["branch".into(), "-d".into(), name]),
+        crate::state::ConfirmAction::GitForceDeleteBranch(name) => crate::git_ops::run_async(state, "git branch -D", vec!["branch".into(), "-D".into(), name]),
         crate::state::ConfirmAction::GitDeleteTag(name) => crate::git_ops::run_async(state, "git tag -d", vec!["tag".into(), "-d".into(), name]),
         crate::state::ConfirmAction::GitDiscardAll => {
             crate::git_ops::run_async(state, "git checkout -- .", vec!["checkout".into(), "--".into(), ".".into()]);

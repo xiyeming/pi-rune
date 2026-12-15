@@ -78,7 +78,8 @@ pub fn parse_commit_files(name_status: &str, numstat: &str) -> Vec<CommitFile> {
         .filter_map(|line| {
             let mut cols = line.splitn(2, '\t');
             let status = cols.next()?.chars().next()?;
-            let path = cols.next()?.split_once('\t').map(|(_, p)| p).unwrap_or("").to_owned();
+            let rest = cols.next()?;
+            let path = rest.rsplit_once('\t').map(|(_, p)| p).unwrap_or(rest).to_owned();
             let (added, deleted) = stats.get(&path).copied().unwrap_or((0, 0));
             Some(CommitFile { path, status, added, deleted })
         })
@@ -348,5 +349,16 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!((files[0].added, files[0].deleted), (10, 2));
         assert_eq!(files[1].status, 'A');
+    }
+}
+
+#[cfg(test)]
+mod probe_history {
+    #[test]
+    fn probe() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ns = crate::git_ops::run_git(&root, &["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", "5d3e65e"]).unwrap_or_default();
+        let files = super::parse_commit_files(&ns, "");
+        eprintln!("ns_first={:?} files={:?}", ns.lines().next(), files.first());
     }
 }

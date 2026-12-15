@@ -40,6 +40,7 @@ pub struct GitOpsState {
     pub prompt: Option<GitPrompt>,
     pub busy: Option<String>,
     pub result: Arc<Mutex<Option<(bool, String)>>>,
+    pub pending_branch_delete: Option<String>,
 }
 
 pub fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -90,6 +91,9 @@ fn confirm(state: &mut State, title: &str, subject: &str, note: &str, ok: &str, 
 
 /// Runs a git command off the UI thread and reports the outcome as a toast.
 pub fn run_async(state: &mut State, label: &str, args: Vec<String>) {
+    if args.first().map(String::as_str) == Some("branch") && args.get(1).map(String::as_str) == Some("-d") {
+        state.git_ops.pending_branch_delete = args.get(2).cloned();
+    }
     let Some(root) = state.cwd.as_deref().map(PathBuf::from) else { return };
     let slot = state.git_ops.result.clone();
     let label_owned = label.to_owned();
@@ -111,6 +115,18 @@ pub fn poll(state: &mut State) -> bool {
     state.git_ops.busy = None;
     if ok {
         state.note_said("Git", message);
+    } else if (message.contains("没有完全合并") || message.contains("not fully merged"))
+        && let Some(branch) = state.git_ops.pending_branch_delete.take()
+    {
+        state.confirm = Some(crate::state::Confirm {
+            title: "Force delete unmerged branch?".to_owned(),
+            subject: branch.clone(),
+            detail: String::new(),
+            note: "This branch is not fully merged. Force-deleting it (git branch -D) may lose commits.".to_owned(),
+            ok: "Force delete".to_owned(),
+            danger: true,
+            action: crate::state::ConfirmAction::GitForceDeleteBranch(branch),
+        });
     } else {
         state.note_fault(message, None);
     }

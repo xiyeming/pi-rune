@@ -94,6 +94,7 @@ pub enum ConfirmAction {
     /// Terminate the running task's child process.
     StopTask,
     GitDeleteBranch(String),
+    GitForceDeleteBranch(String),
     GitDeleteTag(String),
     GitDiscardAll,
     GitDiscardFile(String),
