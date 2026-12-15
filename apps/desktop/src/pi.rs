@@ -216,6 +216,24 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // Switching projects reloads the file tree, Git status, and closes stale file tabs.
+    if state.git_panel.loaded_cwd.as_deref() != state.cwd.as_deref() {
+        state.git_panel.expanded.clear();
+        state.git_panel.filter = rune::TextEdit::default();
+        state.git_panel.diff = None;
+        state.git_panel.source = None;
+        state.git_panel.loaded_cwd = state.cwd.clone();
+        state.file_view = None;
+        state.file_prompt = None;
+        state.open_files.clear();
+        state.active_file = None;
+        if state.git_panel.open {
+            crate::git_panel::refresh(state);
+            crate::git_panel::rebuild_tree(state);
+        }
+        changed = true;
+    }
+
     crate::tasks_ui::sync_history(state);
     // Keep the Run tab's task list in sync with the active project.
     if state.git_panel.open && state.git_panel.tab == crate::git_panel::Tab::Run {

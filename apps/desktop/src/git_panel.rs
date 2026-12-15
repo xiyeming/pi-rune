@@ -61,6 +61,7 @@ pub struct GitPanel {
     pub empty_source: CodeDocState,
     pub needs_refresh: bool,
     pub last_poll: Option<std::time::Instant>,
+    pub loaded_cwd: Option<String>,
 }
 
 impl Default for GitPanel {
@@ -84,6 +85,7 @@ impl Default for GitPanel {
             empty_source: CodeDocState::new("", ""),
             needs_refresh: false,
             last_poll: None,
+            loaded_cwd: None,
         }
     }
 }
@@ -170,6 +172,7 @@ pub fn refresh(state: &mut State) {
         }
     }
     let panel = &mut state.git_panel;
+    panel.loaded_cwd = state.cwd.clone();
     panel.branch = branch;
     panel.ahead = ahead;
     panel.behind = behind;
