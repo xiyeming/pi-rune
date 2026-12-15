@@ -66,6 +66,8 @@ pub struct GitPanel {
     pub loaded_cwd: Option<String>,
     pub open_diff_request: Option<String>,
     pub commit_msg: TextEdit,
+    /// Whether the commit message editor is expanded to its taller height.
+    pub commit_expanded: bool,
 }
 
 impl Default for GitPanel {
@@ -92,6 +94,7 @@ impl Default for GitPanel {
             loaded_cwd: None,
             open_diff_request: None,
             commit_msg: TextEdit::default(),
+            commit_expanded: false,
         }
     }
 }
@@ -337,42 +340,82 @@ fn commit_box(state: &State, p: &Pal) -> El {
     } else {
         crate::i18n::t("Stage all & commit")
     };
+    let ready = !state.git_panel.commit_msg.text.trim().is_empty();
+    let expanded = state.git_panel.commit_expanded;
+    let min_h = if expanded { 132.0 } else { 64.0 };
+    let max_h = if expanded { 260.0 } else { 140.0 };
+    let expand_tip = crate::i18n::t(if expanded { "Collapse editor" } else { "Expand editor" });
     col()
         .key("git-commit-box")
         .w_full()
-        .padding(10.0)
-        .gap(8.0)
+        .fill(p.layer1.alpha(0.3))
         .child(
-            // Same multi-line field as the dialog's editor box: wraps, grows to a cap and scrolls
-            // inside instead of pushing the commit button off the panel.
+            // Flat editor integrated into the panel (inspired by IDE source-control boxes): no
+            // inner rounded box, placeholder top-left, expand toggle pinned top-right.
             col()
+                .key("git-commit-input-zone")
                 .w_full()
-                .min_h(44.0)
-                .max_h(140.0)
-                .px(10.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(p.layer2.alpha(0.45))
-                .border(1.0, p.border)
-                .clip_soft(8.0)
-                .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(
-                    opencode_ui::style::field(&state.git_panel.commit_msg, BODY)
-                        .key("git-commit-input")
+                    col()
+                        .key("git-commit-scroll")
                         .w_full()
-                        .min_h(28.0)
-                        .wrap()
-                        .wrap_anywhere()
-                        .return_inserts_newline(true)
-                        .color(p.text)
-                        .caret(p.text, p.selection)
-                        .placeholder(crate::i18n::t("Commit message…"), p.faint)
-                        .on_edit(|s: &mut State| &mut s.git_panel.commit_msg),
+                        .min_h(min_h)
+                        .max_h(max_h)
+                        .pl(12.0)
+                        .pr(34.0)
+                        .pt(10.0)
+                        .pb(4.0)
+                        .scroll(rune::ScrollSpec { stick_bottom: false })
+                        .child(
+                            opencode_ui::style::field(&state.git_panel.commit_msg, BODY)
+                                .key("git-commit-input")
+                                .w_full()
+                                .min_h(min_h - 16.0)
+                                .wrap()
+                                .wrap_anywhere()
+                                .return_inserts_newline(true)
+                                .color(p.text)
+                                .caret(p.text, p.selection)
+                                .placeholder(crate::i18n::t("Commit message…"), p.faint)
+                                .on_edit(|s: &mut State| &mut s.git_panel.commit_msg),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("git-commit-expand")
+                        .role("button")
+                        .label(expand_tip.clone())
+                        .help(expand_tip)
+                        .pin(None, Some(8.0), Some(8.0), None)
+                        .size(22.0, 22.0)
+                        .radius(5.0)
+                        .center()
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(|s: &mut State| {
+                            s.git_panel.commit_expanded = !s.git_panel.commit_expanded;
+                            s.touch_chrome();
+                        })
+                        .child(
+                            rune::icon(
+                                if expanded {
+                                    &rune_theme_opencode::icons::COLLAPSE
+                                } else {
+                                    &rune_theme_opencode::icons::EXPAND
+                                },
+                                14.0,
+                            )
+                            .color(p.faint),
+                        ),
                 ),
         )
         .child(
             row()
+                .key("git-commit-foot")
                 .w_full()
+                .px(12.0)
+                .pt(2.0)
+                .pb(10.0)
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -384,8 +427,7 @@ fn commit_box(state: &State, p: &Pal) -> El {
                         .min_w(0.0)
                         .truncate_fade(),
                 )
-                .child({
-                    let ready = !state.git_panel.commit_msg.text.trim().is_empty();
+                .child(
                     row()
                         .key("git-commit-submit")
                         .role("button")
@@ -394,17 +436,16 @@ fn commit_box(state: &State, p: &Pal) -> El {
                         .px(12.0)
                         .center_y()
                         .radius(6.0)
-                        .fill(if ready { p.accent.alpha(0.18) } else { p.layer2.alpha(0.5) })
-                        .border(1.0, if ready { p.accent.alpha(0.45) } else { p.border })
-                        .hover(if ready { p.accent.alpha(0.28) } else { p.hover.alpha(0.6) })
+                        .fill(if ready { p.layer3.alpha(0.85) } else { p.layer2.alpha(0.45) })
+                        .hover(if ready { p.layer3 } else { p.hover.alpha(0.5) })
                         .hit()
                         .on_press(|s: &mut State| submit_inline_commit(s))
                         .child(
                             text(label)
                                 .font(opencode_ui::style::UI_MED)
-                                .color(if ready { p.accent } else { p.muted }),
-                        )
-                }),
+                                .color(if ready { p.text } else { p.muted }),
+                        ),
+                ),
         )
 }
 

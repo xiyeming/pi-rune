@@ -95,6 +95,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Commit message… (Ctrl+Enter to commit)", "提交信息…（Ctrl+Enter 提交）"),
     ("Commit message…", "提交信息…"),
     ("Ctrl+Enter to commit", "Ctrl+Enter 提交"),
+    ("Expand editor", "展开编辑框"),
+    ("Collapse editor", "收起编辑框"),
     ("Files", "文件"),
     ("Refresh", "刷新"),
     ("Not a git repository", "当前目录不是 Git 仓库"),
