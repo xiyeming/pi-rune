@@ -35,7 +35,7 @@
         "SHARED_TOKEN=$SHARED_TOKEN;",
         "echo",
         "TASK_ONLY=$TASK_ONLY;cho",
-        "aaa=$aaa"
+        "aaa=$aaa;"
       ],
       "cwd": null,
       "env": {

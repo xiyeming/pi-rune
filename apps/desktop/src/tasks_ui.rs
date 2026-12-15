@@ -96,6 +96,8 @@ fn boxed_field(edit: &TextEdit, key: &str, hint: &str, p: &Pal, on_edit: impl Fn
     col()
         .key(key)
         .w_full()
+        .shrink()
+        .min_w(0.0)
         .radius(6.0)
         .fill(p.layer1)
         .border(1.0, p.border)
@@ -935,7 +937,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     if let Some(editor) = state.tasks.editor.as_ref() {
         let title = if editor.editing_label.is_some() { crate::i18n::t("Edit task") } else { crate::i18n::t("New task") };
         let input = |key: &'static str, label: &str, edit: &TextEdit, hint: &str, f: fn(&mut State) -> Option<&mut TextEdit>| {
-            col().key(key).w_full().gap(3.0)
+            col().key(key).w_full().shrink().min_w(0.0).gap(3.0)
                 .child(text(label.to_owned()).font(LABEL).color(p.muted))
                 .child(boxed_field(edit, &format!("{key}-box"), hint, p, f))
         };
@@ -949,7 +951,34 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                     .child(text(title).font(opencode_ui::dialog::TITLE).color(p.text))
                     .child(input("task-label", &crate::i18n::t("Name"), &editor.label, "build", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.label)))
                     .child(input("task-cmd", &crate::i18n::t("Command"), &editor.command, "cargo / npm / make", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.command)))
-                    .child(input("task-args", &crate::i18n::t("Arguments"), &editor.args, "build --release", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.args)))
+                    .child(
+                        col().key("task-args").w_full().shrink().min_w(0.0).gap(3.0)
+                            .child(text(crate::i18n::t("Arguments")).font(LABEL).color(p.muted))
+                            .child(
+                                col()
+                                    .key("task-args-box")
+                                    .w_full()
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .radius(6.0)
+                                    .fill(p.layer1)
+                                    .border(1.0, p.border)
+                                    .px(8.0)
+                                    .py(6.0)
+                                    .child(
+                                        opencode_ui::style::field(&editor.args, BODY)
+                                            .key("task-args-in")
+                                            .w_full()
+                                            .min_h(48.0)
+                                            .return_inserts_newline(true)
+                                            .wrap_anywhere()
+                                            .color(p.text)
+                                            .caret(p.text, p.selection)
+                                            .placeholder("build --release", p.faint)
+                                            .on_edit_opt(|s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.args)),
+                                    ),
+                            ),
+                    )
                     .child(input("task-cwd", &crate::i18n::t("Working directory (optional)"), &editor.cwd, "crates/core", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.cwd)))
                     .child(env_rows_editor(&editor.env_rows, p, true))
                     .children(editor.error.as_ref().map(|e| text(e.clone()).font(UI).color(p.danger)))
