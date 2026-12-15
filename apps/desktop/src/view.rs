@@ -192,6 +192,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if blur > 0.0 {
         panel = panel.backdrop_blur(blur);
     }
+    let panel_body = if !state.open_files.is_empty() && state.settings_page.is_none() {
+        col()
+            .w_full()
+            .h_full()
+            .child(file_tab_strip(state, p))
+            .child(panel_body)
+    } else {
+        panel_body
+    };
     let panel = panel.child(panel_body);
 
     // The swimlane: the session list beside the session column, both on the shell's card. Desktop
@@ -733,6 +742,28 @@ fn relative(at: std::time::SystemTime) -> String {
 /// Main-window file tabs (`Settings › General › Open files in: Main window tab`).
 fn file_tab_workspace(state: &State, p: &Pal, active: usize) -> El {
     let view = &state.open_files[active];
+    let mut actions = crate::file_viewer::header_actions(view, p);
+    let head = row()
+        .key("file-tab-head")
+        .w_full()
+        .h(32.0)
+        .pl(12.0)
+        .pr(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(text(view.rel.clone()).font(UI).color(p.muted).grow(1.0).shrink().truncate_fade())
+        .children(actions.drain(..));
+    col()
+        .key("file-tab-workspace")
+        .w_full()
+        .h_full()
+        .child(head)
+        .child(rune::el().w_full().h(0.5).fill(p.border))
+        .child(col().key("file-tab-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(view, p)))
+}
+
+fn file_tab_strip(state: &State, p: &Pal) -> El {
+    let active = state.active_file;
     let mut strip = row().key("file-tab-strip").w_full().h(34.0).px(8.0).gap(4.0).center_y();
     // The conversation itself is a pinned tab so the user can switch back from any file tab.
     strip = strip.child(
@@ -742,16 +773,21 @@ fn file_tab_workspace(state: &State, p: &Pal, active: usize) -> El {
             .px(10.0)
             .center_y()
             .radius(6.0)
+            .fill(if active.is_none() { p.layer2 } else { rune::Color::TRANSPARENT })
             .hover(p.hover.alpha(0.5))
             .hit()
             .on_press(|s: &mut State| {
                 s.active_file = None;
                 s.touch_chrome();
             })
-            .child(text(crate::i18n::t("Session")).font(UI).color(p.muted)),
+            .child(
+                text(crate::i18n::t("Session"))
+                    .font(if active.is_none() { opencode_ui::style::UI_MED } else { UI })
+                    .color(if active.is_none() { p.text } else { p.muted }),
+            ),
     );
     for (i, file) in state.open_files.iter().enumerate() {
-        let on = i == active;
+        let on = active == Some(i);
         let name = file.rel.rsplit('/').next().unwrap_or(&file.rel).to_owned();
         let title = if file.is_dirty() { format!("{name} •") } else { name };
         strip = strip.child(
@@ -793,25 +829,7 @@ fn file_tab_workspace(state: &State, p: &Pal, active: usize) -> El {
                 ),
         );
     }
-    let mut actions = crate::file_viewer::header_actions(view, p);
-    let head = row()
-        .key("file-tab-head")
-        .w_full()
-        .h(32.0)
-        .pl(12.0)
-        .pr(8.0)
-        .gap(8.0)
-        .center_y()
-        .child(text(view.rel.clone()).font(UI).color(p.muted).grow(1.0).shrink().truncate_fade())
-        .children(actions.drain(..));
-    col()
-        .key("file-tab-workspace")
-        .w_full()
-        .h_full()
-        .child(strip)
-        .child(rune::el().w_full().h(0.5).fill(p.border))
-        .child(head)
-        .child(col().key("file-tab-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(view, p)))
+    strip
 }
 
 pub fn welcome(state: &State, p: &Pal) -> El {
