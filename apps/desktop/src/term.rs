@@ -585,7 +585,12 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
         .bar(opencode_ui::scroller::Bar::ScrollView)
         .build::<crate::state::State>(
             p,
-            rune::col().key("terminal-tab-viewport").w(280.0).h(30.0).shrink().min_w(0.0),
+            rune::col()
+                .key("terminal-tab-viewport")
+                .w(280.0)
+                .h(30.0)
+                .shrink()
+                .min_w(0.0),
             strip,
         )
 }

@@ -864,17 +864,35 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
         .w_full()
         .h(42.0)
         .fill(p.layer1.alpha(0.45))
-        .child(
+        .child({
+            let tab_count = state.open_files.len() as f32 + 1.0;
             opencode_ui::scroller::scroller("file-tab-scroll")
                 .scroll_xy()
                 .bar(opencode_ui::scroller::Bar::ScrollView)
                 .always_visible()
                 .build::<State>(
                     p,
-                    col().key("file-tab-viewport").w_full().h(38.0).grow(1.0).shrink().min_w(0.0),
+                    col()
+                        .key("file-tab-viewport")
+                        .w_full()
+                        .h(38.0)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .on_wheel(move |s: &mut State, ev: rune::WheelEvent, tx: &mut Tx| {
+                            let max_x = (tab_count * 120.0 - 480.0).max(0.0);
+                            let next = (s.file_tab_scroll_x + ev.dx + ev.dy).clamp(0.0, max_x);
+                            if (next - s.file_tab_scroll_x).abs() < 0.01 {
+                                return false;
+                            }
+                            s.file_tab_scroll_x = next;
+                            tx.instant();
+                            tx.scroll_to_x("file-tab-viewport", next);
+                            true
+                        }),
                     strip,
-                ),
-        )
+                )
+        })
 }
 
 pub fn welcome(state: &State, p: &Pal) -> El {

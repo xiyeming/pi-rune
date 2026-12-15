@@ -209,6 +209,8 @@ pub struct State {
     pub terminal_scroll_px: f32,
     pub terminal_drag_start: Option<f32>,
     /// Display-rate bindings for zero-rebuild terminal splitter drags.
+    pub terminal_tab_scroll_x: f32,
+    pub file_tab_scroll_x: f32,
     pub terminal_w_live: rune::Live<f32>,
     pub terminal_h_live: rune::Live<f32>,
     pub terminal_drag_start_h: Option<f32>,
@@ -341,6 +343,8 @@ impl Default for State {
             terminal_sel_anchor: None,
             terminal_scroll_px: 0.0,
             terminal_drag_start: None,
+            terminal_tab_scroll_x: 0.0,
+            file_tab_scroll_x: 0.0,
             terminal_w_live: rune::Live::new(420.0),
             terminal_h_live: rune::Live::new(264.5),
             terminal_drag_start_h: None,
