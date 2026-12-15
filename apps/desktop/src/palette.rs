@@ -44,6 +44,7 @@ pub enum Action {
     AddProject,
     Home,
     Terminal,
+    Diagnostics,
 }
 
 /// One row: what it reads as, and what it does.
@@ -84,6 +85,12 @@ pub fn items(state: &State) -> Vec<Item> {
             "Open the reasoning-effort picker",
             Action::Thinking,
             "thinking effort level reasoning 推理 档位",
+        ),
+        Item::action(
+            "Diagnostics…",
+            "View pi stderr and client faults",
+            Action::Diagnostics,
+            "diagnostics logs stderr faults 诊断 日志",
         ),
         Item::action(
             "Attach file…",
@@ -304,6 +311,7 @@ pub fn run(state: &mut State, tx: &mut Tx) {
         Action::AttachFiles => crate::host::open_files(tx),
         Action::AttachFolder => crate::host::open_folder(tx),
         Action::Terminal => crate::term::toggle(state),
+        Action::Diagnostics => crate::diagnostics::open(state),
         Action::Home => crate::project_ui::ask_close(state),
         Action::AddProject => crate::project_ui::add_project(tx),
         Action::ImportSession => crate::host::import_sessions(tx),

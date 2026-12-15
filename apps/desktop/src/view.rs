@@ -407,6 +407,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::git_ops::prompt_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::git_history::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::session_tree::layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::diagnostics::layer(state, cx).into_iter().fold(root, El::child);
     // The client's own confirmation card, over everything but the notices.
     let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
     // The narrow drawer, over the session column and under the menus.
@@ -1155,6 +1156,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             })
             .child(status_chips(state, p))
             .child(context_meter(state, p))
+            .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
             .child(terminal_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p));
@@ -1170,6 +1172,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(el().grow(1.0))
             .child(context_meter(state, p))
             .child(status_chips(state, p))
+            .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
             .child(terminal_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p))
@@ -1320,6 +1323,22 @@ fn session_sort_button(state: &State, p: &Pal) -> El {
 /// glyph, filled when the list is open and outlined when it is closed. It is the same control in
 /// the aside's header and in the head of a window without an aside, so the click that closes the
 /// list is the click that opens it again.
+fn diagnostics_badge(state: &State, p: &Pal) -> El {
+    row()
+        .key("diagnostics-badge")
+        .h(22.0)
+        .px(7.0)
+        .gap(4.0)
+        .center_y()
+        .radius(11.0)
+        .fill(p.danger.alpha(0.14))
+        .hover(p.hover)
+        .hit()
+        .on_press(|s: &mut State| crate::diagnostics::open(s))
+        .child(text("⚠").font(UI).color(p.danger))
+        .child(text(state.faults.len().to_string()).font(LABEL).color(p.danger))
+}
+
 fn terminal_toggle(state: &State, p: &Pal) -> El {
     let tip = crate::i18n::t(if state.terminal_open { "Hide terminal" } else { "Show terminal (Ctrl+Shift+T)" });
     el()

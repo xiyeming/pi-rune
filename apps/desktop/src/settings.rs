@@ -2078,6 +2078,13 @@ fn about(state: &State, p: &Pal) -> El {
     let rows = vec![
         setting(
             p,
+            "open-diagnostics",
+            &crate::i18n::t("Diagnostics"),
+            &crate::i18n::t("View pi stderr and client faults"),
+            action(p, "open-diagnostics-btn", &crate::i18n::t("Open diagnostics"), |s, _tx| crate::diagnostics::open(s)),
+        ),
+        setting(
+            p,
             "client-version",
             &crate::i18n::t("pi client"),
             &crate::i18n::t("Rust + Rune, one process, pi over its RPC protocol."),
