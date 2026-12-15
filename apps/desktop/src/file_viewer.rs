@@ -149,15 +149,18 @@ fn code_surface(view: &FileView, state: &State, content: El) -> El {
 }
 
 pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -> El {
-    // `CodeEditor` fills its gutter with `layer1` and its code pane with `bg_base`; hand it a
-    // palette whose surfaces already carry `code_alpha`, or an opaque fill hides the glass.
-    let mut code_pal = *p;
+    // `kit(p)` caches by theme generation, so overriding `Pal` colours never reaches the editor.
+    // Mutate the `Kit` surfaces directly: the gutter paints `layer_01` and the code pane `bg_base`.
     let alpha = state.prefs.code_alpha.clamp(0.3, 1.0);
     let base = code_base(state, p).alpha(alpha);
-    code_pal.bg_base = base;
-    code_pal.layer1 = base;
-    code_pal.layer2 = base;
-    let kit = opencode_ui::palette::kit(&code_pal);
+    let mut kit = opencode_ui::palette::kit(p);
+    {
+        let c = &mut std::sync::Arc::make_mut(&mut kit).c;
+        c.bg_base = base;
+        c.page = base;
+        c.layer_01 = base;
+        c.layer_02 = base;
+    }
     let editor_h = cx.layout_size("file-code-surface").map_or(460.0, |size| (size[1] - 12.0).max(120.0));
     let src = view.edit.text.as_str();
     match view.kind {
