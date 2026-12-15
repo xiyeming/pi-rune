@@ -93,6 +93,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Conflicts — resolve then git add", "冲突 — 解决后执行 git add"),
     ("Stage all & commit", "暂存全部并提交"),
     ("Commit message… (Ctrl+Enter to commit)", "提交信息…（Ctrl+Enter 提交）"),
+    ("Commit message…", "提交信息…"),
+    ("Ctrl+Enter to commit", "Ctrl+Enter 提交"),
     ("Files", "文件"),
     ("Refresh", "刷新"),
     ("Not a git repository", "当前目录不是 Git 仓库"),

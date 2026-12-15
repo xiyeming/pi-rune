@@ -341,40 +341,70 @@ fn commit_box(state: &State, p: &Pal) -> El {
         .key("git-commit-box")
         .w_full()
         .padding(10.0)
-        .gap(6.0)
+        .gap(8.0)
         .child(
-            // Same multi-line field as the dialog's editor box: wraps, grows to a 180 pt cap and
-            // scrolls inside instead of pushing the commit button off the panel.
+            // Same multi-line field as the dialog's editor box: wraps, grows to a cap and scrolls
+            // inside instead of pushing the commit button off the panel.
             col()
                 .w_full()
-                .min_h(52.0)
-                .max_h(180.0)
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
+                .min_h(44.0)
+                .max_h(140.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
                 .fill(p.layer2.alpha(0.45))
-                .clip_soft(6.0)
+                .border(1.0, p.border)
+                .clip_soft(8.0)
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(
                     opencode_ui::style::field(&state.git_panel.commit_msg, BODY)
                         .key("git-commit-input")
                         .w_full()
-                        .min_h(30.0)
+                        .min_h(28.0)
                         .wrap()
                         .wrap_anywhere()
                         .return_inserts_newline(true)
                         .color(p.text)
                         .caret(p.text, p.selection)
-                        .placeholder(crate::i18n::t("Commit message… (Ctrl+Enter to commit)"), p.faint)
+                        .placeholder(crate::i18n::t("Commit message…"), p.faint)
                         .on_edit(|s: &mut State| &mut s.git_panel.commit_msg),
                 ),
         )
         .child(
-            row().w_full().justify_end().center_y().child(
-                button(label, rune_kit::ButtonVariant::Contrast)
-                    .on_press(|s: &mut State| submit_inline_commit(s))
-                    .build(&opencode_ui::palette::kit(p))
-            ),
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(crate::i18n::t("Ctrl+Enter to commit"))
+                        .font(LABEL)
+                        .color(p.faint)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate_fade(),
+                )
+                .child({
+                    let ready = !state.git_panel.commit_msg.text.trim().is_empty();
+                    row()
+                        .key("git-commit-submit")
+                        .role("button")
+                        .label(label.clone())
+                        .h(28.0)
+                        .px(12.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(if ready { p.accent.alpha(0.18) } else { p.layer2.alpha(0.5) })
+                        .border(1.0, if ready { p.accent.alpha(0.45) } else { p.border })
+                        .hover(if ready { p.accent.alpha(0.28) } else { p.hover.alpha(0.6) })
+                        .hit()
+                        .on_press(|s: &mut State| submit_inline_commit(s))
+                        .child(
+                            text(label)
+                                .font(opencode_ui::style::UI_MED)
+                                .color(if ready { p.accent } else { p.muted }),
+                        )
+                }),
         )
 }
 
@@ -704,7 +734,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(list)
         }))
-        .children((gp.tab == Tab::Changes && gp.is_repo).then(|| el().w_full().h(1.0).fill(p.border.alpha(0.6))))
+        .children((gp.tab == Tab::Changes && gp.is_repo).then(|| el().w_full().h(0.5).fill(p.border.alpha(0.45))))
         .children((gp.tab == Tab::Changes && gp.is_repo).then(|| commit_box(state, p)))
 }
 
