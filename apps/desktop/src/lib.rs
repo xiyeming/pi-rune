@@ -224,6 +224,12 @@ pub fn run(dir: Option<PathBuf>) {
                 crate::git_panel::Change { path: "old.rs".into(), status: 'D', staged: false, conflict: false, added: 0, deleted: 120 },
             ];
         }),
+        ("git-history", |s| {
+            projects_scene(s);
+            s.cwd = Some(std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
+            s.git_panel.loaded_cwd = s.cwd.clone();
+            crate::git_history::open(s, None);
+        }),
         ("git-files", |s| {
             projects_scene(s);
             s.git_panel.open = true;

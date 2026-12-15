@@ -50,7 +50,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | ![文件标签](docs/screenshots/file-tabs.png) **文件标签 + 代码编辑器** | ![上下文与费用](docs/screenshots/usage.png) **上下文与费用 Treemap 弹窗** |
 | ![星空](docs/screenshots/starfield.png) **星空**背景 | ![星际穿越](docs/screenshots/warp.png) **星际穿越**背景 |
 | ![流体噪声](docs/screenshots/fluid.png) **流体噪声** WGSL 着色器 | ![波浪](docs/screenshots/waves.png) **波浪** WGSL 着色器 |
-| ![赛博网格](docs/screenshots/cybergrid.png) **赛博网格** WGSL 着色器 | ![主界面](docs/screenshots/main.png) **会话时间线** |
+| ![赛博网格](docs/screenshots/cybergrid.png) **赛博网格** WGSL 着色器 | ![提交历史](docs/screenshots/git-history.png) **Git 提交历史**查看器 |
 
 ## 环境要求
 

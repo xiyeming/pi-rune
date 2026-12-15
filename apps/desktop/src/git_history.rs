@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use opencode_code_view::{DiffDocState, DiffViewer};
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{CODE, UI, UI_MED};
-use opencode_ui::widgets::{BODY, LABEL, button};
+use opencode_ui::widgets::LABEL;
 use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::diff::FileDiff;
 
@@ -189,14 +189,15 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
             .clip_rounded(12.0)
             .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.history.diff = None; s.touch_chrome(); })
             .child(
-                row().w_full().h(38.0).pl(12.0).pr(8.0).gap(8.0).center_y()
+                row().w_full().h(42.0).pl(16.0).pr(10.0).gap(8.0).center_y()
                     .child(text(state.history.diff_title.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().truncate_fade())
                     .child(
-                        row().key("history-diff-close").w(22.0).h(22.0).justify_center().center_y().pb(4.0).radius(5.0).hover(p.hover).hit()
+                        row().key("history-diff-close").w(28.0).h(28.0).justify_center().center_y().pb(3.0).radius(6.0).hover(p.hover).hit()
                             .on_press(|s: &mut State| { s.history.diff = None; s.touch_chrome(); })
-                            .child(text("×").font(UI).color(p.muted)),
+                            .child(text("×").font(opencode_ui::style::UI_MED).color(p.muted)),
                     ),
             )
+            .child(el().w_full().h(0.5).fill(p.border))
             .child(col().key("history-diff-body").w_full().grow(1.0).shrink().min_h(0.0).px(4.0).pb(4.0).child(viewer));
         return Some(
             col().key("history-diff-overlay").absolute(0.0, 0.0).w_full().h_full().fill(p.bg_deep.alpha(0.5)).justify_center().center_y().child(card),
@@ -204,7 +205,8 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     }
 
     let query = state.history.filter.text.trim().to_lowercase();
-    let mut list = col().key("history-commit-list").w_full().gap(2.0).padding(6.0);
+    let mut list = col().key("history-commit-list").w_full().gap(2.0).padding(8.0);
+    let mut visible = 0usize;
     for (idx, c) in state.history.commits.iter().enumerate() {
         if !query.is_empty()
             && !c.subject.to_lowercase().contains(&query)
@@ -213,119 +215,245 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         {
             continue;
         }
+        visible += 1;
         let on = state.history.selected == Some(idx);
         list = list.child(
             col()
                 .key(format!("history-commit-{idx}"))
                 .w_full()
-                .padding(6.0)
-                .radius(6.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(8.0)
                 .fill(if on { p.row_active.alpha(0.45) } else { rune::Color::TRANSPARENT })
-                .hover(p.hover.alpha(0.4))
+                .hover(p.hover.alpha(0.35))
                 .hit()
                 .on_press(move |s: &mut State| select(s, idx))
-                .gap(2.0)
-                .child(text(c.subject.clone()).font(if on { UI_MED } else { UI }).color(p.text).w_full().truncate_fade())
+                .gap(4.0)
+                .child(
+                    text(c.subject.clone())
+                        .font(if on { UI_MED } else { UI })
+                        .color(if on { p.text } else { p.text.alpha(0.86) })
+                        .w_full()
+                        .truncate_fade(),
+                )
                 .child(
                     row().w_full().gap(6.0).center_y()
-                        .child(text(c.short.clone()).font(CODE).color(p.accent))
+                        .child(
+                            row()
+                                .h(18.0)
+                                .px(5.0)
+                                .center_y()
+                                .radius(4.0)
+                                .fill(p.layer2.alpha(0.55))
+                                .child(text(c.short.clone()).font(CODE).color(p.accent)),
+                        )
                         .child(text(c.author.clone()).font(LABEL).color(p.muted).grow(1.0).shrink().truncate())
                         .child(text(c.when.clone()).font(LABEL).color(p.faint)),
                 ),
         );
     }
     if state.history.commits.is_empty() {
-        list = list.child(text(crate::i18n::t("No commits found")).font(UI).color(p.muted).padding(10.0));
+        list = list.child(
+            col().w_full().padding(16.0).gap(4.0)
+                .child(text(crate::i18n::t("No commits found")).font(UI).color(p.muted))
+                .child(text(crate::i18n::t("This branch has no commits yet.")).font(LABEL).color(p.faint)),
+        );
+    } else if visible == 0 {
+        list = list.child(text(crate::i18n::t("No matching commits")).font(UI).color(p.muted).padding(12.0));
     }
 
     let detail = if let Some(idx) = state.history.selected {
         let c = &state.history.commits[idx];
-        let mut files_col = col().key("history-files").w_full().gap(2.0).padding(6.0);
+        // `%B` repeats the subject as its first line; show it once as the title and keep the
+        // remaining paragraphs as the muted description.
+        let raw_body = state.history.body.trim();
+        let description = raw_body.split_once('\n').map(|(_, rest)| rest.trim()).unwrap_or("").to_owned();
+        let mut files_col = col().key("history-files").w_full().gap(2.0);
         for (fi, f) in state.history.files.iter().enumerate() {
             let path = f.path.clone();
+            let (badge, badge_color) = match f.status {
+                'A' => ("A", p.success),
+                'D' => ("D", p.danger),
+                'R' => ("R", p.info),
+                _ => ("M", p.warning),
+            };
             files_col = files_col.child(
                 row()
                     .key(format!("history-file-{fi}"))
                     .w_full()
-                    .h(26.0)
-                    .px(6.0)
-                    .gap(6.0)
+                    .h(30.0)
+                    .px(8.0)
+                    .gap(8.0)
                     .center_y()
-                    .radius(4.0)
+                    .radius(6.0)
                     .hover(p.hover.alpha(0.4))
                     .hit()
                     .on_press(move |s: &mut State| show_commit_diff(s, Some(&path)))
-                    .child(text(f.status.to_string()).font(LABEL).color(p.accent).w(12.0))
+                    .child(
+                        row()
+                            .size(18.0, 18.0)
+                            .radius(4.0)
+                            .center()
+                            .fill(badge_color.alpha(0.16))
+                            .child(text(badge).font(LABEL).color(badge_color)),
+                    )
                     .child(text(f.path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
-                    .children((f.added > 0).then(|| text(format!("+{}", f.added)).font(LABEL).color(p.accent)))
+                    .children((f.added > 0).then(|| text(format!("+{}", f.added)).font(LABEL).color(p.success)))
                     .children((f.deleted > 0).then(|| text(format!("−{}", f.deleted)).font(LABEL).color(p.danger))),
             );
         }
+        let total_added: usize = state.history.files.iter().map(|f| f.added).sum();
+        let total_deleted: usize = state.history.files.iter().map(|f| f.deleted).sum();
         col()
             .key("history-detail")
             .grow(1.0)
             .shrink()
             .min_w(0.0)
             .h_full()
-            .padding(12.0)
-            .gap(8.0)
+            .padding(16.0)
+            .gap(12.0)
             .child(
                 row().w_full().gap(8.0).center_y()
-                    .child(text(format!("{} {}", c.short, c.author)).font(LABEL).color(p.muted).grow(1.0).shrink().truncate())
                     .child(
-                        button(crate::i18n::t("View full diff"), rune_kit::ButtonVariant::Neutral)
+                        row()
+                            .h(20.0)
+                            .px(6.0)
+                            .center_y()
+                            .radius(5.0)
+                            .fill(p.layer2.alpha(0.6))
+                            .child(text(c.short.clone()).font(CODE).color(p.accent)),
+                    )
+                    .child(text(c.author.clone()).font(LABEL).color(p.muted).shrink().truncate())
+                    .child(text("·").font(LABEL).color(p.faint))
+                    .child(text(c.when.clone()).font(LABEL).color(p.faint))
+                    .child(el().grow(1.0))
+                    .child(
+                        row()
+                            .key("history-full-diff")
+                            .role("button")
+                            .label(crate::i18n::t("View full diff"))
+                            .h(28.0)
+                            .px(10.0)
+                            .center_y()
+                            .radius(6.0)
+                            .fill(p.layer2.alpha(0.55))
+                            .hover(p.hover.alpha(0.6))
+                            .hit()
                             .on_press(|s: &mut State| show_commit_diff(s, None))
-                            .build(&opencode_ui::palette::kit(p)),
+                            .child(text(crate::i18n::t("View full diff")).font(UI).color(p.text)),
                     ),
             )
             .child(
-                col().w_full().max_h(110.0).fill(p.layer1).radius(6.0).padding(8.0).scroll(rune::ScrollSpec { stick_bottom: false })
-                    .child(text(state.history.body.trim().to_owned()).font(UI).color(p.text).wrap()),
+                col()
+                    .key("history-message-card")
+                    .w_full()
+                    .radius(8.0)
+                    .fill(p.layer1.alpha(0.4))
+                    .border(1.0, p.border)
+                    .padding(12.0)
+                    .gap(6.0)
+                    .max_h(180.0)
+                    .scroll(rune::ScrollSpec { stick_bottom: false })
+                    .child(text(c.subject.clone()).font(UI_MED).color(p.text).wrap().w_full())
+                    .children((!description.is_empty()).then(|| {
+                        text(description).font(UI).color(p.muted).wrap().w_full()
+                    })),
             )
-            .child(text(format!("{} ({})", crate::i18n::t("Changed files"), state.history.files.len())).font(LABEL).color(p.muted))
-            .child(col().key("history-files-scroll").w_full().grow(1.0).shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(files_col))
+            .child(
+                row().w_full().gap(8.0).center_y()
+                    .child(
+                        text(format!("{} ({})", crate::i18n::t("Changed files"), state.history.files.len()))
+                            .font(LABEL)
+                            .color(p.muted),
+                    )
+                    .children((total_added > 0).then(|| text(format!("+{}", total_added)).font(LABEL).color(p.success)))
+                    .children((total_deleted > 0).then(|| text(format!("−{}", total_deleted)).font(LABEL).color(p.danger)))
+                    .child(el().grow(1.0)),
+            )
+            .child(
+                col()
+                    .key("history-files-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(rune::ScrollSpec { stick_bottom: false })
+                    .child(files_col),
+            )
     } else {
-        col().grow(1.0).center().child(text(crate::i18n::t("Select a commit")).font(UI).color(p.muted))
+        col().key("history-empty").grow(1.0).w_full().center()
+            .child(text(crate::i18n::t("Select a commit")).font(UI).color(p.muted))
     };
 
     let left = col()
         .key("history-left")
-        .w(340.0)
+        .w(320.0)
         .h_full()
-        .border(1.0, p.border)
         .child(
-            row().key("history-search").w_full().px(8.0).py(6.0).child(
-                opencode_ui::style::field(&state.history.filter, BODY)
-                    .key("history-search-in")
-                    .w_full()
-                    .color(p.text)
-                    .placeholder(crate::i18n::t("Search commits…"), p.faint)
-                    .on_edit(|s: &mut State| &mut s.history.filter),
-            ),
+            row().key("history-search").w_full().h(38.0).px(12.0).gap(8.0).center_y()
+                .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0).color(p.faint))
+                .child(
+                    opencode_ui::style::field(&state.history.filter, UI)
+                        .key("history-search-in")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .color(p.text)
+                        .caret(p.text, p.selection)
+                        .placeholder(crate::i18n::t("Search commits…"), p.faint)
+                        .on_edit(|s: &mut State| &mut s.history.filter),
+                ),
         )
+        .child(el().w_full().h(0.5).fill(p.border))
         .child(
-            col().key("history-list-scroll").w_full().grow(1.0).shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(list),
+            col()
+                .key("history-list-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(list),
         );
 
     let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
         .key("history-card")
-        .w((win[0] * 0.84).clamp(640.0, 1080.0))
-        .h((win[1] * 0.82).clamp(380.0, 760.0))
+        .w((win[0] * 0.86).clamp(680.0, 1120.0))
+        .h((win[1] * 0.84).clamp(400.0, 780.0))
         .border(1.0, p.border)
         .clip_rounded(12.0)
         .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.history.open = false; s.touch_chrome(); })
         .child(
-            row().w_full().h(40.0).pl(14.0).pr(8.0).gap(8.0).center_y()
+            row().w_full().h(44.0).pl(16.0).pr(10.0).gap(8.0).center_y()
                 .child(text(crate::i18n::t("Git history")).font(UI_MED).color(p.text))
-                .children(state.history.file_filter.as_ref().map(|f| text(f.clone()).font(LABEL).color(p.muted)))
+                .children(state.history.file_filter.as_ref().map(|f| {
+                    row()
+                        .h(20.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(5.0)
+                        .fill(p.layer2.alpha(0.55))
+                        .child(text(f.clone()).font(LABEL).color(p.muted).truncate_fade())
+                }))
                 .child(el().grow(1.0))
                 .child(
-                    row().key("history-close").w(22.0).h(22.0).justify_center().center_y().pb(4.0).radius(5.0).hover(p.hover).hit()
+                    row().key("history-close").w(28.0).h(28.0).justify_center().center_y().pb(3.0).radius(6.0).hover(p.hover).hit()
                         .on_press(|s: &mut State| { s.history.open = false; s.touch_chrome(); })
-                        .child(text("×").font(UI).color(p.muted)),
+                        .child(text("×").font(opencode_ui::style::UI_MED).color(p.muted)),
                 ),
         )
-        .child(row().key("history-split").w_full().grow(1.0).shrink().min_h(0.0).child(left).child(detail));
+        .child(el().w_full().h(0.5).fill(p.border))
+        .child(
+            row()
+                .key("history-split")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .child(left)
+                .child(el().w(1.0).h_full().fill(p.border))
+                .child(detail),
+        );
 
     Some(
         col().key("history-overlay").absolute(0.0, 0.0).w_full().h_full().fill(p.bg_deep.alpha(0.45)).justify_center().center_y().child(card),

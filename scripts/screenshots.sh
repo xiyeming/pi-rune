@@ -61,6 +61,7 @@ write_cfg "$TERM_CFG" '{"terminal":"bottom","terminal_height":240}'
 shot "$TERM_CFG" terminal terminal 900x860
 shot "$BASE" git-files files
 shot "$BASE" git-changes changes
+shot "$BASE" git-history git-history
 shot "$BASE" task-editor tasks
 shot "$BASE" file-tabs file-tabs
 shot "$BASE" usage usage

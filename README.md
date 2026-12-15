@@ -50,7 +50,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | ![File tabs](docs/screenshots/file-tabs.png) **File tabs + code editor** | ![Context & cost](docs/screenshots/usage.png) **Context & cost treemap popup** |
 | ![Starfield](docs/screenshots/starfield.png) **Starfield** background | ![Warp](docs/screenshots/warp.png) **Warp** background |
 | ![Fluid noise](docs/screenshots/fluid.png) **Fluid noise** WGSL shader | ![Waves](docs/screenshots/waves.png) **Waves** WGSL shader |
-| ![Cyber grid](docs/screenshots/cybergrid.png) **Cyber grid** WGSL shader | ![Main](docs/screenshots/main.png) **Session timeline** |
+| ![Cyber grid](docs/screenshots/cybergrid.png) **Cyber grid** WGSL shader | ![Git history](docs/screenshots/git-history.png) **Git commit history** viewer |
 
 ## Requirements
 
