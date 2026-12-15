@@ -133,7 +133,7 @@ fn tags(root: &Path) -> Vec<String> {
 
 /// The main Git menu, opened from the `⎇ branch` row.
 pub fn open_git_menu(state: &mut State, tx: &mut Tx) {
-    let _root = state.cwd.as_deref().map(PathBuf::from)?;
+    if state.cwd.is_none() { return; }
     let branch = state.git_panel.branch.clone();
     let dirty = !state.git_panel.changes.is_empty();
     let busy = state.git_ops.busy.is_some();
