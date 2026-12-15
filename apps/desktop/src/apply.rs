@@ -234,7 +234,12 @@ fn apply_response(state: &mut State, response: Response) -> bool {
                 return false;
             };
             state.session_stats = Some(parsed.clone());
-            state.identity.context_percent = parsed.context_usage.and_then(|c| c.percent);
+            state.identity.context_percent = parsed.context_usage.as_ref().and_then(|c| {
+                c.percent.or_else(|| match (c.tokens, c.context_window) {
+                    (Some(tokens), Some(window)) if window > 0 => Some(tokens as f64 * 100.0 / window as f64),
+                    _ => None,
+                })
+            });
             state.identity.cost = Some(parsed.cost);
             state.touch_chrome();
             true
@@ -602,6 +607,25 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
             }
             state.compaction = None;
             state.compact_requested = false;
+            if status == CompactionStatus::Completed {
+                // Reflect the compacted context immediately: pi reports `percent: null` until the
+                // next assistant turn, so seed from `estimatedTokensAfter` and reload messages.
+                if let Some(after) = result.get("estimatedTokensAfter").and_then(serde_json::Value::as_u64) {
+                    let stats = state.session_stats.get_or_insert_with(Default::default);
+                    let window = stats.context_usage.as_ref().and_then(|c| c.context_window);
+                    stats.context_usage = Some(response::ContextUsage {
+                        tokens: Some(after),
+                        context_window: window,
+                        percent: window.filter(|w| *w > 0).map(|w| after as f64 * 100.0 / w as f64),
+                    });
+                    state.identity.context_percent = stats.context_usage.as_ref().and_then(|c| c.percent);
+                }
+                if let Some(sup) = state.supervisor.as_mut() {
+                    sup.send("messages", &pi_protocol::Command::GetMessages);
+                    sup.send("state", &pi_protocol::Command::GetState);
+                }
+                request_stats(state);
+            }
             state.touch_rows();
             state.touch_chrome();
             true
