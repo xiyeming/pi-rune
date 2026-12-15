@@ -996,6 +996,20 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
                 .child(fade),
         )
         .child(more)
+        // The global toggles live here whenever file tabs are open, so they keep one fixed home
+        // across the Session and file tabs. `mr(16)` + the toggle's own `mr(-14)` puts the last
+        // box 2 pt from the panel edge, the same inset as the session header.
+        .child(
+            row()
+                .key("file-tab-controls")
+                .gap(0.0)
+                .center_y()
+                .mr(16.0)
+                .child(el().w(1.0).h(14.0).fill(p.border))
+                .child(terminal_toggle(state, p))
+                .child(session_tree_toggle(state, p))
+                .child(right_sidebar_toggle(state, p)),
+        )
 }
 
 pub fn welcome(state: &State, p: &Pal) -> El {
@@ -1258,9 +1272,10 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(status_chips(state, p))
             .child(context_meter(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
-            .child(terminal_toggle(state, p))
-            .child(session_tree_toggle(state, p))
-            .child(right_sidebar_toggle(state, p));
+            // With file tabs open these live at the right end of the tab strip (one fixed home).
+            .children(state.open_files.is_empty().then(|| terminal_toggle(state, p)))
+            .children(state.open_files.is_empty().then(|| session_tree_toggle(state, p)))
+            .children(state.open_files.is_empty().then(|| right_sidebar_toggle(state, p)));
     } else {
         head = head
             .children(title.map(|title| {
@@ -1274,9 +1289,10 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(context_meter(state, p))
             .child(status_chips(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
-            .child(terminal_toggle(state, p))
-            .child(session_tree_toggle(state, p))
-            .child(right_sidebar_toggle(state, p))
+            // With file tabs open these live at the right end of the tab strip (one fixed home).
+            .children(state.open_files.is_empty().then(|| terminal_toggle(state, p)))
+            .children(state.open_files.is_empty().then(|| session_tree_toggle(state, p)))
+            .children(state.open_files.is_empty().then(|| right_sidebar_toggle(state, p)))
             .child(if queued > 0 {
                 text(format!("{queued} queued")).font(UI).color(p.muted)
             } else {
