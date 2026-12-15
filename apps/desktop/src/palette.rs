@@ -517,6 +517,7 @@ mod tests {
                 "New session",
                 "Switch model…",
                 "Thinking level…",
+                "Diagnostics…",
                 "Attach file…",
                 "Close project",
                 "Add project…",
