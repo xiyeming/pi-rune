@@ -439,6 +439,23 @@ fn panel_resize_handles_sit_in_the_gaps_with_a_resize_cursor() {
 }
 
 #[test]
+fn about_shows_available_update_with_a_release_button() {
+    let mut state = state_with(Vec::new());
+    state.settings_page = Some(pi_client_desktop::settings::Page::About);
+    state.update_status = pi_client_desktop::updates::UpdateStatus::Available(
+        pi_client_desktop::updates::Found {
+            latest: "9.9.9".into(),
+            url: "https://github.com/xiyeming/pi-rune/releases/tag/v9.9.9".into(),
+        },
+    );
+    let mut rt = runtime_at(state, (900.0, 720.0));
+    rt.frame(0.0);
+    assert!(rt.presented("update-open").is_some(), "release button missing");
+    assert!(rt.presented("update-check").is_some(), "check-now button missing");
+    assert!(texts(&rt).contains("9.9.9"), "update version not shown");
+}
+
+#[test]
 fn open_file_tabs_do_not_push_the_composer_past_the_panel() {
     // The tab strip sits above the session column: if that column keeps a full 100% height it
     // overflows by the strip's 34.5 pt and clips the composer at the panel's bottom edge.

@@ -2135,7 +2135,41 @@ fn notifications(state: &State, p: &Pal) -> El {
 fn about(state: &State, p: &Pal) -> El {
     let config = crate::projects::config_dir();
     let sessions = crate::sessions::sessions_root();
+    let (update_desc, update_url) = match &state.update_status {
+        crate::updates::UpdateStatus::Idle => (crate::i18n::t("Not checked yet"), None),
+        crate::updates::UpdateStatus::Checking => (crate::i18n::t("Checking for updates…"), None),
+        crate::updates::UpdateStatus::UpToDate => (crate::i18n::t("Up to date"), None),
+        crate::updates::UpdateStatus::Failed => (crate::i18n::t("Update check failed"), None),
+        crate::updates::UpdateStatus::Available(found) => (
+            format!("{} v{}", crate::i18n::t("New version"), found.latest),
+            Some(found.url.clone()),
+        ),
+    };
+    let mut update_controls = row().key("update-controls").gap(6.0).center_y();
+    if let Some(url) = update_url {
+        update_controls = update_controls.child(action(
+            p,
+            "update-open",
+            &crate::i18n::t("Open release"),
+            move |_s, tx| {
+                let _ = tx.open_url(&url);
+            },
+        ));
+    }
+    update_controls = update_controls.child(action(
+        p,
+        "update-check",
+        &crate::i18n::t("Check now"),
+        |s, _tx| crate::updates::request_now(s),
+    ));
     let rows = vec![
+        setting(
+            p,
+            "updates",
+            &crate::i18n::t("Updates"),
+            &update_desc,
+            update_controls,
+        ),
         setting(
             p,
             "open-diagnostics",
@@ -2169,7 +2203,6 @@ fn about(state: &State, p: &Pal) -> El {
             }),
         ),
     ];
-    let _ = state;
     col().key("about-page").w_full().child(section(p, &crate::i18n::t("About"), list(p, "about", rows)))
 }
 

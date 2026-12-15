@@ -326,6 +326,35 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // GitHub release check: once at startup, then every 24 h; About's "Check now" restarts it.
+    let day = 24.0 * 3600.0;
+    if state.update_rx.is_none()
+        && !matches!(state.update_status, crate::updates::UpdateStatus::Checking)
+        && state.update_checked_at.is_none_or(|at| seconds - at > day)
+    {
+        crate::updates::request(state, seconds);
+    }
+    match state.update_rx.as_ref().map(|rx| rx.try_recv()) {
+        Some(Ok(status)) => {
+            if let crate::updates::UpdateStatus::Available(found) = &status
+                && !state.update_notified
+            {
+                state.update_notified = true;
+                state.note_update(&found.latest, &found.url);
+            }
+            state.update_status = status;
+            state.update_rx = None;
+            changed = true;
+            state.touch_chrome();
+        }
+        Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+            state.update_status = crate::updates::UpdateStatus::Failed;
+            state.update_rx = None;
+            changed = true;
+        }
+        _ => {}
+    }
+
     crate::tasks_ui::sync_history(state);
     // Keep the Run tab's task list in sync with the active project.
     if state.git_panel.open && state.git_panel.tab == crate::git_panel::Tab::Run {

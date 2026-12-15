@@ -386,13 +386,14 @@ impl opencode_ui::toast::ToastHost for State {
 
     fn custom_action_meta(&self, action: &Self::CustomAction) -> opencode_ui::toast::ActionMeta {
         let (key, label) = match action {
-            crate::state::Notice::Open(_) => ("toast-open", "Open"),
-            crate::state::Notice::Reveal(_) => ("toast-reveal", "Show in folder"),
-            crate::state::Notice::Unhide(_) => ("toast-undo", "Undo"),
+            crate::state::Notice::Open(_) => ("toast-open", "Open".to_owned()),
+            crate::state::Notice::Reveal(_) => ("toast-reveal", "Show in folder".to_owned()),
+            crate::state::Notice::Unhide(_) => ("toast-undo", "Undo".to_owned()),
+            crate::state::Notice::OpenUrl(_) => ("toast-release", crate::i18n::t("Open release")),
         };
         opencode_ui::toast::ActionMeta {
             key,
-            label: label.to_owned(),
+            label,
             dedup: key.to_owned(),
         }
     }
@@ -407,6 +408,9 @@ impl opencode_ui::toast::ToastHost for State {
                 let _ = tx.reveal_path(path);
             }
             crate::state::Notice::Unhide(path) => crate::pi::unhide_session(self, &path),
+            crate::state::Notice::OpenUrl(url) => {
+                let _ = tx.open_url(&url);
+            }
         }
         opencode_ui::toast::dismiss_id(self, id);
     }

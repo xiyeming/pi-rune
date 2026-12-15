@@ -37,6 +37,7 @@ pub mod pty;
 pub mod tasks;
 pub mod usage;
 pub mod tasks_ui;
+pub mod updates;
 pub mod term;
 pub mod toggle;
 pub mod project_ui;

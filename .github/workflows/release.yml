@@ -108,6 +108,11 @@ jobs:
       - name: Package
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo packager --manifest-path Cargo.toml --release --formats ${{ matrix.formats }}
+      - name: Build RPM package
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: ./scripts/build-rpm.sh "${VERSION}" "$(uname -m)"
       - name: Build macOS .pkg installer
         if: runner.os == 'macOS'
         shell: bash

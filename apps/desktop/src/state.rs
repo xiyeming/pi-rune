@@ -45,6 +45,8 @@ pub enum Notice {
     Reveal(std::path::PathBuf),
     /// Put a hidden session back in the list.
     Unhide(std::path::PathBuf),
+    /// Open a release page in the desktop's browser.
+    OpenUrl(String),
 }
 
 /// A text widget an extension set, and where it asked for it.
@@ -241,6 +243,11 @@ pub struct State {
     pub compact_latched_session: Option<String>,
     /// Last whole epoch second drawn, so the sidebar relative stamps refresh once a second.
     pub last_clock_secs: u64,
+    /// GitHub release check for the update prompt.
+    pub update_status: crate::updates::UpdateStatus,
+    pub update_rx: Option<std::sync::mpsc::Receiver<crate::updates::UpdateStatus>>,
+    pub update_checked_at: Option<f64>,
+    pub update_notified: bool,
     /// The thinking levels pi offers for the current model
     /// (`get_available_thinking_levels`), published to the picker as the model's variants.
     pub thinking_levels: Vec<String>,
@@ -376,6 +383,10 @@ impl Default for State {
             compact_requested: false,
             compact_latched_session: None,
             last_clock_secs: 0,
+            update_status: crate::updates::UpdateStatus::Idle,
+            update_rx: None,
+            update_checked_at: None,
+            update_notified: false,
             thinking_levels: Vec::new(),
             commands: Vec::new(),
             files: Vec::new(),
@@ -726,6 +737,27 @@ impl State {
         entry.buttons = vec![opencode_ui::toast::ToastButton::primary(
             "Undo",
             Notice::Unhide(path.to_path_buf()),
+        )];
+        if self.prefs.notices {
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
+        }
+        self.touch_chrome();
+    }
+
+    /// A newer GitHub release was found: a notice with the release page one press away.
+    pub fn note_update(&mut self, latest: &str, url: &str) {
+        let mut entry = opencode_ui::toast::Entry::new(
+            crate::i18n::t("Update available"),
+            Some(format!(
+                "pi-rune v{latest} — {} v{}",
+                crate::i18n::t("current"),
+                env!("CARGO_PKG_VERSION")
+            )),
+            false,
+        );
+        entry.buttons = vec![opencode_ui::toast::ToastButton::primary(
+            crate::i18n::t("Open release"),
+            Notice::OpenUrl(url.to_owned()),
         )];
         if self.prefs.notices {
             opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));

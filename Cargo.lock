@@ -2690,7 +2690,7 @@ dependencies = [
 
 [[package]]
 name = "pi-adapter"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "base64 0.22.1",
  "opencode-kit",
@@ -2702,10 +2702,11 @@ dependencies = [
 
 [[package]]
 name = "pi-client-desktop"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "base64 0.22.1",
  "fontique",
+ "net-trust",
  "opencode-code-view",
  "opencode-i18n",
  "opencode-kit",
@@ -2722,11 +2723,12 @@ dependencies = [
  "serde_json",
  "session-view",
  "terminal",
+ "ureq",
 ]
 
 [[package]]
 name = "pi-protocol"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2735,7 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "pi-supervisor"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "pi-protocol",
  "serde_json",
