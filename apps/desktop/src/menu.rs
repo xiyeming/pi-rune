@@ -280,14 +280,12 @@ pub fn accept_text(state: &mut State, index: usize) {
                 });
             let before = state.attachments.len();
             if is_image && crate::attach::push_path(state, &abs) && state.attachments.len() > before {
-                state.composer.replace_with_pill(*at..end, "mention-image-tmp", "");
-                // `replace_with_pill` with empty label still leaves an atom; replace with plain empty text.
-                let mut plain = state.composer.text.clone();
-                let range = state.composer.pills().into_iter().find(|(_, id)| *id == "mention-image-tmp").map(|(r, _)| r);
-                if let Some(range) = range {
-                    plain.replace_range(range, "");
-                    state.composer = rune::TextEdit::new(plain);
-                }
+                // Remove the `@query` text cleanly and dismiss the mention menu.
+                state.composer.set_selection(*at, end);
+                state.composer.insert("");
+                state.menu_dismissed = true;
+                state.menu_text_seen = state.composer.text.clone();
+                state.menu_index = 0;
                 state.touch_chrome();
                 return;
             }
