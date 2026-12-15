@@ -87,30 +87,62 @@ pub fn estimate_tokens(text: &str) -> u64 {
 pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<Block> {
     let mut raw: Vec<Block> = Vec::new();
     let mut tool_groups: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut file_groups: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut tool_defs: std::collections::BTreeSet<String> = ["read", "bash", "edit", "write"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     let mut older_turns = 0u64;
     let mut older_tokens = 0u64;
     let msg_count = state.transcript.messages.len();
 
+    // System prompt: base agent prompt + global and project AGENTS.md instructions.
+    let global_agents = std::env::var_os("HOME").map(std::path::PathBuf::from).map(|h| h.join(".pi/agent/AGENTS.md")).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    let project_agents = state
+        .cwd
+        .as_deref()
+        .map(std::path::Path::new)
+        .map(|root| {
+            ["AGENTS.md", "CLAUDE.md"]
+                .iter()
+                .filter_map(|name| std::fs::read_to_string(root.join(name)).ok())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let sys_tokens = 900 + estimate_tokens(&global_agents) + estimate_tokens(&project_agents);
+    raw.push(Block {
+        label: crate::i18n::t("Agent instructions"),
+        detail: "system".into(),
+        category: Category::System,
+        tokens: sys_tokens.max(200),
+    });
+
     for (idx, msg) in state.transcript.messages.iter().enumerate() {
         match msg {
             opencode_kit::model::Message::User { id, text } => {
-                let t = estimate_tokens(&text.as_cow());
+                let cow = text.as_cow();
+                let t = estimate_tokens(&cow);
                 let images = opencode_kit::model::user_files(id);
                 if !images.is_empty() {
                     raw.push(Block {
-                        label: "图片".into(),
-                        detail: format!("{} · image", images.len()),
+                        label: format!("图片 ×{}", images.len()),
+                        detail: "image".into(),
                         category: Category::Images,
-                        tokens: t.max(64) * images.len() as u64,
+                        tokens: (t / 2).max(256) * images.len() as u64,
                     });
                 }
-                if text.as_cow().contains("@") {
-                    raw.push(Block {
-                        label: "文件引用".into(),
-                        detail: "files".into(),
-                        category: Category::Files,
-                        tokens: t / 2,
-                    });
+                for line in cow.lines() {
+                    let candidate = line.trim().strip_prefix('@').unwrap_or(line.trim());
+                    let looks_path = candidate.contains('/') && !candidate.contains(' ') && candidate.len() > 3;
+                    if looks_path {
+                        let path = std::path::Path::new(candidate);
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| candidate.to_owned());
+                        let dir = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(2048);
+                        let entry = file_groups.entry(candidate.to_owned()).or_insert((format!("{name} · {dir}"), 0));
+                        entry.1 += (size / 4).clamp(64, 8192);
+                    }
                 }
                 let rest = t.max(8);
                 if idx + 4 < msg_count {
@@ -132,6 +164,7 @@ pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<
                         opencode_kit::model::Part::Text { text } => convo += estimate_tokens(&text.as_cow()),
                         opencode_kit::model::Part::Reasoning { text, .. } => convo += estimate_tokens(&text.as_cow()),
                         opencode_kit::model::Part::Tool(tool) => {
+                            tool_defs.insert(tool.name.to_string());
                             let input_t = estimate_tokens(&tool.payload.input().to_string());
                             let meta = tool.payload.metadata();
                             let out_t = meta.get("output").and_then(|v| v.as_str()).map(estimate_tokens).unwrap_or(0);
@@ -172,24 +205,142 @@ pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<
             tokens: tokens.max(8),
         });
     }
+    for name in tool_defs {
+        raw.push(Block {
+            label: name,
+            detail: "tool".into(),
+            category: Category::ToolCalls,
+            tokens: 160,
+        });
+    }
+    for (_, (label, tokens)) in file_groups {
+        raw.push(Block {
+            label,
+            detail: "file".into(),
+            category: Category::Files,
+            tokens,
+        });
+    }
 
-    // Scale estimated content so the total matches pi's reported context usage.
+    // Scale estimated content so the sum matches pi's reported context usage.
     let raw_sum: u64 = raw.iter().map(|b| b.tokens).sum();
     if used_tokens > 0 && raw_sum > 0 {
+        let mut scaled_sum = 0u64;
         for b in &mut raw {
             b.tokens = ((b.tokens as f64 / raw_sum as f64) * used_tokens as f64).round().max(1.0) as u64;
+            scaled_sum += b.tokens;
+        }
+        if let Some(last) = raw.last_mut() {
+            if scaled_sum > used_tokens {
+                last.tokens = last.tokens.saturating_sub(scaled_sum - used_tokens).max(1);
+            } else {
+                last.tokens += used_tokens - scaled_sum;
+            }
         }
     }
-    raw.sort_by_key(|b| std::cmp::Reverse(b.tokens));
+    // Merge tiny blocks (< 1.2% of context) per category into one "Other N items" tile.
+    let threshold = (used_tokens / 80).max(64);
+    let mut merged: Vec<Block> = Vec::new();
+    let mut small: BTreeMap<Category, (usize, u64)> = BTreeMap::new();
+    for b in raw {
+        if b.tokens < threshold && b.category != Category::System {
+            let e = small.entry(b.category).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += b.tokens;
+        } else {
+            merged.push(b);
+        }
+    }
+    for (cat, (count, tokens)) in small {
+        merged.push(Block {
+            label: format!("{} {count} 项", crate::i18n::t("Other")),
+            detail: cat.label().into(),
+            category: cat,
+            tokens,
+        });
+    }
+    merged.sort_by_key(|b| std::cmp::Reverse(b.tokens));
     if window_tokens > used_tokens {
-        raw.push(Block {
-            label: "剩余空间".into(),
+        merged.push(Block {
+            label: crate::i18n::t("Free space"),
             detail: "free".into(),
             category: Category::Free,
             tokens: window_tokens - used_tokens,
         });
     }
-    raw
+    merged
+}
+
+/// A rectangle in a squarified treemap (`x, y, w, h`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tile {
+    pub index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Classic squarified treemap (Bruls et al.): packs blocks into roughly square tiles inside a
+/// `w × h` rectangle without gaps or out-of-bounds slivers.
+pub fn squarify(items: &[(usize, u64)], w: f32, h: f32) -> Vec<Tile> {
+    if items.is_empty() || w <= 0.0 || h <= 0.0 {
+        return Vec::new();
+    }
+    let total: f64 = items.iter().map(|(_, v)| (*v).max(1) as f64).sum();
+    let scale = (w as f64 * h as f64) / total;
+    let mut out = Vec::with_capacity(items.len());
+    let (mut rx, mut ry, mut rw, mut rh) = (0.0f64, 0.0f64, w as f64, h as f64);
+    let mut row: Vec<(usize, f64)> = Vec::new();
+
+    let worst = |row: &[(usize, f64)], side: f64| -> f64 {
+        if row.is_empty() || side <= 0.0 {
+            return f64::INFINITY;
+        }
+        let sum: f64 = row.iter().map(|(_, a)| a).sum();
+        let min = row.iter().map(|(_, a)| *a).fold(f64::INFINITY, f64::min);
+        let max = row.iter().map(|(_, a)| *a).fold(0.0f64, f64::max);
+        ((side * side * max) / (sum * sum)).max((sum * sum) / (side * side * min))
+    };
+    let layout_row = |row: &mut Vec<(usize, f64)>, rx: &mut f64, ry: &mut f64, rw: &mut f64, rh: &mut f64, out: &mut Vec<Tile>| {
+        let sum: f64 = row.iter().map(|(_, a)| a).sum();
+        if rw >= rh {
+            let col_w = sum / *rh;
+            let mut y = *ry;
+            for (idx, area) in row.drain(..) {
+                let ih = area / col_w;
+                out.push(Tile { index: idx, x: *rx as f32, y: y as f32, w: col_w as f32, h: ih as f32 });
+                y += ih;
+            }
+            *rx += col_w;
+            *rw -= col_w;
+        } else {
+            let row_h = sum / *rw;
+            let mut x = *rx;
+            for (idx, area) in row.drain(..) {
+                let iw = area / row_h;
+                out.push(Tile { index: idx, x: x as f32, y: *ry as f32, w: iw as f32, h: row_h as f32 });
+                x += iw;
+            }
+            *ry += row_h;
+            *rh -= row_h;
+        }
+    };
+
+    for &(idx, value) in items {
+        let area = (value.max(1) as f64) * scale;
+        let side = rw.min(rh);
+        if row.is_empty() || worst(&row, side) >= worst(&[row.clone(), vec![(idx, area)]].concat(), side) {
+            row.push((idx, area));
+        } else {
+            layout_row(&mut row, &mut rx, &mut ry, &mut rw, &mut rh, &mut out);
+            row.push((idx, area));
+        }
+    }
+    if !row.is_empty() {
+        layout_row(&mut row, &mut rx, &mut ry, &mut rw, &mut rh, &mut out);
+    }
+    out
 }
 
 pub fn category_totals(blocks: &[Block]) -> Vec<(Category, u64)> {
@@ -280,52 +431,32 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let blocks = build_blocks(state, used, window);
     let totals = category_totals(&blocks);
 
-    // Two-row slice-and-dice treemap over the non-free blocks, plus a free-space block at right.
-    let content_blocks: Vec<&Block> = blocks.iter().filter(|b| b.category != Category::Free).collect();
-    let total_content: u64 = content_blocks.iter().map(|b| b.tokens).sum::<u64>().max(1);
+    // Squarified treemap over content + free space inside a fixed 210 pt canvas.
     let total_all: u64 = blocks.iter().map(|b| b.tokens).sum::<u64>().max(1);
-    let content_w = ((total_content as f32 / total_all as f32) * (w - 48.0)).max(80.0);
-    let free_w = ((w - 48.0) - content_w).max(0.0);
-    let split_at = if content_blocks.is_empty() {
-        0
-    } else {
-        let half = total_content / 2;
-        let mut acc = 0u64;
-        let mut idx = 0usize;
-        for (i, b) in content_blocks.iter().enumerate() {
-            acc += b.tokens;
-            idx = i + 1;
-            if acc >= half {
-                break;
-            }
-        }
-        idx.clamp(1, content_blocks.len())
-    };
-    let row_a = &content_blocks[..split_at];
-    let row_b = &content_blocks[split_at..];
-    let sum_a: u64 = row_a.iter().map(|b| b.tokens).sum::<u64>().max(1);
-    let sum_b: u64 = row_b.iter().map(|b| b.tokens).sum::<u64>().max(1);
-
-    let treemap_row = |items: &[&Block], row_sum: u64, height: f32| {
-        let mut r = row().w(content_w).h(height).gap(3.0);
-        for (i, b) in items.iter().enumerate() {
-            let bw = ((b.tokens as f32 / row_sum as f32) * (content_w - items.len() as f32 * 3.0)).max(6.0);
-            let tint = b.category.color(p);
-            r = r.child(
-                col()
-                    .key(format!("tm-{}-{i}", b.category.label()))
-                    .w(bw)
-                    .h_full()
-                    .fill(tint.alpha(if b.category == Category::ToolResults { 0.28 } else { 0.38 }))
-                    .border(1.0, tint.alpha(0.55))
-                    .padding(6.0)
-                    .gap(2.0)
-                    .child(text(b.label.clone()).font(LABEL).color(p.text).truncate_fade())
-                    .children((bw > 72.0).then(|| text(format!("{} · {}", fmt_tokens(b.tokens), b.detail)).font(LABEL).color(p.muted).truncate_fade())),
-            );
-        }
-        r
-    };
+    let canvas_w = w - 36.0;
+    let canvas_h = 210.0;
+    let items: Vec<(usize, u64)> = blocks.iter().enumerate().map(|(i, b)| (i, b.tokens)).collect();
+    let tiles = squarify(&items, canvas_w, canvas_h);
+    let mut canvas = el().key("usage-treemap").w_full().h(canvas_h);
+    for tile in tiles {
+        let b = &blocks[tile.index];
+        let tint = b.category.color(p);
+        let tw = (tile.w - 2.0).max(2.0);
+        let th = (tile.h - 2.0).max(2.0);
+        canvas = canvas.child(
+            col()
+                .key(format!("tm-tile-{}", tile.index))
+                .absolute(tile.x, tile.y)
+                .w(tw)
+                .h(th)
+                .fill(if b.category == Category::Free { p.layer1 } else { tint.alpha(if b.category == Category::ToolResults { 0.30 } else { 0.40 }) })
+                .border(1.0, tint.alpha(0.55))
+                .padding(6.0)
+                .gap(2.0)
+                .children((tw > 48.0 && th > 24.0).then(|| text(b.label.clone()).font(LABEL).color(p.text).truncate_fade()))
+                .children((tw > 84.0 && th > 40.0).then(|| text(format!("{} · {}", fmt_tokens(b.tokens), crate::i18n::t(b.detail.as_str()))).font(LABEL).color(p.muted).truncate_fade())),
+        );
+    }
 
     let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
         .key("usage-card")
@@ -368,25 +499,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                                 .child(el().w_full().h(6.0).radius(3.0).fill(p.layer2).child(el().w_frac((cache_hit as f32 / 100.0).clamp(0.0, 1.0)).h(6.0).radius(3.0).fill(rune::Color::srgb_u8(120, 200, 150)))),
                         ),
                 )
-                // Treemap
-                .child(
-                    row().key("usage-treemap").w_full().h(190.0).gap(4.0)
-                        .child(
-                            col().key("usage-treemap-rows").w(content_w).h_full().gap(4.0)
-                                .child(treemap_row(row_a, sum_a, 92.0))
-                                .child(treemap_row(row_b, sum_b, 92.0)),
-                        )
-                        .children((free_w > 8.0).then(|| {
-                            col()
-                                .key("usage-treemap-free")
-                                .w(free_w)
-                                .h_full()
-                                .fill(p.layer1)
-                                .border(1.0, p.border)
-                                .padding(6.0)
-                                .child(text(format!("{}\n{}", crate::i18n::t("Free space"), fmt_tokens(window.saturating_sub(used)))).font(LABEL).color(p.faint))
-                        })),
-                )
+                .child(canvas)
                 // Legend
                 .child(
                     row().key("usage-legend").w_full().gap(12.0).center_y().scroll_xy()
@@ -464,6 +577,18 @@ mod tests {
     fn estimates_ascii_and_cjk_tokens() {
         assert_eq!(super::estimate_tokens("abcd"), 1);
         assert!(super::estimate_tokens("你好世界") >= 2);
+    }
+
+    #[test]
+    fn squarified_tiles_conserve_area_and_stay_in_bounds() {
+        let items = vec![(0, 460), (1, 310), (2, 79), (3, 68), (4, 70)];
+        let tiles = super::squarify(&items, 600.0, 200.0);
+        assert_eq!(tiles.len(), 5);
+        let area: f32 = tiles.iter().map(|t| t.w * t.h).sum();
+        assert!((area - 120_000.0).abs() < 50.0, "area={area}");
+        for t in &tiles {
+            assert!(t.x >= -0.1 && t.y >= -0.1 && t.x + t.w <= 600.5 && t.y + t.h <= 200.5);
+        }
     }
 
     #[test]
