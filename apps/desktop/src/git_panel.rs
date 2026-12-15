@@ -336,9 +336,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
     }
 
     let mut list = col().key("git-list").w_full().gap(1.0).padding(6.0);
-    if gp.tab == Tab::Run {
-        list = list.child(crate::tasks_ui::panel(state, p));
-    } else if gp.tab == Tab::Changes {
+    if gp.tab == Tab::Changes {
         if !gp.is_repo {
             list = list.child(text(crate::i18n::t("Not a git repository")).font(UI).color(p.muted).padding(8.0));
         } else if gp.changes.is_empty() {
@@ -496,7 +494,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .on_edit(|s: &mut State| &mut s.git_panel.filter),
             )
         }))
-        .child(
+        .children((gp.tab == Tab::Run).then(|| crate::tasks_ui::panel(state, p)))
+        .children((gp.tab != Tab::Run).then(|| {
             col()
                 .key("git-scroll")
                 .w_full()
@@ -504,8 +503,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .shrink()
                 .min_h(0.0)
                 .scroll(rune::ScrollSpec { stick_bottom: false })
-                .child(list),
-        )
+                .child(list)
+        }))
 }
 
 fn viewer_modal(

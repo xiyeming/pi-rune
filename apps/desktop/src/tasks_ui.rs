@@ -327,27 +327,26 @@ pub fn panel(state: &State, p: &Pal) -> El {
 
     // Source counts + filter chips + sort toggle.
     let mut chips = row().key("tasks-source-filter").w_full().px(8.0).pb(4.0).gap(4.0).center_y().scroll_xy();
-    for (label, count, src) in [
-        (crate::i18n::t("All"), ts.all.len(), None),
-        ("Zed".to_owned(), ts.all.iter().filter(|t| t.source == tasks::TaskSource::Zed).count(), Some(tasks::TaskSource::Zed)),
-        ("VS Code".to_owned(), ts.all.iter().filter(|t| t.source == tasks::TaskSource::VsCode).count(), Some(tasks::TaskSource::VsCode)),
-        ("Make".to_owned(), ts.all.iter().filter(|t| t.source == tasks::TaskSource::Makefile).count(), Some(tasks::TaskSource::Makefile)),
-        (crate::i18n::t("Custom"), ts.all.iter().filter(|t| t.source == tasks::TaskSource::Custom).count(), Some(tasks::TaskSource::Custom)),
+    for (label, src) in [
+        (crate::i18n::t("All"), None),
+        ("Zed".to_owned(), Some(tasks::TaskSource::Zed)),
+        ("VS Code".to_owned(), Some(tasks::TaskSource::VsCode)),
+        ("Make".to_owned(), Some(tasks::TaskSource::Makefile)),
+        (crate::i18n::t("Custom"), Some(tasks::TaskSource::Custom)),
     ] {
         let on = ts.source_filter == src;
         chips = chips.child(
             row()
                 .key(format!("task-src-{}", src.map_or("all", |s| s.label())))
                 .h(22.0)
-                .px(8.0)
+                .px(7.0)
                 .center_y()
-                .radius(11.0)
-                .fill(if on { p.accent.alpha(0.25) } else { p.layer1 })
-                .border(1.0, if on { p.accent } else { p.border })
-                .hover(p.hover)
+                .radius(5.0)
+                .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.5))
                 .hit()
                 .on_press(move |s: &mut State| { s.tasks.source_filter = src; s.touch_chrome(); })
-                .child(text(format!("{label} {count}")).font(LABEL).color(if on { p.text } else { p.muted })),
+                .child(text(label).font(if on { UI_MED } else { UI }).color(if on { p.text } else { p.muted })),
         );
     }
     chips = chips.child(el().grow(1.0));
