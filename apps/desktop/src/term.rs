@@ -549,7 +549,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                             .pr(10.0),
                     )
                     .child(rune::el().key("terminal-header-rule").w(1.0).h(14.0).fill(p.border))
-                    .child(tab_strip(state, p, cx))
+                    .child(tab_strip(state, p))
                     .child(
                         rune::row()
                             .key("terminal-tab-more")
@@ -620,11 +620,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
 }
 
 
-fn tab_strip(
-    state: &crate::state::State,
-    p: &opencode_ui::palette::Pal,
-    cx: &mut rune::Cx<crate::state::State>,
-) -> rune::El {
+fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune::El {
     let active = state.terminals.active;
     let mut strip = rune::row().key("terminal-tab-strip").h_full().gap(2.0).center_y();
     for (i, tab) in state.terminals.tabs.iter().enumerate() {
@@ -704,21 +700,6 @@ fn tab_strip(
                 ),
         );
     }
-    // Centre the tabs when they fit; when they overflow, fall back to a left-aligned scrollable
-    // strip so the first tab never becomes unreachable. Widths come from the previous frame.
-    let viewport_w = cx.layout_size("terminal-tab-viewport").map(|r| r[0]).unwrap_or(0.0);
-    let strip_w = cx.layout_size("terminal-tab-strip").map(|r| r[0]).unwrap_or(0.0);
-    let overflow = viewport_w > 0.0 && strip_w > viewport_w + 0.5;
-    let content = if overflow {
-        strip
-    } else {
-        rune::row()
-            .key("terminal-tab-center")
-            .w_full()
-            .h_full()
-            .justify_center()
-            .child(strip)
-    };
     let base = crate::settings::panel_look(&state.prefs, p.layer1).0;
     let fade = rune::el()
         .key("terminal-tab-fade")
@@ -751,7 +732,7 @@ fn tab_strip(
             tx.scroll_to_x("terminal-tab-viewport", next);
             true
         })
-        .child(content);
+        .child(strip);
     rune::col()
         .key("terminal-tab-area")
         .h_full()
