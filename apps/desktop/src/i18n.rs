@@ -94,6 +94,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Working tree clean", "工作区干净，没有未提交的变更"),
     ("Esc close", "Esc 关闭"),
     ("Prompts", "提示词"),
+    ("Ask anything, / for commands, @ for context...", "随便问点什么，/ 查看命令，@ 添加上下文…"),
     ("Global AGENTS.md", "全局 AGENTS.md"),
     ("Global APPEND_SYSTEM.md", "全局 APPEND_SYSTEM.md"),
     ("Global SYSTEM.md", "全局 SYSTEM.md"),

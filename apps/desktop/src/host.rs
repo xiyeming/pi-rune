@@ -28,6 +28,10 @@ impl ComposerHost for State {
         &mut self.composer
     }
 
+    fn composer_placeholder(&self) -> String {
+        crate::i18n::t("Ask anything, / for commands, @ for context...")
+    }
+
     fn composer_send(&mut self, _tx: &mut Tx) {
         crate::pi::submit(self);
     }

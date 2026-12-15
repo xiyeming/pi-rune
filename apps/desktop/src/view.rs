@@ -138,8 +138,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                             {
                                 let mut composer_pal = *p;
                                 if state.prefs.panel_alpha < 0.999 {
-                                    composer_pal.layer1 = p.layer1.alpha(0.80);
-                                    composer_pal.layer2 = p.layer2.alpha(0.80);
+                                    let surface_alpha = (state.prefs.panel_alpha + 0.08).clamp(0.45, 0.85);
+                                    composer_pal.layer1 = p.layer1.alpha(surface_alpha);
+                                    composer_pal.layer2 = p.layer2.alpha(surface_alpha);
                                 }
                                 let composer = session_view::composer::request_dock(state, &composer_pal)
                                     .unwrap_or_else(|| session_view::composer::composer(state, &composer_pal))
