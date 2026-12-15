@@ -124,7 +124,26 @@ pub fn save(state: &mut State) {
     state.touch_chrome();
 }
 
-pub fn body(view: &FileView, p: &Pal) -> El {
+fn code_surface(view: &FileView, p: &Pal, state: &State, content: El) -> El {
+    let base = if state.prefs.code_follow_theme {
+        p.bg_base
+    } else {
+        crate::settings::parse_hex(&state.prefs.code_hex).unwrap_or(p.bg_base)
+    };
+    let mut surface = col()
+        .key("file-code-surface")
+        .w_full()
+        .h_full()
+        .fill(base.alpha(state.prefs.code_alpha))
+        .child(content);
+    if state.prefs.code_blur > 0.5 {
+        surface = surface.backdrop_blur(state.prefs.code_blur);
+    }
+    let _ = view;
+    surface
+}
+
+pub fn body(view: &FileView, p: &Pal, state: &State) -> El {
     let kit = opencode_ui::palette::kit(p);
     let src = view.edit.text.as_str();
     match view.kind {
@@ -142,19 +161,20 @@ pub fn body(view: &FileView, p: &Pal) -> El {
                 None => canvas.child(text(crate::i18n::t("Could not decode image")).font(UI).color(p.muted)),
             }
         }
-        Kind::Markdown if view.preview => col()
-            .key("file-md-preview")
-            .w_full()
-            .h_full()
-            .scroll(rune::ScrollSpec { stick_bottom: false })
-            .child(
-                col()
-                    .w_full()
-                    .max_w(760.0)
-                    .px(28.0)
-                    .py(20.0)
-                    .child(rune_kit::markdown::Markdown::borrowed().build_str(&kit, src)),
-            ),
+        Kind::Markdown if view.preview => code_surface(view, p, state,
+            opencode_ui::scroller::scroller("file-md-scroll")
+                .bar(opencode_ui::scroller::Bar::ScrollView)
+                .always_visible()
+                .build::<State>(
+                    p,
+                    col().key("file-md-viewport").w_full().grow(1.0).shrink().min_h(0.0),
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .py(16.0)
+                        .child(rune_kit::markdown::Markdown::borrowed().build_str(&kit, src)),
+                ),
+        ),
         Kind::Csv if view.preview => match Table::parse(&view.rel, src) {
             Some(table) => {
                 let widths = table.widths();
@@ -203,7 +223,8 @@ pub fn body(view: &FileView, p: &Pal) -> El {
             .gap(6.0)
             .child(text(crate::i18n::t("Binary file")).font(UI_MED).color(p.text))
             .child(text(format!("{} bytes", view.bytes)).font(UI).color(p.muted)),
-        _ => col()
+        _ => code_surface(view, p, state,
+            col()
             .key("file-code-editor")
             .w_full()
             .h_full()
@@ -211,6 +232,7 @@ pub fn body(view: &FileView, p: &Pal) -> El {
             .child(
                 {
                     let mut editor = rune_kit::code_editor::CodeEditor::new(&view.edit)
+                        .wrap(true)
                         .tab_width(4)
                         .indent_with_tab(true)
                         .highlight_active_line(true)
@@ -227,6 +249,7 @@ pub fn body(view: &FileView, p: &Pal) -> El {
                     editor.build(&kit)
                 },
             ),
+        ),
     }
 }
 

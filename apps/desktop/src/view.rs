@@ -759,12 +759,22 @@ fn file_tab_workspace(state: &State, p: &Pal, active: usize) -> El {
         .h_full()
         .child(head)
         .child(rune::el().w_full().h(0.5).fill(p.border))
-        .child(col().key("file-tab-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(view, p)))
+        .child(col().key("file-tab-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(view, p, state)))
 }
 
 fn file_tab_strip(state: &State, p: &Pal) -> El {
     let active = state.active_file;
-    let mut strip = row().key("file-tab-strip").w_full().h(34.0).px(8.0).gap(4.0).center_y();
+    // Horizontally scrollable so many open tabs never overflow the session column.
+    let mut strip = row()
+        .key("file-tab-strip")
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false });
     // The conversation itself is a pinned tab so the user can switch back from any file tab.
     strip = strip.child(
         row()

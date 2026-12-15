@@ -174,6 +174,11 @@ pub struct Prefs {
     pub terminal_width: f32,
     /// Whether workspace files open in a modal or as main-window tabs.
     pub file_open_mode: FileOpenMode,
+    /// Whether the code/file viewer follows the light/dark theme or uses `code_hex`.
+    pub code_follow_theme: bool,
+    pub code_hex: String,
+    pub code_alpha: f32,
+    pub code_blur: f32,
     /// The terminal panel's height when it sits at the bottom.
     pub terminal_height: f32,
     /// Terminal character size in points (independent of whole-window zoom).
@@ -677,6 +682,10 @@ impl Default for Prefs {
             terminal: TerminalPlacement::Side,
             terminal_width: 420.0,
             file_open_mode: FileOpenMode::Modal,
+            code_follow_theme: true,
+            code_hex: "#1e1e24".to_owned(),
+            code_alpha: 0.92,
+            code_blur: 12.0,
             terminal_height: 264.5,
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),
@@ -823,6 +832,10 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         background_dim,
         panel_alpha,
         panel_blur,
+        code_follow_theme: value.get("code_follow_theme").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        code_hex: value.get("code_hex").and_then(serde_json::Value::as_str).unwrap_or("#1e1e24").to_owned(),
+        code_alpha: value.get("code_alpha").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.3, 1.0)).unwrap_or(0.92),
+        code_blur: value.get("code_blur").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.0, 40.0)).unwrap_or(12.0),
         file_open_mode: value
             .get("file_open_mode")
             .and_then(serde_json::Value::as_str)
@@ -893,6 +906,10 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "background_media": prefs.background_media,
         "terminal_width": prefs.terminal_width,
         "file_open_mode": prefs.file_open_mode.id(),
+        "code_follow_theme": prefs.code_follow_theme,
+        "code_hex": prefs.code_hex,
+        "code_alpha": prefs.code_alpha,
+        "code_blur": prefs.code_blur,
         "terminal_height": prefs.terminal_height,
         "terminal_font_size": prefs.terminal_font_size,
         "system_prompt_override": prefs.system_prompt_override,
@@ -1363,6 +1380,39 @@ fn appearance(state: &State, p: &Pal) -> El {
         }));
     }
     rows.push(setting(p, "ui-zoom", &crate::i18n::t("Zoom"), &crate::i18n::t("Scales text and controls throughout the app."), zoom_chips));
+    let kit = opencode_ui::palette::kit(p);
+    let mut follow_chips = row().key("code-follow-theme").gap(4.0).center_y();
+    for on in [true, false] {
+        follow_chips = follow_chips.child(chip(p, &format!("code-follow-{on}"), &crate::i18n::t(if on { "Follow theme" } else { "Custom colour" }), state.prefs.code_follow_theme == on, move |s, _tx| {
+            s.prefs.code_follow_theme = on;
+            crate::settings::save_prefs(s);
+            s.touch_chrome();
+        }));
+    }
+    rows.push(setting(p, "code-follow-theme", &crate::i18n::t("Code background"), &crate::i18n::t("Follow the light/dark theme, or pick a custom code surface below."), follow_chips));
+    if !state.prefs.code_follow_theme {
+        let mut swatches = row().key("code-hex-chips").gap(4.0).center_y();
+        for hex in ["#1e1e24", "#0d1117", "#f8f8f2", "#ffffff"] {
+            let on = state.prefs.code_hex.eq_ignore_ascii_case(hex);
+            swatches = swatches.child(chip(p, &format!("code-hex-{hex}"), hex, on, move |s, _tx| {
+                s.prefs.code_hex = hex.to_owned();
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            }));
+        }
+        rows.push(setting(p, "code-hex", &crate::i18n::t("Code colour"), &crate::i18n::t("Custom background colour for the file and code viewer."), swatches));
+    }
+    let code_slider = |key: &'static str, v: f32, range: std::ops::RangeInclusive<f32>, unit: &'static str, set: fn(&mut State, f32)| {
+        rune_kit::Slider::new(key, v)
+            .range(range)
+            .step(0.01)
+            .width(220.0)
+            .value_text(format!("{:.0}{unit}", v * if unit == "%" { 100.0 } else { 1.0 }))
+            .on_change(move |s: &mut State, val, _| { set(s, val); crate::settings::save_prefs(s); })
+            .build(&kit)
+    };
+    rows.push(setting(p, "code-alpha", &crate::i18n::t("Code opacity"), &crate::i18n::t("Opacity of the file and code viewer surface."), code_slider("code-alpha", state.prefs.code_alpha, 0.3..=1.0, "%", |s, v| s.prefs.code_alpha = v)));
+    rows.push(setting(p, "code-blur", &crate::i18n::t("Code backdrop blur"), &crate::i18n::t("Backdrop blur behind the file and code viewer."), code_slider("code-blur", state.prefs.code_blur, 0.0..=40.0, "", |s, v| s.prefs.code_blur = v)));
     if matches!(state.prefs.background, Background::Starfield | Background::Warp) {
         let kit = opencode_ui::palette::kit(p);
         let hue = state.prefs.star_hue;
@@ -2081,6 +2131,10 @@ mod tests {
             session_hex: "#101820".to_owned(),
             terminal_width: 420.0,
             file_open_mode: FileOpenMode::Modal,
+            code_follow_theme: true,
+            code_hex: "#1e1e24".to_owned(),
+            code_alpha: 0.92,
+            code_blur: 12.0,
             terminal_height: 264.5,
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),
