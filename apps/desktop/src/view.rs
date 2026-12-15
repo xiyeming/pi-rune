@@ -787,7 +787,8 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
             .fill(if active.is_none() { p.layer2 } else { rune::Color::TRANSPARENT })
             .hover(p.hover.alpha(0.5))
             .hit()
-            .on_press(|s: &mut State| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                tx.instant();
                 s.active_file = None;
                 s.touch_chrome();
             })
@@ -813,7 +814,8 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
                 .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
                 .hover(p.hover.alpha(0.5))
                 .hit()
-                .on_press(move |s: &mut State| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
                     s.active_file = Some(i);
                     s.touch_chrome();
                 })
@@ -826,7 +828,8 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
                         .radius(4.0)
                         .hover(p.hover)
                         .hit()
-                        .on_press(move |s: &mut State| {
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            tx.instant();
                             if i < s.open_files.len() {
                                 s.open_files.remove(i);
                                 s.active_file = match (s.open_files.len(), s.active_file) {

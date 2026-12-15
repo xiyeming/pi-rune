@@ -59,6 +59,7 @@ pub struct GitPanel {
     pub source_title: String,
     pub empty_source: CodeDocState,
     pub needs_refresh: bool,
+    pub last_poll: Option<std::time::Instant>,
 }
 
 impl Default for GitPanel {
@@ -81,6 +82,7 @@ impl Default for GitPanel {
             source_title: String::new(),
             empty_source: CodeDocState::new("", ""),
             needs_refresh: false,
+            last_poll: None,
         }
     }
 }
@@ -276,7 +278,7 @@ pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> Option<bool> {
     }
     if ev.key == Key::Escape {
         if state.active_file.is_some() {
-            close_active_tab(state);
+            close_active_tab(state, _tx);
             return Some(true);
         }
         if state.file_view.is_some() {
@@ -321,7 +323,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .fill(if active { p.row_active.alpha(0.4) } else { rune::Color::TRANSPARENT })
                 .hover(p.hover.alpha(0.4))
                 .hit()
-                .on_press(move |s: &mut State| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
                     s.git_panel.tab = tab;
                     if tab == Tab::Files { rebuild_tree(s); }
                     s.touch_chrome();
@@ -406,7 +409,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .radius(4.0)
                         .hover(p.hover.alpha(0.4))
                         .hit()
-                        .on_press(move |s: &mut State| {
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            tx.instant();
                             if is_dir {
                                 if !s.git_panel.expanded.remove(&rel) {
                                     s.git_panel.expanded.insert(rel.clone());
@@ -463,12 +467,6 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .build(&opencode_ui::palette::kit(p))
                         .key("git-new-item")
                 }))
-                .child(
-                    button(crate::i18n::t("Refresh"), rune_kit::ButtonVariant::Ghost)
-                        .on_press(|s: &mut State| { refresh(s); rebuild_tree(s); s.touch_chrome(); })
-                        .build(&opencode_ui::palette::kit(p))
-                        .key("git-refresh"),
-                )
                 .child(
                     row()
                         .key("git-close")
@@ -587,7 +585,8 @@ fn viewer_modal(
         .children(children)
 }
 
-pub fn close_active_tab(state: &mut State) {
+pub fn close_active_tab(state: &mut State, tx: &mut Tx) {
+    tx.instant();
     let Some(at) = state.active_file else { return };
     if at < state.open_files.len() {
         state.open_files.remove(at);

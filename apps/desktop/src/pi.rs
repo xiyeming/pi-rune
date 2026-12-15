@@ -216,8 +216,14 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    if state.git_panel.needs_refresh && !state.streaming {
+    // Auto-refresh the Git panel on turn end and every 2 s while open (no manual button needed).
+    let git_poll_due = state
+        .git_panel
+        .last_poll
+        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2));
+    if state.git_panel.open && !state.streaming && (state.git_panel.needs_refresh || git_poll_due) {
         crate::git_panel::refresh(state);
+        state.git_panel.last_poll = Some(std::time::Instant::now());
         changed = true;
     }
 
