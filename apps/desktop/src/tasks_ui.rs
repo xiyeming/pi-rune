@@ -109,6 +109,7 @@ fn boxed_field(edit: &TextEdit, key: &str, hint: &str, p: &Pal, on_edit: impl Fn
                 .caret(p.text, p.selection)
                 .placeholder(hint.to_owned(), p.faint)
                 .wrap()
+                .wrap_anywhere()
                 .on_edit_opt(on_edit),
         )
 }
@@ -938,7 +939,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         };
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
             .key("task-editor-card")
-            .w(520.0)
+            .w(640.0)
             .border(1.0, p.border)
             .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.editor = None; s.touch_chrome(); })
             .child(
@@ -962,7 +963,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     if state.tasks.env_editor {
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
             .key("task-env-card")
-            .w(460.0)
+            .w(560.0)
             .border(1.0, p.border)
             .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.env_editor = false; s.touch_chrome(); })
             .child(
