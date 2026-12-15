@@ -492,7 +492,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
             .child(text("↻").font(UI).color(p.muted)),
     );
 
-    let mut filter_bar = row().key("tasks-filter").w_full().px(8.0).pb(4.0).gap(4.0).center_y().child(
+    let mut filter_bar = row().key("tasks-filter").w_full().px(8.0).pb(4.0).gap(6.0).center_y().child(
         opencode_ui::style::field(&ts.filter, BODY)
             .key("tasks-filter-input")
             .grow(1.0)
@@ -501,6 +501,24 @@ pub fn panel(state: &State, p: &Pal) -> El {
             .color(p.text)
             .placeholder(crate::i18n::t("Filter tasks…"), p.faint)
             .on_edit(|s: &mut State| &mut s.tasks.filter),
+    );
+    filter_bar = filter_bar.child(
+        row()
+            .key("tasks-env-top")
+            .h(24.0)
+            .px(7.0)
+            .center_y()
+            .radius(5.0)
+            .fill(p.layer1)
+            .border(1.0, p.border)
+            .hover(p.hover)
+            .hit()
+            .on_press(|s: &mut State| {
+                s.tasks.env_rows = env_rows_from(&s.tasks.custom.env);
+                s.tasks.env_editor = true;
+                s.touch_chrome();
+            })
+            .child(text(crate::i18n::t("Env vars")).font(UI).color(p.muted)),
     );
     filter_bar = filter_bar.child(
         row()
@@ -588,23 +606,6 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 )
                 .child(
                     row()
-                        .key(format!("task-term-{idx}"))
-                        .w(22.0)
-                        .h(22.0)
-                        .justify_center()
-                        .center_y()
-                        .radius(4.0)
-                        .hover(p.hover)
-                        .hit()
-                        .help(crate::i18n::t("Open in terminal"))
-                        .on_press({
-                            let l = label.clone();
-                            move |s: &mut State| open_in_terminal(s, &l)
-                        })
-                        .child(text("›_").font(LABEL).color(p.muted)),
-                )
-                .child(
-                    row()
                         .key(format!("task-run-{idx}"))
                         .w(22.0)
                         .h(22.0)
@@ -650,8 +651,14 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     ),
             );
         }
+        let l_term = label.clone();
         card = card.child(
-            row().w_full().gap(8.0).justify_end().center_y()
+            row().w_full().gap(10.0).justify_end().center_y()
+                .child(
+                    row().key(format!("task-term-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
+                        .on_press(move |s: &mut State| open_in_terminal(s, &l_term))
+                        .child(text(crate::i18n::t("Terminal")).font(LABEL).color(p.muted)),
+                )
                 .child({
                     let t = task_for_edit.clone();
                     row().key(format!("task-edit-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
@@ -721,20 +728,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         list = list.child(card);
     }
 
-    let bottom = row().key("tasks-bottom").w_full().h(28.0).px(10.0).center_y().child(
-        text(crate::i18n::t("Project environment variables…"))
-            .font(LABEL)
-            .color(p.muted)
-            .px(6.0)
-            .radius(4.0)
-            .hover(p.hover)
-            .hit()
-            .on_press(|s: &mut State| {
-                s.tasks.env_rows = env_rows_from(&s.tasks.custom.env);
-                s.tasks.env_editor = true;
-                s.touch_chrome();
-            }),
-    );
+
 
     col()
         .key("tasks-panel")
@@ -754,7 +748,6 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(list),
         )
-        .child(bottom)
 }
 
 fn env_rows_editor(rows: &[EnvRow], p: &Pal, in_task: bool) -> El {
