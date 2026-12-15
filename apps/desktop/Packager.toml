@@ -1,12 +1,15 @@
 name = "pi-client"
 product-name = "pi-rune"
 identifier = "com.xiyeming.pi-rune"
-version = "0.0.1"
+version = "0.0.2"
 description = "A native desktop client for pi coding agent"
 homepage = "https://github.com/xiyeming/pi-rune"
 publisher = "xiyeming"
 category = "DeveloperTool"
-out-dir = "dist"
+out-dir = "../../dist"
+# `binaries` resolve relative to `out-dir` unless `binaries-dir` is set; cargo builds into
+# `target/release` at the workspace root.
+binaries-dir = "../../target/release"
 icons = ["assets/icon.png"]
 
 [[binaries]]

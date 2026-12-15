@@ -40,7 +40,7 @@ jobs:
             os: macos-15
             formats: app,dmg
           - name: macos-x64
-            os: macos-13
+            os: macos-15-intel
             formats: app,dmg
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -84,12 +84,13 @@ jobs:
       - name: Build release binary
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo build --release -p pi-client-desktop
-      - name: Prepare packaging config
+      - name: Stamp package version
         shell: bash
         working-directory: ToolsProjects/pi-rune/pi-client
         run: |
-          sed "s/^version = .*/version = \"${VERSION}\"/" apps/desktop/Packager.toml > Packager.toml
-          printf '\nicons = ["apps/desktop/assets/icon.png"]\n' >> Packager.toml
+          sed -i.bak "s/^version = \".*\"/version = \"${VERSION}\"/" apps/desktop/Packager.toml
+          rm -f apps/desktop/Packager.toml.bak
+          grep '^version' apps/desktop/Packager.toml
       - name: Install cargo-packager
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo install cargo-packager --locked
@@ -106,6 +107,14 @@ jobs:
             --identifier com.xiyeming.pi-rune \
             --version "${VERSION}" \
             "dist/pi-rune-${VERSION}-${{ matrix.name }}.pkg"
+      - name: Zip macOS app bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: |
+          # A release asset cannot be a directory; ship the .app as a zip and drop the raw bundle.
+          ditto -c -k --sequesterRsrc --keepParent "dist/pi-rune.app" "dist/pi-rune-${VERSION}-${{ matrix.name }}.app.zip"
+          rm -rf dist/pi-rune.app
       - name: Archive Windows portable zip
         if: runner.os == 'Windows'
         shell: bash
