@@ -57,7 +57,7 @@ fn env_rows_from(map: &std::collections::BTreeMap<String, String>) -> Vec<EnvRow
 
 fn rows_to_env(rows: &[EnvRow]) -> Result<std::collections::BTreeMap<String, String>, String> {
     let mut out = std::collections::BTreeMap::new();
-    for (idx, env_row) in rows.iter().enumerate() {
+    for (idx, row) in rows.iter().enumerate() {
         let k = row.key.text.trim();
         let v = row.value.text.trim();
         if k.is_empty() && v.is_empty() {
