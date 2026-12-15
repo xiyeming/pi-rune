@@ -201,7 +201,7 @@ pub fn run(dir: Option<PathBuf>) {
             projects_scene(s);
             crate::term::toggle(s);
             let waker = std::sync::Arc::new(|| {}) as rune::Waker;
-            for _ in 0..5 {
+            for _ in 0..4 {
                 let _ = s.terminals.new_tab(None, waker.clone());
             }
         }),
