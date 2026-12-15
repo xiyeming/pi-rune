@@ -76,11 +76,6 @@ fn adopt_project(state: &mut State, dir: &std::path::Path) {
 /// (`docs/rpc-commands.md`). So the old child is stopped, everything that belonged to it is
 /// cleared, and a new child is started in the new directory.
 pub fn switch_project(state: &mut State, dir: &std::path::Path) {
-    // A turn in flight belongs to the old project: losing it silently is worse than asking.
-    if state.streaming {
-        state.note_said("Project not switched", "Esc the running turn first");
-        return;
-    }
     let Ok(canonical) = crate::projects::check_dir(dir) else {
         state.note_said("Project not found", dir.to_string_lossy().into_owned());
         return;
@@ -91,24 +86,43 @@ pub fn switch_project(state: &mut State, dir: &std::path::Path) {
         return;
     }
 
-    // An extension waiting on a dialog must be answered, or it waits out its own timeout.
-    if state.dialog.is_some() {
-        state.defer_cancel_quietly();
-        state.dialog = None;
-    }
-    if let Some(supervisor) = state.supervisor.as_mut() {
-        supervisor.shutdown();
-    }
-    state.supervisor = None;
-    reset_for_project(state);
-
     let Some(waker) = state.pi_waker.clone() else {
         state.note_fault("cannot switch projects: no frame waker", None);
         return;
     };
     let name = crate::projects::display_name(&canonical, &state.projects.list);
     state.projects.touch(&canonical, name.clone());
-    start(state, waker, Some(canonical));
+    match crate::runtime::swap_to(state, &canonical) {
+        crate::runtime::SwapOutcome::Live => {
+            // Catch up on any messages that finished while this project was in the background.
+            if let Some(sup) = state.supervisor.as_mut() {
+                sup.send("state", &pi_protocol::Command::GetState);
+                sup.send("messages", &pi_protocol::Command::GetMessages);
+            }
+            state.touch_rows();
+            state.touch_chrome();
+        }
+        crate::runtime::SwapOutcome::Slept(session_file) => {
+            start(state, waker, Some(canonical.clone()));
+            if let Some(file) = session_file
+                && let Some(sup) = state.supervisor.as_mut()
+            {
+                sup.send("resume", &pi_protocol::Command::SwitchSession { session_path: file });
+            }
+        }
+        crate::runtime::SwapOutcome::Fresh => {
+            if state.dialog.is_some() {
+                state.defer_cancel_quietly();
+                state.dialog = None;
+            }
+            if let Some(supervisor) = state.supervisor.as_mut() {
+                supervisor.shutdown();
+            }
+            state.supervisor = None;
+            reset_for_project(state);
+            start(state, waker, Some(canonical));
+        }
+    }
     let dir = crate::projects::config_dir();
     if let Err(error) = crate::projects::save(&dir, &state.projects) {
         state.note_fault(format!("could not save projects: {error}"), None);
@@ -240,6 +254,13 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if let Some(path) = state.git_panel.open_diff_request.take() {
         crate::git_panel::open_diff(state, &path);
         changed = true;
+    }
+    crate::runtime::sleep_idle(state);
+    for parked in state.parked.values_mut() {
+        if let Some(sup) = parked.snapshot.supervisor.as_mut() {
+            sup.poll(Instant::now());
+            let _ = sup.drain_notes();
+        }
     }
     crate::tasks_ui::sync_history(state);
     // Keep the Run tab's task list in sync with the active project.

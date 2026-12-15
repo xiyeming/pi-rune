@@ -195,8 +195,8 @@ else                          → pi::shutdown() → 清空旧项目状态 → p
 - 每个项目的独立偏好（模型、thinking 档位、草稿是否跨项目保留——当前是清空）；
 - 项目 → 会话的批量操作（导出、删除、归档），当前只能在会话行右键单条做。
 
-**M9 多进程常驻**（把切换变成瞬时）：
+**M9 多进程常驻**（✅ 已实现，见 `apps/desktop/src/runtime.rs`）：
 
-- `State` 按项目分片（transcript / identity / queue / dialog / view 全部 per-project）；
-- 空闲项目的子进程休眠（`Supervisor::shutdown` + 记下 `switch_session` 需要的会话路径）；
-- 每进程一个事件队列与 waker，UI 只订阅活动项目。
+- `ProjectSnapshot` 按项目分片（supervisor / transcript / identity / queue / dialog / composer / view / 终端 / 文件标签全部 per-project），切换时停泊与恢复；
+- 空闲 10 分钟且未流式输出、无待答对话框的停泊子进程自动休眠（`Supervisor::shutdown`），切回时自动 `switch_session` 恢复上次会话文件；最多常驻 4 个后台项目；
+- 项目菜单显示「● 后台运行中 / 进程已常驻」状态。

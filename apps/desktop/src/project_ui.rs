@@ -93,7 +93,12 @@ pub fn menu(state: &State) -> Menu {
         if row.after_gap {
             menu = menu.separator();
         }
-        let mut item = Item::new(row.id, crate::i18n::t(&row.label));
+        let mut item = Item::new(row.id.clone(), crate::i18n::t(&row.label));
+        if let Some(streaming) = crate::runtime::background_status(state, std::path::Path::new(&row.id)) {
+            let tag = if streaming { crate::i18n::t("running in background") } else { crate::i18n::t("kept alive") };
+            let note = row.note.clone();
+            item = item.note(format!("● {tag} · {note}"));
+        }
         if !row.note.is_empty() {
             item = item.note(crate::i18n::t(&row.note));
         }

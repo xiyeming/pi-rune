@@ -256,6 +256,7 @@ pub struct State {
     pub rename: Option<crate::session_menu::Rename>,
     /// The folders this client opens, and which one the pi child is running in.
     pub projects: crate::projects::Projects,
+    pub parked: std::collections::HashMap<std::path::PathBuf, crate::runtime::ParkedProject>,
     /// The frame waker `pi::start` needs, kept so switching projects can start a new child.
     pub pi_waker: Option<rune::Waker>,
     /// The session row being dragged: where it started and where it would land.
@@ -364,6 +365,7 @@ impl Default for State {
             font_picker: None,
             palette: None,
             popup: opencode_ui::popup::Popup::new(),
+            parked: std::collections::HashMap::new(),
             projects: crate::projects::Projects::default(),
             pi_waker: None,
             session_drag: None,

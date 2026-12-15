@@ -36,6 +36,7 @@ pub mod term;
 pub mod toggle;
 pub mod project_ui;
 pub mod projects;
+pub mod runtime;
 pub mod prompts;
 pub mod sessions;
 pub mod state;
