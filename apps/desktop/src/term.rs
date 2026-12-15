@@ -536,9 +536,7 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
     let mut strip = rune::row()
         .key("terminal-tab-strip")
         .gap(3.0)
-        .center_y()
-        .max_w(320.0)
-        .scroll_xy();
+        .center_y();
     for (i, tab) in state.terminals.tabs.iter().enumerate() {
         let on = i == state.terminals.active;
         strip = strip.child(
@@ -582,7 +580,14 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
                 ),
         );
     }
-    strip
+    opencode_ui::scroller::scroller("terminal-tab-scroll")
+        .scroll_xy()
+        .bar(opencode_ui::scroller::Bar::ScrollView)
+        .build::<crate::state::State>(
+            p,
+            rune::col().key("terminal-tab-viewport").w(280.0).h(30.0).shrink().min_w(0.0),
+            strip,
+        )
 }
 
 /// Scrollbar for the VT scrollback (`snapshot.scrollbar`): hidden when everything fits on screen.
