@@ -162,7 +162,7 @@ fn tool_call_id(message: &Value) -> Option<&str> {
 
 /// Extracts image attachments from pi's `{ "type": "image", "data", "mimeType" }` blocks and from
 /// standalone image-path lines (`@/tmp/shot.png`), returning the cleaned text and attachments.
-fn user_images_and_text(message: &Value, raw_text: &str) -> (String, Vec<opencode_kit::model::Attachment>) {
+pub fn user_images_and_text(message: &Value, raw_text: &str) -> (String, Vec<opencode_kit::model::Attachment>) {
     use base64::Engine as _;
     let mut files = Vec::new();
     let mut strip_paths = std::collections::HashSet::new();

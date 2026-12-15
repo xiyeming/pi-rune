@@ -2710,6 +2710,7 @@ dependencies = [
  "opencode-i18n",
  "opencode-kit",
  "opencode-ui",
+ "pi-adapter",
  "pi-protocol",
  "pi-supervisor",
  "portable-pty",

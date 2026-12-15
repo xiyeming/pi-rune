@@ -34,6 +34,7 @@ rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc92
 # Feature shim, see the workspace manifest.
 fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 rustls = { workspace = true }
+pi-adapter = { workspace = true }
 pi-protocol = { workspace = true }
 pi-supervisor = { workspace = true }
 serde_json = { workspace = true }

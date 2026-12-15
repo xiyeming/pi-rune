@@ -271,6 +271,26 @@ pub fn accept_text(state: &mut State, index: usize) {
             // pi, because the pill expands to `@<path>` on the wire.
             let path = item.value.trim_start_matches('@').to_owned();
             let end = state.composer.text.len();
+            // Image files go in as real image attachments (thumbnail in the composer + an image
+            // block on the wire), not a text pill that pi only sees as a path string.
+            let abs = state.cwd.as_deref().map(std::path::Path::new).map(|root| root.join(&path)).unwrap_or_else(|| path.clone().into());
+            let is_image = abs.is_file()
+                && abs.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+                });
+            let before = state.attachments.len();
+            if is_image && crate::attach::push_path(state, &abs) && state.attachments.len() > before {
+                state.composer.replace_with_pill(*at..end, "mention-image-tmp", "");
+                // `replace_with_pill` with empty label still leaves an atom; replace with plain empty text.
+                let mut plain = state.composer.text.clone();
+                let range = state.composer.pills().into_iter().find(|(_, id)| *id == "mention-image-tmp").map(|(r, _)| r);
+                if let Some(range) = range {
+                    plain.replace_range(range, "");
+                    state.composer = rune::TextEdit::new(plain);
+                }
+                state.touch_chrome();
+                return;
+            }
             state.composer.replace_with_pill(*at..end, format!("path:{path}"), &path);
             state.pill_values.insert(format!("path:{path}"), item.value.clone());
             state.composer.insert(" ");

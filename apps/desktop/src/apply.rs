@@ -353,8 +353,9 @@ pub fn history(state: &mut State, messages: &[Value]) -> bool {
         let id = format!("h{index}");
         match role {
             "user" => {
-                let text = content_text(message);
-                let images = user_images(message);
+                let raw_text = content_text(message);
+                let (text, mut images) = pi_adapter::user_images_and_text(message, &raw_text);
+                images.extend(user_images(message));
                 if !text.is_empty() || !images.is_empty() {
                     if !images.is_empty() {
                         opencode_kit::model::set_user_files(&id, images);
