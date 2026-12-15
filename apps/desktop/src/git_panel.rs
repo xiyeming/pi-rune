@@ -62,6 +62,7 @@ pub struct GitPanel {
     pub needs_refresh: bool,
     pub last_poll: Option<std::time::Instant>,
     pub loaded_cwd: Option<String>,
+    pub open_diff_request: Option<String>,
 }
 
 impl Default for GitPanel {
@@ -86,6 +87,7 @@ impl Default for GitPanel {
             needs_refresh: false,
             last_poll: None,
             loaded_cwd: None,
+            open_diff_request: None,
         }
     }
 }
@@ -238,7 +240,7 @@ fn open_source(state: &mut State, rel: &str) {
     }
 }
 
-fn open_diff(state: &mut State, path: &str) {
+pub fn open_diff(state: &mut State, path: &str) {
     let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
     let before = git(&cwd, &["show", &format!("HEAD:{path}")]).unwrap_or_default();
     let after = std::fs::read_to_string(cwd.join(path)).unwrap_or_default();
@@ -248,7 +250,7 @@ fn open_diff(state: &mut State, path: &str) {
     state.touch_chrome();
 }
 
-fn switch_branch(state: &mut State, tx: &mut Tx) {
+pub fn switch_branch_menu(state: &mut State, tx: &mut Tx) {
     let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
     let Some(out) = git(&cwd, &["branch", "--format=%(refname:short)"]) else { return };
     let current = state.git_panel.branch.clone();
@@ -347,6 +349,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
         }
         for (at, change) in gp.changes.iter().enumerate() {
             let path = change.path.clone();
+            let menu_path = path.clone();
+            let status = change.status;
             list = list.child(
                 row()
                     .key(format!("git-change-{at}"))
@@ -360,6 +364,9 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .hover(p.hover.alpha(0.4))
                     .hit()
                     .on_press(move |s: &mut State| open_diff(s, &path))
+                    .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
+                        crate::git_ops::open_change_menu(s, menu_path.clone(), status, [press.x, press.y], tx);
+                    })
                     .child(text(change.status.to_string()).font(LABEL).color(status_color(p, change.status)).w(12.0))
                     .child(text(change.path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
                     .children((change.added > 0).then(|| text(format!("+{}", change.added)).font(LABEL).color(p.accent)))
@@ -483,7 +490,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .radius(4.0)
                     .hover(if gp.is_repo { p.hover.alpha(0.5) } else { rune::Color::TRANSPARENT })
                     .hit()
-                    .on_press(|s: &mut State, tx: &mut Tx| if s.git_panel.is_repo { switch_branch(s, tx) }),
+                    .on_press(|s: &mut State, tx: &mut Tx| if s.git_panel.is_repo { crate::git_ops::open_git_menu(s, tx) }),
             ),
         ))
         .children((gp.tab == Tab::Files).then(|| {

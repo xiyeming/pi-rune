@@ -34,7 +34,8 @@
         "echo",
         "SHARED_TOKEN=$SHARED_TOKEN;",
         "echo",
-        "TASK_ONLY=$TASK_ONLY;cho",
+        "TASK_ONLY=$TASK_ONLY;",
+        "cho",
         "aaa=$aaa;"
       ],
       "cwd": null,

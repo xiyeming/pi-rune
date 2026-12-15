@@ -16,6 +16,7 @@ pub mod file_ops;
 pub mod file_viewer;
 pub mod files;
 pub mod font_picker;
+pub mod git_ops;
 pub mod git_panel;
 pub mod host;
 pub mod i18n;

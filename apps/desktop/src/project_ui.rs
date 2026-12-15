@@ -314,6 +314,24 @@ pub fn confirm(state: &mut State) {
         crate::state::ConfirmAction::TrashFile(path) => crate::file_ops::trash(state, &path),
         crate::state::ConfirmAction::DeleteTask(label) => crate::tasks_ui::delete(state, &label),
         crate::state::ConfirmAction::StopTask => crate::tasks_ui::stop(state),
+        crate::state::ConfirmAction::GitDeleteBranch(name) => crate::git_ops::run_async(state, "git branch -d", vec!["branch".into(), "-d".into(), name]),
+        crate::state::ConfirmAction::GitDeleteTag(name) => crate::git_ops::run_async(state, "git tag -d", vec!["tag".into(), "-d".into(), name]),
+        crate::state::ConfirmAction::GitDiscardAll => {
+            crate::git_ops::run_async(state, "git checkout -- .", vec!["checkout".into(), "--".into(), ".".into()]);
+            crate::git_ops::run_async(state, "git clean -fd", vec!["clean".into(), "-fd".into()]);
+        }
+        crate::state::ConfirmAction::GitDiscardFile(file) => {
+            let is_untracked = state.git_panel.changes.iter().any(|c| c.path == file && c.status == '?');
+            if is_untracked {
+                if let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) {
+                    let _ = std::fs::remove_file(root.join(&file));
+                    crate::git_panel::refresh(state);
+                    crate::git_panel::rebuild_tree(state);
+                }
+            } else {
+                crate::git_ops::run_async(state, "git checkout -- file", vec!["checkout".into(), "--".into(), file]);
+            }
+        }
         crate::state::ConfirmAction::CloseProject => crate::pi::go_home(state),
     }
 }
