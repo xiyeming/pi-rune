@@ -89,6 +89,10 @@ pub enum ConfirmAction {
     DeleteSession(std::path::PathBuf),
     /// Move a workspace file or folder to the OS trash.
     TrashFile(std::path::PathBuf),
+    /// Remove a custom task from .pi-rune/tasks.json.
+    DeleteTask(String),
+    /// Terminate the running task's child process.
+    StopTask,
     /// Stop pi and return to the home page. The project stays in the list.
     CloseProject,
 }
@@ -233,6 +237,7 @@ pub struct State {
     pub active_file: Option<usize>,
     pub viewer_size: Option<[f32; 2]>,
     pub viewer_drag_start: Option<[f32; 2]>,
+    pub tasks: crate::tasks_ui::TasksState,
     pub git_panel: crate::git_panel::GitPanel,
     pub font_picker: Option<crate::font_picker::FontPicker>,
     pub palette: Option<crate::palette::Palette>,
@@ -343,6 +348,7 @@ impl Default for State {
             active_file: None,
             viewer_size: None,
             viewer_drag_start: None,
+            tasks: crate::tasks_ui::TasksState::default(),
             git_panel: crate::git_panel::GitPanel::default(),
             font_picker: None,
             palette: None,
@@ -641,6 +647,10 @@ impl State {
     }
 
     /// A success notice, with the file it wrote one press away.
+    pub fn custom_tasks_mut(&mut self) -> &mut crate::tasks::CustomTasks {
+        &mut self.tasks.custom
+    }
+
     pub fn note_written(&mut self, title: impl Into<String>, path: &std::path::Path) {
         let shown = path.to_string_lossy().into_owned();
         let mut entry = opencode_ui::toast::Entry::new(crate::i18n::t(&title.into()), Some(shown), false);

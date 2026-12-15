@@ -1,0 +1,350 @@
+//! Task model and loaders for the Run panel: `.zed/tasks.json`, `.vscode/tasks.json` (JSONC),
+//! `Makefile` targets, and client-managed `.pi-rune/tasks.json` with project + per-task env vars.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskSource {
+    Zed,
+    VsCode,
+    Makefile,
+    Custom,
+}
+
+impl TaskSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Zed => "Zed",
+            Self::VsCode => "VS Code",
+            Self::Makefile => "Make",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    pub id: String,
+    pub label: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub source: TaskSource,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CustomTasks {
+    pub env: BTreeMap<String, String>,
+    pub tasks: Vec<Task>,
+}
+
+/// Removes `//` and `/* */` comments (outside string literals) and trailing commas so
+/// `.vscode/tasks.json` and `.zed/tasks.json` parse with `serde_json`.
+pub fn strip_jsonc(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = '\0';
+                for next in chars.by_ref() {
+                    if prev == '*' && next == '/' {
+                        break;
+                    }
+                    if next == '\n' {
+                        out.push('\n');
+                    }
+                    prev = next;
+                }
+            }
+            ',' => {
+                // Drop trailing commas before `}` or `]` (skipping whitespace).
+                let mut lookahead = chars.clone();
+                while matches!(lookahead.peek(), Some(' ' | '\t' | '\r' | '\n')) {
+                    lookahead.next();
+                }
+                if !matches!(lookahead.peek(), Some('}' | ']')) {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn strings(value: Option<&serde_json::Value>) -> Vec<String> {
+    match value {
+        Some(serde_json::Value::Array(items)) => {
+            items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()
+        }
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn env_map(value: Option<&serde_json::Value>) -> BTreeMap<String, String> {
+    value
+        .and_then(serde_json::Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn read_jsonc(path: &Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&strip_jsonc(&raw)).ok()
+}
+
+pub fn load_zed(root: &Path) -> Vec<Task> {
+    let Some(json) = read_jsonc(&root.join(".zed/tasks.json")) else { return Vec::new() };
+    let list = json.get("tasks").and_then(serde_json::Value::as_array).cloned().unwrap_or_else(|| {
+        json.as_array().cloned().unwrap_or_default()
+    });
+    list.iter()
+        .filter_map(|item| {
+            let label = item.get("label")?.as_str()?.to_owned();
+            let command = item.get("command")?.as_str()?.to_owned();
+            Some(Task {
+                id: format!("zed:{label}"),
+                label,
+                command,
+                args: strings(item.get("args")),
+                cwd: item.get("cwd").and_then(serde_json::Value::as_str).map(str::to_owned),
+                env: env_map(item.get("env")),
+                source: TaskSource::Zed,
+            })
+        })
+        .collect()
+}
+
+pub fn load_vscode(root: &Path) -> Vec<Task> {
+    let Some(json) = read_jsonc(&root.join(".vscode/tasks.json")) else { return Vec::new() };
+    let Some(list) = json.get("tasks").and_then(serde_json::Value::as_array) else { return Vec::new() };
+    list.iter()
+        .filter_map(|item| {
+            if item.get("type").and_then(serde_json::Value::as_str) == Some("npm") {
+                return None;
+            }
+            let label = item.get("label")?.as_str()?.to_owned();
+            let command = item.get("command")?.as_str()?.to_owned();
+            let options = item.get("options");
+            Some(Task {
+                id: format!("vscode:{label}"),
+                label,
+                command,
+                args: strings(item.get("args")),
+                cwd: options.and_then(|o| o.get("cwd")).and_then(serde_json::Value::as_str).map(str::to_owned),
+                env: env_map(options.and_then(|o| o.get("env")).or_else(|| item.get("env"))),
+                source: TaskSource::VsCode,
+            })
+        })
+        .collect()
+}
+
+/// Extracts runnable targets from a Makefile: non-indented `target: deps` rules, skipping
+/// `.PHONY`, pattern rules (`%`), and special built-in targets.
+pub fn parse_makefile(src: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut continued = String::new();
+    for raw in src.lines() {
+        if raw.starts_with('\t') || raw.starts_with("    ") && continued.is_empty() {
+            continue;
+        }
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if let Some(prefix) = continued.strip_suffix('\\') {
+            continued = format!("{prefix} {line}");
+            continue;
+        }
+        if line.ends_with('\\') {
+            continued = line.to_owned();
+            continue;
+        }
+        let full = if continued.is_empty() { line.to_owned() } else { std::mem::take(&mut continued) + " " + line };
+        let Some((lhs, _)) = full.split_once(':') else { continue };
+        if lhs.starts_with('.') || lhs.contains('=') {
+            continue;
+        }
+        for name in lhs.split_whitespace() {
+            if !name.is_empty()
+                && !name.contains('%')
+                && !name.contains('$')
+                && !name.contains('/')
+                && !targets.iter().any(|t| t == name)
+            {
+                targets.push(name.to_owned());
+            }
+        }
+    }
+    targets
+}
+
+pub fn load_make(root: &Path) -> Vec<Task> {
+    let path = ["Makefile", "makefile", "GNUmakefile"]
+        .iter()
+        .map(|name| root.join(name))
+        .find(|p| p.is_file());
+    let Some(path) = path else { return Vec::new() };
+    let Ok(raw) = std::fs::read_to_string(path) else { return Vec::new() };
+    parse_makefile(&raw)
+        .into_iter()
+        .map(|target| Task {
+            id: format!("make:{target}"),
+            label: format!("make {target}"),
+            command: "make".to_owned(),
+            args: vec![target],
+            cwd: None,
+            env: BTreeMap::new(),
+            source: TaskSource::Makefile,
+        })
+        .collect()
+}
+
+pub fn custom_path(root: &Path) -> PathBuf {
+    root.join(".pi-rune/tasks.json")
+}
+
+pub fn load_custom(root: &Path) -> CustomTasks {
+    let Some(json) = read_jsonc(&custom_path(root)) else { return CustomTasks::default() };
+    let env = env_map(json.get("env"));
+    let tasks = json
+        .get("tasks")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let label = item.get("label")?.as_str()?.to_owned();
+            let command = item.get("command")?.as_str()?.to_owned();
+            Some(Task {
+                id: format!("custom:{label}"),
+                label,
+                command,
+                args: strings(item.get("args")),
+                cwd: item.get("cwd").and_then(serde_json::Value::as_str).map(str::to_owned),
+                env: env_map(item.get("env")),
+                source: TaskSource::Custom,
+            })
+        })
+        .collect();
+    CustomTasks { env, tasks }
+}
+
+pub fn save_custom(root: &Path, custom: &CustomTasks) -> Result<(), String> {
+    let tasks: Vec<serde_json::Value> = custom
+        .tasks
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "label": t.label,
+                "command": t.command,
+                "args": t.args,
+                "cwd": t.cwd,
+                "env": t.env,
+            })
+        })
+        .collect();
+    let value = serde_json::json!({ "env": custom.env, "tasks": tasks });
+    let path = custom_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string())
+}
+
+pub fn load_all(root: &Path) -> (Vec<Task>, CustomTasks) {
+    let custom = load_custom(root);
+    let mut all = Vec::new();
+    all.extend(load_zed(root));
+    all.extend(load_vscode(root));
+    all.extend(load_make(root));
+    all.extend(custom.tasks.clone());
+    (all, custom)
+}
+
+/// Parses `KEY=VALUE` lines (blank lines and `#` comments ignored) into an environment map.
+pub fn parse_env_lines(src: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (idx, line) in src.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("Line {}: expected KEY=VALUE", idx + 1));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("Line {}: empty key", idx + 1));
+        }
+        out.insert(key.to_owned(), value.trim().to_owned());
+    }
+    Ok(out)
+}
+
+pub fn env_to_lines(env: &BTreeMap<String, String>) -> String {
+    env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_jsonc_comments_and_trailing_commas() {
+        let src = r#"{
+  // a comment
+  "tasks": [
+    { "label": "build", "command": "cargo", "args": ["build", /* inline */ "--release"], },
+  ],
+}"#;
+        let value: serde_json::Value = serde_json::from_str(&strip_jsonc(src)).unwrap();
+        assert_eq!(value["tasks"][0]["label"], "build");
+        assert_eq!(value["tasks"][0]["args"][1], "--release");
+    }
+
+    #[test]
+    fn parses_makefile_targets_without_phony_or_patterns() {
+        let mk = ".PHONY: all clean\nall: build\n\t@echo hi\nbuild:\n\tcargo build\n%.o: %.c\n\tcc -c $<\nclean:\n\trm -rf target\n";
+        assert_eq!(parse_makefile(mk), vec!["all", "build", "clean"]);
+    }
+
+    #[test]
+    fn parses_multi_env_lines() {
+        let env = parse_env_lines("RUST_LOG=debug\n# comment\nAPI_URL = https://example.com\n").unwrap();
+        assert_eq!(env["RUST_LOG"], "debug");
+        assert_eq!(env["API_URL"], "https://example.com");
+        assert!(parse_env_lines("BAD_LINE").is_err());
+    }
+}

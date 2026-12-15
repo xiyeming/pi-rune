@@ -312,6 +312,8 @@ pub fn confirm(state: &mut State) {
         crate::state::ConfirmAction::HideSession(path) => crate::pi::hide_session(state, &path),
         crate::state::ConfirmAction::DeleteSession(path) => crate::pi::delete_session(state, &path),
         crate::state::ConfirmAction::TrashFile(path) => crate::file_ops::trash(state, &path),
+        crate::state::ConfirmAction::DeleteTask(label) => crate::tasks_ui::delete(state, &label),
+        crate::state::ConfirmAction::StopTask => crate::tasks_ui::stop(state),
         crate::state::ConfirmAction::CloseProject => crate::pi::go_home(state),
     }
 }

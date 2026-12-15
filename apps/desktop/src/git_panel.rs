@@ -23,6 +23,7 @@ const MAX_FILTER_ROWS: usize = 200;
 pub enum Tab {
     Changes,
     Files,
+    Run,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +221,7 @@ pub fn toggle(state: &mut State) {
     if state.git_panel.open {
         refresh(state);
         rebuild_tree(state);
+        state.tasks.ensure(state.cwd.as_deref());
     } else {
         state.git_panel.diff = None;
         state.git_panel.source = None;
@@ -312,7 +314,7 @@ fn status_color(p: &Pal, status: char) -> rune::Color {
 pub fn panel(state: &State, p: &Pal) -> El {
     let gp = &state.git_panel;
     let mut tabs = row().key("git-tabs").gap(4.0).center_y();
-    for (label, tab) in [(crate::i18n::t("Changes"), Tab::Changes), (crate::i18n::t("Files"), Tab::Files)] {
+    for (label, tab) in [(crate::i18n::t("Changes"), Tab::Changes), (crate::i18n::t("Files"), Tab::Files), (crate::i18n::t("Run"), Tab::Run)] {
         let active = gp.tab == tab;
         tabs = tabs.child(
             text(label)
@@ -327,13 +329,16 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     tx.instant();
                     s.git_panel.tab = tab;
                     if tab == Tab::Files { rebuild_tree(s); }
+                    if tab == Tab::Run { s.tasks.ensure(s.cwd.as_deref()); }
                     s.touch_chrome();
                 }),
         );
     }
 
     let mut list = col().key("git-list").w_full().gap(1.0).padding(6.0);
-    if gp.tab == Tab::Changes {
+    if gp.tab == Tab::Run {
+        list = list.child(crate::tasks_ui::panel(state, p));
+    } else if gp.tab == Tab::Changes {
         if !gp.is_repo {
             list = list.child(text(crate::i18n::t("Not a git repository")).font(UI).color(p.muted).padding(8.0));
         } else if gp.changes.is_empty() {
@@ -469,8 +474,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 }))
 
         )
-        .child(
-            row().key("git-branch-bar").w_full().h(26.0).pl(8.0).pr(8.0).center_y().child(
+        .children((gp.tab != Tab::Run).then(|| row().key("git-branch-bar").w_full().h(26.0).pl(8.0).pr(8.0).center_y().child(
                 text(branch_label)
                     .font(LABEL)
                     .color(if gp.is_repo { p.muted } else { p.faint })
@@ -480,7 +484,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .hit()
                     .on_press(|s: &mut State, tx: &mut Tx| if s.git_panel.is_repo { switch_branch(s, tx) }),
             ),
-        )
+        ))
         .children((gp.tab == Tab::Files).then(|| {
             row().key("git-filter-bar").w_full().px(8.0).pb(4.0).child(
                 opencode_ui::style::field(&gp.filter, BODY)

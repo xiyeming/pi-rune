@@ -391,6 +391,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::font_picker::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::git_panel::diff_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::file_ops::prompt_layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::tasks_ui::editor_layer(state, cx).into_iter().fold(root, El::child);
     // The client's own confirmation card, over everything but the notices.
     let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
     // The narrow drawer, over the session column and under the menus.

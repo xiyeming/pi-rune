@@ -27,6 +27,8 @@ pub mod session_menu;
 pub mod settings;
 pub mod pi;
 pub mod pty;
+pub mod tasks;
+pub mod tasks_ui;
 pub mod term;
 pub mod toggle;
 pub mod project_ui;

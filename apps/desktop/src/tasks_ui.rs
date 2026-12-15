@@ -1,0 +1,513 @@
+//! The Run tab: lists Zed / VS Code / Makefile / custom tasks, runs them with merged project +
+//! task environment variables, shows live output, and edits custom tasks.
+
+use std::io::BufRead;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use opencode_ui::dialog::DialogSize;
+use opencode_ui::palette::Pal;
+use opencode_ui::style::{UI, UI_MED};
+use opencode_ui::widgets::{BODY, Fit, LABEL, button, sized_modal};
+use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, col, row, text};
+
+use crate::state::State;
+use crate::tasks::{self, Task};
+
+#[derive(Default)]
+pub struct TasksState {
+    pub filter: TextEdit,
+    pub all: Vec<Task>,
+    pub custom: tasks::CustomTasks,
+    pub loaded_cwd: Option<String>,
+    pub running: Option<RunningTask>,
+    pub editor: Option<TaskEditor>,
+    pub env_editor: Option<TextEdit>,
+    pub show_log: bool,
+}
+
+pub struct TaskEditor {
+    pub editing_label: Option<String>,
+    pub label: TextEdit,
+    pub command: TextEdit,
+    pub args: TextEdit,
+    pub cwd: TextEdit,
+    pub env: TextEdit,
+    pub error: Option<String>,
+}
+
+pub struct RunningTask {
+    pub label: String,
+    pub output: Arc<Mutex<Vec<String>>>,
+    pub child: Arc<Mutex<Option<std::process::Child>>>,
+    pub done: Arc<AtomicBool>,
+    pub ok: Arc<AtomicBool>,
+}
+
+impl TasksState {
+    pub fn ensure(&mut self, cwd: Option<&str>) {
+        if self.loaded_cwd.as_deref() == cwd {
+            return;
+        }
+        if let Some(root) = cwd.map(std::path::PathBuf::from) {
+            let (all, custom) = tasks::load_all(&root);
+            self.all = all;
+            self.custom = custom;
+        } else {
+            self.all.clear();
+            self.custom = tasks::CustomTasks::default();
+        }
+        self.loaded_cwd = cwd.map(str::to_owned);
+    }
+}
+
+pub fn reload(state: &mut State) {
+    if let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) {
+        let (all, custom) = tasks::load_all(&root);
+        state.tasks.all = all;
+        state.tasks.custom = custom;
+    }
+}
+
+fn quote(arg: &str) -> String {
+    if cfg!(windows) {
+        if arg.contains(' ') { format!("\"{arg}\"") } else { arg.to_owned() }
+    } else if arg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '=' | ':' | ',')) {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+pub fn run(state: &mut State, task: &Task) {
+    if state.tasks.running.as_ref().is_some_and(|r| !r.done.load(Ordering::Relaxed)) {
+        return;
+    }
+    let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) else { return };
+    let workdir = task.cwd.as_deref().map(|rel| root.join(rel)).unwrap_or_else(|| root.clone());
+    let mut envs = state.tasks.custom.env.clone();
+    envs.extend(task.env.clone());
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(format!("{} {}", task.command, task.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")));
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(format!("{} {}", task.command, task.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")));
+        c
+    };
+    cmd.current_dir(&workdir).envs(&envs).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let output = Arc::new(Mutex::new(vec![format!("$ {} {}", task.command, task.args.join(" "))]));
+            let done = Arc::new(AtomicBool::new(false));
+            let ok = Arc::new(AtomicBool::new(false));
+            if let Some(stdout) = child.stdout.take() {
+                let out = output.clone();
+                std::thread::spawn(move || {
+                    for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                        let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.len() > 500 { guard.drain(..100); }
+                        guard.push(line);
+                    }
+                });
+            }
+            if let Some(stderr) = child.stderr.take() {
+                let out = output.clone();
+                std::thread::spawn(move || {
+                    for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                        let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.len() > 500 { guard.drain(..100); }
+                        guard.push(line);
+                    }
+                });
+            }
+            let handle = Arc::new(Mutex::new(Some(child)));
+            let wait_handle = handle.clone();
+            let (wait_done, wait_ok) = (done.clone(), ok.clone());
+            std::thread::spawn(move || {
+                if let Some(mut c) = wait_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let status = c.wait();
+                    wait_ok.store(status.map(|s| s.success()).unwrap_or(false), Ordering::Relaxed);
+                }
+                wait_done.store(true, Ordering::Relaxed);
+            });
+            state.tasks.running = Some(RunningTask {
+                label: task.label.clone(),
+                output,
+                child: handle,
+                done,
+                ok,
+            });
+            state.tasks.show_log = true;
+            state.note_said("Task started", task.label.clone());
+        }
+        Err(err) => state.note_fault(format!("spawn: {err}"), None),
+    }
+    state.touch_chrome();
+}
+
+pub fn request_stop(state: &mut State) {
+    if let Some(running) = state.tasks.running.as_ref() {
+        state.confirm = Some(crate::state::Confirm {
+            title: "Stop the running task?".to_owned(),
+            subject: running.label.clone(),
+            detail: String::new(),
+            note: "The task's child process will be terminated.".to_owned(),
+            ok: "Stop task".to_owned(),
+            danger: true,
+            action: crate::state::ConfirmAction::StopTask,
+        });
+        state.touch_chrome();
+    }
+}
+
+pub fn stop(state: &mut State) {
+    let handle = state.tasks.running.as_ref().map(|r| (r.child.clone(), r.ok.clone(), r.done.clone(), r.label.clone()));
+    if let Some((cell, ok, done, label)) = handle {
+        if let Some(mut child) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        ok.store(false, Ordering::Relaxed);
+        done.store(true, Ordering::Relaxed);
+        state.note_said("Task stopped", label);
+    }
+    state.touch_chrome();
+}
+
+fn open_editor(state: &mut State, task: Option<&Task>) {
+    state.tasks.editor = Some(match task {
+        Some(t) => TaskEditor {
+            editing_label: Some(t.label.clone()),
+            label: TextEdit::new(&t.label),
+            command: TextEdit::new(&t.command),
+            args: TextEdit::new(t.args.join(" ")),
+            cwd: TextEdit::new(t.cwd.as_deref().unwrap_or("")),
+            env: TextEdit::new(tasks::env_to_lines(&t.env)),
+            error: None,
+        },
+        None => TaskEditor {
+            editing_label: None,
+            label: TextEdit::default(),
+            command: TextEdit::default(),
+            args: TextEdit::default(),
+            cwd: TextEdit::default(),
+            env: TextEdit::default(),
+            error: None,
+        },
+    });
+    state.touch_chrome();
+}
+
+fn save_editor(state: &mut State) {
+    let Some(editor) = state.tasks.editor.take() else { return };
+    let label = editor.label.text.trim().to_owned();
+    let command = editor.command.text.trim().to_owned();
+    if label.is_empty() || command.is_empty() {
+        state.tasks.editor = Some(TaskEditor { error: Some("Label and command are required.".into()), ..editor });
+        state.touch_chrome();
+        return;
+    }
+    let env = match tasks::parse_env_lines(&editor.env.text) {
+        Ok(env) => env,
+        Err(err) => {
+            state.tasks.editor = Some(TaskEditor { error: Some(err), ..editor });
+            state.touch_chrome();
+            return;
+        }
+    };
+    let task = Task {
+        id: format!("custom:{label}"),
+        label: label.clone(),
+        command,
+        args: editor.args.text.split_whitespace().map(str::to_owned).collect(),
+        cwd: (!editor.cwd.text.trim().is_empty()).then(|| editor.cwd.text.trim().to_owned()),
+        env,
+        source: tasks::TaskSource::Custom,
+    };
+    state.custom_tasks_mut().tasks.retain(|t| t.label != label && editor.editing_label.as_deref() != Some(t.label.as_str()));
+    state.custom_tasks_mut().tasks.push(task);
+    persist_custom(state);
+    state.touch_chrome();
+}
+
+fn persist_custom(state: &mut State) {
+    if let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) {
+        match tasks::save_custom(&root, &state.tasks.custom) {
+            Ok(()) => {
+                reload(state);
+                state.note_said("Task saved", "custom tasks updated");
+            }
+            Err(err) => state.note_fault(err, None),
+        }
+    }
+}
+
+pub fn delete(state: &mut State, label: &str) {
+    state.custom_tasks_mut().tasks.retain(|t| t.label != label);
+    persist_custom(state);
+    state.touch_chrome();
+}
+
+pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if (state.tasks.editor.is_some() || state.tasks.env_editor.is_some()) && ev.key == Key::Escape {
+        state.tasks.editor = None;
+        state.tasks.env_editor = None;
+        state.touch_chrome();
+        return true;
+    }
+    false
+}
+
+/// The Run tab body inside the right-hand panel.
+pub fn panel(state: &State, p: &Pal) -> El {
+    let ts = &state.tasks;
+    let query = ts.filter.text.trim().to_lowercase();
+    let mut list = col().key("tasks-list").w_full().gap(3.0).padding(6.0);
+
+    let mut filter_bar = row().key("tasks-filter").w_full().px(8.0).pb(4.0).gap(4.0).center_y().child(
+        opencode_ui::style::field(&ts.filter, BODY)
+            .key("tasks-filter-input")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .color(p.text)
+            .placeholder(crate::i18n::t("Filter tasks…"), p.faint)
+            .on_edit(|s: &mut State| &mut s.tasks.filter),
+    );
+    filter_bar = filter_bar.child(
+        row()
+            .key("tasks-new")
+            .w(26.0)
+            .h(24.0)
+            .justify_center()
+            .center_y()
+            .radius(5.0)
+            .hover(p.hover)
+            .hit()
+            .on_press(|s: &mut State| open_editor(s, None))
+            .child(text("+").font(UI).color(p.text)),
+    );
+
+    if ts.all.is_empty() {
+        list = list.child(text(crate::i18n::t("No tasks found. Add one with +, or define Makefile / .vscode / .zed tasks.")).font(UI).color(p.muted).wrap().padding(8.0));
+    }
+    for (idx, task) in ts.all.iter().enumerate() {
+        if !query.is_empty() && !task.label.to_lowercase().contains(&query) && !task.command.to_lowercase().contains(&query) {
+            continue;
+        }
+        let running = ts.running.as_ref().is_some_and(|r| !r.done.load(Ordering::Relaxed) && r.label == task.label);
+        let task_for_run = task.clone();
+        let task_for_edit = task.clone();
+        let label = task.label.clone();
+        let custom = task.source == tasks::TaskSource::Custom;
+        list = list.child(
+            col()
+                .key(format!("task-{idx}"))
+                .w_full()
+                .padding(6.0)
+                .radius(6.0)
+                .fill(if running { p.row_active.alpha(0.35) } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.35))
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(text(task.label.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                        .child(text(task.source.label()).font(LABEL).color(p.faint))
+                        .child(
+                            row()
+                                .key(format!("task-run-{idx}"))
+                                .w(24.0)
+                                .h(22.0)
+                                .justify_center()
+                                .center_y()
+                                .radius(4.0)
+                                .hover(p.hover)
+                                .hit()
+                                .on_press(move |s: &mut State| {
+                                    if running { request_stop(s); } else { run(s, &task_for_run); }
+                                })
+                                .child(text(if running { "■" } else { "▶" }).font(LABEL).color(if running { p.danger } else { p.accent })),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(text(format!("{} {}", task.command, task.args.join(" "))).font(LABEL).color(p.muted).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                        .children(custom.then(|| {
+                            let t = task_for_edit.clone();
+                            row().key(format!("task-edit-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
+                                .on_press(move |s: &mut State| open_editor(s, Some(&t)))
+                                .child(text(crate::i18n::t("Edit")).font(LABEL).color(p.muted))
+                        }))
+                        .children(custom.then(|| {
+                            let l = label.clone();
+                            row().key(format!("task-del-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
+                                .on_press(move |s: &mut State| {
+                                    s.confirm = Some(crate::state::Confirm {
+                                        title: "Delete this task?".to_owned(),
+                                        subject: l.clone(),
+                                        detail: String::new(),
+                                        note: "The custom task is removed from .pi-rune/tasks.json.".to_owned(),
+                                        ok: "Delete".to_owned(),
+                                        danger: true,
+                                        action: crate::state::ConfirmAction::DeleteTask(l.clone()),
+                                    });
+                                    s.touch_chrome();
+                                })
+                                .child(text("×").font(UI).color(p.faint))
+                        })),
+                ),
+        );
+    }
+
+    let mut bottom = col().key("tasks-bottom").w_full();
+    if let Some(running) = ts.running.as_ref() {
+        let done = running.done.load(Ordering::Relaxed);
+        let ok = running.ok.load(Ordering::Relaxed);
+        let status = if !done { "●" } else if ok { "✓" } else { "✗" };
+        let color = if !done || ok { p.accent } else { p.danger };
+        bottom = bottom.child(
+            row().key("tasks-run-status").w_full().h(28.0).px(10.0).gap(6.0).center_y()
+                .child(text(status).font(UI).color(color))
+                .child(text(running.label.clone()).font(UI).color(p.text).grow(1.0).shrink().truncate())
+                .child(
+                    row().key("tasks-toggle-log").px(6.0).radius(4.0).hover(p.hover).hit()
+                        .on_press(|s: &mut State| { s.tasks.show_log = !s.tasks.show_log; s.touch_chrome(); })
+                        .child(text(crate::i18n::t("Log")).font(LABEL).color(p.muted)),
+                )
+                .children((!done).then(|| {
+                    row().key("tasks-stop").px(6.0).radius(4.0).hover(p.hover).hit()
+                        .on_press(|s: &mut State| request_stop(s))
+                        .child(text(crate::i18n::t("Stop")).font(LABEL).color(p.danger))
+                })),
+        );
+        if ts.show_log {
+            let lines = running.output.lock().unwrap_or_else(|e| e.into_inner());
+            let tail: Vec<String> = lines.iter().rev().take(120).rev().cloned().collect();
+            let mut log = col().key("tasks-log-lines").w_full().padding(8.0).gap(1.0);
+            for line in &tail {
+                log = log.child(text(line.clone()).font(opencode_ui::style::CODE).color(p.muted));
+            }
+            bottom = bottom.child(
+                col().key("tasks-log").w_full().max_h(180.0).fill(p.bg_base.alpha(0.6))
+                    .scroll(rune::ScrollSpec { stick_bottom: true })
+                    .child(log),
+            );
+        }
+    } else {
+        bottom = bottom.child(
+            row().key("tasks-env-open").w_full().h(28.0).px(10.0).center_y().child(
+                text(crate::i18n::t("Project environment variables…"))
+                    .font(LABEL)
+                    .color(p.muted)
+                    .px(6.0)
+                    .radius(4.0)
+                    .hover(p.hover)
+                    .hit()
+                    .on_press(|s: &mut State| {
+                        let lines = tasks::env_to_lines(&s.tasks.custom.env);
+                        s.tasks.env_editor = Some(TextEdit::new(lines));
+                        s.touch_chrome();
+                    }),
+            ),
+        );
+    }
+
+    col()
+        .key("tasks-panel")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(filter_bar)
+        .child(
+            col()
+                .key("tasks-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+        .child(bottom)
+}
+
+pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
+    let pal = crate::view::palette();
+    let p: &Pal = &pal;
+    let win = cx.layout_size("window").unwrap_or([1000.0, 760.0]);
+    if let Some(editor) = state.tasks.editor.as_ref() {
+        let title = if editor.editing_label.is_some() { crate::i18n::t("Edit task") } else { crate::i18n::t("New task") };
+        let input = |key: &'static str, label: &str, edit: &TextEdit, hint: &str, f: fn(&mut State) -> &mut TextEdit| {
+            col().key(key).w_full().gap(3.0)
+                .child(text(label.to_owned()).font(LABEL).color(p.muted))
+                .child(opencode_ui::style::field(edit, BODY).key(format!("{key}-in")).w_full().color(p.text).caret(p.text, p.selection).placeholder(hint.to_owned(), p.faint).on_edit(f))
+        };
+        let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
+            .key("task-editor-card")
+            .w(420.0)
+            .border(1.0, p.border)
+            .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.editor = None; s.touch_chrome(); })
+            .child(
+                col().key("task-editor-body").w_full().padding(16.0).gap(10.0)
+                    .child(text(title).font(opencode_ui::dialog::TITLE).color(p.text))
+                    .child(input("task-label", &crate::i18n::t("Name"), &editor.label, "build", |s| &mut s.tasks.editor.as_mut().unwrap().label))
+                    .child(input("task-cmd", &crate::i18n::t("Command"), &editor.command, "cargo / npm / make", |s| &mut s.tasks.editor.as_mut().unwrap().command))
+                    .child(input("task-args", &crate::i18n::t("Arguments"), &editor.args, "build --release", |s| &mut s.tasks.editor.as_mut().unwrap().args))
+                    .child(input("task-cwd", &crate::i18n::t("Working directory (optional)"), &editor.cwd, "crates/core", |s| &mut s.tasks.editor.as_mut().unwrap().cwd))
+                    .child(
+                        col().key("task-env").w_full().gap(3.0)
+                            .child(text(crate::i18n::t("Environment variables (KEY=VALUE per line)")).font(LABEL).color(p.muted))
+                            .child(opencode_ui::style::field(&editor.env, BODY).key("task-env-in").w_full().min_h(72.0).return_inserts_newline(true).color(p.text).placeholder("RUST_LOG=info", p.faint).on_edit(|s: &mut State| &mut s.tasks.editor.as_mut().unwrap().env)),
+                    )
+                    .children(editor.error.as_ref().map(|e| text(e.clone()).font(UI).color(p.danger)))
+                    .child(
+                        row().key("task-editor-foot").w_full().gap(8.0).justify_end()
+                            .child(button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost).on_press(|s: &mut State| { s.tasks.editor = None; s.touch_chrome(); }).build(&opencode_ui::palette::kit(p)))
+                            .child(button(crate::i18n::t("Save"), rune_kit::ButtonVariant::Contrast).on_press(|s: &mut State| save_editor(s)).build(&opencode_ui::palette::kit(p))),
+                    ),
+            );
+        let children = sized_modal("task-editor-modal", p, DialogSize::Normal, Fit::Content, win, card);
+        return Some(col().key("task-editor-overlay").absolute(0.0, 0.0).w_full().h_full().children(children));
+    }
+    if let Some(env_edit) = state.tasks.env_editor.as_ref() {
+        let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
+            .key("task-env-card")
+            .w(420.0)
+            .border(1.0, p.border)
+            .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.env_editor = None; s.touch_chrome(); })
+            .child(
+                col().key("task-env-body").w_full().padding(16.0).gap(10.0)
+                    .child(text(crate::i18n::t("Project environment variables")).font(opencode_ui::dialog::TITLE).color(p.text))
+                    .child(text(crate::i18n::t("Applied to every task; per-task variables override these.")).font(UI).color(p.muted))
+                    .child(opencode_ui::style::field(env_edit, BODY).key("task-env-global-in").w_full().min_h(120.0).return_inserts_newline(true).color(p.text).placeholder("RUST_LOG=debug", p.faint).on_edit(|s: &mut State| s.tasks.env_editor.as_mut().unwrap()))
+                    .child(
+                        row().key("task-env-foot").w_full().gap(8.0).justify_end()
+                            .child(button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost).on_press(|s: &mut State| { s.tasks.env_editor = None; s.touch_chrome(); }).build(&opencode_ui::palette::kit(p)))
+                            .child(button(crate::i18n::t("Save"), rune_kit::ButtonVariant::Contrast).on_press(|s: &mut State| {
+                                if let Some(edit) = s.tasks.env_editor.take() {
+                                    match tasks::parse_env_lines(&edit.text) {
+                                        Ok(env) => { s.tasks.custom.env = env; persist_custom(s); }
+                                        Err(err) => { s.tasks.env_editor = Some(edit); s.note_fault(err, None); }
+                                    }
+                                }
+                                s.touch_chrome();
+                            }).build(&opencode_ui::palette::kit(p))),
+                    ),
+            );
+        let children = sized_modal("task-env-modal", p, DialogSize::Normal, Fit::Content, win, card);
+        return Some(col().key("task-env-overlay").absolute(0.0, 0.0).w_full().h_full().children(children));
+    }
+    None
+}
