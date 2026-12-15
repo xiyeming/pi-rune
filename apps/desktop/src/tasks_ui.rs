@@ -325,30 +325,56 @@ pub fn panel(state: &State, p: &Pal) -> El {
     let query = ts.filter.text.trim().to_lowercase();
     let mut list = col().key("tasks-list").w_full().gap(3.0).padding(6.0);
 
-    // Source counts + filter chips + sort toggle.
-    let mut chips = row().key("tasks-source-filter").w_full().px(8.0).pb(4.0).gap(4.0).center_y().scroll_xy();
-    for (label, src) in [
-        (crate::i18n::t("All"), None),
-        ("Zed".to_owned(), Some(tasks::TaskSource::Zed)),
-        ("VS Code".to_owned(), Some(tasks::TaskSource::VsCode)),
-        ("Make".to_owned(), Some(tasks::TaskSource::Makefile)),
-        (crate::i18n::t("Custom"), Some(tasks::TaskSource::Custom)),
-    ] {
-        let on = ts.source_filter == src;
-        chips = chips.child(
-            row()
-                .key(format!("task-src-{}", src.map_or("all", |s| s.label())))
-                .h(22.0)
-                .px(7.0)
-                .center_y()
-                .radius(5.0)
-                .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
-                .hover(p.hover.alpha(0.5))
-                .hit()
-                .on_press(move |s: &mut State| { s.tasks.source_filter = src; s.touch_chrome(); })
-                .child(text(label).font(if on { UI_MED } else { UI }).color(if on { p.text } else { p.muted })),
-        );
-    }
+    // Source filter as a compact dropdown select instead of a row of chips.
+    let current_label = match ts.source_filter {
+        None => crate::i18n::t("All"),
+        Some(src) => src.label().to_owned(),
+    };
+    let mut chips = row().key("tasks-source-filter").w_full().px(8.0).pb(4.0).gap(4.0).center_y();
+    chips = chips.child(
+        row()
+            .key("tasks-source-select")
+            .h(24.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .fill(p.layer1)
+            .border(1.0, p.border)
+            .hover(p.hover)
+            .hit()
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                let mut menu = opencode_ui::popup::Menu::new(crate::i18n::t("Filter by source"));
+                for (label, src) in [
+                    (crate::i18n::t("All"), None),
+                    ("Zed".to_owned(), Some(tasks::TaskSource::Zed)),
+                    ("VS Code".to_owned(), Some(tasks::TaskSource::VsCode)),
+                    ("Make".to_owned(), Some(tasks::TaskSource::Makefile)),
+                    (crate::i18n::t("Custom"), Some(tasks::TaskSource::Custom)),
+                ] {
+                    let id = src.map_or("all", |v| v.label());
+                    menu = menu.item(opencode_ui::popup::Item::new(id, label).checked(s.tasks.source_filter == src));
+                }
+                opencode_ui::popup::open_drawn(
+                    s,
+                    menu,
+                    opencode_ui::popup::PopupAnchor::Key("tasks-source-select".into()),
+                    tx,
+                    |s, picked, _tx| {
+                        s.tasks.source_filter = match picked {
+                            Some("Zed") => Some(tasks::TaskSource::Zed),
+                            Some("VS Code") => Some(tasks::TaskSource::VsCode),
+                            Some("Make") => Some(tasks::TaskSource::Makefile),
+                            Some("Custom") => Some(tasks::TaskSource::Custom),
+                            _ => None,
+                        };
+                        s.touch_chrome();
+                    },
+                );
+            })
+            .child(text(current_label).font(UI).color(p.text))
+            .child(text("▾").font(LABEL).color(p.muted)),
+    );
     chips = chips.child(el().grow(1.0));
     chips = chips.child(
         row()
