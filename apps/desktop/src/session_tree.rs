@@ -299,7 +299,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         .build(&opencode_ui::palette::kit(p)),
                 )
                 .child(
-                    row().key("session-tree-close").w(22.0).h(22.0).justify_center().center_y().pb(3.0).radius(5.0).hover(p.hover).hit()
+                    row().key("session-tree-close").w(22.0).h(22.0).justify_center().center_y().pb(4.0).radius(5.0).hover(p.hover).hit()
                         .on_press(|s: &mut State| { s.session_tree.open = false; s.touch_chrome(); })
                         .child(text("×").font(UI).color(p.muted)),
                 ),

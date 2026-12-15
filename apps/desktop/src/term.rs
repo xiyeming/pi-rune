@@ -517,7 +517,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                             .hit()
                             .justify_center()
                             .center_y()
-                            .pb(3.0)
+                            .pb(4.0)
                             .child(rune::text("×").font(opencode_ui::style::UI).color(p.muted))
                             .on_press(|s: &mut crate::state::State| toggle(s)),
                     ),

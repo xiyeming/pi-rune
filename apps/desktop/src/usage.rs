@@ -482,7 +482,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         .child(el().grow(1.0))
                         .child(text(state.identity.model.clone().unwrap_or_else(|| crate::i18n::t("Unknown model"))).font(UI).color(p.muted))
                         .child(
-                            row().key("usage-close").w(22.0).h(22.0).justify_center().center_y().pb(3.0).radius(5.0).hover(p.hover).hit()
+                            row().key("usage-close").w(22.0).h(22.0).justify_center().center_y().pb(4.0).radius(5.0).hover(p.hover).hit()
                                 .on_press(|s: &mut State| { s.usage.open = false; s.touch_chrome(); })
                                 .child(text("×").font(UI).color(p.muted)),
                         ),

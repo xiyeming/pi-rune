@@ -192,7 +192,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 row().w_full().h(38.0).pl(12.0).pr(8.0).gap(8.0).center_y()
                     .child(text(state.history.diff_title.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().truncate_fade())
                     .child(
-                        row().key("history-diff-close").w(22.0).h(22.0).justify_center().center_y().pb(3.0).radius(5.0).hover(p.hover).hit()
+                        row().key("history-diff-close").w(22.0).h(22.0).justify_center().center_y().pb(4.0).radius(5.0).hover(p.hover).hit()
                             .on_press(|s: &mut State| { s.history.diff = None; s.touch_chrome(); })
                             .child(text("×").font(UI).color(p.muted)),
                     ),
@@ -320,7 +320,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 .children(state.history.file_filter.as_ref().map(|f| text(f.clone()).font(LABEL).color(p.muted)))
                 .child(el().grow(1.0))
                 .child(
-                    row().key("history-close").w(22.0).h(22.0).justify_center().center_y().pb(3.0).radius(5.0).hover(p.hover).hit()
+                    row().key("history-close").w(22.0).h(22.0).justify_center().center_y().pb(4.0).radius(5.0).hover(p.hover).hit()
                         .on_press(|s: &mut State| { s.history.open = false; s.touch_chrome(); })
                         .child(text("×").font(UI).color(p.muted)),
                 ),

@@ -561,7 +561,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
     chips = chips.child(
         row()
             .key("tasks-sort")
-            .h(28.0)
+            .h(32.0)
             .px(6.0)
             .center_y()
             .radius(5.0)
@@ -573,8 +573,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
     chips = chips.child(
         row()
             .key("tasks-reload")
-            .w(28.0)
-            .h(28.0)
+            .w(32.0)
+            .h(32.0)
             .justify_center()
             .center_y()
             .radius(5.0)
@@ -700,8 +700,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .child(
                     row()
                         .key(format!("task-run-{idx}"))
-                        .w(28.0)
-                        .h(28.0)
+                        .w(32.0)
+                        .h(32.0)
                         .justify_center()
                         .center_y()
                         .radius(4.0)
@@ -877,11 +877,11 @@ fn env_rows_editor(rows: &[EnvRow], p: &Pal, in_task: bool) -> El {
                 .child(
                     row()
                         .key(format!("env-del-{idx}"))
-                        .w(28.0)
+                        .w(32.0)
                         .h(24.0)
                         .justify_center()
                         .center_y()
-                        .pb(3.0)
+                        .pb(4.0)
                         .radius(4.0)
                         .hover(p.hover)
                         .hit()
@@ -968,7 +968,7 @@ fn log_modal_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         .build(&opencode_ui::palette::kit(p)),
                 )
                 .child(
-                    row().key("task-log-modal-close").w(22.0).h(22.0).justify_center().center_y().pb(3.0).radius(5.0).hover(p.hover).hit()
+                    row().key("task-log-modal-close").w(22.0).h(22.0).justify_center().center_y().pb(4.0).radius(5.0).hover(p.hover).hit()
                         .on_press(|s: &mut State| { s.tasks.log_modal = None; s.touch_chrome(); })
                         .child(text("×").font(UI).color(p.muted)),
                 ),
