@@ -143,7 +143,7 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
             Item { value: "project".into(), label: "Add project…".into(), note: "Ctrl+O".into(), group: String::new() },
             Item { value: "import".into(), label: "Import session…".into(), note: ".jsonl".into(), group: String::new() },
             // The palette needs a path that does not depend on a chord no OS owns.
-            Item { value: "palette".into(), label: "Command palette…".into(), note: "⇧⌘P".into(), group: String::new() },
+            Item { value: "palette".into(), label: "Command palette…".into(), note: if cfg!(target_os = "macos") { "⇧⌘P".into() } else { "Ctrl+Shift+P".into() }, group: String::new() },
         ],
         Open::Slash { query } => {
             let needle = query.to_ascii_lowercase();
@@ -357,8 +357,9 @@ pub fn view(state: &State, p: &Pal) -> Option<El> {
             list = list.child(section_heading(p, &item.group));
         }
         let value = item.value.clone();
-        let label = item.label.clone();
-        let note = item.note.clone();
+        let localised = matches!(open_for_rows, Open::Add | Open::Levels);
+        let label = if localised { crate::i18n::t(&item.label) } else { item.label.clone() };
+        let note = if localised { crate::i18n::t(&item.note) } else { item.note.clone() };
         list = list.child(
             row()
                 .key(format!("menu-{index}"))
