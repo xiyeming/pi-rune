@@ -343,17 +343,25 @@ fn commit_box(state: &State, p: &Pal) -> El {
         .padding(10.0)
         .gap(6.0)
         .child(
+            // Same multi-line field as the dialog's editor box: wraps, grows to a 180 pt cap and
+            // scrolls inside instead of pushing the commit button off the panel.
             col()
                 .w_full()
+                .min_h(52.0)
+                .max_h(180.0)
                 .px(8.0)
                 .py(6.0)
                 .radius(6.0)
                 .fill(p.layer2.alpha(0.45))
+                .clip_soft(6.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(
                     opencode_ui::style::field(&state.git_panel.commit_msg, BODY)
                         .key("git-commit-input")
                         .w_full()
                         .min_h(30.0)
+                        .wrap()
+                        .wrap_anywhere()
                         .return_inserts_newline(true)
                         .color(p.text)
                         .caret(p.text, p.selection)
