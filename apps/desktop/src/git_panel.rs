@@ -30,6 +30,8 @@ pub enum Tab {
 pub struct Change {
     pub path: String,
     pub status: char,
+    pub staged: bool,
+    pub conflict: bool,
     pub added: usize,
     pub deleted: usize,
 }
@@ -63,6 +65,7 @@ pub struct GitPanel {
     pub last_poll: Option<std::time::Instant>,
     pub loaded_cwd: Option<String>,
     pub open_diff_request: Option<String>,
+    pub commit_msg: TextEdit,
 }
 
 impl Default for GitPanel {
@@ -88,6 +91,7 @@ impl Default for GitPanel {
             last_poll: None,
             loaded_cwd: None,
             open_diff_request: None,
+            commit_msg: TextEdit::default(),
         }
     }
 }
@@ -132,9 +136,22 @@ pub fn parse_status(raw: &str) -> (String, u32, u32, bool, Vec<Change>) {
         let mut chars = line.chars();
         let x = chars.next().unwrap_or(' ');
         let y = chars.next().unwrap_or(' ');
-        let status = if x != ' ' && x != '?' { x } else { y };
         let path = line[3..].rsplit_once(" -> ").map(|(_, new)| new).unwrap_or(&line[3..]).trim_matches('"').to_owned();
-        changes.push(Change { path, status, added: 0, deleted: 0 });
+        let pair = [x, y];
+        if matches!(pair, ['D', 'D'] | ['A', 'U'] | ['U', 'D'] | ['U', 'A'] | ['D', 'U'] | ['A', 'A'] | ['U', 'U']) {
+            changes.push(Change { path, status: '!', staged: false, conflict: true, added: 0, deleted: 0 });
+            continue;
+        }
+        if x == '?' && y == '?' {
+            changes.push(Change { path, status: '?', staged: false, conflict: false, added: 0, deleted: 0 });
+            continue;
+        }
+        if x != ' ' {
+            changes.push(Change { path: path.clone(), status: x, staged: true, conflict: false, added: 0, deleted: 0 });
+        }
+        if y != ' ' {
+            changes.push(Change { path, status: y, staged: false, conflict: false, added: 0, deleted: 0 });
+        }
     }
     (branch, ahead, behind, is_repo, changes)
 }
@@ -161,15 +178,19 @@ pub fn refresh(state: &mut State) {
         None => (String::new(), 0, 0, false, Vec::new()),
     };
     if is_repo && !changes.is_empty() {
-        let stats = git(&cwd, &["diff", "--numstat", "HEAD"]).map(|s| parse_numstat(&s)).unwrap_or_default();
+        let unstaged = git(&cwd, &["diff", "--numstat"]).map(|s| parse_numstat(&s)).unwrap_or_default();
+        let staged = git(&cwd, &["diff", "--cached", "--numstat", "HEAD"]).map(|s| parse_numstat(&s)).unwrap_or_default();
         for change in &mut changes {
             if change.status == '?' {
                 if let Ok(body) = std::fs::read_to_string(cwd.join(&change.path)) {
                     change.added = body.lines().count();
                 }
-            } else if let Some(&(a, d)) = stats.get(&change.path) {
-                change.added = a;
-                change.deleted = d;
+            } else {
+                let table = if change.staged { &staged } else { &unstaged };
+                if let Some(&(a, d)) = table.get(&change.path) {
+                    change.added = a;
+                    change.deleted = d;
+                }
             }
         }
     }
@@ -307,9 +328,62 @@ pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> Option<bool> {
     None
 }
 
+
+/// Inline commit box pinned at the bottom of the Changes tab.
+fn commit_box(state: &State, p: &Pal) -> El {
+    let staged_n = state.git_panel.changes.iter().filter(|c| c.staged && !c.conflict).count();
+    let label = if staged_n > 0 {
+        format!("{} ({staged_n})", crate::i18n::t("Commit"))
+    } else {
+        crate::i18n::t("Stage all & commit")
+    };
+    col()
+        .key("git-commit-box")
+        .w_full()
+        .padding(6.0)
+        .gap(4.0)
+        .border(1.0, p.border)
+        .child(
+            opencode_ui::style::field(&state.git_panel.commit_msg, BODY)
+                .key("git-commit-input")
+                .w_full()
+                .min_h(30.0)
+                .return_inserts_newline(true)
+                .color(p.text)
+                .caret(p.text, p.selection)
+                .placeholder(crate::i18n::t("Commit message… (Ctrl+Enter to commit)"), p.faint)
+                .on_edit(|s: &mut State| &mut s.git_panel.commit_msg),
+        )
+        .child(
+            row().w_full().justify_end().center_y().child(
+                button(label, rune_kit::ButtonVariant::Contrast)
+                    .on_press(|s: &mut State| submit_inline_commit(s))
+                    .build(&opencode_ui::palette::kit(p))
+            ),
+        )
+}
+
+fn submit_inline_commit(state: &mut State) {
+    if state.git_panel.changes.is_empty() {
+        return;
+    }
+    let msg = state.git_panel.commit_msg.text.trim().to_owned();
+    if msg.is_empty() {
+        state.note_fault(crate::i18n::t("Commit message is required."), None);
+        return;
+    }
+    let staged = state.git_panel.changes.iter().any(|c| c.staged && !c.conflict);
+    if !staged {
+        crate::git_ops::run_async(state, "git add -A", vec!["add".into(), "-A".into()]);
+    }
+    crate::git_ops::run_async(state, "git commit", vec!["commit".into(), "-m".into(), msg]);
+    state.git_panel.commit_msg = TextEdit::default();
+    state.touch_chrome();
+}
 fn status_color(p: &Pal, status: char) -> rune::Color {
     match status {
         'M' => rune::Color::srgb_u8(214, 168, 66),
+        '!' => rune::Color::srgb_u8(214, 86, 86),
         'A' => p.accent,
         'D' => rune::Color::srgb_u8(214, 86, 86),
         _ => p.muted,
@@ -347,7 +421,24 @@ pub fn panel(state: &State, p: &Pal) -> El {
         } else if gp.changes.is_empty() {
             list = list.child(text(crate::i18n::t("Working tree clean")).font(UI).color(p.muted).padding(8.0));
         }
-        for (at, change) in gp.changes.iter().enumerate() {
+        let staged_n = gp.changes.iter().filter(|c| c.staged && !c.conflict).count();
+        let unstaged_n = gp.changes.iter().filter(|c| !c.staged && !c.conflict).count();
+        let ordered: Vec<&Change> = gp.changes.iter().filter(|c| c.conflict)
+            .chain(gp.changes.iter().filter(|c| c.staged && !c.conflict))
+            .chain(gp.changes.iter().filter(|c| !c.staged && !c.conflict))
+            .collect();
+        let mut last_group = 0u8;
+        for (at, change) in ordered.into_iter().enumerate() {
+            let group = if change.conflict { 1 } else if change.staged { 2 } else { 3 };
+            if group != last_group {
+                last_group = group;
+                let title = match group {
+                    1 => crate::i18n::t("Conflicts — resolve then git add"),
+                    2 => format!("{} ({staged_n})", crate::i18n::t("Staged")),
+                    _ => format!("{} ({unstaged_n})", crate::i18n::t("Unstaged")),
+                };
+                list = list.child(row().w_full().h(22.0).pl(6.0).center_y().child(text(title).font(LABEL).color(if group == 1 { p.danger } else { p.muted })));
+            }
             let path = change.path.clone();
             let menu_path = path.clone();
             let status = change.status;
@@ -367,7 +458,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
                         crate::git_ops::open_change_menu(s, menu_path.clone(), status, [press.x, press.y], tx);
                     })
-                    .child(text(change.status.to_string()).font(LABEL).color(status_color(p, change.status)).w(12.0))
+                    .child(text(if change.staged { format!("{}s", change.status) } else { change.status.to_string() }).font(LABEL).color(if change.conflict { p.danger } else { status_color(p, change.status) }).w(16.0))
                     .child(text(change.path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
                     .children((change.added > 0).then(|| text(format!("+{}", change.added)).font(LABEL).color(p.accent)))
                     .children((change.deleted > 0).then(|| text(format!("−{}", change.deleted)).font(LABEL).color(rune::Color::srgb_u8(214, 86, 86)))),
@@ -535,6 +626,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(list)
         }))
+        .children((gp.tab == Tab::Changes && gp.is_repo).then(|| commit_box(state, p)))
 }
 
 fn viewer_modal(
