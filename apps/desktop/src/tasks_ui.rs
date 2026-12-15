@@ -108,6 +108,7 @@ fn boxed_field(edit: &TextEdit, key: &str, hint: &str, p: &Pal, on_edit: impl Fn
                 .color(p.text)
                 .caret(p.text, p.selection)
                 .placeholder(hint.to_owned(), p.faint)
+                .wrap()
                 .on_edit_opt(on_edit),
         )
 }
@@ -391,6 +392,29 @@ fn open_in_terminal(state: &mut State, label: &str) {
         state.tasks.all.iter().find(|t| t.label == label).map(|t| format!("{} {}", t.command, t.args.join(" ")))
     });
     let Some(cmd) = cmd else { return };
+    // Enter the task's own working directory (expanding ${workspaceFolder}/...), not just the root.
+    if let (Some(root), Some(task)) = (
+        state.cwd.as_deref().map(std::path::PathBuf::from),
+        state.tasks.all.iter().find(|t| t.label == label),
+    ) {
+        let dir = tasks::resolve_cwd(&root, task.cwd.as_deref());
+        let quoted = if cfg!(windows) { dir.display().to_string() } else { quote(&dir.display().to_string()) };
+        let full = if cfg!(windows) {
+            format!("cd /d {quoted} && {cmd}\n")
+        } else {
+            format!("cd {quoted} && {cmd}\n")
+        };
+        if !state.terminal_open {
+            crate::term::toggle(state);
+        }
+        if let Some(term) = state.terminal.as_ref() {
+            let _ = term.write(&full);
+            state.terminal_focused = true;
+            state.note_said("Opened in terminal", label.to_owned());
+        }
+        state.touch_chrome();
+        return;
+    }
     if !state.terminal_open {
         crate::term::toggle(state);
     }
@@ -778,7 +802,7 @@ fn env_rows_editor(rows: &[EnvRow], p: &Pal, in_task: bool) -> El {
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(col().w(120.0).shrink().min_w(0.0).child(key_edit))
+                .child(col().w(172.0).shrink().min_w(0.0).child(key_edit))
                 .child(col().grow(1.0).shrink().min_w(0.0).child(val_edit))
                 .child(
                     row()
@@ -914,7 +938,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         };
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
             .key("task-editor-card")
-            .w(420.0)
+            .w(520.0)
             .border(1.0, p.border)
             .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.editor = None; s.touch_chrome(); })
             .child(
