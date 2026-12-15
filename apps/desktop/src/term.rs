@@ -586,28 +586,32 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
                 ),
         );
     }
-    rune::row()
-        .key("terminal-tab-strip-slot")
+    let tab_count = state.terminals.tabs.len() as f32;
+    rune::col()
+        .key("terminal-tab-viewport")
+        .w_full()
         .h(30.0)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .child(
-            opencode_ui::scroller::scroller("terminal-tab-scroll")
-                .scroll_xy()
-                .bar(opencode_ui::scroller::Bar::ScrollView)
-                .build::<crate::state::State>(
-                    p,
-                    rune::col()
-                        .key("terminal-tab-viewport")
-                        .w_full()
-                        .h(30.0)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                    strip,
-                ),
-        )
+        .scroll_xy()
+        .on_wheel(move |s: &mut crate::state::State, ev: rune::WheelEvent, tx: &mut rune::Tx| {
+            // Horizontal wheel / trackpad swipe (`dx`), or Shift+wheel (`dy`), scrolls the strip.
+            let delta = if ev.dx.abs() >= 0.01 { ev.dx } else { ev.dy };
+            if delta.abs() < 0.01 {
+                return false;
+            }
+            let max_x = (tab_count * 96.0).max(0.0);
+            let next = (s.terminal_tab_scroll_x + delta).clamp(0.0, max_x);
+            if (next - s.terminal_tab_scroll_x).abs() < 0.01 {
+                return false;
+            }
+            s.terminal_tab_scroll_x = next;
+            tx.instant();
+            tx.scroll_to_x("terminal-tab-viewport", next);
+            true
+        })
+        .child(strip)
 }
 
 /// Scrollbar for the VT scrollback (`snapshot.scrollbar`): hidden when everything fits on screen.
