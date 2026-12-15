@@ -111,6 +111,7 @@ Recently landed:
 - **GPU shader backgrounds** — WGSL fragment-shader presets (fluid noise, waves, cyber grid) plus speed and intensity sliders for every animated preset.
 - **Multi-process projects** — switching projects parks the `pi` child and full view state (draft, terminal, file tabs), so returning is instant and background turns keep running; idle children sleep after 10 min and resume their last session.
 - **Session tree & fork** — header tree button showing `get_tree` branches and the active path, with `fork` from any user message (original prompt restored to the composer) and `clone`.
+- **Configurable auto-compaction** — toggle auto-compaction and set the context threshold slider (50–95%); idle sessions at or above the threshold trigger `pi compact` automatically.
 - **MCP / extensions / skills toggles** — reads global and project config (project wins), writes pi's
   own files and calls `/reload` for instant effect.
 - **Prompt files** — edits global `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` and the project's

@@ -670,8 +670,8 @@ fn viewer_modal(
                 .child(
                     row()
                         .key(format!("{key}-close"))
-                        .w(22.0)
-                        .h(22.0)
+                        .w(28.0)
+                        .h(28.0)
                         .justify_center()
                         .center_y()
                         .pb(3.0)
@@ -725,8 +725,8 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         actions.push(
             row()
                 .key("file-view-close")
-                .w(22.0)
-                .h(22.0)
+                .w(28.0)
+                .h(28.0)
                 .justify_center()
                 .center_y()
                 .pb(3.0)

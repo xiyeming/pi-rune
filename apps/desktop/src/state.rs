@@ -229,6 +229,8 @@ pub struct State {
     pub sessions: Vec<crate::sessions::Session>,
     /// The id of the compaction pi is running, so its end lands on the same message.
     pub compaction: Option<String>,
+    pub compact_requested: bool,
+    pub compact_latched_session: Option<String>,
     /// The thinking levels pi offers for the current model
     /// (`get_available_thinking_levels`), published to the picker as the model's variants.
     pub thinking_levels: Vec<String>,
@@ -356,6 +358,8 @@ impl Default for State {
             sessions_dirty: false,
             sessions: Vec::new(),
             compaction: None,
+            compact_requested: false,
+            compact_latched_session: None,
             thinking_levels: Vec::new(),
             commands: Vec::new(),
             files: Vec::new(),

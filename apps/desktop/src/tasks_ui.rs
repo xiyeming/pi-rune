@@ -561,7 +561,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
     chips = chips.child(
         row()
             .key("tasks-sort")
-            .h(22.0)
+            .h(28.0)
             .px(6.0)
             .center_y()
             .radius(5.0)
@@ -573,8 +573,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
     chips = chips.child(
         row()
             .key("tasks-reload")
-            .w(22.0)
-            .h(22.0)
+            .w(28.0)
+            .h(28.0)
             .justify_center()
             .center_y()
             .radius(5.0)
@@ -700,8 +700,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .child(
                     row()
                         .key(format!("task-run-{idx}"))
-                        .w(22.0)
-                        .h(22.0)
+                        .w(28.0)
+                        .h(28.0)
                         .justify_center()
                         .center_y()
                         .radius(4.0)
@@ -877,7 +877,7 @@ fn env_rows_editor(rows: &[EnvRow], p: &Pal, in_task: bool) -> El {
                 .child(
                     row()
                         .key(format!("env-del-{idx}"))
-                        .w(22.0)
+                        .w(28.0)
                         .h(24.0)
                         .justify_center()
                         .center_y()

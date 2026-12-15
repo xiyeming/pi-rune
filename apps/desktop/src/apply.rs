@@ -224,6 +224,11 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             state.touch_chrome();
             true
         }
+        Some("compact") => {
+            state.compact_requested = false;
+            request_stats(state);
+            true
+        }
         Some("stats") => {
             let Some(parsed) = response.clone().into_parsed::<response::SessionStats>() else {
                 return false;
@@ -596,6 +601,7 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
                 compaction.error = error;
             }
             state.compaction = None;
+            state.compact_requested = false;
             state.touch_rows();
             state.touch_chrome();
             true

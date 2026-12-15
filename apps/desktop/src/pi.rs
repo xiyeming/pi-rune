@@ -265,6 +265,34 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if state.diagnostics.open {
         crate::diagnostics::refresh(state);
     }
+    // Client-side auto-compaction threshold watcher (idle only, latched once per session).
+    if state.prefs.auto_compact && state.identity_loaded {
+        let pct = state
+            .session_stats
+            .as_ref()
+            .and_then(|s| s.context_usage.as_ref())
+            .and_then(|c| c.percent)
+            .or(state.identity.context_percent);
+        if let Some(pct) = pct {
+            let threshold = state.prefs.compact_threshold as f64;
+            if pct < threshold - 10.0 {
+                state.compact_latched_session = None;
+            } else if pct >= threshold
+                && state.compaction.is_none()
+                && !state.compact_requested
+                && !state.streaming
+                && state.compact_latched_session.as_deref() != state.identity.session_id.as_deref()
+            {
+                state.compact_requested = true;
+                state.compact_latched_session = state.identity.session_id.clone();
+                if let Some(sup) = state.supervisor.as_mut() {
+                    sup.send("auto_compact", &pi_protocol::Command::Compact { custom_instructions: None });
+                }
+                state.note_said("Auto compaction", format!("{pct:.0}% ≥ {threshold:.0}%"));
+            }
+        }
+    }
+
     crate::tasks_ui::sync_history(state);
     // Keep the Run tab's task list in sync with the active project.
     if state.git_panel.open && state.git_panel.tab == crate::git_panel::Tab::Run {

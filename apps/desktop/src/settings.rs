@@ -176,6 +176,9 @@ pub struct Prefs {
     pub file_open_mode: FileOpenMode,
     /// Inverts horizontal wheel / trackpad direction on horizontal tab strips.
     pub invert_horizontal_scroll: bool,
+    /// Client-side threshold watcher that calls pi `compact` once context reaches `compact_threshold`%.
+    pub auto_compact: bool,
+    pub compact_threshold: u8,
     /// Whether the code/file viewer follows the light/dark theme or uses `code_hex`.
     pub code_follow_theme: bool,
     pub code_hex: String,
@@ -715,6 +718,8 @@ impl Default for Prefs {
             terminal_width: 420.0,
             file_open_mode: FileOpenMode::Modal,
             invert_horizontal_scroll: false,
+            auto_compact: true,
+            compact_threshold: 85,
             code_follow_theme: true,
             code_hex: "#1e1e24".to_owned(),
             code_alpha: 0.70,
@@ -873,6 +878,8 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         effect_speed: value.get("effect_speed").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.0, 3.0)).unwrap_or(1.0),
         effect_intensity: value.get("effect_intensity").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.1, 1.5)).unwrap_or(1.0),
         code_blur: value.get("code_blur").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.0, 40.0)).unwrap_or(12.0),
+        auto_compact: value.get("auto_compact").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        compact_threshold: value.get("compact_threshold").and_then(serde_json::Value::as_u64).map(|v| (v as u8).clamp(50, 95)).unwrap_or(85),
         invert_horizontal_scroll: value.get("invert_horizontal_scroll").and_then(serde_json::Value::as_bool).unwrap_or(false),
         file_open_mode: value
             .get("file_open_mode")
@@ -945,6 +952,8 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "terminal_width": prefs.terminal_width,
         "file_open_mode": prefs.file_open_mode.id(),
         "invert_horizontal_scroll": prefs.invert_horizontal_scroll,
+        "auto_compact": prefs.auto_compact,
+        "compact_threshold": prefs.compact_threshold,
         "code_follow_theme": prefs.code_follow_theme,
         "code_hex": prefs.code_hex,
         "code_alpha": prefs.code_alpha,
@@ -1270,6 +1279,39 @@ fn general(state: &State, p: &Pal) -> El {
             s.touch_chrome();
         }));
     }
+    interface_rows.push(setting(
+        p,
+        "auto-compact",
+        &crate::i18n::t("Auto compaction"),
+        &crate::i18n::t("Automatically compact the conversation when context reaches the threshold below."),
+        switch(p, "auto-compact-switch", state.prefs.auto_compact, |s| {
+            s.prefs.auto_compact = !s.prefs.auto_compact;
+            if let Some(sup) = s.supervisor.as_mut() {
+                sup.send("auto_compact", &pi_protocol::Command::SetAutoCompaction { enabled: s.prefs.auto_compact });
+            }
+            crate::settings::save_prefs(s);
+            s.touch_chrome();
+        }),
+    ));
+    let kit = opencode_ui::palette::kit(p);
+    let threshold = state.prefs.compact_threshold as f32;
+    interface_rows.push(setting(
+        p,
+        "compact-threshold",
+        &crate::i18n::t("Compaction threshold"),
+        &crate::i18n::t("Context percentage at which auto-compaction triggers while idle."),
+        rune_kit::Slider::new("compact-threshold", threshold)
+            .range(50.0..=95.0)
+            .step(5.0)
+            .width(220.0)
+            .value_text(format!("{threshold:.0}%"))
+            .on_change(move |s: &mut State, v, _| {
+                s.prefs.compact_threshold = v.round() as u8;
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            })
+            .build(&kit),
+    ));
     interface_rows.push(setting(
         p,
         "invert-h-scroll",
@@ -2215,6 +2257,8 @@ mod tests {
             terminal_width: 420.0,
             file_open_mode: FileOpenMode::Modal,
             invert_horizontal_scroll: false,
+            auto_compact: true,
+            compact_threshold: 85,
             code_follow_theme: true,
             code_hex: "#1e1e24".to_owned(),
             code_alpha: 0.70,
