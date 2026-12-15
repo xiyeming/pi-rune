@@ -340,6 +340,13 @@ pub fn squarify(items: &[(usize, u64)], w: f32, h: f32) -> Vec<Tile> {
     if !row.is_empty() {
         layout_row(&mut row, &mut rx, &mut ry, &mut rw, &mut rh, &mut out);
     }
+    // Clamp sub-pixel float drift so no tile can poke past the canvas edge.
+    for t in &mut out {
+        t.x = t.x.clamp(0.0, w);
+        t.y = t.y.clamp(0.0, h);
+        t.w = t.w.min(w - t.x).max(0.0);
+        t.h = t.h.min(h - t.y).max(0.0);
+    }
     out
 }
 
@@ -437,7 +444,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let canvas_h = 210.0;
     let items: Vec<(usize, u64)> = blocks.iter().enumerate().map(|(i, b)| (i, b.tokens)).collect();
     let tiles = squarify(&items, canvas_w, canvas_h);
-    let mut canvas = el().key("usage-treemap").w_full().h(canvas_h);
+    let mut canvas = el().key("usage-treemap").w_full().h(canvas_h).clip_rounded(4.0);
     for tile in tiles {
         let b = &blocks[tile.index];
         let tint = b.category.color(p);
