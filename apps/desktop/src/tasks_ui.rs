@@ -389,37 +389,39 @@ pub fn sync_history(state: &mut State) {
 }
 
 fn open_in_terminal(state: &mut State, label: &str) {
-    let cmd = state.tasks.history.get(label).map(|h| h.command_line.clone()).or_else(|| {
-        state.tasks.all.iter().find(|t| t.label == label).map(|t| format!("{} {}", t.command, t.args.join(" ")))
-    });
-    let Some(cmd) = cmd else { return };
-    // Enter the task's own working directory (expanding ${workspaceFolder}/...), not just the root.
-    if let (Some(root), Some(task)) = (
-        state.cwd.as_deref().map(std::path::PathBuf::from),
-        state.tasks.all.iter().find(|t| t.label == label),
-    ) {
-        let dir = tasks::resolve_cwd(&root, task.cwd.as_deref());
-        let quoted = if cfg!(windows) { dir.display().to_string() } else { quote(&dir.display().to_string()) };
+    let task = state.tasks.all.iter().find(|t| t.label == label).cloned();
+    let root = state.cwd.as_deref().map(std::path::PathBuf::from);
+    let cmd = if let (Some(root), Some(task)) = (&root, &task) {
+        let command = tasks::expand_vars(&task.command, root);
+        let args = task.args.iter().map(|a| quote(&tasks::expand_vars(a, root))).collect::<Vec<_>>().join(" ");
+        format!("{command} {args}")
+    } else if let Some(h) = state.tasks.history.get(label) {
+        h.command_line.clone()
+    } else {
+        return;
+    };
+    if !state.terminal_open {
+        crate::term::toggle(state);
+    }
+    if let (Some(root), Some(task)) = (&root, &task) {
+        let dir = tasks::resolve_cwd(root, task.cwd.as_deref());
+        let quoted_dir = if cfg!(windows) { dir.display().to_string() } else { quote(&dir.display().to_string()) };
+        let mut envs = state.tasks.custom.env.clone();
+        envs.extend(task.env.iter().map(|(k, v)| (k.clone(), tasks::expand_vars(v, root))));
+        let cd = if cfg!(windows) { format!("cd /d {quoted_dir}") } else { format!("cd {quoted_dir}") };
         let full = if cfg!(windows) {
-            format!("cd /d {quoted} && {cmd}\n")
+            let sets = envs.iter().map(|(k, v)| format!("set {k}={v}")).collect::<Vec<_>>().join(" && ");
+            if sets.is_empty() { format!("{cd} && {cmd}\n") } else { format!("{cd} && {sets} && {cmd}\n") }
         } else {
-            format!("cd {quoted} && {cmd}\n")
+            let pairs = envs.iter().map(|(k, v)| format!("{k}={}", quote(v))).collect::<Vec<_>>().join(" ");
+            if pairs.is_empty() { format!("{cd} && {cmd}\n") } else { format!("{cd} && env {pairs} {cmd}\n") }
         };
-        if !state.terminal_open {
-            crate::term::toggle(state);
-        }
         if let Some(term) = state.terminal.as_ref() {
             let _ = term.write(&full);
             state.terminal_focused = true;
             state.note_said("Opened in terminal", label.to_owned());
         }
-        state.touch_chrome();
-        return;
-    }
-    if !state.terminal_open {
-        crate::term::toggle(state);
-    }
-    if let Some(term) = state.terminal.as_ref() {
+    } else if let Some(term) = state.terminal.as_ref() {
         let _ = term.write(&format!("{cmd}\n"));
         state.terminal_focused = true;
         state.note_said("Opened in terminal", label.to_owned());
