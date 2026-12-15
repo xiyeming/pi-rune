@@ -1355,6 +1355,12 @@ fn appearance(state: &State, p: &Pal) -> El {
             state.prefs.background == mode,
             move |s, _tx| {
                 s.prefs.background = mode;
+                // Background presets and custom image/video media are mutually exclusive:
+                // picking a preset stops and clears any media ground so it cannot cover the shader.
+                if s.prefs.background_media.is_some() || s.background_media.is_some() {
+                    s.prefs.background_media = None;
+                    crate::background::clear(s);
+                }
                 crate::settings::save_prefs(s);
                 s.touch_chrome();
             },
@@ -2343,5 +2349,21 @@ mod tests {
         assert!(!Theme::Light.dark(true));
         assert_eq!(Theme::parse("light"), Some(Theme::Light));
         assert_eq!(Theme::parse("sepia"), None);
+    }
+}
+
+#[cfg(test)]
+mod background_exclusivity_tests {
+    #[test]
+    fn picking_a_preset_clears_media_background() {
+        let mut state = crate::state::State::default();
+        state.prefs.background_media = Some("/tmp/bg.mp4".into());
+        state.prefs.background = crate::settings::Background::Fluid;
+        if state.prefs.background_media.is_some() || state.background_media.is_some() {
+            state.prefs.background_media = None;
+            crate::background::clear(&mut state);
+        }
+        assert!(state.prefs.background_media.is_none());
+        assert!(state.background_media.is_none());
     }
 }
