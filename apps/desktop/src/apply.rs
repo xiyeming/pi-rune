@@ -474,7 +474,13 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
             true
         }
         // A low-level run ended, but retries/steering may still follow: keep the stream open.
-        EventKind::AgentEnd => false,
+        EventKind::AgentEnd => {
+            // The turn may have edited files: refresh the Git panel once the run settles.
+            if state.git_panel.open {
+                state.git_panel.needs_refresh = true;
+            }
+            false
+        }
         EventKind::MessageStart => {
             let Some(message) = event.message() else {
                 return false;

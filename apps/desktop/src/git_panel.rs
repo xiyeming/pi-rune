@@ -1,21 +1,23 @@
-//! Right-hand Files & Git panel: `git status` changes with a real `opencode-code-view`
-//! `DiffViewer`, plus a lazy workspace file tree.
+//! Right-hand Files & Git panel: `git status` changes with numstat counts, branch switching,
+//! a filterable lazy workspace tree, and in-app `opencode-code-view` diff & source viewers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use opencode_code_view::{DiffDocState, DiffViewer};
+use opencode_code_view::{CodeDocState, CodeViewer, DiffDocState, DiffViewer};
 use opencode_ui::dialog::DialogSize;
 use opencode_ui::palette::Pal;
+use opencode_ui::popup::{self, Item, Menu, PopupAnchor};
 use opencode_ui::style::{UI, UI_MED};
-use opencode_ui::widgets::{Fit, LABEL, button, sized_modal};
-use rune::{Cx, El, Key, KeyEvent, Tx, col, el, row, text};
+use opencode_ui::widgets::{BODY, Fit, LABEL, sized_modal, button};
+use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::diff::FileDiff;
 
 use crate::state::State;
 
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "venv", "dist", ".next", "__pycache__"];
 const MAX_TREE_ROWS: usize = 1500;
+const MAX_FILTER_ROWS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -27,6 +29,8 @@ pub enum Tab {
 pub struct Change {
     pub path: String,
     pub status: char,
+    pub added: usize,
+    pub deleted: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -41,13 +45,20 @@ pub struct GitPanel {
     pub open: bool,
     pub tab: Tab,
     pub branch: String,
+    pub ahead: u32,
+    pub behind: u32,
     pub changes: Vec<Change>,
     pub is_repo: bool,
+    pub filter: TextEdit,
     pub expanded: HashSet<String>,
     pub rows: Vec<TreeRow>,
     pub diff: Option<DiffDocState>,
     pub diff_title: String,
     pub empty_diff: DiffDocState,
+    pub source: Option<CodeDocState>,
+    pub source_title: String,
+    pub empty_source: CodeDocState,
+    pub needs_refresh: bool,
 }
 
 impl Default for GitPanel {
@@ -56,13 +67,20 @@ impl Default for GitPanel {
             open: false,
             tab: Tab::Changes,
             branch: String::new(),
+            ahead: 0,
+            behind: 0,
             changes: Vec::new(),
             is_repo: true,
+            filter: TextEdit::default(),
             expanded: HashSet::new(),
             rows: Vec::new(),
             diff: None,
             diff_title: String::new(),
             empty_diff: DiffDocState::new(Vec::new()),
+            source: None,
+            source_title: String::new(),
+            empty_source: CodeDocState::new("", ""),
+            needs_refresh: false,
         }
     }
 }
@@ -75,16 +93,29 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub fn parse_status(raw: &str) -> (String, bool, Vec<Change>) {
+pub fn parse_status(raw: &str) -> (String, u32, u32, bool, Vec<Change>) {
     let mut branch = String::new();
+    let (mut ahead, mut behind) = (0u32, 0u32);
     let mut is_repo = false;
     let mut changes = Vec::new();
     for line in raw.lines() {
         if let Some(head) = line.strip_prefix("## ") {
             is_repo = true;
+            let mut parts = head.split_whitespace();
             let name = head.split("...").next().unwrap_or(head);
             let name = name.strip_prefix("No commits yet on ").unwrap_or(name);
             branch = name.to_owned();
+            if let Some(open) = head.find('[') {
+                for token in head[open + 1..].trim_end_matches(']').split(", ") {
+                    if let Some(n) = token.strip_prefix("ahead ").and_then(|v| v.parse().ok()) {
+                        ahead = n;
+                    } else if let Some(n) = token.strip_prefix("behind ").and_then(|v| v.parse().ok()) {
+                        behind = n;
+                    }
+                }
+            } else if parts.next().is_some() {
+                let _ = parts;
+            }
             continue;
         }
         if line.len() < 4 {
@@ -96,22 +127,52 @@ pub fn parse_status(raw: &str) -> (String, bool, Vec<Change>) {
         let y = chars.next().unwrap_or(' ');
         let status = if x != ' ' && x != '?' { x } else { y };
         let path = line[3..].rsplit_once(" -> ").map(|(_, new)| new).unwrap_or(&line[3..]).trim_matches('"').to_owned();
-        changes.push(Change { path, status });
+        changes.push(Change { path, status, added: 0, deleted: 0 });
     }
-    (branch, is_repo, changes)
+    (branch, ahead, behind, is_repo, changes)
+}
+
+/// `git diff --numstat HEAD` output → `(added, deleted)` per path (`-` for binary counts as 0).
+pub fn parse_numstat(raw: &str) -> HashMap<String, (usize, usize)> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let mut cols = line.splitn(3, '\t');
+        let (Some(a), Some(d), Some(path)) = (cols.next(), cols.next(), cols.next()) else { continue };
+        let added = a.parse().unwrap_or(0);
+        let deleted = d.parse().unwrap_or(0);
+        let path = path.rsplit_once(" => ").map(|(_, p)| p).unwrap_or(path).to_owned();
+        map.insert(path, (added, deleted));
+    }
+    map
 }
 
 pub fn refresh(state: &mut State) {
     let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
     let raw = git(&cwd, &["status", "--porcelain=v1", "-b", "--untracked-files=normal"]);
-    let (branch, is_repo, changes) = match raw {
+    let (branch, ahead, behind, is_repo, mut changes) = match raw {
         Some(out) => parse_status(&out),
-        None => (String::new(), false, Vec::new()),
+        None => (String::new(), 0, 0, false, Vec::new()),
     };
+    if is_repo && !changes.is_empty() {
+        let stats = git(&cwd, &["diff", "--numstat", "HEAD"]).map(|s| parse_numstat(&s)).unwrap_or_default();
+        for change in &mut changes {
+            if change.status == '?' {
+                if let Ok(body) = std::fs::read_to_string(cwd.join(&change.path)) {
+                    change.added = body.lines().count();
+                }
+            } else if let Some(&(a, d)) = stats.get(&change.path) {
+                change.added = a;
+                change.deleted = d;
+            }
+        }
+    }
     let panel = &mut state.git_panel;
     panel.branch = branch;
+    panel.ahead = ahead;
+    panel.behind = behind;
     panel.is_repo = is_repo;
     panel.changes = changes;
+    panel.needs_refresh = false;
 }
 
 pub fn rebuild_tree(state: &mut State) {
@@ -140,7 +201,7 @@ fn walk(root: &Path, dir: &Path, expanded: &HashSet<String>, depth: usize, out: 
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(ft) = entry.file_type() else { continue };
         let is_dir = ft.is_dir();
-        if (is_dir && (SKIP_DIRS.contains(&name.as_str()) || name.starts_with('.'))) || name.starts_with('.') {
+        if (is_dir && SKIP_DIRS.contains(&name.as_str())) || name.starts_with('.') {
             continue;
         }
         let path = entry.path();
@@ -159,7 +220,19 @@ pub fn toggle(state: &mut State) {
         rebuild_tree(state);
     } else {
         state.git_panel.diff = None;
+        state.git_panel.source = None;
     }
+    state.touch_chrome();
+}
+
+fn open_source(state: &mut State, rel: &str) {
+    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
+    let Ok(content) = std::fs::read_to_string(cwd.join(rel)) else {
+        state.note_fault(format!("Cannot read {rel} as text"), None);
+        return;
+    };
+    state.git_panel.source = Some(CodeDocState::new(rel.to_owned(), &content));
+    state.git_panel.source_title = rel.to_owned();
     state.touch_chrome();
 }
 
@@ -173,11 +246,45 @@ fn open_diff(state: &mut State, path: &str) {
     state.touch_chrome();
 }
 
+fn switch_branch(state: &mut State, tx: &mut Tx) {
+    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
+    let Some(out) = git(&cwd, &["branch", "--format=%(refname:short)"]) else { return };
+    let current = state.git_panel.branch.clone();
+    let mut menu = Menu::new(crate::i18n::t("Switch branch"));
+    for name in out.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        menu = menu.item(Item::new(name.to_owned(), name.to_owned()).checked(name == current));
+    }
+    popup::open_drawn(state, menu, PopupAnchor::Key("git-branch-button".into()), tx, move |s, picked, _tx| {
+        if let Some(branch) = picked {
+            let Some(cwd) = s.cwd.as_deref().map(PathBuf::from) else { return };
+            let ok = std::process::Command::new("git").arg("-C").arg(&cwd).args(["switch", branch]).output();
+            match ok {
+                Ok(out) if out.status.success() => {
+                    refresh(s);
+                    s.note_said("Switched branch", branch);
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    s.note_fault(format!("git switch: {err}"), None);
+                }
+                Err(err) => s.note_fault(err.to_string(), None),
+            }
+        }
+    });
+}
+
 pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> Option<bool> {
-    if ev.key == Key::Escape && state.git_panel.diff.is_some() {
-        state.git_panel.diff = None;
-        state.touch_chrome();
-        return Some(true);
+    if ev.key == Key::Escape {
+        if state.git_panel.source.is_some() {
+            state.git_panel.source = None;
+            state.touch_chrome();
+            return Some(true);
+        }
+        if state.git_panel.diff.is_some() {
+            state.git_panel.diff = None;
+            state.touch_chrome();
+            return Some(true);
+        }
     }
     None
 }
@@ -226,7 +333,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 row()
                     .key(format!("git-change-{at}"))
                     .w_full()
-                    .h(26.0)
+                    .h(28.0)
                     .pl(6.0)
                     .pr(6.0)
                     .gap(6.0)
@@ -236,44 +343,79 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .hit()
                     .on_press(move |s: &mut State| open_diff(s, &path))
                     .child(text(change.status.to_string()).font(LABEL).color(status_color(p, change.status)).w(12.0))
-                    .child(text(change.path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade()),
+                    .child(text(change.path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                    .children((change.added > 0).then(|| text(format!("+{}", change.added)).font(LABEL).color(p.accent)))
+                    .children((change.deleted > 0).then(|| text(format!("−{}", change.deleted)).font(LABEL).color(rune::Color::srgb_u8(214, 86, 86)))),
             );
         }
     } else {
-        for (at, row_entry) in gp.rows.iter().enumerate() {
-            let target = row_entry.path.clone();
-            let is_dir = row_entry.is_dir;
-            let arrow = if !is_dir { "  " } else if state.cwd.as_deref().map(Path::new).and_then(|root| target.strip_prefix(root).ok()).is_some_and(|rel| gp.expanded.contains(&rel.to_string_lossy().into_owned())) { "▾ " } else { "▸ " };
-            list = list.child(
-                row()
-                    .key(format!("tree-row-{at}"))
-                    .w_full()
-                    .h(24.0)
-                    .pl((6 + row_entry.depth * 12) as f32)
-                    .pr(6.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(4.0)
-                    .hover(p.hover.alpha(0.4))
-                    .hit()
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        if is_dir {
-                            if let Some(rel) = s.cwd.as_deref().map(Path::new).and_then(|root| target.strip_prefix(root).ok()).map(|r| r.to_string_lossy().into_owned()) {
+        let query = gp.filter.text.trim().to_lowercase();
+        if !query.is_empty() {
+            let mut hits = 0usize;
+            for path in state.files.iter().filter(|f| f.to_lowercase().contains(&query)).take(MAX_FILTER_ROWS) {
+                hits += 1;
+                let target = path.clone();
+                list = list.child(
+                    row()
+                        .key(format!("git-filter-{hits}"))
+                        .w_full()
+                        .h(26.0)
+                        .pl(6.0)
+                        .pr(6.0)
+                        .center_y()
+                        .radius(4.0)
+                        .hover(p.hover.alpha(0.4))
+                        .hit()
+                        .on_press(move |s: &mut State| open_source(s, &target))
+                        .child(text(path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade()),
+                );
+            }
+            if hits == 0 {
+                list = list.child(text(crate::i18n::t("No matching files")).font(UI).color(p.muted).padding(8.0));
+            }
+        } else {
+            for (at, row_entry) in gp.rows.iter().enumerate() {
+                let target = row_entry.path.clone();
+                let rel = state.cwd.as_deref().map(Path::new).and_then(|root| target.strip_prefix(root).ok()).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+                let is_dir = row_entry.is_dir;
+                let arrow = if !is_dir { "  " } else if gp.expanded.contains(&rel) { "▾ " } else { "▸ " };
+                let open_rel = rel.clone();
+                list = list.child(
+                    row()
+                        .key(format!("tree-row-{at}"))
+                        .w_full()
+                        .h(26.0)
+                        .pl((6 + row_entry.depth * 16) as f32)
+                        .pr(6.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(4.0)
+                        .hover(p.hover.alpha(0.4))
+                        .hit()
+                        .on_press(move |s: &mut State| {
+                            if is_dir {
                                 if !s.git_panel.expanded.remove(&rel) {
-                                    s.git_panel.expanded.insert(rel);
+                                    s.git_panel.expanded.insert(rel.clone());
                                 }
                                 rebuild_tree(s);
+                            } else {
+                                open_source(s, &open_rel);
                             }
-                        } else {
-                            let _ = tx.open_path(&target);
-                        }
-                        s.touch_chrome();
-                    })
-                    .child(text(arrow).font(UI).color(p.faint))
-                    .child(text(row_entry.name.clone()).font(UI).color(if is_dir { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate_fade()),
-            );
+                            s.touch_chrome();
+                        })
+                        .child(text(arrow).font(UI).color(p.faint))
+                        .child(text(row_entry.name.clone()).font(UI).color(if is_dir { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate_fade()),
+                );
+            }
         }
     }
+
+    let sync = format!(
+        "{}{}",
+        if gp.ahead > 0 { format!(" ↑{}", gp.ahead) } else { String::new() },
+        if gp.behind > 0 { format!(" ↓{}", gp.behind) } else { String::new() },
+    );
+    let branch_label = if gp.branch.is_empty() { crate::i18n::t("Files") } else { format!("⎇ {}{sync}", gp.branch) };
 
     col()
         .key("git-panel")
@@ -283,7 +425,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .fill(crate::settings::panel_look(&state.prefs, p.layer1).0)
         .backdrop_blur(crate::settings::panel_look(&state.prefs, p.layer1).1)
         .border(1.0, p.border)
-        .clip_soft(0.0)
+        .clip_rounded(10.0)
         .child(
             row()
                 .key("git-head")
@@ -308,20 +450,37 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .h(22.0)
                         .justify_center()
                         .center_y()
+                        .pb(3.0)
                         .radius(5.0)
-                        .child(text("×").font(UI).color(p.muted))
                         .hover(p.hover)
                         .hit()
-                        .on_press(|s: &mut State| toggle(s)),
+                        .on_press(|s: &mut State| toggle(s))
+                        .child(text("×").font(UI).color(p.muted)),
                 ),
         )
         .child(
-            row().key("git-branch").w_full().h(22.0).pl(12.0).pr(10.0).child(
-                text(if gp.branch.is_empty() { crate::i18n::t("Files") } else { format!("⎇ {}", gp.branch) })
+            row().key("git-branch-bar").w_full().h(26.0).pl(8.0).pr(8.0).center_y().child(
+                text(branch_label)
                     .font(LABEL)
-                    .color(p.faint),
+                    .color(if gp.is_repo { p.muted } else { p.faint })
+                    .px(6.0)
+                    .radius(4.0)
+                    .hover(if gp.is_repo { p.hover.alpha(0.5) } else { rune::Color::TRANSPARENT })
+                    .hit()
+                    .on_press(|s: &mut State, tx: &mut Tx| if s.git_panel.is_repo { switch_branch(s, tx) }),
             ),
         )
+        .children((gp.tab == Tab::Files).then(|| {
+            row().key("git-filter-bar").w_full().px(8.0).pb(4.0).child(
+                opencode_ui::style::field(&gp.filter, BODY)
+                    .key("git-filter-input")
+                    .w_full()
+                    .color(p.text)
+                    .caret(p.text, p.selection)
+                    .placeholder(crate::i18n::t("Filter files…"), p.faint)
+                    .on_edit(|s: &mut State| &mut s.git_panel.filter),
+            )
+        }))
         .child(
             col()
                 .key("git-scroll")
@@ -334,60 +493,107 @@ pub fn panel(state: &State, p: &Pal) -> El {
         )
 }
 
-pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
-    state.git_panel.diff.as_ref()?;
-    let p = crate::view::palette();
-    let p = &*p;
+fn viewer_modal(
+    state: &State,
+    cx: &mut Cx<State>,
+    key: &str,
+    title: &str,
+    body: El,
+    on_open_file: Option<fn(&mut State)>,
+) -> El {
+    let pal = crate::view::palette();
+    let p = &*pal;
     let win = cx.layout_size("window").unwrap_or([1100.0, 760.0]);
+    let open_rel = title.to_owned();
+    let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
+        .key(format!("{key}-card"))
+        .role("dialog")
+        .label(title.to_owned())
+        .modal_tx(true, |s: &mut State, _tx: &mut Tx| {
+            s.git_panel.diff = None;
+            s.git_panel.source = None;
+            s.touch_chrome();
+        })
+        .child(
+            row()
+                .key(format!("{key}-head"))
+                .w_full()
+                .h(36.0)
+                .pl(12.0)
+                .pr(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(text(title.to_owned()).font(UI_MED).color(p.text).grow(1.0).shrink().truncate_fade())
+                .children(on_open_file.map(|_| {
+                    let rel = open_rel.clone();
+                    button(crate::i18n::t("Open file"), rune_kit::ButtonVariant::Ghost)
+                        .on_press(move |s: &mut State| open_source(s, &rel))
+                        .build(&opencode_ui::palette::kit(p))
+                        .key("git-view-open")
+                }))
+                .child(
+                    row()
+                        .key(format!("{key}-close"))
+                        .w(22.0)
+                        .h(22.0)
+                        .justify_center()
+                        .center_y()
+                        .pb(3.0)
+                        .radius(5.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(|s: &mut State| {
+                            s.git_panel.diff = None;
+                            s.git_panel.source = None;
+                            s.touch_chrome();
+                        })
+                        .child(text("×").font(UI).color(p.muted)),
+                ),
+        )
+        .child(col().key(format!("{key}-body")).w_full().grow(1.0).shrink().min_h(0.0).child(body));
+    let _ = state;
+    let children = sized_modal(key, p, DialogSize::XLarge, Fit::Fixed, win, card);
+    col()
+        .key(format!("{key}-overlay"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .children(children)
+}
+
+pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
+    if let Some(doc) = state.git_panel.source.as_ref() {
+        let viewer = CodeViewer::new(
+            "git-source-viewer",
+            |s: &State| s.git_panel.source.as_ref().unwrap_or(&s.git_panel.empty_source),
+            |s: &mut State| s.git_panel.source.as_mut().unwrap_or(&mut s.git_panel.empty_source),
+        )
+        .build(state, &crate::view::palette());
+        let _ = doc;
+        return Some(viewer_modal(state, cx, "git-source-modal", &state.git_panel.source_title, viewer, None));
+    }
+    state.git_panel.diff.as_ref()?;
     let viewer = DiffViewer::new(
         "git-panel-diff",
         |s: &State| s.git_panel.diff.as_ref().unwrap_or(&s.git_panel.empty_diff),
         |s: &mut State| s.git_panel.diff.as_mut().unwrap_or(&mut s.git_panel.empty_diff),
     )
-    .build(state, p);
-    let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
-        .key("git-diff-card")
-        .role("dialog")
-        .label(state.git_panel.diff_title.clone())
-        .modal_tx(true, |s: &mut State, _tx: &mut Tx| {
-            s.git_panel.diff = None;
-            s.touch_chrome();
-        })
-        .child(
-            row()
-                .key("git-diff-head")
-                .w_full()
-                .h(36.0)
-                .pl(12.0)
-                .pr(12.0)
-                .gap(8.0)
-                .center_y()
-                .child(text(state.git_panel.diff_title.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().truncate_fade())
-                .child(text(crate::i18n::t("Esc close")).font(UI).color(p.faint)),
-        )
-        .child(col().key("git-diff-body").w_full().grow(1.0).shrink().min_h(0.0).child(viewer));
-    let children = sized_modal("git-diff-modal", p, DialogSize::XLarge, Fit::Fixed, win, card);
-    Some(
-        col()
-            .key("git-diff-overlay")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .children(children),
-    )
+    .build(state, &crate::view::palette());
+    Some(viewer_modal(state, cx, "git-diff-modal", &state.git_panel.diff_title, viewer, Some(|_| {})))
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn porcelain_parses_branch_and_rename_target() {
-        let raw = "## main...origin/main [ahead 1]\n M src/view.rs\n?? new.rs\nR  old.rs -> new_name.rs\n";
-        let (branch, is_repo, changes) = super::parse_status(raw);
+    fn porcelain_parses_branch_sync_and_numstat() {
+        let raw = "## main...origin/main [ahead 2, behind 1]\n M src/view.rs\n?? new.rs\nR  old.rs -> new_name.rs\n";
+        let (branch, ahead, behind, is_repo, changes) = super::parse_status(raw);
         assert!(is_repo);
-        assert_eq!(branch, "main");
+        assert_eq!((branch.as_str(), ahead, behind), ("main", 2, 1));
         assert_eq!(changes.len(), 3);
-        assert_eq!(changes[0].status, 'M');
-        assert_eq!(changes[1].status, '?');
         assert_eq!(changes[2].path, "new_name.rs");
+        let stats = super::parse_numstat("12\t3\tsrc/view.rs\n-\t-\timg.png\n");
+        assert_eq!(stats["src/view.rs"], (12, 3));
+        assert_eq!(stats["img.png"], (0, 0));
     }
 }

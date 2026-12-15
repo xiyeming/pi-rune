@@ -216,6 +216,11 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    if state.git_panel.needs_refresh && !state.streaming {
+        crate::git_panel::refresh(state);
+        changed = true;
+    }
+
     let Some(supervisor) = state.supervisor.as_mut() else {
         return changed;
     };
