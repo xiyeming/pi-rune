@@ -18,6 +18,7 @@ use crate::state::State;
 pub struct UsageState {
     pub open: bool,
     pub filter: Option<Category>,
+    pub temporal: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -350,6 +351,61 @@ pub fn squarify(items: &[(usize, u64)], w: f32, h: f32) -> Vec<Tile> {
     out
 }
 
+
+/// Mirrors `plugins/context/analyze.js` `computeReconcile`: scales the client-side estimate to
+/// the provider's measured prompt total when tokenizer drift is within tolerance (15%).
+pub fn reconcile(measured: u64, est_total: u64) -> (f64, Option<String>) {
+    if measured == 0 || est_total == 0 {
+        return (1.0, None);
+    }
+    if est_total <= measured {
+        let residual = measured - est_total;
+        if residual > measured / 100 {
+            return (1.0, Some(format!("+{} {}", fmt_tokens(residual), crate::i18n::t("unattributed tokens"))));
+        }
+        return (1.0, None);
+    }
+    let over = (est_total - measured) as f64 / measured as f64;
+    let over_pct = (over * 100.0).round().max(1.0) as u32;
+    if over <= 0.15 {
+        (
+            measured as f64 / est_total as f64,
+            Some(format!("{} {over_pct}% {}", crate::i18n::t("Breakdown scaled down"), crate::i18n::t("to match provider prompt total"))),
+        )
+    } else {
+        (measured as f64 / est_total as f64, Some(crate::i18n::t("Estimate adjusted to provider total")))
+    }
+}
+
+/// Per-turn token deltas for the "Added over time" strip (oldest to newest, up to 40 turns).
+pub fn turn_deltas(state: &State) -> Vec<u64> {
+    let mut out = Vec::new();
+    for msg in &state.transcript.messages {
+        let tokens = match msg {
+            opencode_kit::model::Message::User { text, .. } => estimate_tokens(&text.as_cow()),
+            opencode_kit::model::Message::Assistant(a) => a
+                .parts
+                .iter()
+                .map(|part| match part {
+                    opencode_kit::model::Part::Text { text } => estimate_tokens(&text.as_cow()),
+                    opencode_kit::model::Part::Reasoning { text, .. } => estimate_tokens(&text.as_cow()),
+                    opencode_kit::model::Part::Tool(t) => estimate_tokens(&t.payload.input().to_string()) + 64,
+                })
+                .sum(),
+            _ => 0,
+        };
+        if tokens > 0 {
+            out.push(tokens);
+        }
+    }
+    let start = out.len().saturating_sub(40);
+    out.split_off(start)
+}
+
+fn setup_categories(cat: Category) -> bool {
+    matches!(cat, Category::System | Category::ToolCalls)
+}
+
 pub fn category_totals(blocks: &[Block]) -> Vec<(Category, u64)> {
     Category::ALL
         .iter()
@@ -439,9 +495,8 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let totals = category_totals(&blocks);
 
     // Squarified treemap over content + free space inside a fixed 210 pt canvas.
-    let total_all: u64 = blocks.iter().map(|b| b.tokens).sum::<u64>().max(1);
     let canvas_w = w - 36.0;
-    let canvas_h = 210.0;
+    let canvas_h = 150.0;
     let items: Vec<(usize, u64)> = blocks.iter().enumerate().map(|(i, b)| (i, b.tokens)).collect();
     let tiles = squarify(&items, canvas_w, canvas_h);
     let mut canvas = el().key("usage-treemap").w_full().h(canvas_h).clip_rounded(4.0);
@@ -465,6 +520,80 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         );
     }
 
+    // 1) "Used context" segmented horizontal bar (top blocks) + reconcile note.
+    let est_sum: u64 = blocks.iter().filter(|b| b.category != Category::Free).map(|b| b.tokens).sum();
+    let (_, reconcile_note) = reconcile(used, est_sum);
+    let seg_total = est_sum.max(1) as f32;
+    let mut seg_bar = row().w_full().h(34.0).gap(2.0);
+    for (i, b) in blocks.iter().filter(|b| b.category != Category::Free).take(5).enumerate() {
+        let frac = (b.tokens as f32 / seg_total).clamp(0.02, 1.0);
+        let tint = b.category.color(p);
+        seg_bar = seg_bar.child(
+            col()
+                .key(format!("seg-{i}"))
+                .w_frac(frac)
+                .h_full()
+                .fill(tint.alpha(0.28))
+                .border(1.0, tint.alpha(0.5))
+                .padding(4.0)
+                .child(text(format!("{} {}", b.label, fmt_tokens(b.tokens))).font(LABEL).color(p.text).truncate_fade()),
+        );
+    }
+
+    // 2) "Added over time" strip (Added / Total / Cache).
+    let deltas = turn_deltas(state);
+    let max_delta = deltas.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let mut temporal = row().key("usage-temporal").w_full().h(40.0).gap(2.0).items_end();
+    let start_x = deltas.len().saturating_sub(36);
+    let mut running = 0u64;
+    for (i, &d) in deltas.iter().enumerate() {
+        running += d;
+        let v = match state.usage.temporal {
+            1 => running,
+            2 => s.tokens.cache_read.min(running.max(1)),
+            _ => d,
+        };
+        let bh = ((v as f32 / if state.usage.temporal == 1 { running.max(1) as f32 } else { max_delta }) * 30.0).clamp(2.0, 30.0);
+        let bar_color = if state.usage.temporal == 2 { rune::Color::srgb_u8(120, 200, 150) } else { p.accent };
+        temporal = temporal.child(
+            el()
+                .key(format!("turn-bar-{i}"))
+                .w(8.0)
+                .h(bh)
+                .radius(1.5)
+                .fill(bar_color.alpha(if i + start_x + 1 == deltas.len() { 1.0 } else { 0.55 })),
+        );
+    }
+
+    // 3) Grouped ledger cards ("Setup & rules" vs "Session") with 3 pt mini-bars.
+    let ledger_card = |title: &str, setup: bool| {
+        let mut card = col().key(format!("ledger-{title}")).w_full().fill(p.layer1).radius(8.0).padding(8.0).gap(4.0);
+        let group_sum: u64 = blocks.iter().filter(|b| setup_categories(b.category) == setup && b.category != Category::Free).map(|b| b.tokens).sum::<u64>().max(1);
+        card = card.child(
+            row().w_full().h(20.0).center_y()
+                .child(text(crate::i18n::t(title)).font(UI_MED).color(p.text).grow(1.0))
+                .child(text(fmt_tokens(group_sum)).font(LABEL).color(p.muted)),
+        );
+        for b in blocks.iter().filter(|b| setup_categories(b.category) == setup && b.category != Category::Free).take(8) {
+            let ratio = (b.tokens as f32 / group_sum as f32).clamp(0.0, 1.0);
+            let tint = b.category.color(p);
+            card = card.child(
+                row()
+                    .key(format!("ledger-row-{}", b.label))
+                    .w_full()
+                    .h(24.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(el().size(7.0, 7.0).radius(2.0).fill(tint))
+                    .child(text(b.label.clone()).font(UI).color(p.text).w(168.0).truncate_fade())
+                    .child(el().grow(1.0).h(3.0).radius(1.5).fill(p.layer2).child(el().w_frac(ratio).h(3.0).radius(1.5).fill(tint)))
+                    .child(text(fmt_tokens(b.tokens)).font(CODE).color(p.text).w(58.0))
+                    .child(text(format!("{:.0}%", ratio * 100.0)).font(LABEL).color(p.faint).w(36.0)),
+            );
+        }
+        card
+    };
+
     let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
         .key("usage-card")
         .w(w)
@@ -482,11 +611,27 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         .child(el().grow(1.0))
                         .child(text(state.identity.model.clone().unwrap_or_else(|| crate::i18n::t("Unknown model"))).font(UI).color(p.muted))
                         .child(
-                            row().key("usage-close").w(22.0).h(22.0).justify_center().center_y().pb(4.0).radius(5.0).hover(p.hover).hit()
+                            row().key("usage-close").w(32.0).h(32.0).justify_center().center_y().pb(4.0).radius(6.0).hover(p.hover).hit()
                                 .on_press(|s: &mut State| { s.usage.open = false; s.touch_chrome(); })
                                 .child(text("×").font(UI).color(p.muted)),
                         ),
                 )
+                .child(text(crate::i18n::t("Used context")).font(LABEL).color(p.muted))
+                .child(seg_bar)
+                .children(reconcile_note.map(|note| text(note).font(LABEL).color(p.faint)))
+                .child(
+                    row().w_full().center_y()
+                        .child(text(crate::i18n::t("Added over time")).font(LABEL).color(p.muted).grow(1.0))
+                        .children([(0u8, "Added"), (1, "Total"), (2, "Cache")].iter().map(|&(mode, label)| {
+                            let on = state.usage.temporal == mode;
+                            row().key(format!("temporal-{mode}")).h(20.0).px(6.0).center_y().radius(4.0)
+                                .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
+                                .hover(p.hover).hit()
+                                .on_press(move |s: &mut State| { s.usage.temporal = mode; s.touch_chrome(); })
+                                .child(text(crate::i18n::t(label)).font(LABEL).color(if on { p.text } else { p.muted }))
+                        })),
+                )
+                .child(temporal)
                 .child(
                     row().w_full().gap(24.0)
                         .child(
@@ -537,22 +682,9 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         })),
                 )
                 .child(
-                    col().key("usage-block-list").w_full().grow(1.0).shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).gap(3.0)
-                        .children(blocks.iter().enumerate().filter(|(_, b)| state.usage.filter.is_none_or(|f| b.category == f)).map(|(i, b)| {
-                            let frac = (b.tokens as f32 / total_all as f32).clamp(0.0, 1.0);
-                            let tint = b.category.color(p);
-                            row()
-                                .key(format!("usage-block-{i}"))
-                                .w_full()
-                                .h(26.0)
-                                .gap(8.0)
-                                .center_y()
-                                .child(el().size(7.0, 7.0).radius(2.0).fill(tint))
-                                .child(text(b.label.clone()).font(UI).color(p.text).w(180.0).truncate_fade())
-                                .child(text(b.detail.clone()).font(LABEL).color(p.faint).w(90.0).truncate_fade())
-                                .child(el().grow(1.0).h(4.0).radius(2.0).fill(p.layer2).child(el().w_frac(frac).h(4.0).radius(2.0).fill(tint)))
-                                .child(text(fmt_tokens(b.tokens)).font(CODE).color(p.text).w(64.0))
-                        })),
+                    col().key("usage-ledgers").w_full().grow(1.0).shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).gap(10.0)
+                        .child(ledger_card("Setup & rules", true))
+                        .child(ledger_card("Session", false)),
                 )
                 .child(
                     row().w_full().gap(8.0).justify_end()
