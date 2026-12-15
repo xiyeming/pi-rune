@@ -95,6 +95,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Commit message… (Ctrl+Enter to commit)", "提交信息…（Ctrl+Enter 提交）"),
     ("Commit message…", "提交信息…"),
     ("Ctrl+Enter to commit", "Ctrl+Enter 提交"),
+    ("Open a folder to get started.", "打开一个文件夹即可开始。"),
     ("This branch has no commits yet.", "该分支还没有提交。"),
     ("No matching commits", "没有匹配的提交"),
     ("Expand editor", "展开编辑框"),

@@ -971,10 +971,10 @@ fn the_welcome_page_lists_the_projects_to_reopen() {
     let shown = texts(&rt);
     assert!(shown.contains("/home/u/src/acme-api"), "the path is what tells two folders apart");
     assert!(shown.contains("RECENT"), "the list has a heading: {shown}");
-    // Rows are 44 pt and share a column: folder, name over path, chevron.
+    // Rows are 52 pt and share a column: tile, name over path, chevron.
     let (a, _) = rt.presented("welcome-project-acme-api").expect("a row");
     let (b, _) = rt.presented("welcome-project-pi-rune").expect("a row");
-    assert!((a[3] - 44.0).abs() < 1.0, "row height {}", a[3]);
+    assert!((a[3] - 52.0).abs() < 1.0, "row height {}", a[3]);
     assert!((a[0] - b[0]).abs() < 0.5 && (a[2] - b[2]).abs() < 0.5, "same column and width");
 }
 
