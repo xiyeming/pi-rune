@@ -1,0 +1,38 @@
+{
+  "env": {
+    "APP_ENV": "project-dev",
+    "SHARED_TOKEN": "from-project-env"
+  },
+  "tasks": [
+    {
+      "label": "测试：环境变量与任务级覆盖",
+      "command": "sh",
+      "args": [
+        "-c",
+        "echo APP_ENV=$APP_ENV; echo SHARED_TOKEN=$SHARED_TOKEN; echo TASK_ONLY=$TASK_ONLY"
+      ],
+      "env": {
+        "APP_ENV": "task-override",
+        "TASK_ONLY": "hello-123"
+      }
+    },
+    {
+      "label": "测试：倒计时日志（可停止）",
+      "command": "sh",
+      "args": [
+        "-c",
+        "for i in 1 2 3 4 5; do echo \"tick $i ($APP_ENV)\"; sleep 1; done; echo all-done"
+      ],
+      "env": {}
+    },
+    {
+      "label": "测试：模拟失败",
+      "command": "sh",
+      "args": [
+        "-c",
+        "echo starting...; echo 'boom: simulated failure' >&2; exit 3"
+      ],
+      "env": {}
+    }
+  ]
+}

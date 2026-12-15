@@ -435,3 +435,14 @@ mod tests {
         assert_eq!(expand_vars("${workspaceFolderBasename}:${env:MISSING_VAR}", root), "railway:");
     }
 }
+
+#[cfg(test)]
+mod repo_fixture_test {
+    #[test]
+    fn repo_custom_tasks_load_with_env() {
+        let custom = super::load_custom(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").as_path());
+        assert_eq!(custom.env.get("APP_ENV").map(String::as_str), Some("project-dev"));
+        assert!(custom.tasks.len() >= 3);
+        assert_eq!(custom.tasks[0].env.get("APP_ENV").map(String::as_str), Some("task-override"));
+    }
+}
