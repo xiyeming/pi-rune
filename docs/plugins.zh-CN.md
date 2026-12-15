@@ -1,6 +1,6 @@
 # pi-rune 插件系统设计
 
-> 状态：设计稿（尚未实现）。本文回答三个问题：**如何实现**、**能实现哪些能力**、**插件怎么写**。
+> 状态：**M1 原型已实现**（`plugins` 模块、清单解析、子进程 JSONL 运行时、声明式右侧面板、Palette 贡献、`notify/storage/open/prompt.send/clipboard.write` 宿主 API、扩展页 Plugins 区块与示例 Todo 插件 `examples/plugins/example.todo/`）。后续里程碑见第 5 节。本文回答三个问题：**如何实现**、**能实现哪些能力**、**插件怎么写**。
 > 现有基础：pi 扩展（TypeScript，运行在 `pi` 进程内）已经可用；`pi-rune` 客户端已有命令面板、设置中心、右侧面板、终端、运行面板、文件查看器、自定义快捷键、通知等可挂载点。
 
 ## 1. 总体结论（推荐路线）

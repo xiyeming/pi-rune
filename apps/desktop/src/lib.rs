@@ -15,6 +15,7 @@ pub mod attach;
 pub mod background;
 pub mod diagnostics;
 pub mod ext_ui;
+pub mod plugins;
 pub mod dialog;
 pub mod file_ops;
 pub mod file_viewer;
@@ -84,6 +85,7 @@ fn setup(state: &mut State, waker: Waker) {
     state.projects = projects::load(&projects::config_dir());
     state.session_sort = sessions::load_sort(&projects::config_dir());
     state.prefs = settings::load(&projects::config_dir());
+    crate::plugins::ensure_discovered(state);
     settings::apply_knobs(state);
     state.prompts = crate::prompts::Drafts::from_prefs(&state.prefs);
     toggle::load_disabled(state);
@@ -248,6 +250,10 @@ pub fn run(dir: Option<PathBuf>) {
                 "LICENSE".into(),
             ];
             crate::git_panel::rebuild_tree(s);
+        }),
+        ("plugins", |s| {
+            projects_scene(s);
+            crate::plugins::scene_demo(s);
         }),
         ("task-editor", |s| {
             projects_scene(s);

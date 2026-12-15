@@ -258,6 +258,8 @@ pub struct State {
     pub shortcut_recording: Option<String>,
     /// Extensions settings page UI state (search, filter, editor, collapse/expand).
     pub ext: crate::ext_ui::ExtUi,
+    /// Client plugin registry, processes and rendered panels.
+    pub plugins: crate::plugins::PluginsState,
     /// The thinking levels pi offers for the current model
     /// (`get_available_thinking_levels`), published to the picker as the model's variants.
     pub thinking_levels: Vec<String>,
@@ -399,6 +401,7 @@ impl Default for State {
             update_notified: false,
             shortcut_recording: None,
             ext: crate::ext_ui::ExtUi::default(),
+            plugins: crate::plugins::PluginsState::default(),
             thinking_levels: Vec::new(),
             commands: Vec::new(),
             files: Vec::new(),

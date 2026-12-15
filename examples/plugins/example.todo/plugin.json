@@ -1,0 +1,20 @@
+{
+  "api": "1",
+  "id": "example.todo",
+  "name": "Todo",
+  "version": "0.1.0",
+  "description": "A minimal todo list panel for pi-rune plugins.",
+  "author": "pi-rune",
+  "main": { "command": ["python3", "main.py"] },
+  "permissions": ["notify", "storage", "panel.right", "state.read"],
+  "contributes": {
+    "palette": [
+      { "id": "todo.open", "title": "Open Todo panel", "note": "Track session todos", "keywords": "todo task list", "panel": "todo" }
+    ],
+    "panels": {
+      "right": [
+        { "id": "todo", "title": "Todo", "icon": "checklist" }
+      ]
+    }
+  }
+}

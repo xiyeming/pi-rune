@@ -1,6 +1,6 @@
 # pi-rune Plugin System Design
 
-> Status: design document (not yet implemented). It answers **how to implement plugins**, **what they can do**, and **how to write one**.
+> Status: **M1 prototype implemented** (`plugins` module, manifest validation, JSONL subprocess runtime, declarative right-panel UI, palette contributions, `notify/storage/open/prompt.send/clipboard.write` host APIs, Plugins section in Extensions, and the example Todo plugin under `examples/plugins/example.todo/`). Later milestones in section 5. It answers **how to implement plugins**, **what they can do**, and **how to write one**.
 > Existing foundation: pi extensions (TypeScript, inside the `pi` process) are already supported; pi-rune already has extension points for the palette, settings centre, right-hand panels, terminal, run panel, file viewers, custom shortcuts, notices and dialogs.
 
 ## 1. Recommendation

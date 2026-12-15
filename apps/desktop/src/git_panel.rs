@@ -68,6 +68,8 @@ pub struct GitPanel {
     pub commit_msg: TextEdit,
     /// Whether the commit message editor is expanded to its taller height.
     pub commit_expanded: bool,
+    /// Active plugin-contributed panel tab key (`plugin_id/panel_id`).
+    pub plugin_tab: Option<String>,
 }
 
 impl Default for GitPanel {
@@ -95,6 +97,7 @@ impl Default for GitPanel {
             open_diff_request: None,
             commit_msg: TextEdit::default(),
             commit_expanded: false,
+            plugin_tab: None,
         }
     }
 }
@@ -478,9 +481,16 @@ fn status_color(p: &Pal, status: char) -> rune::Color {
 
 pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
     let gp = &state.git_panel;
+    let plugin_tabs = crate::plugins::panel_tabs(state);
+    let active_plugin = gp
+        .plugin_tab
+        .as_deref()
+        .filter(|key| plugin_tabs.iter().any(|(candidate, _)| candidate == key))
+        .map(str::to_owned);
+    let has_plugin = active_plugin.is_some();
     let mut tabs = row().key("git-tabs").gap(2.0).center_y();
     for (label, tab) in [(crate::i18n::t("Changes"), Tab::Changes), (crate::i18n::t("Files"), Tab::Files), (crate::i18n::t("Run"), Tab::Run)] {
-        let active = gp.tab == tab;
+        let active = gp.tab == tab && !has_plugin;
         tabs = tabs.child(
             // A row, not the text itself: `center_y` centres children, and a bare text leaf has
             // none, so its glyphs sat at the top of the 26 pt pill instead of the middle.
@@ -495,12 +505,41 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     tx.instant();
                     s.git_panel.tab = tab;
+                    s.git_panel.plugin_tab = None;
                     if tab == Tab::Files { rebuild_tree(s); }
                     if tab == Tab::Run { s.tasks.ensure(s.cwd.as_deref()); }
                     s.touch_chrome();
                 })
                 .child(
                     text(label)
+                        .font(if active { UI_MED } else { UI })
+                        .color(if active { p.text } else { p.muted }),
+                ),
+        );
+    }
+    for (key, title) in &plugin_tabs {
+        let active = active_plugin.as_deref() == Some(key.as_str());
+        let key_for_press = key.clone();
+        tabs = tabs.child(
+            row()
+                .key(format!("git-plugin-tab-{}", key.replace(['/', '.'], "-")))
+                .role("button")
+                .label(title.clone())
+                .h(26.0)
+                .px(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if active { p.row_active.alpha(0.4) } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.5))
+                .hit()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.git_panel.open = true;
+                    s.git_panel.plugin_tab = Some(key_for_press.clone());
+                    s.touch_chrome();
+                })
+                .child(
+                    text(title.clone())
                         .font(if active { UI_MED } else { UI })
                         .color(if active { p.text } else { p.muted }),
                 ),
@@ -688,7 +727,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 .center_y()
                 .child(tabs)
                 .child(el().grow(1.0))
-                .children((gp.tab == Tab::Changes && gp.is_repo).then(|| {
+                .children((!has_plugin && gp.tab == Tab::Changes && gp.is_repo).then(|| {
                     row()
                         .key("git-history-open")
                         .h(26.0)
@@ -700,7 +739,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                         .on_press(|s: &mut State| crate::git_history::open(s, None))
                         .child(text(crate::i18n::t("History")).font(UI).color(p.muted))
                 }))
-                .children((gp.tab == Tab::Files).then(|| {
+                .children((!has_plugin && gp.tab == Tab::Files).then(|| {
                     row()
                         .key("git-new-item")
                         .w(26.0)
@@ -718,7 +757,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 }))
 
         )
-        .children((gp.tab != Tab::Run).then(|| {
+        .children((!has_plugin && gp.tab != Tab::Run).then(|| {
             row()
                 .key("git-branch-bar")
                 .w_full()
@@ -742,7 +781,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                         .children(gp.is_repo.then(|| text("▾").font(LABEL).color(p.faint))),
                 )
         }))
-        .children((gp.tab == Tab::Files).then(|| {
+        .children((!has_plugin && gp.tab == Tab::Files).then(|| {
             row().key("git-filter-bar").w_full().px(12.0).pb(6.0).child(
                 row()
                     .w_full()
@@ -764,8 +803,8 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                     ),
             )
         }))
-        .children((gp.tab == Tab::Run).then(|| crate::tasks_ui::panel(state, p)))
-        .children((gp.tab != Tab::Run).then(|| {
+        .children((!has_plugin && gp.tab == Tab::Run).then(|| crate::tasks_ui::panel(state, p)))
+        .children((!has_plugin && gp.tab != Tab::Run).then(|| {
             col()
                 .key("git-scroll")
                 .w_full()
@@ -775,8 +814,17 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(list)
         }))
-        .children((gp.tab == Tab::Changes && gp.is_repo).then(|| el().w_full().h(0.5).fill(p.border.alpha(0.45))))
-        .children((gp.tab == Tab::Changes && gp.is_repo).then(|| commit_box(state, p)))
+        .children((!has_plugin && gp.tab == Tab::Changes && gp.is_repo).then(|| el().w_full().h(0.5).fill(p.border.alpha(0.45))))
+        .children((!has_plugin && gp.tab == Tab::Changes && gp.is_repo).then(|| commit_box(state, p)))
+        .children(active_plugin.clone().map(|key| {
+            col()
+                .key("plugin-panel-slot")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .child(crate::plugins::panel(state, p, &key))
+        }))
 }
 
 fn viewer_modal(

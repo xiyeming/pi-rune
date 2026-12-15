@@ -355,6 +355,9 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         _ => {}
     }
 
+    if crate::plugins::poll(state, tx) {
+        changed = true;
+    }
     crate::tasks_ui::sync_history(state);
     // Keep the Run tab's task list in sync with the active project.
     if state.git_panel.open && state.git_panel.tab == crate::git_panel::Tab::Run {

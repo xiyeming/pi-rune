@@ -45,6 +45,7 @@ pub enum Action {
     Home,
     Terminal,
     Diagnostics,
+    Plugin { plugin_id: String, action_id: String, panel: Option<String> },
 }
 
 /// One row: what it reads as, and what it does.
@@ -55,13 +56,13 @@ pub struct Item {
     pub note: String,
     /// Extra words a search may match that are not visible in the title (`"new chat"` for New
     /// session). ASCII lowercase by convention.
-    pub keywords: &'static str,
+    pub keywords: String,
     pub action: Action,
 }
 
 impl Item {
-    fn action(title: &str, note: &str, action: Action, keywords: &'static str) -> Self {
-        Item { title: title.to_owned(), note: note.to_owned(), keywords, action }
+    fn action(title: &str, note: &str, action: Action, keywords: impl Into<String>) -> Self {
+        Item { title: title.to_owned(), note: note.to_owned(), keywords: keywords.into(), action }
     }
 }
 
@@ -136,8 +137,20 @@ pub fn items(state: &State) -> Vec<Item> {
         out.push(Item {
             title: format!("/{}", command.name),
             note: crate::menu::one_line(command.description.as_deref().unwrap_or("")),
-            keywords: "",
+            keywords: String::new(),
             action: Action::Command(command.name.clone()),
+        });
+    }
+    for action in crate::plugins::palette_actions(state) {
+        out.push(Item {
+            title: action.title,
+            note: action.note,
+            keywords: action.keywords,
+            action: Action::Plugin {
+                plugin_id: action.plugin_id,
+                action_id: action.action_id,
+                panel: action.panel,
+            },
         });
     }
     out
@@ -153,7 +166,7 @@ pub fn filtered(state: &State) -> Vec<Item> {
         .into_iter()
         .filter_map(|item| {
             let mut best = score(&item.title.to_lowercase(), &query);
-            for haystack in [item.note.to_lowercase(), item.keywords.to_owned()] {
+            for haystack in [item.note.to_lowercase(), item.keywords.to_lowercase()] {
                 best = best.max(score(&haystack, &query).map(|s| s - 40));
             }
             best.map(|s| (s, item))
@@ -315,6 +328,9 @@ pub fn run(state: &mut State, tx: &mut Tx) {
         Action::Home => crate::project_ui::ask_close(state),
         Action::AddProject => crate::project_ui::add_project(tx),
         Action::ImportSession => crate::host::import_sessions(tx),
+        Action::Plugin { plugin_id, action_id, panel } => {
+            crate::plugins::trigger_palette_parts(state, plugin_id, action_id, panel.as_deref());
+        }
         Action::ExportSession => {
             let title = state
                 .identity

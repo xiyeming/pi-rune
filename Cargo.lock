@@ -2682,6 +2682,7 @@ dependencies = [
  "rune-knobs",
  "rune-theme-opencode",
  "rustls",
+ "serde",
  "serde_json",
  "session-view",
  "terminal",

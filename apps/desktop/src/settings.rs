@@ -209,6 +209,8 @@ pub struct Prefs {
     pub session_hex: String,
     /// Overrides for the customisable window shortcuts (action id -> canonical chord).
     pub shortcuts: std::collections::BTreeMap<String, String>,
+    /// Enabled client plugins (plugin id -> true; absent means disabled).
+    pub plugins: std::collections::BTreeMap<String, bool>,
 }
 
 /// What the session column's own surface is: the theme's, or one colour.
@@ -754,6 +756,7 @@ impl Default for Prefs {
             session_surface: Surface::Theme,
             session_hex: "#141416".to_owned(),
             shortcuts: std::collections::BTreeMap::new(),
+            plugins: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -945,6 +948,15 @@ pub fn load(dir: &std::path::Path) -> Prefs {
                     .collect()
             })
             .unwrap_or_default(),
+        plugins: value
+            .get("plugins")
+            .and_then(serde_json::Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_bool().map(|on| (k.clone(), on)))
+                    .collect()
+            })
+            .unwrap_or_default(),
         background_media: value
             .get("background_media")
             .and_then(serde_json::Value::as_str)
@@ -1000,6 +1012,7 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "session_surface": prefs.session_surface.id(),
         "session_hex": prefs.session_hex,
         "shortcuts": prefs.shortcuts,
+        "plugins": prefs.plugins,
     }))
     .map_err(|error| error.to_string())?;
     let target = path_in(dir);
@@ -2297,6 +2310,7 @@ mod tests {
             session_surface: Surface::Solid,
             session_hex: "#101820".to_owned(),
             shortcuts: std::collections::BTreeMap::new(),
+            plugins: std::collections::BTreeMap::new(),
             terminal_width: 420.0,
             sidebar_width: 240.0,
             side_panel_width: 300.0,

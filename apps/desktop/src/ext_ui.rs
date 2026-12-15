@@ -897,6 +897,151 @@ pub fn view(state: &State, p: &Pal) -> El {
         }
     }
 
+    // ----- plugins (M1) -----
+    let plugin_view: Vec<crate::plugins::PluginEntry> = state
+        .plugins
+        .entries
+        .iter()
+        .filter(|_entry| matches_filter(filter, "global"))
+        .filter(|entry| {
+            matches_query(
+                &query,
+                &[
+                    &entry.id,
+                    &entry.name,
+                    &entry.description,
+                    &entry.author,
+                    entry.error.as_deref().unwrap_or(""),
+                ],
+            )
+        })
+        .cloned()
+        .collect();
+    let visible_plugins = plugin_view.len();
+    let mut plugin_rows: Vec<El> = Vec::new();
+    for entry in &plugin_view {
+        let id = entry.id.clone();
+        let enabled = crate::plugins::is_enabled(state, &id);
+        let status = crate::plugins::status_of(state, &id);
+        let (status_color, status_detail) = match &status {
+            crate::plugins::supervisor::Status::Running => (p.success, String::new()),
+            crate::plugins::supervisor::Status::Stopped => (p.muted, String::new()),
+            crate::plugins::supervisor::Status::Failed(reason) => {
+                let stderr = crate::plugins::stderr_tail(state, &id);
+                let logs = crate::plugins::logs(state, &id);
+                let detail = [reason.clone(), stderr, logs]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (p.danger, detail)
+            }
+        };
+        let permissions: Vec<String> = entry
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.permissions.clone())
+            .unwrap_or_default();
+        let mut desc = col()
+            .key(format!("plugin-desc-{id}"))
+            .w_full()
+            .gap(2.0);
+        if let Some(error) = &entry.error {
+            desc = desc.child(text(error.clone()).font(UI).color(p.danger).wrap().w_full());
+        } else if !entry.description.is_empty() {
+            desc = desc.child(
+                text(entry.description.clone())
+                    .font(UI)
+                    .color(p.muted)
+                    .wrap()
+                    .w_full()
+                    .max_lines(2),
+            );
+        }
+        desc = desc.child(
+            text(entry.dir.display().to_string())
+                .font(CODE)
+                .color(p.faint)
+                .truncate_fade()
+                .w_full(),
+        );
+        let mut right = row().key(format!("plugin-right-{id}")).gap(6.0).center_y();
+        // Rebuild tags into the right cluster in a deterministic order.
+        right = right
+            .child(tag(p, &format!("plugin-status-{id}-r"), {
+                match &status {
+                    crate::plugins::supervisor::Status::Running => t("Running"),
+                    crate::plugins::supervisor::Status::Stopped => t("Stopped"),
+                    crate::plugins::supervisor::Status::Failed(_) => t("Failed"),
+                }
+            }, status_color).help(status_detail));
+        if entry.error.is_some() {
+            right = right.child(tag(p, &format!("plugin-invalid-{id}-r"), t("Invalid"), p.danger).help(entry.error.clone().unwrap_or_default()));
+        }
+        if !permissions.is_empty() {
+            right = right.child(
+                tag(
+                    p,
+                    &format!("plugin-perms-{id}-r"),
+                    format!("{} {}", permissions.len(), t("permissions")),
+                    p.muted,
+                )
+                .help(permissions.join("\n")),
+            );
+        }
+        if !entry.version.is_empty() {
+            right = right.child(tag(p, &format!("plugin-version-{id}-r"), format!("v{}", entry.version), p.muted));
+        }
+        if enabled || !matches!(status, crate::plugins::supervisor::Status::Stopped) {
+            let refresh_id = id.clone();
+            right = right.child(ghost(p, &format!("plugin-restart-{id}"), &t("Restart"), move |s, _tx| {
+                crate::plugins::restart_plugin(s, &refresh_id);
+            }));
+        }
+        let reveal_dir = entry.dir.clone();
+        right = right.child(ghost(p, &format!("plugin-reveal-{id}"), &t("Reveal"), move |_s, tx| {
+            let _ = tx.reveal_path(&reveal_dir);
+        }));
+        let switch_id = id.clone();
+        right = right.child(switch(p, &format!("plugin-switch-{id}"), enabled, move |s| {
+            crate::plugins::set_enabled(s, &switch_id, !enabled);
+        }));
+        plugin_rows.push(
+            row()
+                .key(format!("plugin-row-{id}"))
+                .w_full()
+                .min_h(56.0)
+                .py(10.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(entry.name.clone()).font(UI_MED).color(p.text).truncate_fade().w_full())
+                        .child(desc),
+                )
+                .child(right),
+        );
+    }
+    if plugin_rows.is_empty() {
+        plugin_rows.push(empty_row(
+            p,
+            if state.plugins.entries.is_empty() {
+                t("No plugins installed. Place plugin folders with plugin.json in ~/.config/pi-rune/plugins/.")
+            } else {
+                t("No matching entries")
+            },
+        ));
+    }
+    let plugins_dir = crate::projects::config_dir().join("plugins");
+    let plugin_actions = vec![ghost(p, "ext-plugins-dir", &t("Open plugin folder"), move |_s, tx| {
+        let _ = std::fs::create_dir_all(&plugins_dir);
+        let _ = tx.reveal_path(&plugins_dir);
+    })];
+
     let mcp_actions = vec![
         ghost(p, "ext-mcp-add", &t("Add server…"), |s, _tx| open_editor(s, None)),
         ghost(p, "ext-mcp-copy-to", &t("Copy to…"), open_copy_menu),
@@ -940,6 +1085,13 @@ pub fn view(state: &State, p: &Pal) -> El {
             .child(section_card(p, state, "skills", skill_rows));
     } else {
         page = page.child(section_head(state, p, "skills", "Skills", visible_skill, skill_actions.clone()));
+    }
+    if !state.ext.collapsed.contains("plugins") {
+        page = page
+            .child(section_head(state, p, "plugins", "Plugins", visible_plugins, plugin_actions.clone()))
+            .child(section_card(p, state, "plugins", plugin_rows));
+    } else {
+        page = page.child(section_head(state, p, "plugins", "Plugins", visible_plugins, plugin_actions.clone()));
     }
     page
 }

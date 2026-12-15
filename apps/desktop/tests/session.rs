@@ -1442,6 +1442,24 @@ fn the_settings_screen_replaces_the_shell_and_has_its_three_pages() {
 }
 
 #[test]
+fn plugins_scene_renders_a_right_panel_and_palette_entry() {
+    let mut state = project_state();
+    pi_client_desktop::plugins::scene_demo(&mut state);
+    let mut rt = runtime_home(state);
+    assert!(rt.presented("git-plugin-tab-example-todo-todo").is_some(), "panel tab");
+    assert!(rt.presented("plugin-panel-example-todo-todo").is_some(), "panel body");
+    assert!(texts(&rt).contains("Session todos"), "plugin tree text");
+    let mut titles = Vec::new();
+    rt.update(|s, _| {
+        titles = pi_client_desktop::palette::items(s)
+            .into_iter()
+            .map(|item| item.title)
+            .collect();
+    });
+    assert!(titles.iter().any(|title| title == "Open Todo panel"), "palette contribution");
+}
+
+#[test]
 fn extensions_page_offers_search_filters_and_mcp_editor() {
     let mut state = project_state();
     state.settings_page = Some(pi_client_desktop::settings::Page::Extensions);

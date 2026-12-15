@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Minimal pi-rune plugin: a todo list panel over JSONL stdio."""
+import json
+import sys
+
+items = [{"id": "1", "title": "Try pi-rune plugins", "done": False}]
+
+
+def send(message):
+    sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def render():
+    rows = []
+    for item in items:
+        rows.append({
+            "type": "list",
+            "key": "item-" + item["id"],
+            "items": [{
+                "id": item["id"],
+                "title": item["title"],
+                "note": "done" if item["done"] else "open",
+            }],
+            "selected": item["id"] if item["done"] else "",
+            "action": "toggle",
+        })
+    send({
+        "type": "render",
+        "panel": "todo",
+        "tree": {
+            "type": "col",
+            "gap": 10,
+            "children": [
+                {"type": "text", "text": "Session todos", "tone": "text"},
+                {"type": "col", "gap": 4, "children": rows},
+                {"type": "row", "gap": 6, "children": [
+                    {"type": "input", "key": "new", "placeholder": "New task…"},
+                    {"type": "button", "label": "Add", "action": "add", "variant": "contrast"},
+                ]},
+            ],
+        },
+    })
+
+
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    kind = message.get("type")
+    if kind == "init":
+        send({"type": "ready", "version": "0.1.0"})
+        items = []
+        send({"type": "command", "method": "storage.get", "key": "items", "id": "boot"})
+    elif kind == "event" and message.get("name") == "storage.value":
+        stored = message.get("value")
+        if isinstance(stored, list):
+            items = stored
+        elif not items:
+            items = [{"id": "1", "title": "Try pi-rune plugins", "done": False}]
+        render()
+    elif kind == "event" and message.get("name") == "palette.action":
+        render()
+    elif kind == "event" and message.get("name") == "panel.action":
+        action = message.get("action")
+        values = message.get("values") or {}
+        if action == "add" and str(values.get("new", "")).strip():
+            items.append({"id": str(len(items) + 1), "title": str(values["new"]).strip(), "done": False})
+            send({"type": "command", "method": "notify", "title": "Todo", "body": "Added task", "kind": "info"})
+        elif action == "toggle":
+            target = message.get("selected") or values.get("selected")
+            for item in items:
+                if item["id"] == target or item["title"] == target:
+                    item["done"] = not item["done"]
+        send({"type": "command", "method": "storage.set", "key": "items", "value": items})
+        render()
+    elif kind == "shutdown":
+        break
