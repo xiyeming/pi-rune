@@ -769,11 +769,13 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
     let mut strip = row()
         .key("file-tab-strip")
         .w_full()
-        .h(34.0)
+        .h(38.0)
         .px(8.0)
         .gap(4.0)
         .center_y()
         .fill(p.layer1.alpha(0.45))
+        // `.scroll()` is vertical-only in Rune; tabs need two-axis scrolling to move sideways.
+        .scroll_xy()
         .scroll(rune::ScrollSpec { stick_bottom: false });
     // The conversation itself is a pinned tab so the user can switch back from any file tab.
     strip = strip.child(
