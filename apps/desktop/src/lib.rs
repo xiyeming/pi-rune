@@ -182,6 +182,12 @@ pub fn run(dir: Option<PathBuf>) {
             s.window_title = Some("pi - named by an extension".into());
             s.touch_chrome();
         }),
+        ("task-editor", |s| {
+            projects_scene(s);
+            s.git_panel.open = true;
+            s.git_panel.tab = crate::git_panel::Tab::Run;
+            crate::tasks_ui::debug_open_long_task(s);
+        }),
         ("file-code", |s| {
             projects_scene(s);
             let _ = crate::file_viewer::open(s, "Cargo.lock");

@@ -988,7 +988,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                             .child(button(crate::i18n::t("Save"), rune_kit::ButtonVariant::Contrast).on_press(|s: &mut State| save_editor(s)).build(&opencode_ui::palette::kit(p))),
                     ),
             );
-        let children = sized_modal("task-editor-modal", p, DialogSize::Normal, Fit::Content, win, card);
+        let children = sized_modal("task-editor-modal", p, DialogSize::Large, Fit::Content, win, card);
         return Some(col().key("task-editor-overlay").absolute(0.0, 0.0).w_full().h_full().children(children));
     }
     if state.tasks.env_editor {
@@ -1018,4 +1018,18 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         return Some(col().key("task-env-overlay").absolute(0.0, 0.0).w_full().h_full().children(children));
     }
     None
+}
+
+/// Debug scene helper: opens the editor with a long unbroken-ish argument string.
+pub fn debug_open_long_task(state: &mut State) {
+    state.tasks.editor = Some(TaskEditor {
+        editing_label: Some("demo".into()),
+        source: tasks::TaskSource::Custom,
+        label: TextEdit::new("测试：环境变量与任务级覆盖"),
+        command: TextEdit::new("sh"),
+        args: TextEdit::new("-c echo APP_ENV=$APP_ENV; echo SHARED_TOKEN=$SHARED_TOKEN; echo TASK_ONLY=$TASK_ONLY;cho aaa=$aaa;"),
+        cwd: TextEdit::new("crates/core"),
+        env_rows: vec![EnvRow::default()],
+        error: None,
+    });
 }
