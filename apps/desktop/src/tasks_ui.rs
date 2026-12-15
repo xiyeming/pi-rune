@@ -449,10 +449,10 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let win = cx.layout_size("window").unwrap_or([1000.0, 760.0]);
     if let Some(editor) = state.tasks.editor.as_ref() {
         let title = if editor.editing_label.is_some() { crate::i18n::t("Edit task") } else { crate::i18n::t("New task") };
-        let input = |key: &'static str, label: &str, edit: &TextEdit, hint: &str, f: fn(&mut State) -> &mut TextEdit| {
+        let input = |key: &'static str, label: &str, edit: &TextEdit, hint: &str, f: fn(&mut State) -> Option<&mut TextEdit>| {
             col().key(key).w_full().gap(3.0)
                 .child(text(label.to_owned()).font(LABEL).color(p.muted))
-                .child(opencode_ui::style::field(edit, BODY).key(format!("{key}-in")).w_full().color(p.text).caret(p.text, p.selection).placeholder(hint.to_owned(), p.faint).on_edit(f))
+                .child(opencode_ui::style::field(edit, BODY).key(format!("{key}-in")).w_full().color(p.text).caret(p.text, p.selection).placeholder(hint.to_owned(), p.faint).on_edit_opt(f))
         };
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
             .key("task-editor-card")
@@ -462,10 +462,10 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
             .child(
                 col().key("task-editor-body").w_full().padding(16.0).gap(10.0)
                     .child(text(title).font(opencode_ui::dialog::TITLE).color(p.text))
-                    .child(input("task-label", &crate::i18n::t("Name"), &editor.label, "build", |s| &mut s.tasks.editor.as_mut().unwrap().label))
-                    .child(input("task-cmd", &crate::i18n::t("Command"), &editor.command, "cargo / npm / make", |s| &mut s.tasks.editor.as_mut().unwrap().command))
-                    .child(input("task-args", &crate::i18n::t("Arguments"), &editor.args, "build --release", |s| &mut s.tasks.editor.as_mut().unwrap().args))
-                    .child(input("task-cwd", &crate::i18n::t("Working directory (optional)"), &editor.cwd, "crates/core", |s| &mut s.tasks.editor.as_mut().unwrap().cwd))
+                    .child(input("task-label", &crate::i18n::t("Name"), &editor.label, "build", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.label)))
+                    .child(input("task-cmd", &crate::i18n::t("Command"), &editor.command, "cargo / npm / make", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.command)))
+                    .child(input("task-args", &crate::i18n::t("Arguments"), &editor.args, "build --release", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.args)))
+                    .child(input("task-cwd", &crate::i18n::t("Working directory (optional)"), &editor.cwd, "crates/core", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.cwd)))
                     .child(
                         col().key("task-env").w_full().gap(3.0)
                             .child(text(crate::i18n::t("Environment variables (KEY=VALUE per line)")).font(LABEL).color(p.muted))
