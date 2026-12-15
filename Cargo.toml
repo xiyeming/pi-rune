@@ -18,7 +18,9 @@ thiserror = "2"
 base64 = "0.22"
 # Feature shim: opencode-rune's own lockfile unifies `rustls/ring` through its app crate; a client
 # that depends on its crates directly must ask for it, or `net-trust` fails to build.
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+# Pinned to the version opencode-rune locks (0.23.46): 0.23.48+ deprecates
+# `ring::default_provider()`, which net-trust still calls.
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
 
 # Rune, pinned to the same `dev` revision opencode-rune uses, so a vendored fork of `session-view`
 # (M0.5) compiles unchanged. Bump both together; run `cargo run -p xtask -- check-pins` after.

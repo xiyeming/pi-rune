@@ -95,7 +95,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 
 ```sh
 cargo test                       # 297 个测试：协议分帧、进程监护、reducer、布局几何
-cargo clippy --all-targets       # 0 warning（唯一一条弃用提示来自依赖）
+cargo clippy --all-targets       # 0 warning
 ```
 
 布局用几何断言（`presented()` 的 rect：1pt 内对齐、间距、列边缘），不是"树里能找到这段文字"。

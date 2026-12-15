@@ -96,7 +96,7 @@ Screenshots are regenerated from the headless scenes with `scripts/screenshots.s
 
 ```sh
 cargo test                       # 297 tests: protocol framing, supervisor, reducer, layout geometry
-cargo clippy --all-targets       # clean (the one deprecation warning is a dependency's)
+cargo clippy --all-targets       # clean
 ```
 
 Layout is asserted by geometry (`presented()` rects: alignment within 1 pt, gaps, column edges),
