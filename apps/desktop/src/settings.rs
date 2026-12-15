@@ -113,6 +113,22 @@ impl Theme {
 }
 
 /// Everything in `~/.config/pi-client/settings.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileOpenMode {
+    #[default]
+    Modal,
+    Tab,
+}
+
+impl FileOpenMode {
+    pub const fn id(self) -> &'static str {
+        match self { Self::Modal => "modal", Self::Tab => "tab" }
+    }
+    pub fn parse(id: &str) -> Option<Self> {
+        match id { "modal" => Some(Self::Modal), "tab" => Some(Self::Tab), _ => None }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
     pub theme: Theme,
@@ -156,6 +172,8 @@ pub struct Prefs {
     pub background_media: Option<String>,
     /// The terminal panel's width when it sits at the side.
     pub terminal_width: f32,
+    /// Whether workspace files open in a modal or as main-window tabs.
+    pub file_open_mode: FileOpenMode,
     /// The terminal panel's height when it sits at the bottom.
     pub terminal_height: f32,
     /// Terminal character size in points (independent of whole-window zoom).
@@ -658,6 +676,7 @@ impl Default for Prefs {
             language: crate::i18n::Language::English,
             terminal: TerminalPlacement::Side,
             terminal_width: 420.0,
+            file_open_mode: FileOpenMode::Modal,
             terminal_height: 264.5,
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),
@@ -804,6 +823,11 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         background_dim,
         panel_alpha,
         panel_blur,
+        file_open_mode: value
+            .get("file_open_mode")
+            .and_then(serde_json::Value::as_str)
+            .and_then(FileOpenMode::parse)
+            .unwrap_or_default(),
         terminal_width: value
             .get("terminal_width")
             .and_then(serde_json::Value::as_f64)
@@ -868,6 +892,7 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "panel_blur": prefs.panel_blur,
         "background_media": prefs.background_media,
         "terminal_width": prefs.terminal_width,
+        "file_open_mode": prefs.file_open_mode.id(),
         "terminal_height": prefs.terminal_height,
         "terminal_font_size": prefs.terminal_font_size,
         "system_prompt_override": prefs.system_prompt_override,
@@ -1170,6 +1195,21 @@ fn general(state: &State, p: &Pal) -> El {
         &crate::i18n::t("Language"),
         &crate::i18n::t("Change the language of the client's own text"),
         languages,
+    ));
+    let mut file_modes = row().key("file-open-mode").gap(4.0).center_y();
+    for (mode, label) in [(FileOpenMode::Modal, "Modal"), (FileOpenMode::Tab, "Main window tab")] {
+        file_modes = file_modes.child(chip(p, &format!("file-open-{}", mode.id()), &crate::i18n::t(label), state.prefs.file_open_mode == mode, move |s, _tx| {
+            s.prefs.file_open_mode = mode;
+            crate::settings::save_prefs(s);
+            s.touch_chrome();
+        }));
+    }
+    interface_rows.push(setting(
+        p,
+        "file-open-mode",
+        &crate::i18n::t("Open files in"),
+        &crate::i18n::t("Choose whether workspace files open in a resizable dialog or as tabs in the main window."),
+        file_modes,
     ));
     let mut placements = row().key("terminal-chips").gap(4.0).center_y();
     for placement in TerminalPlacement::ALL {
@@ -2040,6 +2080,7 @@ mod tests {
             session_surface: Surface::Solid,
             session_hex: "#101820".to_owned(),
             terminal_width: 420.0,
+            file_open_mode: FileOpenMode::Modal,
             terminal_height: 264.5,
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),

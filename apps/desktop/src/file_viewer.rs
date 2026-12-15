@@ -1,5 +1,6 @@
-//! In-app workspace file viewer: rendered Markdown & CSV tables with a source toggle, image/SVG
-//! preview, an editable `CodeEditor` with save (`Ctrl+S`), and a graceful binary placeholder.
+//! Workspace file viewer shared by the resizable modal and main-window tabs: rendered Markdown
+//! & CSV tables with a source toggle, image/SVG fitting, an editable `CodeEditor` with save
+//! (`Ctrl+S`), and a graceful binary placeholder.
 
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,26 @@ impl FileView {
     pub fn is_dirty(&self) -> bool {
         self.edit.text != self.saved_text
     }
+
+    pub fn load(cwd: &Path, rel: &str, cache: &rune::ImageCache) -> Result<Self, String> {
+        let abs = cwd.join(rel);
+        let bytes = std::fs::read(&abs).map_err(|e| format!("{rel}: {e}"))?;
+        let text = std::str::from_utf8(&bytes).ok();
+        let kind = classify(&abs, text.is_some());
+        let image = if kind == Kind::Image { Some(cache.file(&abs, 1024.0, 1.0)) } else { None };
+        let preview = matches!(kind, Kind::Markdown | Kind::Csv);
+        let saved_text = text.unwrap_or_default().to_owned();
+        Ok(Self {
+            rel: rel.to_owned(),
+            abs,
+            kind,
+            edit: TextEdit::new(saved_text.clone()),
+            saved_text,
+            preview,
+            image,
+            bytes: bytes.len(),
+        })
+    }
 }
 
 pub fn classify(path: &Path, utf8: bool) -> Kind {
@@ -47,56 +68,63 @@ pub fn classify(path: &Path, utf8: bool) -> Kind {
     }
 }
 
+fn image_cache(state: &State) -> std::sync::Arc<rune::ImageCache> {
+    state.view.media.image_cache()
+}
+
+/// Opens in the user's preferred surface (`Settings › General › Open files in`).
 pub fn open(state: &mut State, rel: &str) -> Result<(), String> {
     let cwd = state.cwd.as_deref().map(PathBuf::from).ok_or("no project open")?;
-    let abs = cwd.join(rel);
-    let bytes = std::fs::read(&abs).map_err(|e| format!("{rel}: {e}"))?;
-    let text = std::str::from_utf8(&bytes).ok();
-    let kind = classify(&abs, text.is_some());
-    let image = if kind == Kind::Image {
-        let cache = state.view.media.image_cache();
-        Some(cache.file(&abs, 1024.0, 1.0))
+    let cache = image_cache(state);
+    let view = FileView::load(&cwd, rel, &cache)?;
+    if state.prefs.file_open_mode == crate::settings::FileOpenMode::Tab {
+        if let Some(at) = state.open_files.iter().position(|v| v.rel == rel) {
+            state.active_file = Some(at);
+        } else {
+            state.open_files.push(view);
+            state.active_file = Some(state.open_files.len() - 1);
+        }
+        state.file_view = None;
+        state.git_panel.diff = None;
     } else {
-        None
-    };
-    let preview = matches!(kind, Kind::Markdown | Kind::Csv);
-    state.file_view = Some(FileView {
-        rel: rel.to_owned(),
-        abs,
-        kind,
-        saved_text: text.unwrap_or_default().to_owned(),
-        edit: TextEdit::new(text.unwrap_or_default()),
-        preview,
-        image,
-        bytes: bytes.len(),
-    });
+        state.file_view = Some(view);
+    }
     state.touch_chrome();
     Ok(())
 }
 
-pub fn save(state: &mut State) {
-    let Some(view) = state.file_view.as_mut() else { return };
-    if !view.is_dirty() || matches!(view.kind, Kind::Image | Kind::Binary) {
-        return;
-    }
+fn write_back(view: &mut FileView) -> Result<(), String> {
     let tmp = view.abs.with_extension("pi-rune-edit.tmp");
-    let result = std::fs::write(&tmp, view.edit.text.as_bytes()).and_then(|()| std::fs::rename(&tmp, &view.abs));
-    match result {
-        Ok(()) => {
-            view.saved_text = view.edit.text.clone();
-            let rel = view.rel.clone();
-            crate::git_panel::refresh(state);
-            state.note_said("File saved", rel);
-        }
-        Err(err) => state.note_fault(format!("save: {err}"), None),
+    std::fs::write(&tmp, view.edit.text.as_bytes())
+        .and_then(|()| std::fs::rename(&tmp, &view.abs))
+        .map_err(|e| format!("save: {e}"))?;
+    view.saved_text = view.edit.text.clone();
+    Ok(())
+}
+
+pub fn save(state: &mut State) {
+    let in_tab = state.active_file.is_some();
+    let saved = if in_tab {
+        state.active_file.and_then(|i| state.open_files.get_mut(i)).and_then(|view| {
+            if !view.is_dirty() || matches!(view.kind, Kind::Image | Kind::Binary) { return None; }
+            Some((view.rel.clone(), write_back(view)))
+        })
+    } else {
+        state.file_view.as_mut().and_then(|view| {
+            if !view.is_dirty() || matches!(view.kind, Kind::Image | Kind::Binary) { return None; }
+            Some((view.rel.clone(), write_back(view)))
+        })
+    };
+    if let Some((rel, Ok(()))) = saved {
+        crate::git_panel::refresh(state);
+        state.note_said("File saved", rel);
+    } else if let Some((_, Err(err))) = saved {
+        state.note_fault(err, None);
     }
     state.touch_chrome();
 }
 
-pub fn body(state: &State, p: &Pal) -> El {
-    let Some(view) = state.file_view.as_ref() else {
-        return el().w_full().h_full();
-    };
+pub fn body(view: &FileView, p: &Pal) -> El {
     let kit = opencode_ui::palette::kit(p);
     let src = view.edit.text.as_str();
     match view.kind {
@@ -156,6 +184,7 @@ pub fn body(state: &State, p: &Pal) -> El {
                     }
                     grid = grid.child(line);
                 }
+                // Horizontal + vertical scrolling so wide CSVs never push past the window.
                 col()
                     .key("file-csv-preview")
                     .w_full()
@@ -189,8 +218,12 @@ pub fn body(state: &State, p: &Pal) -> El {
     }
 }
 
-pub fn header_actions(state: &State, p: &Pal) -> Vec<El> {
-    let Some(view) = state.file_view.as_ref() else { return Vec::new() };
+pub fn toggle_preview(view: &mut FileView) {
+    view.preview = !view.preview;
+}
+
+/// Preview/Source toggle + Save button for a given open view.
+pub fn header_actions(view: &FileView, p: &Pal) -> Vec<El> {
     let mut out = Vec::new();
     if matches!(view.kind, Kind::Markdown | Kind::Csv) {
         let preview = view.preview;
@@ -206,8 +239,10 @@ pub fn header_actions(state: &State, p: &Pal) -> Vec<El> {
                 .hover(p.hover)
                 .hit()
                 .on_press(|s: &mut State| {
-                    if let Some(v) = s.file_view.as_mut() {
-                        v.preview = !v.preview;
+                    if let Some(i) = s.active_file {
+                        if let Some(v) = s.open_files.get_mut(i) { toggle_preview(v); }
+                    } else if let Some(v) = s.file_view.as_mut() {
+                        toggle_preview(v);
                     }
                     s.touch_chrome();
                 })

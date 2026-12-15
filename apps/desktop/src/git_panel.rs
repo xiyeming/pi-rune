@@ -275,6 +275,10 @@ pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> Option<bool> {
         return Some(true);
     }
     if ev.key == Key::Escape {
+        if state.active_file.is_some() {
+            close_active_tab(state);
+            return Some(true);
+        }
         if state.file_view.is_some() {
             state.file_view = None;
             state.touch_chrome();
@@ -566,13 +570,30 @@ fn viewer_modal(
         .children(children)
 }
 
+pub fn close_active_tab(state: &mut State) {
+    let Some(at) = state.active_file else { return };
+    if at < state.open_files.len() {
+        state.open_files.remove(at);
+    }
+    state.active_file = match (state.open_files.len(), at) {
+        (0, _) => None,
+        (len, i) if i >= len => Some(len - 1),
+        (_, i) => Some(i),
+    };
+    state.touch_chrome();
+}
+
 pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     if let Some(view) = state.file_view.as_ref() {
         let pal = crate::view::palette();
         let p = &*pal;
         let win = cx.layout_size("window").unwrap_or([1100.0, 760.0]);
+        let [def_w, def_h] = [(win[0] * 0.74).clamp(520.0, 960.0), (win[1] * 0.78).clamp(340.0, 720.0)];
+        let [w, h] = state.viewer_size.unwrap_or([def_w, def_h]);
+        let w = w.clamp(420.0, (win[0] - 24.0).max(420.0));
+        let h = h.clamp(280.0, (win[1] - 24.0).max(280.0));
         let title = if view.is_dirty() { format!("{} •", view.rel) } else { view.rel.clone() };
-        let mut actions = crate::file_viewer::header_actions(state, p);
+        let mut actions = crate::file_viewer::header_actions(view, p);
         actions.push(
             row()
                 .key("file-view-close")
@@ -589,9 +610,10 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         );
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
             .key("file-view-card")
-            .role("dialog")
-            .label(title.clone())
-            .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.file_view = None; s.touch_chrome(); })
+            .w(w)
+            .h(h)
+            .border(1.0, p.border)
+            .clip_rounded(12.0)
             .child(
                 row()
                     .key("file-view-head")
@@ -604,15 +626,63 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                     .child(text(title).font(UI_MED).color(p.text).grow(1.0).shrink().truncate_fade())
                     .children(actions),
             )
-            .child(col().key("file-view-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(state, p)));
-        let children = sized_modal("file-view-modal", p, DialogSize::XLarge, Fit::Fixed, win, card);
+            .child(
+                col()
+                    .key("file-view-body")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .child(crate::file_viewer::body(view, p))
+                    .child(
+                        // Bottom-right resize grip (also the bottom edge stays inside the window).
+                        row()
+                            .key("file-view-resize")
+                            .w_full()
+                            .h(10.0)
+                            .justify_end()
+                            .child(
+                                el()
+                                    .w(18.0)
+                                    .h(10.0)
+                                    .fill(p.border)
+                                    .hover(p.accent)
+                                    .hit()
+                                    .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+                                        tx.instant();
+                                        let max_w = (win[0] - 24.0).max(420.0);
+                                        let max_h = (win[1] - 24.0).max(280.0);
+                                        match d.phase {
+                                            rune::Phase::Down => {
+                                                let cur = s.viewer_size.unwrap_or([w, h]);
+                                                s.viewer_drag_start = Some(cur);
+                                            }
+                                            rune::Phase::Move => {
+                                                if let Some([w0, h0]) = s.viewer_drag_start {
+                                                    s.viewer_size = Some([
+                                                        (w0 + d.dx).clamp(420.0, max_w),
+                                                        (h0 + d.dy).clamp(280.0, max_h),
+                                                    ]);
+                                                    s.touch_chrome();
+                                                }
+                                            }
+                                            rune::Phase::Up => s.viewer_drag_start = None,
+                                        }
+                                    }),
+                            ),
+                    ),
+            );
+        let _ = state;
         return Some(
             col()
                 .key("file-view-overlay")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .children(children),
+                .fill(p.bg_deep.alpha(0.45))
+                .justify_center()
+                .center_y()
+                .child(card),
         );
     }
     if let Some(doc) = state.git_panel.source.as_ref() {

@@ -160,6 +160,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // it, as the reference's panel-sized settings screen does.
     let panel_body = if state.settings_page.is_some() {
         crate::settings::view(state, p, win)
+    } else if let Some(at) = state.active_file.filter(|&i| i < state.open_files.len()) {
+        file_tab_workspace(state, p, at)
     } else {
         col()
             .key("session-column")
@@ -728,6 +730,74 @@ fn relative(at: std::time::SystemTime) -> String {
 /// `timeline_area` pins this inside a 48 pt band (`--session-header-height`) with the panel's top
 /// corners, so it has to be exactly header-shaped: one row, 48 tall, 16 in from the sides.
 /// The welcome page: what this window is, and the three ways to start.
+/// Main-window file tabs (`Settings › General › Open files in: Main window tab`).
+fn file_tab_workspace(state: &State, p: &Pal, active: usize) -> El {
+    let view = &state.open_files[active];
+    let mut strip = row().key("file-tab-strip").w_full().h(34.0).px(8.0).gap(4.0).center_y();
+    for (i, file) in state.open_files.iter().enumerate() {
+        let on = i == active;
+        let name = file.rel.rsplit('/').next().unwrap_or(&file.rel).to_owned();
+        let title = if file.is_dirty() { format!("{name} •") } else { name };
+        strip = strip.child(
+            row()
+                .key(format!("file-tab-{i}"))
+                .h(26.0)
+                .pl(10.0)
+                .pr(4.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if on { p.layer2 } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.5))
+                .hit()
+                .on_press(move |s: &mut State| {
+                    s.active_file = Some(i);
+                    s.touch_chrome();
+                })
+                .child(text(title).font(if on { opencode_ui::style::UI_MED } else { UI }).color(if on { p.text } else { p.muted }))
+                .child(
+                    text("×")
+                        .font(UI)
+                        .color(p.faint)
+                        .px(4.0)
+                        .radius(4.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(move |s: &mut State| {
+                            if i < s.open_files.len() {
+                                s.open_files.remove(i);
+                                s.active_file = match (s.open_files.len(), s.active_file) {
+                                    (0, _) => None,
+                                    (len, Some(cur)) if cur >= len => Some(len - 1),
+                                    (_, cur) => cur,
+                                };
+                                s.touch_chrome();
+                            }
+                        }),
+                ),
+        );
+    }
+    let mut actions = crate::file_viewer::header_actions(view, p);
+    let head = row()
+        .key("file-tab-head")
+        .w_full()
+        .h(32.0)
+        .pl(12.0)
+        .pr(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(text(view.rel.clone()).font(UI).color(p.muted).grow(1.0).shrink().truncate_fade())
+        .children(actions.drain(..));
+    col()
+        .key("file-tab-workspace")
+        .w_full()
+        .h_full()
+        .child(strip)
+        .child(rune::el().w_full().h(0.5).fill(p.border))
+        .child(head)
+        .child(col().key("file-tab-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(view, p)))
+}
+
 pub fn welcome(state: &State, p: &Pal) -> El {
     // The recent list: a row per project with its folder, name, path and a quiet arrow — the
     // same row grammar as the sidebar, so the home page reads as part of the same app.
