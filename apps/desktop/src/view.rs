@@ -758,6 +758,8 @@ fn file_tab_workspace(state: &State, p: &Pal, active: usize) -> El {
         .key("file-tab-workspace")
         .w_full()
         .h_full()
+        .shrink()
+        .min_h(0.0)
         .child(head)
         .child(rune::el().w_full().h(0.5).fill(p.border))
         .child(col().key("file-tab-body").w_full().grow(1.0).shrink().min_h(0.0).child(crate::file_viewer::body(view, p, state)))

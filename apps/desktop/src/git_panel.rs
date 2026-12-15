@@ -612,6 +612,8 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
             .key("file-view-card")
             .w(w)
             .h(h)
+            .shrink()
+            .min_h(0.0)
             .border(1.0, p.border)
             .clip_rounded(12.0)
             .child(

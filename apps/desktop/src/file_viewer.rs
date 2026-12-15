@@ -134,6 +134,8 @@ fn code_surface(view: &FileView, p: &Pal, state: &State, content: El) -> El {
         .key("file-code-surface")
         .w_full()
         .h_full()
+        .shrink()
+        .min_h(0.0)
         .fill(base.alpha(state.prefs.code_alpha))
         .child(content);
     if state.prefs.code_blur > 0.5 {
@@ -228,6 +230,8 @@ pub fn body(view: &FileView, p: &Pal, state: &State) -> El {
             .key("file-code-editor")
             .w_full()
             .h_full()
+            .shrink()
+            .min_h(0.0)
             .padding(6.0)
             .child(
                 {
