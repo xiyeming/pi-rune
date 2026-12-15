@@ -1097,19 +1097,6 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
         // it sits here, so the click that closed it is the click that opens it.
         head = head
             .child(sidebar_toggle(state, p, narrow))
-            .child(
-                rune::el()
-                    .key("git-panel-toggle")
-                    .w(26.0)
-                    .h(26.0)
-                    .radius(6.0)
-                    .fill(if state.git_panel.open { p.row_active.alpha(0.5) } else { rune::Color::TRANSPARENT })
-                    .hover(p.hover)
-                    .hit()
-                    .center_y()
-                    .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 15.0).color(if state.git_panel.open { p.text } else { p.icon_muted }))
-                    .on_press(|s: &mut State| crate::git_panel::toggle(s)),
-            )
             .child(crate::project_ui::chip(state, p).shrink().min_w(0.0));
     }
     head = head.child(dot);
@@ -1132,7 +1119,8 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
                 el().size(0.0, 0.0)
             })
             .child(status_chips(state, p))
-            .child(context_meter(state, p));
+            .child(context_meter(state, p))
+            .child(right_sidebar_toggle(state, p));
     } else {
         head = head
             .children(title.map(|title| {
@@ -1145,6 +1133,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(el().grow(1.0))
             .child(context_meter(state, p))
             .child(status_chips(state, p))
+            .child(right_sidebar_toggle(state, p))
             .child(if queued > 0 {
                 text(format!("{queued} queued")).font(UI).color(p.muted)
             } else {
@@ -1292,6 +1281,33 @@ fn session_sort_button(state: &State, p: &Pal) -> El {
 /// glyph, filled when the list is open and outlined when it is closed. It is the same control in
 /// the aside's header and in the head of a window without an aside, so the click that closes the
 /// list is the click that opens it again.
+/// Collapses or expands the right-hand Files & Git panel, mirroring the left sidebar toggle.
+fn right_sidebar_toggle(state: &State, p: &Pal) -> El {
+    let open = state.git_panel.open;
+    let glyph = if open {
+        &rune_theme_opencode::icons::LAYOUT_RIGHT_FULL
+    } else {
+        &rune_theme_opencode::icons::LAYOUT_RIGHT
+    };
+    let tip = crate::i18n::t(if open { "Collapse the side panel" } else { "Show the side panel" });
+    el()
+        .key("right-sidebar-toggle")
+        .role("button")
+        .label(tip.clone())
+        .help(tip)
+        .size(28.0, 28.0)
+        .radius(6.0)
+        .center()
+        .fill(if open { p.row_active.alpha(0.35) } else { rune::Color::TRANSPARENT })
+        .hover(p.hover)
+        .hit()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            crate::git_panel::toggle(s);
+        })
+        .child(rune::icon(glyph, 16.0).color(if open { p.text } else { p.icon_muted }))
+}
+
 fn sidebar_toggle(state: &State, p: &Pal, narrow: bool) -> El {
     let open = if narrow { state.sidebar_open } else { !state.sidebar_collapsed };
     let glyph = if open {

@@ -110,6 +110,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Session", "会话"),
     ("Open files in", "文件打开方式"),
     ("Code background", "代码 / 文件背景"),
+    ("Collapse the side panel", "收起右侧面板"),
+    ("Show the side panel", "展开右侧面板"),
     ("New file…", "新建文件…"),
     ("New folder…", "新建文件夹…"),
     ("New file", "新建文件"),
