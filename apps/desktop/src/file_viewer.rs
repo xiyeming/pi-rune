@@ -124,19 +124,22 @@ pub fn save(state: &mut State) {
     state.touch_chrome();
 }
 
-fn code_surface(view: &FileView, p: &Pal, state: &State, content: El) -> El {
-    let base = if state.prefs.code_follow_theme {
+fn code_base(state: &State, p: &Pal) -> rune::Color {
+    if state.prefs.code_follow_theme {
         p.bg_base
     } else {
         crate::settings::parse_hex(&state.prefs.code_hex).unwrap_or(p.bg_base)
-    };
+    }
+}
+
+fn code_surface(view: &FileView, p: &Pal, state: &State, content: El) -> El {
     let mut surface = col()
         .key("file-code-surface")
         .w_full()
         .h_full()
         .shrink()
         .min_h(0.0)
-        .fill(base.alpha(state.prefs.code_alpha))
+        .fill(rune::Color::TRANSPARENT)
         .child(content);
     if state.prefs.code_blur > 0.5 {
         surface = surface.backdrop_blur(state.prefs.code_blur);
@@ -146,7 +149,15 @@ fn code_surface(view: &FileView, p: &Pal, state: &State, content: El) -> El {
 }
 
 pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -> El {
-    let kit = opencode_ui::palette::kit(p);
+    // `CodeEditor` fills its gutter with `layer1` and its code pane with `bg_base`; hand it a
+    // palette whose surfaces already carry `code_alpha`, or an opaque fill hides the glass.
+    let mut code_pal = *p;
+    let alpha = state.prefs.code_alpha.clamp(0.3, 1.0);
+    let base = code_base(state, p).alpha(alpha);
+    code_pal.bg_base = base;
+    code_pal.layer1 = base;
+    code_pal.layer2 = base;
+    let kit = opencode_ui::palette::kit(&code_pal);
     let editor_h = cx.layout_size("file-code-surface").map_or(460.0, |size| (size[1] - 12.0).max(120.0));
     let src = view.edit.text.as_str();
     match view.kind {

@@ -684,7 +684,7 @@ impl Default for Prefs {
             file_open_mode: FileOpenMode::Modal,
             code_follow_theme: true,
             code_hex: "#1e1e24".to_owned(),
-            code_alpha: 0.92,
+            code_alpha: 0.70,
             code_blur: 12.0,
             terminal_height: 264.5,
             terminal_font_size: 13.0,
@@ -834,7 +834,7 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         panel_blur,
         code_follow_theme: value.get("code_follow_theme").and_then(serde_json::Value::as_bool).unwrap_or(true),
         code_hex: value.get("code_hex").and_then(serde_json::Value::as_str).unwrap_or("#1e1e24").to_owned(),
-        code_alpha: value.get("code_alpha").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.3, 1.0)).unwrap_or(0.92),
+        code_alpha: value.get("code_alpha").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.3, 1.0)).unwrap_or(0.70),
         code_blur: value.get("code_blur").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.0, 40.0)).unwrap_or(12.0),
         file_open_mode: value
             .get("file_open_mode")
@@ -1408,7 +1408,7 @@ fn appearance(state: &State, p: &Pal) -> El {
             .step(0.01)
             .width(220.0)
             .value_text(format!("{:.0}{unit}", v * if unit == "%" { 100.0 } else { 1.0 }))
-            .on_change(move |s: &mut State, val, _| { set(s, val); crate::settings::save_prefs(s); })
+            .on_change(move |s: &mut State, val, _| { set(s, val); crate::settings::save_prefs(s); s.touch_chrome(); })
             .build(&kit)
     };
     rows.push(setting(p, "code-alpha", &crate::i18n::t("Code opacity"), &crate::i18n::t("Opacity of the file and code viewer surface."), code_slider("code-alpha", state.prefs.code_alpha, 0.3..=1.0, "%", |s, v| s.prefs.code_alpha = v)));
@@ -2133,7 +2133,7 @@ mod tests {
             file_open_mode: FileOpenMode::Modal,
             code_follow_theme: true,
             code_hex: "#1e1e24".to_owned(),
-            code_alpha: 0.92,
+            code_alpha: 0.70,
             code_blur: 12.0,
             terminal_height: 264.5,
             terminal_font_size: 13.0,
