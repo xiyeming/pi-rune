@@ -881,7 +881,8 @@ fn file_tab_strip(state: &State, p: &Pal) -> El {
                         .min_w(0.0)
                         .on_wheel(move |s: &mut State, ev: rune::WheelEvent, tx: &mut Tx| {
                             let max_x = (tab_count * 120.0 - 480.0).max(0.0);
-                            let next = (s.file_tab_scroll_x + ev.dx + ev.dy).clamp(0.0, max_x);
+                            let sign = if s.prefs.invert_horizontal_scroll { -1.0 } else { 1.0 };
+                            let next = (s.file_tab_scroll_x + sign * (ev.dx + ev.dy)).clamp(0.0, max_x);
                             if (next - s.file_tab_scroll_x).abs() < 0.01 {
                                 return false;
                             }

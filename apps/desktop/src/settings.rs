@@ -174,6 +174,8 @@ pub struct Prefs {
     pub terminal_width: f32,
     /// Whether workspace files open in a modal or as main-window tabs.
     pub file_open_mode: FileOpenMode,
+    /// Inverts horizontal wheel / trackpad direction on horizontal tab strips.
+    pub invert_horizontal_scroll: bool,
     /// Whether the code/file viewer follows the light/dark theme or uses `code_hex`.
     pub code_follow_theme: bool,
     pub code_hex: String,
@@ -712,6 +714,7 @@ impl Default for Prefs {
             terminal: TerminalPlacement::Side,
             terminal_width: 420.0,
             file_open_mode: FileOpenMode::Modal,
+            invert_horizontal_scroll: false,
             code_follow_theme: true,
             code_hex: "#1e1e24".to_owned(),
             code_alpha: 0.70,
@@ -870,6 +873,7 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         effect_speed: value.get("effect_speed").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.0, 3.0)).unwrap_or(1.0),
         effect_intensity: value.get("effect_intensity").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.1, 1.5)).unwrap_or(1.0),
         code_blur: value.get("code_blur").and_then(serde_json::Value::as_f64).map(|v| (v as f32).clamp(0.0, 40.0)).unwrap_or(12.0),
+        invert_horizontal_scroll: value.get("invert_horizontal_scroll").and_then(serde_json::Value::as_bool).unwrap_or(false),
         file_open_mode: value
             .get("file_open_mode")
             .and_then(serde_json::Value::as_str)
@@ -940,6 +944,7 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "background_media": prefs.background_media,
         "terminal_width": prefs.terminal_width,
         "file_open_mode": prefs.file_open_mode.id(),
+        "invert_horizontal_scroll": prefs.invert_horizontal_scroll,
         "code_follow_theme": prefs.code_follow_theme,
         "code_hex": prefs.code_hex,
         "code_alpha": prefs.code_alpha,
@@ -1257,6 +1262,21 @@ fn general(state: &State, p: &Pal) -> El {
             s.touch_chrome();
         }));
     }
+    let mut invert_chips = row().key("invert-h-scroll").gap(4.0).center_y();
+    for on in [false, true] {
+        invert_chips = invert_chips.child(chip(p, &format!("invert-h-scroll-{on}"), &crate::i18n::t(if on { "Inverted" } else { "Natural" }), state.prefs.invert_horizontal_scroll == on, move |s, _tx| {
+            s.prefs.invert_horizontal_scroll = on;
+            crate::settings::save_prefs(s);
+            s.touch_chrome();
+        }));
+    }
+    interface_rows.push(setting(
+        p,
+        "invert-h-scroll",
+        &crate::i18n::t("Horizontal wheel direction"),
+        &crate::i18n::t("Invert horizontal wheel scrolling on the file and terminal tab strips."),
+        invert_chips,
+    ));
     interface_rows.push(setting(
         p,
         "file-open-mode",
@@ -2187,6 +2207,7 @@ mod tests {
             session_hex: "#101820".to_owned(),
             terminal_width: 420.0,
             file_open_mode: FileOpenMode::Modal,
+            invert_horizontal_scroll: false,
             code_follow_theme: true,
             code_hex: "#1e1e24".to_owned(),
             code_alpha: 0.70,

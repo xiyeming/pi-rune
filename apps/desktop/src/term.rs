@@ -597,7 +597,8 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
         .scroll_xy()
         .on_wheel(move |s: &mut crate::state::State, ev: rune::WheelEvent, tx: &mut rune::Tx| {
             // Horizontal wheel / trackpad swipe (`dx`), or Shift+wheel (`dy`), scrolls the strip.
-            let delta = if ev.dx.abs() >= 0.01 { ev.dx } else { ev.dy };
+            let sign = if s.prefs.invert_horizontal_scroll { -1.0 } else { 1.0 };
+            let delta = sign * if ev.dx.abs() >= 0.01 { ev.dx } else { ev.dy };
             if delta.abs() < 0.01 {
                 return false;
             }
