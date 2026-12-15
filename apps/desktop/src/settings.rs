@@ -9,7 +9,7 @@
 use opencode_ui::palette::Pal;
 use rune_kit::Hsv;
 use opencode_ui::widgets;
-use rune::{El, Tx, col, row, rule, text};
+use rune::{El, Tx, col, el, row, rule, text};
 
 use crate::state::State;
 
@@ -1006,56 +1006,86 @@ thread_local! {
 ///
 /// A rail needs room the session column does not have, so the pages ride a top bar here — the
 /// reference's own compact layout under 800 pt (`shell.rs`): Back, then the pages as a row.
-pub fn view(state: &State, p: &Pal, win: [f32; 2]) -> El {
+pub fn view(state: &State, p: &Pal, win: [f32; 2], show_rail: bool) -> El {
     CARD_ALPHA.with(|slot| slot.set(state.prefs.panel_alpha.clamp(PANEL_ALPHA_MIN, 1.0)));
     let page = state.settings_page.unwrap_or(Page::General);
     let _ = win;
 
-    // The reference's compact header: Back on the left, the page menu on the right. Six page
-    // names in a 636 pt column do not fit, and a menu always does.
-    let tabs = row().key("settings-tabs").w_full().gap(8.0).center_y().child(
-        row()
-            .key("settings-back")
-            .role("button")
-            .label(crate::i18n::t("Back"))
-            .h(28.0)
-            .px(8.0)
-            .gap(8.0)
-            .radius(6.0)
-            .center_y()
-            .hover(p.hover)
-            .hit()
-            .on_press(|s: &mut State, _tx: &mut Tx| close(s))
-            .child(rune::icon(&rune_theme_opencode::icons::ARROW_LEFT, 16.0).color(p.icon_muted))
-            .child(text(crate::i18n::t("Back")).font(opencode_ui::style::UI).color(p.muted)),
-    );
-    let tabs = tabs
-        .child(rune::el().grow(1.0))
+    let head = col()
+        .key("settings-head")
+        .w_full()
         .child(
             row()
-                .key("settings-page-menu")
-                .role("button")
-                .label(format!("{}: {}", crate::i18n::t("Page"), page.label()))
-                .h(28.0)
-                .px(8.0)
-                .gap(8.0)
-                .radius(6.0)
+                .key("settings-tabs")
+                .w_full()
+                .h(42.0)
+                .px(12.0)
+                .gap(10.0)
                 .center_y()
-                .hover(p.hover)
-                .hit()
-                .on_press(|s: &mut State, tx: &mut Tx| open_pages(s, tx))
-                .child(rune::icon(page.glyph(), 14.0).color(p.icon_muted))
+                .child(
+                    row()
+                        .key("settings-back")
+                        .role("button")
+                        .label(crate::i18n::t("Back"))
+                        .h(28.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .center_y()
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(|s: &mut State, _tx: &mut Tx| close(s))
+                        .child(rune::icon(&rune_theme_opencode::icons::ARROW_LEFT, 16.0).color(p.icon_muted))
+                        .child(text(crate::i18n::t("Back")).font(opencode_ui::style::UI).color(p.muted)),
+                )
+                .child(el().w(1.0).h(14.0).fill(p.border))
                 .child(
                     text(crate::i18n::t(page.label()))
                         .font(opencode_ui::style::UI_MED)
                         .color(p.text),
                 )
-                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 12.0).color(p.icon_muted)),
+                .child(el().grow(1.0)),
         );
 
-    // One row: Back and the pages. The active tab names the page, so a heading under it would say
-    // it twice — the sections below carry their own titles.
-    let head = col().key("settings-head").w_full().padding(12.0).child(tabs);
+    // Narrow windows and a collapsed sidebar hide the left rail, so pages become a horizontal
+    // strip under the header instead of a dropdown menu.
+    let head = if show_rail {
+        head
+    } else {
+        let mut chips = row().key("settings-pages-inline").gap(4.0).px(12.0).pb(8.0).center_y();
+        for each in Page::ALL {
+            let active = each == page;
+            chips = chips.child(
+                row()
+                    .key(format!("settings-inline-{}", each.label().to_ascii_lowercase()))
+                    .role("button")
+                    .label(crate::i18n::t(each.label()))
+                    .h(28.0)
+                    .px(10.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if active { p.row_active.alpha(0.45) } else { rune::Color::TRANSPARENT })
+                    .hover(p.hover.alpha(0.45))
+                    .hit()
+                    .on_press(move |s: &mut State, _tx: &mut Tx| open(s, each))
+                    .child(rune::icon(each.glyph(), 14.0).color(if active { p.text } else { p.icon_muted }))
+                    .child(
+                        text(crate::i18n::t(each.label()))
+                            .font(if active { opencode_ui::style::UI_MED } else { opencode_ui::style::UI })
+                            .color(if active { p.text } else { p.muted }),
+                    ),
+            );
+        }
+        head.child(
+            col()
+                .key("settings-pages-scroll")
+                .w_full()
+                .h(36.0)
+                .scroll_xy()
+                .child(chips),
+        )
+    };
 
     let body = col()
         .key("settings-page")
@@ -1078,29 +1108,98 @@ pub fn view(state: &State, p: &Pal, win: [f32; 2]) -> El {
         col().key("settings-column").w_full().items_center().child(body),
     );
 
-    col().key("settings-screen").w_full().h_full().child(head).child(scroller)
+    col()
+        .key("settings-screen")
+        .w_full()
+        .h_full()
+        .child(head)
+        .child(rune::el().w_full().h(0.5).fill(p.border))
+        .child(scroller)
 }
 
-/// The page picker behind the header's menu button.
-pub fn open_pages(state: &mut State, tx: &mut Tx) {
-    use opencode_ui::popup::{self, Item, Menu};
-    let current = state.settings_page.unwrap_or(Page::General);
-    let mut menu = Menu::new("Settings");
-    for page in Page::ALL {
-        // The id stays the English page name; only what is drawn is translated.
-        menu = menu.item(
-            Item::new(page.label(), crate::i18n::t(page.label())).checked(page == current),
+/// The settings page rail, drawn where the session list normally sits: same card surface and
+/// live width as the sidebar, with one row per page.
+pub fn rail(state: &State, p: &Pal) -> El {
+    let page = state.settings_page.unwrap_or(Page::General);
+    let (surface, blur) = panel_look(&state.prefs, p.bg_base);
+    let mut card = col()
+        .key("settings-rail")
+        .live_width(&state.sidebar_w_live)
+        .h_full()
+        .radius(10.0)
+        .border(1.0, p.border)
+        .fill(surface)
+        .clip_soft(10.0);
+    if blur > 0.0 {
+        card = card.backdrop_blur(blur);
+    }
+    let mut pages = col().key("settings-rail-pages").w_full().gap(2.0);
+    for each in Page::ALL {
+        let active = each == page;
+        pages = pages.child(
+            row()
+                .key(format!("settings-rail-{}", each.label().to_ascii_lowercase()))
+                .role("button")
+                .label(crate::i18n::t(each.label()))
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .gap(10.0)
+                .radius(7.0)
+                .center_y()
+                .fill(if active { p.row_active.alpha(0.45) } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.45))
+                .hit()
+                .on_press(move |s: &mut State, _tx: &mut Tx| open(s, each))
+                .child(
+                    rune::icon(each.glyph(), 16.0)
+                        .color(if active { p.text } else { p.icon_muted }),
+                )
+                .child(
+                    text(crate::i18n::t(each.label()))
+                        .font(if active { opencode_ui::style::UI_MED } else { opencode_ui::style::UI })
+                        .color(if active { p.text } else { p.muted }),
+                ),
         );
     }
-    popup::open_drawn(state, menu, rune::PopupAnchor::Key("settings-page-menu".into()), tx, |s, picked, _tx| {
-        if let Some(picked) = picked
-            && let Some(page) = Page::ALL
-                .into_iter()
-                .find(|page| page.label() == picked || crate::i18n::t(page.label()) == picked)
-        {
-            open(s, page);
-        }
-    });
+    card.padding(8.0)
+        .gap(8.0)
+        .child(
+            row()
+                .key("settings-rail-head")
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 16.0).color(p.icon_muted))
+                .child(text(crate::i18n::t("Settings")).font(opencode_ui::style::UI_MED).color(p.text)),
+        )
+        .child(pages)
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("settings-rail-back")
+                .role("button")
+                .label(crate::i18n::t("Back"))
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .gap(8.0)
+                .radius(6.0)
+                .center_y()
+                .hover(p.hover.alpha(0.45))
+                .hit()
+                .on_press(|s: &mut State, _tx: &mut Tx| close(s))
+                .child(rune::icon(&rune_theme_opencode::icons::ARROW_LEFT, 16.0).color(p.icon_muted))
+                .child(text(crate::i18n::t("Back")).font(opencode_ui::style::UI).color(p.muted)),
+        )
+        .child(
+            text(format!("pi-rune {}", env!("CARGO_PKG_VERSION")))
+                .font(opencode_ui::widgets::LABEL)
+                .color(p.faint)
+                .pl(8.0),
+        )
 }
 
 /// A section: its title over its card.

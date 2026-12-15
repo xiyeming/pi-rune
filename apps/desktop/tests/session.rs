@@ -1424,10 +1424,10 @@ fn the_settings_screen_replaces_the_shell_and_has_its_three_pages() {
     let rt = runtime_home(state);
 
     assert!(rt.presented("settings-screen").is_some(), "the settings screen");
-    // The swimlane stays: settings takes the session column, not the window.
-    assert!(rt.presented("sidebar").is_some(), "the session list is still there");
-    assert!(rt.presented("sidebar-settings").is_some());
-    assert!(rt.presented("settings-page-menu").is_some(), "pages ride a menu");
+    // The rail takes the sidebar position: no dropdown, pages listed down the left.
+    assert!(rt.presented("settings-rail").is_some(), "pages live in the sidebar position");
+    assert!(rt.presented("settings-rail-general").is_some());
+    assert!(rt.presented("settings-page-menu").is_none(), "no dropdown menu");
     assert!(rt.presented("settings-back").is_some());
     // …and the session column is the settings page, not a timeline and composer.
     assert!(rt.presented("composer-dock").is_none(), "no composer under settings");
@@ -1465,7 +1465,7 @@ fn each_settings_page_shows_its_own_controls() {
     let mut state = project_state();
     state.settings_page = Some(pi_client_desktop::settings::Page::Projects);
     let rt = runtime_home(state);
-    assert!(rt.presented("settings-page-menu").is_some());
+    assert!(rt.presented("settings-rail-projects").is_some());
     assert!(texts(&rt).contains("Add a project"), "{}", texts(&rt));
 
     let mut state = project_state();

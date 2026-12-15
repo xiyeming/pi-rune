@@ -186,7 +186,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // Settings takes the session column, not the window: the swimlane keeps its sessions beside
     // it, as the reference's panel-sized settings screen does.
     let panel_body = if state.settings_page.is_some() {
-        crate::settings::view(state, p, win)
+        crate::settings::view(state, p, win, aside)
     } else if let Some(at) = state.active_file.filter(|&i| i < state.open_files.len()) {
         file_tab_workspace(state, p, at, cx)
     } else {
@@ -343,7 +343,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         // Two cards side by side, not one card with a seam: the inset that separates them from
         // the window is the same 8 pt that separates them from each other.
         .gap(SHELL_INSET)
-        .children(aside.then(|| sidebar(state, p, Some(sidebar_max))))
+        .children(aside.then(|| {
+            if state.settings_page.is_some() {
+                crate::settings::rail(state, p)
+            } else {
+                sidebar(state, p, Some(sidebar_max))
+            }
+        }))
         .child(panel.grow(1.0).shrink().min_w(0.0))
         .children(side_open.then(|| crate::git_panel::panel(state, p, side_max)))
         .children(
