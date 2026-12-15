@@ -312,6 +312,48 @@ pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<
     merged
 }
 
+
+/// Aggregates leaf blocks into the reference's map buckets (`plugins/context/tab_charts.js`).
+fn map_buckets(blocks: &[Block], denom: u64) -> Vec<Block> {
+    let mut groups: BTreeMap<&'static str, (String, Category, u64)> = BTreeMap::new();
+    let mut small_sum = 0u64;
+    for b in blocks.iter().filter(|b| b.category != Category::Free && b.tokens > 0) {
+        if b.tokens * 1000 / denom.max(1) < 18 {
+            small_sum += b.tokens;
+            continue;
+        }
+        let (key, label, cat) = match b.category {
+            Category::ToolCalls => ("catalog", crate::i18n::t("Tool catalog"), Category::ToolCalls),
+            Category::System if b.label.contains("Skill") => ("skills", crate::i18n::t("Skills"), Category::System),
+            Category::System if b.label.starts_with("AGENTS.md") => {
+                if b.label.contains("global") {
+                    ("agents_global", crate::i18n::t("AGENTS.md (global)"), Category::System)
+                } else {
+                    ("agents_local", crate::i18n::t("AGENTS.md (project)"), Category::System)
+                }
+            }
+            Category::System if b.label.contains("MCP") => ("mcp", crate::i18n::t("MCP instructions"), Category::System),
+            Category::System => ("system", crate::i18n::t("System"), Category::System),
+            Category::ToolResults => ("results", crate::i18n::t("Tool results"), Category::ToolResults),
+            Category::Files => ("files", crate::i18n::t("Files"), Category::Files),
+            Category::Images => ("images", crate::i18n::t("Images"), Category::Images),
+            Category::Conversation => ("chat", crate::i18n::t("Messages"), Category::Conversation),
+            Category::Free => unreachable!(),
+        };
+        let entry = groups.entry(key).or_insert((label, cat, 0));
+        entry.2 += b.tokens;
+    }
+    let mut out: Vec<Block> = groups
+        .into_values()
+        .map(|(label, category, tokens)| Block { label, detail: String::new(), category, tokens })
+        .collect();
+    if small_sum > 0 {
+        out.push(Block { label: crate::i18n::t("Other"), detail: String::new(), category: Category::System, tokens: small_sum });
+    }
+    out.sort_by_key(|b| std::cmp::Reverse(b.tokens));
+    out
+}
+
 /// A rectangle in a squarified treemap (`x, y, w, h`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tile {
@@ -631,29 +673,58 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let blocks = build_blocks(state, used, window);
     let totals = category_totals(&blocks);
 
-    // Squarified treemap over content + free space inside a fixed 210 pt canvas.
+    // Reference `getMapLayout`: 96 pt horizontal strip of category buckets (<1.8% -> Other),
+    // plus the remaining free-space tile at the right edge; 1 pt moat, 2-4 pt corner radius.
     let canvas_w = w - 36.0;
-    let canvas_h = 150.0;
-    let items: Vec<(usize, u64)> = blocks.iter().enumerate().map(|(i, b)| (i, b.tokens)).collect();
-    let tiles = squarify(&items, canvas_w, canvas_h);
+    let canvas_h = 96.0;
+    let buckets = map_buckets(&blocks, used.max(1));
+    let free_tokens = window.saturating_sub(used);
+    let free_share = if window > 0 { free_tokens as f32 / window as f32 } else { 0.0 };
+    let free_w = if free_share >= 0.015 { canvas_w * free_share } else { 0.0 };
+    let known_w = (canvas_w - free_w).max(40.0);
+    let items: Vec<(usize, u64)> = buckets.iter().enumerate().map(|(i, b)| (i, b.tokens)).collect();
+    let tiles = squarify(&items, known_w, canvas_h);
     let mut canvas = el().key("usage-treemap").w_full().h(canvas_h).clip_rounded(4.0);
     for tile in tiles {
-        let b = &blocks[tile.index];
+        let b = &buckets[tile.index];
         let tint = b.category.color(p);
         let tw = (tile.w - 2.0).max(2.0);
         let th = (tile.h - 2.0).max(2.0);
+        let rad = (tw.min(th) * 0.45).clamp(2.0, 4.0);
+        let share = b.tokens as f64 / used.max(1) as f64 * 100.0;
         canvas = canvas.child(
             col()
                 .key(format!("tm-tile-{}", tile.index))
-                .absolute(tile.x, tile.y)
+                .absolute(tile.x + 1.0, tile.y + 1.0)
                 .w(tw)
                 .h(th)
-                .fill(if b.category == Category::Free { p.layer1 } else { tint.alpha(if b.category == Category::ToolResults { 0.30 } else { 0.40 }) })
-                .border(1.0, tint.alpha(0.55))
+                .radius(rad)
+                .fill(tint.alpha(0.22))
+                .border(1.0, tint.alpha(0.45))
+                .padding(7.0)
+                .child(text(b.label.clone()).font(UI_MED).color(p.text).truncate_fade())
+                .child(el().grow(1.0))
+                .children((tw >= 48.0 && th >= 42.0).then(|| {
+                    row().gap(6.0).center_y()
+                        .child(text(format!("{share:.0}%")).font(UI_MED).color(p.text))
+                        .child(text(fmt_tokens(b.tokens)).font(LABEL).color(p.muted))
+                })),
+        );
+    }
+    if free_w > 2.0 {
+        canvas = canvas.child(
+            col()
+                .key("tm-free")
+                .absolute(known_w + 1.0, 1.0)
+                .w((free_w - 2.0).max(2.0))
+                .h(canvas_h - 2.0)
+                .radius(3.0)
+                .fill(p.layer1)
+                .border(1.0, p.border)
                 .padding(6.0)
-                .gap(2.0)
-                .children((tw > 48.0 && th > 24.0).then(|| text(b.label.clone()).font(LABEL).color(p.text).truncate_fade()))
-                .children((tw > 84.0 && th > 40.0).then(|| text(format!("{} · {}", fmt_tokens(b.tokens), crate::i18n::t(b.detail.as_str()))).font(LABEL).color(p.muted).truncate_fade())),
+                .child(text(crate::i18n::t("Free space")).font(LABEL).color(p.faint).truncate_fade())
+                .child(el().grow(1.0))
+                .children((free_w >= 48.0).then(|| text(format!("{:.0}%", free_share * 100.0)).font(UI_MED).color(p.muted))),
         );
     }
 
@@ -768,7 +839,15 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                                                 .child(text(crate::i18n::t(label)).font(LABEL).color(if on { p.text } else { p.muted }))
                                         })),
                                 )
-                                .child(temporal),
+                                .child(
+                                    col().w_full().fill(p.layer1).radius(6.0).border(1.0, p.border).padding(8.0).gap(4.0)
+                                        .child(temporal)
+                                        .child(
+                                            row().w_full().center_y()
+                                                .child(text(format!("#1 · {}", deltas.first().map(|d| fmt_tokens(*d)).unwrap_or_else(|| "0".into()))).font(LABEL).color(p.faint).grow(1.0))
+                                                .child(text(format!("#{} · {}", deltas.len(), deltas.last().map(|d| fmt_tokens(*d)).unwrap_or_else(|| "0".into()))).font(LABEL).color(p.faint)),
+                                        ),
+                                ),
                         )
                         .child(ledger_section(p, "Session", &blocks, false))
                         .child(ledger_section(p, "Setup & rules", &blocks, true)),
