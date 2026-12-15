@@ -61,4 +61,9 @@ cp -a usr %{buildroot}/
 SPEC
 
 rpmbuild --define "_topdir $topdir" --define "_rpmdir $(pwd)/dist" -bb "$topdir/SPECS/pi-rune.spec"
+# rpmbuild writes into an arch subdirectory; move the rpm up to dist/ for the upload step.
+if [ -f "dist/${arch}/pi-rune-${version}-1.${arch}.rpm" ]; then
+  mv "dist/${arch}/pi-rune-${version}-1.${arch}.rpm" dist/
+  rmdir "dist/${arch}" 2>/dev/null || true
+fi
 ls -1 dist/*.rpm
