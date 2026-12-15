@@ -14,6 +14,7 @@ pub mod apply;
 pub mod attach;
 pub mod background;
 pub mod diagnostics;
+pub mod ext_ui;
 pub mod dialog;
 pub mod file_ops;
 pub mod file_viewer;
@@ -303,15 +304,20 @@ pub fn run(dir: Option<PathBuf>) {
         }),
         ("settings-extensions", |s| {
             projects_scene(s);
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let ext_path = cwd.join("apps/desktop/src/lib.rs").display().to_string();
+            let skill_path = cwd.join("README.md").display().to_string();
             s.commands = vec![
-                command("skill:pi-subagents", "Delegate work to Pi subagents"),
-                command("review", "Review the working tree"),
+                command("skill:pi-subagents", "Delegate work to Pi subagents when the operator asks for it — parallel, async or scripted workflows."),
+                command("review", "Review the working tree as a code reviewer"),
+                command("skill:orchestration", "Run work in separate Orca worker agents and collect results back."),
             ];
             s.commands[0].source = Some("skill".into());
+            s.commands[0].source_info = Some(serde_json::json!({"path": skill_path}));
             s.commands[1].source = Some("extension".into());
-            s.commands[1].source_info = Some(serde_json::json!({
-                "path": "/home/u/.pi/agent/extensions/review.ts"
-            }));
+            s.commands[1].source_info = Some(serde_json::json!({"path": ext_path}));
+            s.commands[2].source = Some("skill".into());
+            s.commands[2].source_info = Some(serde_json::json!({"path": "builtin:orchestration"}));
             s.settings_page = Some(crate::settings::Page::Extensions);
         }),
         ("settings-about", |s| {

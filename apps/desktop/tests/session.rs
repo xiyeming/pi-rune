@@ -1442,6 +1442,48 @@ fn the_settings_screen_replaces_the_shell_and_has_its_three_pages() {
 }
 
 #[test]
+fn extensions_page_offers_search_filters_and_mcp_editor() {
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Extensions);
+    state.commands = vec![
+        pi_protocol::response::CommandInfo {
+            name: "skill:demo".into(),
+            description: Some("A demo skill with a longer description".into()),
+            source: Some("skill".into()),
+            source_info: Some(serde_json::json!({"path": "/tmp/demo-skill.md"})),
+        },
+        pi_protocol::response::CommandInfo {
+            name: "review".into(),
+            description: Some("Review something".into()),
+            source: Some("extension".into()),
+            source_info: Some(serde_json::json!({"path": "builtin:review"})),
+        },
+    ];
+    let mut rt = runtime_home(state);
+    assert!(rt.presented("ext-search").is_some(), "search field");
+    assert!(rt.presented("ext-filter-all").is_some());
+    assert!(rt.presented("ext-filter-global").is_some());
+    assert!(rt.presented("ext-filter-builtin").is_some());
+    assert!(rt.presented("ext-section-mcp").is_some());
+    assert!(rt.presented("ext-section-extensions").is_some());
+    assert!(rt.presented("ext-section-skills").is_some());
+    assert!(rt.presented("ext-mcp-add").is_some());
+    assert!(rt.presented("ext-export").is_some());
+    assert!(rt.presented("ext-import").is_some());
+    // Collapsing a section hides its rows.
+    rt.click("ext-toggle-skills");
+    rt.frame(0.0);
+    rt.update(|s, _| assert!(s.ext.collapsed.contains("skills")));
+    // Add-server opens the editor with template buttons.
+    rt.click("ext-mcp-add");
+    rt.frame(0.0);
+    rt.update(|s, _| assert!(s.ext.editor.is_some()));
+    assert!(rt.presented("ext-mcp-template-fetch").is_some());
+    assert!(rt.presented("ext-mcp-name-input").is_some());
+    assert!(rt.presented("ext-mcp-scope-global").is_some());
+}
+
+#[test]
 fn shortcuts_page_records_and_cancels_a_binding() {
     let mut state = project_state();
     state.settings_page = Some(pi_client_desktop::settings::Page::Shortcuts);

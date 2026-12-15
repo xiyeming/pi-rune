@@ -95,6 +95,12 @@ pub enum ConfirmAction {
     DeleteTask(String),
     /// Remove an environment-variable row (task editor or project env editor).
     DeleteEnvVar { in_task: bool, index: usize },
+    /// Remove an MCP server from the global or project config.
+    McpRemove { project: bool, name: String },
+    /// Remove a skill/extension path from pi's settings.json lists.
+    ResourceRemove { kind: String, target: String },
+    /// Disable every configured MCP server, extension and skill.
+    DisableAllExtensions,
     /// Terminate the running task's child process.
     StopTask(u64),
     GitDeleteBranch(String),
@@ -250,6 +256,8 @@ pub struct State {
     pub update_notified: bool,
     /// Action id whose shortcut is being recorded in Settings, if any.
     pub shortcut_recording: Option<String>,
+    /// Extensions settings page UI state (search, filter, editor, collapse/expand).
+    pub ext: crate::ext_ui::ExtUi,
     /// The thinking levels pi offers for the current model
     /// (`get_available_thinking_levels`), published to the picker as the model's variants.
     pub thinking_levels: Vec<String>,
@@ -390,6 +398,7 @@ impl Default for State {
             update_checked_at: None,
             update_notified: false,
             shortcut_recording: None,
+            ext: crate::ext_ui::ExtUi::default(),
             thinking_levels: Vec::new(),
             commands: Vec::new(),
             files: Vec::new(),

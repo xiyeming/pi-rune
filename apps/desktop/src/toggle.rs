@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use pi_protocol::Command;
 use serde_json::{Value, json};
 
-fn agent_dir() -> PathBuf {
+pub(crate) fn agent_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default()
         .join(".pi/agent")
 }
 
-fn read_json(path: &Path) -> Result<Value, String> {
+pub(crate) fn read_json(path: &Path) -> Result<Value, String> {
     match std::fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
@@ -21,7 +21,7 @@ fn read_json(path: &Path) -> Result<Value, String> {
     }
 }
 
-fn write_json(path: &Path, value: &Value) -> Result<(), String> {
+pub(crate) fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -85,6 +85,61 @@ pub fn resource_enabled(settings: &Value, kind: &str, target: &str) -> bool {
         .get(kind)
         .and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(entry.as_str())))
+}
+
+pub fn settings_path() -> PathBuf {
+    agent_dir().join("settings.json")
+}
+
+/// Adds a skill/extension path to `settings.json`, clearing any exclusion for it.
+pub fn add_resource(kind: &str, target: &str) -> Result<(), String> {
+    debug_assert!(matches!(kind, "extensions" | "skills"));
+    let path = settings_path();
+    let mut value = read_json(&path)?;
+    let list = value
+        .as_object_mut()
+        .ok_or("settings.json is not an object")?
+        .entry(kind)
+        .or_insert_with(|| json!([]));
+    let arr = list.as_array_mut().ok_or_else(|| format!("{kind} is not an array"))?;
+    let excluded = format!("-{target}");
+    arr.retain(|v| v.as_str() != Some(excluded.as_str()));
+    if !arr.iter().any(|v| v.as_str() == Some(target)) {
+        arr.push(json!(target));
+    }
+    write_json(&path, &value)
+}
+
+/// Removes a skill/extension path (and any exclusion) from `settings.json`.
+pub fn remove_resource(kind: &str, target: &str) -> Result<bool, String> {
+    debug_assert!(matches!(kind, "extensions" | "skills"));
+    let path = settings_path();
+    let mut value = read_json(&path)?;
+    let Some(arr) = value.get_mut(kind).and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let before = arr.len();
+    let excluded = format!("-{target}");
+    arr.retain(|v| {
+        let s = v.as_str();
+        s != Some(target) && s != Some(excluded.as_str())
+    });
+    let changed = arr.len() != before;
+    if changed {
+        write_json(&path, &value)?;
+    }
+    Ok(changed)
+}
+
+/// Whether `settings.json` mentions this path (enabled or excluded).
+pub fn is_managed(kind: &str, target: &str) -> bool {
+    let Ok(value) = read_json(&settings_path()) else { return false };
+    let Some(arr) = value.get(kind).and_then(Value::as_array) else { return false };
+    let excluded = format!("-{target}");
+    arr.iter().any(|v| {
+        let s = v.as_str();
+        s == Some(target) || s == Some(excluded.as_str())
+    })
 }
 
 /// Restores switch positions from `~/.pi/agent/settings.json` at startup.

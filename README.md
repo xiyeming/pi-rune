@@ -32,7 +32,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | **Context & cost popup** | header context meter opens a popup with the context treemap, cache-hit row, “Added over time” bars, and Session / Setup & rules ledgers (ported from `opencode-rune/plugins/context`) |
 | **Auto-compaction** | toggle plus a 50–95% threshold slider; an idle session at or above the threshold triggers `pi compact` once per crossing |
 | **Diagnostics** | panel listing pi's stderr tail and client faults (including bad protocol records), with copy-all |
-| **MCP / extensions / skills** | reads global and project config (project wins), inline switches write pi's own files and call `/reload` for instant effect |
+| **MCP / extensions / skills** | Extensions page reads global and project config (project wins) with search, source filters, collapsible counted sections, long-description expand, origin/tool/usage/missing-path/override warnings and masked secrets; add/edit/remove MCP servers (form with Fetch/Playwright/Filesystem templates, Global/Project scope, args and env), add or remove skill/extension paths, per-row actions menu (edit, copy command/name/path/tools, reveal/open config, remove), enable/disable all with confirmation, refresh via `/reload`, copy MCP config to another project/global, and JSON snapshot import/export |
 | **Prompt files** | edits global `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` and the project's `.pi/` copies with atomic writes |
 | **Update check** | checks `xiyeming/pi-rune` GitHub Releases at startup and every 24 h; a newer version shows an in-app notice with **Open release**, and Settings › About shows status with **Check now** |
 
@@ -51,6 +51,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | ![Starfield](docs/screenshots/starfield.png) **Starfield** background | ![Warp](docs/screenshots/warp.png) **Warp** background |
 | ![Fluid noise](docs/screenshots/fluid.png) **Fluid noise** WGSL shader | ![Waves](docs/screenshots/waves.png) **Waves** WGSL shader |
 | ![Cyber grid](docs/screenshots/cybergrid.png) **Cyber grid** WGSL shader | ![Git history](docs/screenshots/git-history.png) **Git commit history** viewer |
+| ![Extensions](docs/screenshots/extensions.png) **Extensions page** (search, filters, MCP editor, warnings) | |
 
 ## Requirements
 
@@ -95,7 +96,7 @@ Screenshots are regenerated from the headless scenes with `scripts/screenshots.s
 ## Tests
 
 ```sh
-cargo test                       # 301 tests: protocol framing, supervisor, reducer, layout geometry
+cargo test                       # 305 tests: protocol framing, supervisor, reducer, layout geometry
 cargo clippy --all-targets       # clean
 ```
 

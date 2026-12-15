@@ -348,6 +348,13 @@ pub fn confirm(state: &mut State) {
                 crate::git_ops::run_async(state, "git checkout -- file", vec!["checkout".into(), "--".into(), file]);
             }
         }
+        crate::state::ConfirmAction::McpRemove { project, name } => {
+            crate::ext_ui::confirm_remove_mcp(state, project, &name);
+        }
+        crate::state::ConfirmAction::ResourceRemove { kind, target } => {
+            crate::ext_ui::confirm_remove_resource(state, &kind, &target);
+        }
+        crate::state::ConfirmAction::DisableAllExtensions => crate::ext_ui::disable_all(state),
         crate::state::ConfirmAction::CloseProject => crate::pi::go_home(state),
     }
 }

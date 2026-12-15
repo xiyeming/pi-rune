@@ -152,6 +152,9 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Returns whether the key was consumed.
 pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if crate::ext_ui::keys(state, ev, _tx) {
+        return true;
+    }
     // A docked request owns the arrows, Enter and Escape while it is up: the reference answers its
     // permission/question dock with the keyboard, and letting those keys fall through would walk
     // the timeline's focus instead.
