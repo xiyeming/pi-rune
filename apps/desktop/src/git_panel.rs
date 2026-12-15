@@ -458,7 +458,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     button("+", rune_kit::ButtonVariant::Ghost)
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             let cwd = s.cwd.clone().map(PathBuf::from).unwrap_or_default();
-                            crate::file_ops::open_menu(s, cwd, true, [420.0, 120.0], tx);
+                            crate::file_ops::open_menu_anchored(s, cwd, true, popup::PopupAnchor::Key("git-new-item".into()), tx);
                         })
                         .build(&opencode_ui::palette::kit(p))
                         .key("git-new-item")

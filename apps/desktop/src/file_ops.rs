@@ -28,6 +28,10 @@ pub struct NamePrompt {
 }
 
 pub fn open_menu(state: &mut State, path: PathBuf, is_dir: bool, at: [f32; 2], tx: &mut Tx) {
+    open_menu_anchored(state, path, is_dir, PopupAnchor::Point(at[0], at[1]), tx);
+}
+
+pub fn open_menu_anchored(state: &mut State, path: PathBuf, is_dir: bool, anchor: PopupAnchor, tx: &mut Tx) {
     let mut menu = Menu::new(file_name(&path));
     menu = menu
         .item(Item::new("new-file", crate::i18n::t("New file…")))
@@ -49,7 +53,7 @@ pub fn open_menu(state: &mut State, path: PathBuf, is_dir: bool, at: [f32; 2], t
         .item(Item::new("expand-all", crate::i18n::t("Expand all folders")))
         .item(Item::new("collapse-all", crate::i18n::t("Collapse all folders")));
 
-    popup::open_drawn(state, menu, PopupAnchor::Point(at[0], at[1]), tx, move |s, picked, tx| {
+    popup::open_drawn(state, menu, anchor, tx, move |s, picked, tx| {
         let Some(action) = picked else { return };
         let dir = if is_dir { path.clone() } else { path.parent().unwrap_or(&path).to_path_buf() };
         match action {
