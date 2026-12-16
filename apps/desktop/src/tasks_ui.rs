@@ -521,19 +521,45 @@ fn open_in_terminal(state: &mut State, label: &str) {
 /// Parallel runs strip: one row per active/recent run with status, latest line and stop/dismiss.
 fn active_runs_strip(state: &State, p: &Pal) -> El {
     let active_count = state.tasks.runs.iter().filter(|r| !r.done.load(Ordering::Relaxed)).count();
-    let mut col_el = col().key("tasks-active-runs").w_full().max_h(150.0).fill(p.layer1.alpha(0.5)).border(1.0, p.border);
+    // Show whole rows only: up to six rows fit without clipping the last one; more scroll.
+    let shown_rows = state.tasks.runs.len().min(6);
+    let list_h = if shown_rows == 0 {
+        0.0
+    } else {
+        shown_rows as f32 * 38.0 + shown_rows.saturating_sub(1) as f32 * 2.0 + 8.0
+    };
+    let mut col_el = col()
+        .key("tasks-active-runs")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .max_h(24.0 + list_h + 2.0)
+        .radius(6.0)
+        .clip_rounded(6.0)
+        .fill(p.layer1.alpha(0.5))
+        .border(1.0, p.border);
     col_el = col_el.child(
-        row().w_full().h(24.0).px(8.0).center_y()
-            .child(text(format!("{} ({active_count})", crate::i18n::t("Running tasks"))).font(LABEL).color(p.muted).grow(1.0))
+        row().key("tasks-active-head").w_full().h(24.0).px(8.0).gap(6.0).center_y()
+            .child(text(format!("{} ({active_count})", crate::i18n::t("Running tasks"))).font(LABEL).color(p.muted).grow(1.0).shrink().min_w(0.0).truncate_fade())
             .child(
-                text(crate::i18n::t("Clear finished")).font(LABEL).color(p.muted).px(6.0).radius(4.0).hover(p.hover).hit()
+                text(crate::i18n::t("Clear finished")).font(LABEL).color(p.muted).px(6.0).radius(4.0).hover(p.hover).hit().shrink()
                     .on_press(|s: &mut State| {
                         s.tasks.runs.retain(|r| !r.done.load(Ordering::Relaxed));
                         s.touch_chrome();
                     }),
             ),
     );
-    let mut list = col().key("tasks-active-list").w_full().gap(1.0).padding(4.0).scroll(rune::ScrollSpec { stick_bottom: false });
+    // The list carries its own bounded height so rows scroll inside the strip instead of
+    // painting over the task list below when several tasks run at once.
+    let mut list = col()
+        .key("tasks-active-list")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .max_h(list_h)
+        .gap(2.0)
+        .padding(4.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false });
     for run in state.tasks.runs.iter().rev() {
         let done = run.done.load(Ordering::Relaxed);
         let ok = run.ok.load(Ordering::Relaxed);
@@ -544,30 +570,90 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
         } else {
             (crate::i18n::t("Failed"), p.danger)
         };
-        let last = run.output.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
+        let last = run
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| run.command_line.clone());
         let run_id = run.run_id;
         let label = run.label.clone();
+        let tip = format!("{label}\n{last}");
+        let action = if !done {
+            row()
+                .key(format!("active-run-stop-{run_id}"))
+                .role("button")
+                .label(crate::i18n::t("Stop task"))
+                .help(crate::i18n::t("Stop task"))
+                .w(22.0)
+                .h(22.0)
+                .justify_center()
+                .center_y()
+                .shrink()
+                .radius(5.0)
+                .hover(p.hover)
+                .hit()
+                .on_press(move |s: &mut State| request_stop(s, run_id))
+                .child(text("■").font(LABEL).color(p.danger))
+        } else {
+            row()
+                .key(format!("active-run-dismiss-{run_id}"))
+                .role("button")
+                .label(crate::i18n::t("Dismiss"))
+                .help(crate::i18n::t("Dismiss"))
+                .w(22.0)
+                .h(22.0)
+                .justify_center()
+                .center_y()
+                .shrink()
+                .radius(5.0)
+                .hover(p.hover)
+                .hit()
+                .on_press(move |s: &mut State| {
+                    s.tasks.runs.retain(|r| r.run_id != run_id);
+                    s.touch_chrome();
+                })
+                .child(text("×").font(UI).color(p.faint))
+        };
         list = list.child(
             row()
                 .key(format!("active-run-{run_id}"))
                 .w_full()
-                .h(24.0)
+                .min_h(38.0)
                 .px(6.0)
-                .gap(6.0)
+                .py(3.0)
+                .gap(8.0)
                 .center_y()
-                .child(text(badge).font(LABEL).color(color))
-                .child(text(label).font(UI).color(p.text).shrink().min_w(0.0).truncate_fade())
-                .child(text(last).font(LABEL).color(p.muted).grow(1.0).shrink().min_w(0.0).truncate_fade())
-                .child(if !done {
-                    text("■").font(LABEL).color(p.danger).px(5.0).radius(4.0).hover(p.hover).hit()
-                        .on_press(move |s: &mut State| request_stop(s, run_id))
-                } else {
-                    text("×").font(UI).color(p.faint).px(5.0).radius(4.0).hover(p.hover).hit()
-                        .on_press(move |s: &mut State| {
-                            s.tasks.runs.retain(|r| r.run_id != run_id);
-                            s.touch_chrome();
-                        })
-                }),
+                .help(tip)
+                .child(text(badge).font(LABEL).color(color).shrink())
+                .child(
+                    col()
+                        .key(format!("active-run-text-{run_id}"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(0.0)
+                        .child(
+                            text(label.clone())
+                                .key(format!("active-run-label-{run_id}"))
+                                .font(UI)
+                                .color(p.text)
+                                .w_full()
+                                .truncate_fade(),
+                        )
+                        .child(
+                            text(last)
+                                .key(format!("active-run-last-{run_id}"))
+                                .font(opencode_ui::style::UI_SMALL)
+                                .color(p.muted)
+                                .w_full()
+                                .truncate_fade(),
+                        ),
+                )
+                .child(action),
         );
     }
     col_el.child(list)

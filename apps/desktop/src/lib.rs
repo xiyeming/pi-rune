@@ -297,6 +297,7 @@ pub fn run(dir: Option<PathBuf>) {
             s.git_panel.tab = crate::git_panel::Tab::Run;
             crate::tasks_ui::debug_open_long_task(s);
         }),
+        ("tasks-running", tasks_running_scene),
         ("file-code", |s| {
             projects_scene(s);
             let _ = crate::file_viewer::open(s, "Cargo.lock");
@@ -758,6 +759,35 @@ fn permission_file_scene(state: &mut State) {
         "type":"extension_ui_request","id":"permission-file-demo","method":"select","title":title,
         "options":["允许一次","本次会话允许","总是允许","拒绝"]
     }));
+}
+
+/// Several running tasks in the Run tab, for the active-runs strip layout.
+fn tasks_running_scene(state: &mut State) {
+    projects_scene(state);
+    state.git_panel.open = true;
+    state.git_panel.tab = crate::git_panel::Tab::Run;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+    let labels = [
+        ("workshop-admin: dev", "23:28:03 | listening on 0.0.0.0:3000", false),
+        ("workshop-server: bootRun (dev)", "Spring Boot started on port 8080", false),
+        ("mock 控制台: web.py (8899)", "$ cd /home/xiyeming/Projects/JavaProjects/railway", false),
+        ("mock 控制台: web.py (8899)", "$ cd /home/xiyeming/Projects/JavaProjects/railway", true),
+        ("depot-bigscreen: dev", "23:28:03 | vite ready in 420 ms", false),
+        ("depot-server: bootRun (kingbase+麒麟时序)", "Waiting for database connection on 127.0.0.1:54321", false),
+    ];
+    for (at, (label, line, failed)) in labels.into_iter().enumerate() {
+        state.tasks.runs.push(crate::tasks_ui::RunningTask {
+            run_id: at as u64 + 1,
+            id: format!("zed:{label}"),
+            label: label.to_owned(),
+            command_line: label.to_owned(),
+            output: Arc::new(Mutex::new(vec![line.to_owned()])),
+            child: Arc::new(Mutex::new(None)),
+            done: Arc::new(AtomicBool::new(failed)),
+            ok: Arc::new(AtomicBool::new(false)),
+        });
+    }
 }
 
 /// A 32×32 PNG, base64, standing in for a pasted screenshot.

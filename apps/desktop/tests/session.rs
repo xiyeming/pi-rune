@@ -639,6 +639,54 @@ fn a_permission_request_renders_as_a_structured_card_with_capped_command() {
 }
 
 #[test]
+fn many_running_tasks_stay_inside_the_active_runs_strip() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Run;
+    state.cwd = Some("/home/u/src/pi-rune".into());
+    for i in 0..5u64 {
+        state.tasks.runs.push(pi_client_desktop::tasks_ui::RunningTask {
+            run_id: i + 1,
+            id: format!("zed:task-{i}"),
+            label: format!("very long running task name {i}: bootRun (kingbase)"),
+            command_line: format!("java -jar task-{i}.jar"),
+            output: Arc::new(Mutex::new(vec![format!("line from task {i}")])),
+            child: Arc::new(Mutex::new(None)),
+            done: Arc::new(AtomicBool::new(false)),
+            ok: Arc::new(AtomicBool::new(false)),
+        });
+    }
+    let rt = runtime(state);
+    let (strip, _) = rt.presented("tasks-active-runs").expect("active runs strip");
+    let (scroll, _) = rt.presented("tasks-scroll").expect("task list");
+    assert!(strip[3] <= 232.5, "active runs strip is {} tall", strip[3]);
+    assert!(
+        strip[1] + strip[3] <= scroll[1] + 0.5,
+        "active strip bottom {} overlaps task list top {}",
+        strip[1] + strip[3],
+        scroll[1]
+    );
+    for i in 1..=5u64 {
+        for key in [
+            format!("active-run-{i}"),
+            format!("active-run-label-{i}"),
+            format!("active-run-last-{i}"),
+            format!("active-run-stop-{i}"),
+        ] {
+            let (rect, _) = rt.presented(&key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(
+                rect[0] >= strip[0] - 0.5 && rect[0] + rect[2] <= strip[0] + strip[2] + 0.5,
+                "{key} at {rect:?} overflows the strip {strip:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_direct_shell_command_shows_a_shell_row_in_the_timeline() {
     let mut state = project_state();
     state.identity_loaded = true;

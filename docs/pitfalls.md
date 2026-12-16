@@ -1047,6 +1047,12 @@
 - **修复**：waiter 改为每 50ms 在短锁内 `try_wait()`，不持锁等待；`stop()` 取出 Child 后立即释放锁，把 kill/wait 放到后台线程；新增 `kill_tree` 收集并终止后代进程（Unix 用 `ps -eo pid=,ppid=` + `kill -TERM/-KILL`，Windows 用 `taskkill /T /F`），等 `done` 在后台落定。新增停止长任务不阻塞 UI 的回归测试。
 - **注意**：老的 `/usr/bin/pi-client` 0.0.4 仍带这个死锁；升级到包含修复的版本，或手动结束旧进程。任务运行中关闭窗口也应走同一停止路径，避免留下子进程。
 
+### 130. Run 面板多任务时「正在运行」条溢出
+- **症状**：同时运行多个任务时，右栏「正在运行的任务 (N)」列表项挤在一起、长 label/末行输出溢出，甚至覆盖下面的任务列表；窗口变窄时更明显。
+- **原因**：`active_runs_strip` 外层只设了 `max_h(150)`，内层 `tasks-active-list` 自身没有高度约束；Rune 的 flex 子项会按自然高度撑开，`scroll` 没有 `max_h` 就不会产生视口，直接越界绘制。每行又把状态、label、末行输出、停止按钮塞进一行，窄面板下文字被按钮/边缘硬裁切。
+- **修复**：行改成两行紧凑布局——左侧状态标签，中间上行 label、下行 muted 末行输出（分别 `truncate_fade` + tooltip 完整内容），右侧固定 22pt 停止/关闭按钮；行高固定 38pt。列表高度按整行数计算（最多 6 行完整显示，之后内部滚动），外层 `max_h = 24 + list_h + 2` 并 `clip_rounded(6)`，不再出现半行裁切或盖住下方任务列表。新增 5 个并发任务的 headless 几何测试与 `--scene tasks-running` 静帧。
+- **验证**：`tasks-active-runs` 高度 <= 232pt、底部不越过 `tasks-scroll` 顶部、每个 `active-run-*` 行及按钮都落在 strip 内。
+
 ---
 
 ## 复查入口
