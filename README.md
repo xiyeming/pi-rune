@@ -16,10 +16,10 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 |---|---|
 | **Transcript** | OpenCode's own `session-view` timeline: streamed reveal, disclosures, tool rows, compaction/retry/interrupt rows, usage footer, jump-to-latest |
 | **Composer** | the reference's composer: attachment chips, path pills, `/` `@` `+` menus, `!` shell mode, model & thinking-level pickers |
-| **Sessions** | swimlane over `~/.pi/agent/sessions/--<cwd>--`: filter, sort (updated / created / name × ascending), drag to reorder, right-click menu (open, rename, export HTML, copy path, select sessions, hide, delete), multi-select batch remove-from-list / permanent delete (both confirmed; the open session is skipped on permanent delete), hide with Undo, localised relative times (刚刚 / N秒 / N分 / N小时 / N天) |
+| **Sessions** | sidebar project tree: projects expand/collapse with nested session lists and aggregated activity; sessions from every project run concurrently in independent background runtimes (lazy-started on first prompt, capped at 6 live processes, idle sleep), per-row animated Working spinner / WaitingInput pulse / Unread / Error dots, background completion toasts + OS notifications + configurable sound effects (presets or custom audio file); filter, sort, drag within project, right-click menu, multi-select batch remove-from-list / permanent delete (confirmed), hide with Undo, localised relative times |
 | **Projects** | the `pi` child's `cwd` is the project; switch parks the whole child + view state so returning is instant; list in `~/.config/pi-rune/projects.json`; welcome page with recent projects when none is open; idle children sleep after 10 minutes |
 | **Extension UI** | `confirm`/`select`/`input`/`editor` dialogs (docks for answerable ones), plus fire-and-forget `notify` → notices, `setStatus` → header chips, `setWidget` → cards above/below the composer, `setTitle`, `set_editor_text` |
-| **Notices** | the reference's toast stack: exported files open with `tx.open_path`, hidden sessions restore with Undo, update notices open the release page |
+| **Notices** | the reference's toast stack: exported files open with `tx.open_path`, hidden sessions restore with Undo, background session toasts open the session, update notices open the release page; desktop notifications and sound effects configurable under Settings › Notifications (custom audio file supported) |
 | **Command palette** | ⌘K / ⇧⌘P: client actions + pi's `get_commands`, ranked (prefix > word start > tight subsequence) |
 | **Localisation** | English + 简体中文 (`i18n.rs`), English source strings as keys, untranslated strings fall back to English |
 | **Settings** | a panel-level screen with a left page rail: General, Prompts, Appearance, Extensions, Notifications, Shortcuts, About (diagnostics + update check); customisable window shortcuts are recorded in Shortcuts and saved to `settings.json` |
@@ -99,7 +99,7 @@ Screenshots are regenerated from the headless scenes with `scripts/screenshots.s
 ## Tests
 
 ```sh
-cargo test                       # 334 tests: protocol framing, supervisor, reducer, layout geometry
+cargo test                       # 341 tests: protocol framing, supervisor, reducer, layout geometry
 cargo clippy --all-targets       # clean
 ```
 

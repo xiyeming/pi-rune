@@ -713,12 +713,19 @@ fn open_batch_confirm(state: &mut State, permanent: bool) {
     }
     let paths: Vec<std::path::PathBuf> = state.session_selection.iter().cloned().collect();
     let count = paths.len();
-    let titles: Vec<String> = state
-        .sessions
-        .iter()
-        .filter(|session| state.session_selection.contains(&session.path))
-        .map(|session| session.title.clone())
-        .collect();
+    let mut titles: Vec<String> = Vec::new();
+    for session in state
+        .project_sessions
+        .values()
+        .flat_map(|sessions| sessions.iter())
+        .chain(state.sessions.iter())
+    {
+        if state.session_selection.contains(&session.path)
+            && !titles.contains(&session.title)
+        {
+            titles.push(session.title.clone());
+        }
+    }
     let mut detail = titles
         .iter()
         .take(3)
@@ -771,12 +778,124 @@ fn open_batch_confirm(state: &mut State, permanent: bool) {
     state.touch_chrome();
 }
 
+/// One project row in the sidebar tree, with its filtered sessions.
+pub struct SessionGroup {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub sessions: Vec<crate::sessions::Session>,
+    pub collapsed: bool,
+}
+
+/// Builds the project → sessions tree. Falls back to the active `state.sessions` list when tests
+/// (or a project just opened) have not populated `project_sessions` yet.
+pub fn session_groups(state: &State) -> Vec<SessionGroup> {
+    let query = state.session_filter.text.trim().to_lowercase();
+    let active_path = state
+        .cwd
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| state.projects.active.clone());
+    let collapsed: std::collections::BTreeSet<std::path::PathBuf> = state
+        .prefs
+        .collapsed_projects
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    let mut projects: Vec<(std::path::PathBuf, String)> = state
+        .projects
+        .list
+        .iter()
+        .map(|project| (project.path.clone(), project.name.clone()))
+        .collect();
+    let synthetic = projects.is_empty();
+    if projects.is_empty() {
+        let name = active_path
+            .as_deref()
+            .map(|path| crate::projects::display_name(path, &[]))
+            .unwrap_or_else(|| crate::i18n::t("Sessions"));
+        projects.push((active_path.clone().unwrap_or_default(), name));
+    }
+    let mut out = Vec::new();
+    for (path, name) in projects {
+        let is_active = active_path.as_deref() == Some(path.as_path())
+            || (synthetic && path.as_os_str().is_empty());
+        let mut sessions = if let Some(cached) = state.project_sessions.get(&path) {
+            cached.clone()
+        } else if is_active {
+            state.sessions.clone()
+        } else {
+            Vec::new()
+        };
+        if !query.is_empty() && !name.to_lowercase().contains(&query) {
+            sessions.retain(|session| session.title.to_lowercase().contains(&query));
+        }
+        let visible = query.is_empty() || name.to_lowercase().contains(&query) || !sessions.is_empty();
+        if !visible {
+            continue;
+        }
+        out.push(SessionGroup {
+            path: path.clone(),
+            name,
+            sessions,
+            collapsed: collapsed.contains(&path),
+        });
+    }
+    out
+}
+
+/// The active session status glyph: animated three-dot spinner for Working, pulsing amber dot for
+/// WaitingInput, a solid dot for Unread/Error, and nothing when Idle.
+fn session_status_icon(p: &Pal, status: crate::runtime::SessionStatus, clock: f64, key: &str) -> Option<El> {
+    match status {
+        crate::runtime::SessionStatus::Idle => None,
+        crate::runtime::SessionStatus::Working => {
+            let mut row = row().key(format!("session-spinner-{key}")).gap(1.5).center_y();
+            for i in 0..3 {
+                let phase = (clock * 4.0 + i as f64 * 0.7).sin() * 0.5 + 0.5;
+                row = row.child(
+                    el()
+                        .size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(p.accent)
+                        .opacity(0.25 + 0.75 * phase as f32),
+                );
+            }
+            Some(row)
+        }
+        crate::runtime::SessionStatus::WaitingInput => {
+            let phase = (clock * 2.5).sin() * 0.5 + 0.5;
+            Some(
+                el()
+                    .key(format!("session-waiting-{key}"))
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(p.warning)
+                    .opacity(0.35 + 0.65 * phase as f32),
+            )
+        }
+        crate::runtime::SessionStatus::Unread => Some(
+            el()
+                .key(format!("session-unread-{key}"))
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(p.accent),
+        ),
+        crate::runtime::SessionStatus::Error => Some(
+            el()
+                .key(format!("session-error-{key}"))
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(p.danger),
+        ),
+    }
+}
 fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
     // `sessions` is the content; the bar belongs to the reference's scroller, kept visible so
     // "are there more?" is answerable without a wheel.
     let mut list = col().key("sessions").w_full().gap(2.0);
-    let sessions = filtered_sessions(state);
-    if sessions.is_empty() && !state.session_filter.text.trim().is_empty() {
+    let groups = session_groups(state);
+    let any_sessions = groups.iter().any(|group| !group.sessions.is_empty());
+    if !any_sessions && !state.session_filter.text.trim().is_empty() {
         list = list.child(
             text("No session matches")
                 .font(UI)
@@ -786,7 +905,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                 .padding(8.0),
         );
     }
-    if state.sessions.is_empty() {
+    if !any_sessions && state.session_filter.text.trim().is_empty() {
         list = list.child(
             text("No sessions yet")
                 .font(UI)
@@ -797,174 +916,268 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
         );
     }
     let selecting = state.session_selecting;
-    for (index, session) in sessions.iter().enumerate() {
-        let open = state.identity.session_file.as_deref() == Some(session.path.to_string_lossy().as_ref());
-        let selected = selecting && state.session_selection.contains(&session.path);
-        let path = session.path.clone();
-        // Where the drag would land, drawn where it would land.
-        if let Some(drag) = state.session_drag.as_ref()
-            && drag.to == index
-            && drag.from != index
-        {
-            list = list.child(
-                el().key("session-drop-line").w_full().h(2.0).radius(1.0).fill(p.accent),
+    for (project_index, group) in groups.iter().enumerate() {
+        let project_key = format!("project-{project_index}");
+        let status = crate::runtime::project_status(state, &group.path);
+        let working = crate::runtime::working_count(state, &group.path);
+        let mut project_row = row()
+            .key(project_key.clone())
+            .role("button")
+            .label(group.name.clone())
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .hover(p.hover.alpha(state.prefs.panel_alpha * 0.35))
+            .hit()
+            .on_press({
+                let path = group.path.to_string_lossy().into_owned();
+                move |s: &mut State, _tx: &mut Tx| {
+                    let collapsed = s.prefs.collapsed_projects.contains(&path);
+                    if collapsed {
+                        s.prefs.collapsed_projects.remove(&path);
+                    } else {
+                        s.prefs.collapsed_projects.insert(path.clone());
+                    }
+                    crate::settings::save_prefs(s);
+                    s.touch_chrome();
+                }
+            })
+            .child(
+                rune::icon(
+                    if group.collapsed {
+                        &rune_theme_opencode::icons::CHEVRON_RIGHT
+                    } else {
+                        &rune_theme_opencode::icons::CHEVRON_DOWN
+                    },
+                    14.0,
+                )
+                .color(p.icon_muted),
+            )
+            .child(
+                row()
+                    .key("project-icon")
+                    .size(18.0, 18.0)
+                    .radius(5.0)
+                    .fill(p.layer2)
+                    .center()
+                    .child(
+                        text(initial(&group.name))
+                            .font(opencode_ui::style::UI_SMALL)
+                            .color(p.muted),
+                    ),
+            )
+            .child(
+                text(group.name.clone())
+                    .font(opencode_ui::style::UI_MED)
+                    .color(p.text)
+                    .truncate_fade()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
+        if let Some(status) = status {
+            project_row = project_row.child(
+                row().key("project-status").gap(4.0).center_y()
+                    .children(session_status_icon(p, status, state.clock, &format!("project-{project_index}")))
+                    .children((working > 1).then(|| {
+                        text(format!("{working}")).font(LABEL).color(p.accent)
+                    })),
             );
         }
-        let dragged = state
-            .session_drag
-            .as_ref()
-            .is_some_and(|drag| drag.from == index && drag.to != index);
-        let session_row = row()
-                .opacity(if dragged { 0.45 } else { 1.0 })
-                .key(format!("session-{}", session.id))
-                .role("option")
-                .label(if selecting {
-                    format!(
-                        "{}, {}",
-                        session.title,
-                        crate::i18n::t(if selected { "selected" } else { "not selected" })
+        list = list.child(project_row);
+        if group.collapsed {
+            continue;
+        }
+        // Active lazy draft in this project.
+        if let Some(crate::runtime::SessionKey::Draft { project, id }) = state.active_session.as_ref()
+            && project == &group.path
+        {
+            let status = crate::runtime::SessionStatus::of_active(state);
+            let title = crate::i18n::t("New session");
+            list = list.child(
+                row()
+                    .key(format!("session-draft-{id}"))
+                    .role("option")
+                    .label(title.clone())
+                    .w_full()
+                    .h(28.0)
+                    .pl(30.0)
+                    .pr(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(p.accent.alpha(0.12))
+                    .child(
+                        text("+")
+                            .font(opencode_ui::style::UI_SMALL)
+                            .color(p.accent)
+                            .w(18.0),
                     )
-                } else {
-                    session.title.clone()
-                })
-                .w_full()
-                .h(28.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                // A row is a tint on the panel, not a card of its own: with the panel translucent,
-                // an opaque fill would punch a hole in the glass.
-                // Tints, not slabs: `row_active`/`hover` are near-white in the dark theme, and at
-                // the panel's alpha they washed the whole row out.
-                .fill(if selected {
-                    p.accent.alpha(0.16)
-                } else if open {
-                    p.row_active.alpha(state.prefs.panel_alpha * 0.55)
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .hover(p.hover.alpha(state.prefs.panel_alpha * 0.35))
-                // A row truncates, so the whole title stays a hover away — and the path, which is
-                // what tells two same-named sessions apart.
-                .help(format!("{}\n{}", session.title, session.path.display()))
-                // The reference's recent-tab row: a 16 pt badge (or a tick box in multi-select
-                // mode), a medium-weight title that fades at its end, and a quiet trailing stamp.
-                .child(if selecting {
-                    row()
-                        .key("select-box")
-                        .size(18.0, 18.0)
-                        .radius(5.0)
-                        .border(
-                            1.0,
-                            if selected { p.accent } else { p.border },
+                    .child(text(title).font(opencode_ui::style::UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                    .children(session_status_icon(p, status, state.clock, &format!("draft-{id}"))),
+            );
+        }
+        for (index, session) in group.sessions.iter().enumerate() {
+            let active_path = state
+                .cwd
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .or_else(|| state.projects.active.clone());
+            let active_group = active_path.as_deref() == Some(group.path.as_path());
+            if let Some(drag) = state.session_drag.as_ref()
+                && drag.to == index
+                && drag.from != index
+                && active_group
+            {
+                list = list.child(
+                    el().key("session-drop-line").w_full().h(2.0).radius(1.0).fill(p.accent),
+                );
+            }
+            let dragged = active_group
+                && state
+                    .session_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.from == index && drag.to != index);
+            let open = state
+                .active_session
+                .as_ref()
+                .is_some_and(|key| key.path() == Some(session.path.as_path()))
+                || (state.active_session.is_none()
+                    && state.identity.session_file.as_deref() == Some(session.path.to_string_lossy().as_ref()));
+            let selected = selecting && state.session_selection.contains(&session.path);
+            let path = session.path.clone();
+            let status = crate::runtime::status_for_path(state, &session.path);
+            list = list.child(
+                row()
+                    .opacity(if dragged { 0.45 } else { 1.0 })
+                    .key(format!("session-{}", session.id))
+                    .role("option")
+                    .label(if selecting {
+                        format!(
+                            "{}, {}",
+                            session.title,
+                            crate::i18n::t(if selected { "selected" } else { "not selected" })
                         )
-                        .fill(if selected { p.accent } else { rune::Color::TRANSPARENT })
-                        .center()
-                        .children(selected.then(|| {
-                            rune::icon(&rune_theme_opencode::icons::CHECK, 12.0).color(p.bg_base)
-                        }))
-                } else {
-                    row()
-                        .key("badge")
-                        .size(18.0, 18.0)
-                        .radius(5.0)
-                        .fill(p.layer2)
-                        .center()
-                        .child(
-                            text(initial(&session.title))
-                                .font(opencode_ui::style::UI_SMALL)
-                                .color(p.muted),
-                        )
-                })
-                .child(
-                    text(session.title.clone())
-                        .font(if open || selected { opencode_ui::style::UI_MED } else { UI })
-                        .color(if open || selected { p.text } else { p.muted })
-                        .truncate_fade()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(text(relative(session.updated)).font(LABEL).color(p.faint))
-                .on_press({
-                    let path = path.clone();
-                    move |s: &mut State| {
-                        if selecting {
-                            if s.session_selection.contains(&path) {
-                                s.session_selection.remove(&path);
-                            } else {
-                                s.session_selection.insert(path.clone());
-                            }
-                            s.touch_chrome();
-                            return;
-                        }
-                        pi::switch_session(s, &path);
-                        // A drawer that stayed open would cover the session it just opened.
-                        if s.sidebar_open {
-                            s.sidebar_open = false;
-                            s.touch_chrome();
-                        }
-                    }
-                })
-        ;
-        let session_row = if selecting {
-            session_row
-        } else {
-            // Dragging a row reorders the list; the order is the client's and is remembered.
-            // `dy` is window points, so a row's pitch turns it into a row delta.
-            session_row
-                .on_drag(move |s: &mut State, drag, _tx| {
-                    let pitch = ROW_PITCH;
-                    match drag.phase {
-                        rune::Phase::Down => {
-                            s.session_drag = Some(crate::state::SessionDrag { from: index, to: index });
-                            s.touch_chrome();
-                        }
-                        rune::Phase::Move => {
-                            let Some(active) = s.session_drag.clone() else {
+                    } else {
+                        session.title.clone()
+                    })
+                    .w_full()
+                    .h(28.0)
+                    .pl(30.0)
+                    .pr(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if selected {
+                        p.accent.alpha(0.16)
+                    } else if open {
+                        p.row_active.alpha(state.prefs.panel_alpha * 0.55)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover(p.hover.alpha(state.prefs.panel_alpha * 0.35))
+                    .help(format!("{}\n{}", session.title, session.path.display()))
+                    .child(if selecting {
+                        row()
+                            .key("select-box")
+                            .size(18.0, 18.0)
+                            .radius(5.0)
+                            .border(1.0, if selected { p.accent } else { p.border })
+                            .fill(if selected { p.accent } else { rune::Color::TRANSPARENT })
+                            .center()
+                            .children(selected.then(|| {
+                                rune::icon(&rune_theme_opencode::icons::CHECK, 12.0).color(p.bg_base)
+                            }))
+                    } else {
+                        row()
+                            .key("badge")
+                            .size(18.0, 18.0)
+                            .radius(5.0)
+                            .fill(p.layer2)
+                            .center()
+                            .child(
+                                text(initial(&session.title))
+                                    .font(opencode_ui::style::UI_SMALL)
+                                    .color(p.muted),
+                            )
+                    })
+                    .child(
+                        text(session.title.clone())
+                            .font(if open || selected { opencode_ui::style::UI_MED } else { UI })
+                            .color(if open || selected { p.text } else { p.muted })
+                            .truncate_fade()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .children(session_status_icon(p, status, state.clock, &session.id))
+                    .child(text(relative(session.updated)).font(LABEL).color(p.faint))
+                    .on_press({
+                        let path = path.clone();
+                        move |s: &mut State| {
+                            if selecting {
+                                if s.session_selection.contains(&path) {
+                                    s.session_selection.remove(&path);
+                                } else {
+                                    s.session_selection.insert(path.clone());
+                                }
+                                s.touch_chrome();
                                 return;
-                            };
-                            let rows = (drag.dy / pitch).round() as isize;
-                            let to = (active.from as isize + rows)
-                                .clamp(0, s.sessions.len().saturating_sub(1) as isize)
-                                as usize;
-                            if active.to != to {
-                                s.session_drag = Some(crate::state::SessionDrag { from: active.from, to });
+                            }
+                            crate::pi::open_session_path(s, &path);
+                            if s.sidebar_open {
+                                s.sidebar_open = false;
                                 s.touch_chrome();
                             }
                         }
-                        rune::Phase::Up => {
-                            let Some(active) = s.session_drag.take() else {
-                                return;
-                            };
-                            s.touch_chrome();
-                            if !drag.cancelled() {
-                                crate::pi::reorder_session(s, active.from, active.to);
+                    })
+                    .children(active_group.then(|| {
+                        let drag_index = index;
+                        el().size(0.0, 0.0).on_drag(move |s: &mut State, drag, _tx| match drag.phase {
+                            rune::Phase::Down => {
+                                s.session_drag = Some(crate::state::SessionDrag { from: drag_index, to: drag_index });
+                                s.touch_chrome();
                             }
+                            rune::Phase::Move => {
+                                let Some(active) = s.session_drag.clone() else { return };
+                                let rows = (drag.dy / ROW_PITCH).round() as isize;
+                                let to = (active.from as isize + rows)
+                                    .clamp(0, s.sessions.len().saturating_sub(1) as isize)
+                                    as usize;
+                                if active.to != to {
+                                    s.session_drag = Some(crate::state::SessionDrag { from: active.from, to });
+                                    s.touch_chrome();
+                                }
+                            }
+                            rune::Phase::Up => {
+                                let Some(active) = s.session_drag.take() else { return };
+                                s.touch_chrome();
+                                if !drag.cancelled() {
+                                    crate::pi::reorder_session(s, active.from, active.to);
+                                }
+                            }
+                        })
+                    }))
+                    .on_secondary_press({
+                        let path = path.clone();
+                        let id = session.id.clone();
+                        let title = session.title.clone();
+                        move |s: &mut State, press, tx| {
+                            crate::session_menu::open(
+                                s,
+                                path.clone(),
+                                id.clone(),
+                                title.clone(),
+                                [press.x, press.y],
+                                tx,
+                            )
                         }
-                    }
-                })
-                // Right-click is the row's own menu: renaming or exporting is a per-session
-                // action, and adding a second clickable area to every row would cost the list its
-                // single obvious gesture.
-                .on_secondary_press({
-                    let path = path.clone();
-                    let id = session.id.clone();
-                    let title = session.title.clone();
-                    move |s: &mut State, press, tx| {
-                        crate::session_menu::open(
-                            s,
-                            path.clone(),
-                            id.clone(),
-                            title.clone(),
-                            [press.x, press.y],
-                            tx,
-                        )
-                    }
-                })
-        };
-        list = list.child(session_row);
+                    }),
+            );
+        }
     }
 
     let (surface, blur) = crate::settings::panel_look(&state.prefs, p.bg_base);
@@ -1319,9 +1532,11 @@ fn file_tab_strip(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
 
     // Session status that normally rides in the 48 pt session header: moved here so the strip
     // replaces that header instead of stacking above it.
+    let lazy_draft = state.supervisor.is_none()
+        && matches!(state.active_session, Some(crate::runtime::SessionKey::Draft { .. }));
     let live = state.streaming;
     let status = state.supervisor.as_ref().map(|s| s.status().clone());
-    let healthy = matches!(status, Some(pi_supervisor::Status::Running));
+    let healthy = lazy_draft || matches!(status, Some(pi_supervisor::Status::Running));
     let breath = if live && healthy { breath(state.clock) } else { 1.0 };
     let dot = el()
         .key("file-tab-dot")
@@ -1329,13 +1544,17 @@ fn file_tab_strip(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
         .radius(3.5)
         .opacity(breath)
         .fill(if !healthy { p.danger } else if live { p.accent } else { p.success });
-    let trouble: Option<(&str, bool)> = match &status {
-        Some(pi_supervisor::Status::Running) => None,
-        Some(pi_supervisor::Status::Starting) => Some(("starting", false)),
-        Some(pi_supervisor::Status::Retrying { .. }) => Some(("reconnecting…", false)),
-        Some(pi_supervisor::Status::Exited { .. }) => Some(("disconnected", true)),
-        Some(pi_supervisor::Status::Stopped) => Some(("stopped", true)),
-        None => Some(("not running", true)),
+    let trouble: Option<(&str, bool)> = if lazy_draft {
+        None
+    } else {
+        match &status {
+            Some(pi_supervisor::Status::Running) => None,
+            Some(pi_supervisor::Status::Starting) => Some(("starting", false)),
+            Some(pi_supervisor::Status::Retrying { .. }) => Some(("reconnecting…", false)),
+            Some(pi_supervisor::Status::Exited { .. }) => Some(("disconnected", true)),
+            Some(pi_supervisor::Status::Stopped) => Some(("stopped", true)),
+            None => Some(("not running", true)),
+        }
     };
     let title = state
         .window_title
@@ -1755,11 +1974,13 @@ pub fn drawer(state: &State, p: &Pal, narrow: bool) -> Option<El> {
 }
 
 fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
+    let lazy_draft = state.supervisor.is_none()
+        && matches!(state.active_session, Some(crate::runtime::SessionKey::Draft { .. }));
     let live = state.streaming;
     let status = state.supervisor.as_ref().map(|s| s.status().clone());
     // Green means "it works"; the word for it was noise. A failure is the only state that earns
     // text, because it is the only one that asks something of the user.
-    let healthy = matches!(status, Some(pi_supervisor::Status::Running));
+    let healthy = lazy_draft || matches!(status, Some(pi_supervisor::Status::Running));
     // While a turn is streaming the dot breathes: a 1.2 s sine on its opacity, read off the frame
     // clock. The timeline's Working indicator already keeps frames coming while streaming, so the
     // pulse costs no extra wakeups; a still frame catches it at whatever phase the clock holds.
@@ -1776,15 +1997,18 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
         } else {
             p.success
         });
-    let trouble: Option<(&str, bool)> = match &status {
-        Some(pi_supervisor::Status::Running) => None,
-        Some(pi_supervisor::Status::Starting) => Some(("starting", false)),
-        Some(pi_supervisor::Status::Retrying { .. }) => Some(("reconnecting…", false)),
-        Some(pi_supervisor::Status::Exited { .. }) => Some(("disconnected", true)),
-        Some(pi_supervisor::Status::Stopped) => Some(("stopped", true)),
-        None => Some(("not running", true)),
+    let trouble: Option<(&str, bool)> = if lazy_draft {
+        None
+    } else {
+        match &status {
+            Some(pi_supervisor::Status::Running) => None,
+            Some(pi_supervisor::Status::Starting) => Some(("starting", false)),
+            Some(pi_supervisor::Status::Retrying { .. }) => Some(("reconnecting…", false)),
+            Some(pi_supervisor::Status::Exited { .. }) => Some(("disconnected", true)),
+            Some(pi_supervisor::Status::Stopped) => Some(("stopped", true)),
+            None => Some(("not running", true)),
+        }
     };
-
     // The header names the session only when it has a name: the window is already pi, so a bare
     // "pi" beside the dot said nothing. An extension's `setTitle` outranks it: that is the name
     // the agent itself chose for this window.

@@ -257,6 +257,16 @@ pub struct Prefs {
     pub custom_theme: Option<String>,
     /// Selected plugin background key (`plugin_id:background_id`) from `contributes.backgrounds`.
     pub custom_background: Option<String>,
+    /// Projects collapsed in the sidebar tree.
+    pub collapsed_projects: std::collections::BTreeSet<String>,
+    /// Send OS desktop notifications for background sessions.
+    pub desktop_notifications: bool,
+    /// Play a sound when a background session finishes or needs input.
+    pub notification_sound: bool,
+    /// Sound preset: `none`, `bell`, `complete`, `message`, or `custom`.
+    pub notification_sound_preset: String,
+    /// Custom audio file for the `custom` preset.
+    pub notification_sound_file: String,
     /// Built-in pi-rune guard policy: off, smart (risky calls), or strict (every tool).
     pub approval_mode: ApprovalMode,
     /// Run the pi child inside bubblewrap (`bwrap`): read-only root, project + ~/.pi writable.
@@ -816,6 +826,11 @@ impl Default for Prefs {
             plugins: std::collections::BTreeMap::new(),
             custom_theme: None,
             custom_background: None,
+            collapsed_projects: std::collections::BTreeSet::new(),
+            desktop_notifications: true,
+            notification_sound: true,
+            notification_sound_preset: "complete".to_owned(),
+            notification_sound_file: String::new(),
             approval_mode: ApprovalMode::Smart,
             sandbox: false,
             sandbox_allow_network: true,
@@ -1021,6 +1036,23 @@ pub fn load(dir: &std::path::Path) -> Prefs {
             .unwrap_or_default(),
         custom_theme: value.get("custom_theme").and_then(serde_json::Value::as_str).map(str::to_owned),
         custom_background: value.get("custom_background").and_then(serde_json::Value::as_str).map(str::to_owned),
+        collapsed_projects: value
+            .get("collapsed_projects")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default(),
+        desktop_notifications: value.get("desktop_notifications").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        notification_sound: value.get("notification_sound").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        notification_sound_preset: value
+            .get("notification_sound_preset")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("complete")
+            .to_owned(),
+        notification_sound_file: value
+            .get("notification_sound_file")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
         approval_mode: value.get("approval_mode").and_then(serde_json::Value::as_str).and_then(ApprovalMode::parse).unwrap_or_default(),
         sandbox: value.get("sandbox").and_then(serde_json::Value::as_bool).unwrap_or(false),
         sandbox_allow_network: value.get("sandbox_allow_network").and_then(serde_json::Value::as_bool).unwrap_or(true),
@@ -1082,6 +1114,11 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "plugins": prefs.plugins,
         "custom_theme": prefs.custom_theme,
         "custom_background": prefs.custom_background,
+        "collapsed_projects": prefs.collapsed_projects,
+        "desktop_notifications": prefs.desktop_notifications,
+        "notification_sound": prefs.notification_sound,
+        "notification_sound_preset": prefs.notification_sound_preset,
+        "notification_sound_file": prefs.notification_sound_file,
         "approval_mode": prefs.approval_mode.id(),
         "sandbox": prefs.sandbox,
         "sandbox_allow_network": prefs.sandbox_allow_network,
@@ -2289,10 +2326,116 @@ fn notifications(state: &State, p: &Pal) -> El {
             &crate::i18n::t("How long they stay"),
             &crate::i18n::t("Seconds on screen before a notice fades."), durations),
     ];
+
+    let mut sound_presets = row().key("notify-sound-presets").gap(4.0).center_y();
+    for (id, label) in [
+        ("none", "No sound"),
+        ("bell", "Bell"),
+        ("complete", "Complete"),
+        ("message", "Message"),
+        ("custom", "Custom"),
+    ] {
+        sound_presets = sound_presets.child(chip(
+            p,
+            &format!("notify-sound-{id}"),
+            &crate::i18n::t(label),
+            prefs.notification_sound_preset == id,
+            move |s, _tx| {
+                s.prefs.notification_sound_preset = id.to_owned();
+                crate::settings::save_prefs(s);
+                crate::notify::play_sound(&s.prefs);
+                s.touch_chrome();
+            },
+        ));
+    }
+    let custom_sound = if prefs.notification_sound_file.trim().is_empty() {
+        crate::i18n::t("No custom audio file chosen")
+    } else {
+        prefs.notification_sound_file.clone()
+    };
+    let sound_controls = col().gap(6.0).child(sound_presets).child(
+        row().gap(4.0).center_y()
+            .child(action(p, "notify-sound-choose", &crate::i18n::t("Choose audio file…"), |_s, tx| {
+                let options = rune::FileDialogOptions {
+                    title: "Notification sound".to_owned(),
+                    filters: vec![("Audio".to_owned(), vec!["oga".into(), "ogg".into(), "wav".into(), "mp3".into(), "flac".into(), "m4a".into()])],
+                    ..Default::default()
+                };
+                tx.open_files(options, |s: &mut State, answer, _tx| {
+                    let Ok(Some(paths)) = answer else { return };
+                    let Some(path) = paths.first() else { return };
+                    s.prefs.notification_sound_preset = "custom".to_owned();
+                    s.prefs.notification_sound_file = path.to_string_lossy().into_owned();
+                    crate::settings::save_prefs(s);
+                    crate::notify::play_sound(&s.prefs);
+                    s.touch_chrome();
+                });
+            }))
+            .child(action(p, "notify-sound-test", &crate::i18n::t("Test sound"), |s, _tx| {
+                crate::notify::play_sound(&s.prefs);
+            })),
+    );
+
+    let background_rows = vec![
+        setting(
+            p,
+            "desktop-notifications",
+            &crate::i18n::t("Desktop notifications"),
+            &crate::i18n::t("Notify the OS when a background session finishes or needs input."),
+            switch(p, "notify-desktop-switch", prefs.desktop_notifications, |s| {
+                s.prefs.desktop_notifications = !s.prefs.desktop_notifications;
+                crate::settings::save_prefs(s);
+            }),
+        ),
+        setting(
+            p,
+            "notification-sound",
+            &crate::i18n::t("Notification sound"),
+            &crate::i18n::t("Play a sound for background session events. Choose a preset or a custom audio file."),
+            switch(p, "notify-sound-switch", prefs.notification_sound, |s| {
+                s.prefs.notification_sound = !s.prefs.notification_sound;
+                crate::settings::save_prefs(s);
+                if s.prefs.notification_sound {
+                    crate::notify::play_sound(&s.prefs);
+                }
+            }),
+        ),
+        setting(
+            p,
+            "notification-sound-preset",
+            &crate::i18n::t("Sound effect"),
+            &crate::i18n::t("Built-in system sounds or your own audio file."),
+            sound_controls,
+        ),
+        setting(
+            p,
+            "notification-sound-file",
+            &crate::i18n::t("Custom sound file"),
+            &custom_sound,
+            action(p, "notify-sound-pick", &crate::i18n::t("Choose file…"), |_s, tx| {
+                let options = rune::FileDialogOptions {
+                    title: "Notification sound".to_owned(),
+                    filters: vec![("Audio".to_owned(), vec!["oga".into(), "ogg".into(), "wav".into(), "mp3".into(), "flac".into(), "m4a".into()])],
+                    ..Default::default()
+                };
+                tx.open_files(options, |s: &mut State, answer, _tx| {
+                    let Ok(Some(paths)) = answer else { return };
+                    let Some(path) = paths.first() else { return };
+                    s.prefs.notification_sound_preset = "custom".to_owned();
+                    s.prefs.notification_sound_file = path.to_string_lossy().into_owned();
+                    crate::settings::save_prefs(s);
+                    crate::notify::play_sound(&s.prefs);
+                    s.touch_chrome();
+                });
+            }),
+        ),
+    ];
     col()
         .key("notifications-page")
         .w_full()
+        .gap(22.0)
         .child(section(p, &crate::i18n::t("Notices"), list(p, "notices", rows)))
+        .child(section(p, &crate::i18n::t("Background sessions"), list(p, "background-notify", background_rows)))
 }
 
 /// About: the facts worth reading off — versions and where things live.
@@ -2599,6 +2742,11 @@ mod tests {
             plugins: std::collections::BTreeMap::new(),
             custom_theme: None,
             custom_background: None,
+            collapsed_projects: std::collections::BTreeSet::new(),
+            desktop_notifications: true,
+            notification_sound: true,
+            notification_sound_preset: "complete".to_owned(),
+            notification_sound_file: String::new(),
             approval_mode: ApprovalMode::Smart,
             sandbox: false,
             sandbox_allow_network: true,

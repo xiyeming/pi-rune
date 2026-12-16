@@ -1272,29 +1272,29 @@ fn a_session_row_carries_a_badge_and_a_medium_title() {
 }
 
 #[test]
-fn tapping_new_session_is_a_press_with_a_consequence() {
-    // With no pi child there is nothing to start a session in: the row must still answer, or the
-    // click reads as a dead button.
-    let rt = {
-        let mut state = project_state();
-        state.sessions = vec![pi_client_desktop::sessions::Session {
-            path: std::path::PathBuf::from("/s/1.jsonl"),
-            id: "s1".into(),
-            name: None,
-            title: "hello".into(),
-            created: std::time::SystemTime::UNIX_EPOCH,
+fn tapping_new_session_creates_a_lazy_draft_row() {
+    // New sessions start lazily: a draft row appears immediately, without spawning pi.
+    let mut state = project_state();
+    state.sessions = vec![pi_client_desktop::sessions::Session {
+        path: std::path::PathBuf::from("/s/1.jsonl"),
+        id: "s1".into(),
+        name: None,
+        title: "hello".into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
         updated: std::time::SystemTime::UNIX_EPOCH,
-        }];
-        let mut rt = runtime(state);
-        rt.click("new-session");
-        rt.frame(0.1);
-        rt
-    };
+    }];
+    let mut rt = runtime(state);
+    rt.click("new-session");
+    rt.frame(0.1);
     assert!(
-        texts(&rt).contains("open a project first"),
-        "the row answers: {}",
+        texts(&rt).contains("New session"),
+        "the draft row answers: {}",
         texts(&rt)
     );
+    rt.update(|s, _| {
+        assert!(matches!(s.active_session, Some(pi_client_desktop::runtime::SessionKey::Draft { .. })));
+        assert!(s.supervisor.is_none(), "lazy: no child until the first prompt");
+    });
 }
 
 #[test]
@@ -1975,4 +1975,192 @@ fn extensions_page_configures_codemode_switch_mode_and_budget() {
     assert!(shown.contains("内联工具声明"), "{shown}");
     assert!(shown.contains("开启"), "{shown}");
     assert!(shown.contains("仅脚本"), "{shown}");
+}
+
+
+#[test]
+fn project_tree_nests_sessions_and_clicking_a_project_toggles_collapse() {
+    let mut state = project_state();
+    let active = std::path::PathBuf::from("/home/u/src/pi-rune");
+    let api = std::path::PathBuf::from("/home/u/src/acme-api");
+    state.cwd = Some(active.to_string_lossy().into_owned());
+    let mk = |path: &str, id: &str, title: &str| pi_client_desktop::sessions::Session {
+        path: std::path::PathBuf::from(path),
+        id: id.into(),
+        name: None,
+        title: title.into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+    };
+    state.sessions = vec![mk("/s/active.jsonl", "active", "Active session")];
+    state.project_sessions.insert(
+        active.clone(),
+        vec![mk("/s/active.jsonl", "active", "Active session")],
+    );
+    state.project_sessions.insert(
+        api.clone(),
+        vec![mk("/s/api.jsonl", "api", "API session")],
+    );
+    let mut rt = runtime(state);
+    assert!(rt.presented("project-0").is_some(), "active project row");
+    assert!(rt.presented("project-1").is_some(), "second project row");
+    assert!(rt.presented("session-active").is_some());
+    assert!(rt.presented("session-api").is_some(), "sessions of non-active projects are listed too");
+    let (project, _) = rt.presented("project-0").unwrap();
+    let (session, _) = rt.presented("session-active").unwrap();
+    assert!(session[1] > project[1], "session rows sit below their project row");
+    assert!((session[0] - project[0]).abs() < 0.5, "row cards share the sidebar margins");
+    rt.click("project-0");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert!(s.prefs.collapsed_projects.contains("/home/u/src/pi-rune"));
+    });
+
+    let mut collapsed = project_state();
+    collapsed.prefs.collapsed_projects.insert("/home/u/src/pi-rune".into());
+    collapsed.project_sessions.insert(
+        active,
+        vec![mk("/s/active.jsonl", "active", "Active session")],
+    );
+    collapsed.project_sessions.insert(
+        api,
+        vec![mk("/s/api.jsonl", "api", "API session")],
+    );
+    collapsed.sessions = vec![mk("/s/active.jsonl", "active", "Active session")];
+    let rt = runtime(collapsed);
+    assert!(rt.presented("session-active").is_none(), "collapsing hides the project's sessions");
+    assert!(rt.presented("session-api").is_some(), "other projects stay open");
+}
+
+#[test]
+fn background_session_states_render_spinner_waiting_and_unread_icons() {
+    let mut state = project_state();
+    let api = std::path::PathBuf::from("/home/u/src/acme-api");
+    let mk = |path: &str, id: &str, title: &str| pi_client_desktop::sessions::Session {
+        path: std::path::PathBuf::from(path),
+        id: id.into(),
+        name: None,
+        title: title.into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+    };
+    state.project_sessions.insert(
+        api.clone(),
+        vec![
+            mk("/s/work.jsonl", "work", "Working session"),
+            mk("/s/wait.jsonl", "wait", "Waiting session"),
+            mk("/s/unread.jsonl", "unread", "Unread session"),
+        ],
+    );
+    let working = pi_client_desktop::runtime::SessionState {
+        streaming: true,
+        ..pi_client_desktop::runtime::SessionState::default()
+    };
+    state.runtimes.insert(
+        pi_client_desktop::runtime::SessionKey::File("/s/work.jsonl".into()),
+        pi_client_desktop::runtime::SessionRuntime::new(
+            pi_client_desktop::runtime::SessionKey::File("/s/work.jsonl".into()),
+            api.clone(),
+            working,
+        ),
+    );
+    let request = pi_protocol::ui::UiRequest::from_value(&serde_json::json!({
+        "type":"extension_ui_request","id":"q1","method":"confirm","title":"Deploy?", "message":""
+    }))
+    .map(|request| pi_client_desktop::state::Dialog {
+        request,
+        answer: rune::TextEdit::default(),
+        typing: false,
+        rich: None,
+    });
+    let waiting = pi_client_desktop::runtime::SessionState {
+        dialog: request,
+        ..pi_client_desktop::runtime::SessionState::default()
+    };
+    state.runtimes.insert(
+        pi_client_desktop::runtime::SessionKey::File("/s/wait.jsonl".into()),
+        pi_client_desktop::runtime::SessionRuntime::new(
+            pi_client_desktop::runtime::SessionKey::File("/s/wait.jsonl".into()),
+            api.clone(),
+            waiting,
+        ),
+    );
+    let mut unread = pi_client_desktop::runtime::SessionRuntime::new(
+        pi_client_desktop::runtime::SessionKey::File("/s/unread.jsonl".into()),
+        api,
+        pi_client_desktop::runtime::SessionState::default(),
+    );
+    unread.unread = true;
+    state.runtimes.insert(unread.key.clone(), unread);
+    let rt = runtime(state);
+    assert!(rt.presented("session-spinner-work").is_some(), "working session spinner");
+    assert!(rt.presented("session-waiting-wait").is_some(), "waiting-for-input pulse");
+    assert!(rt.presented("session-unread-unread").is_some(), "background completion dot");
+}
+
+#[test]
+fn notifications_page_configures_desktop_and_sound_settings() {
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Notifications);
+    let mut rt = runtime_home(state);
+    assert!(rt.presented("notify-desktop-switch").is_some());
+    assert!(rt.presented("notify-sound-switch").is_some());
+    for id in ["none", "bell", "complete", "message", "custom"] {
+        assert!(rt.presented(&format!("notify-sound-{id}")).is_some(), "preset {id}");
+    }
+    assert!(rt.presented("notify-sound-test").is_some(), "test sound button");
+    assert!(rt.presented("notify-sound-pick").is_some(), "custom audio file picker");
+    rt.update(|s, _| {
+        s.prefs.notification_sound = false;
+        s.prefs.desktop_notifications = false;
+        s.prefs.notices = false;
+    });
+    rt.click("notify-sound-bell");
+    rt.frame(0.0);
+    rt.update(|s, _| assert_eq!(s.prefs.notification_sound_preset, "bell"));
+}
+
+#[test]
+fn background_completion_toast_opens_the_session() {
+    let mut state = State::default();
+    state.prefs.notices = true;
+    state.prefs.notification_sound = false;
+    state.prefs.desktop_notifications = false;
+    let key = pi_client_desktop::runtime::SessionKey::File("/s/finished.jsonl".into());
+    state.note_background_finished(&key, "Finished task");
+    let toast = state.toasts.current().expect("a toast");
+    assert_eq!(toast.title, "Session finished");
+    assert_eq!(toast.description.as_deref(), Some("Finished task"));
+    assert!(toast.buttons.iter().any(|button| matches!(
+        &button.action,
+        pi_client_desktop::state::Notice::OpenSession(path) if path.as_os_str() == "/s/finished.jsonl"
+    )));
+}
+
+#[test]
+fn switching_sessions_preserves_drafts_and_session_state_without_waking_children() {
+    let mut state = project_state();
+    state.cwd = Some("/home/u/src/pi-rune".into());
+    let key_a = pi_client_desktop::runtime::SessionKey::File("/s/a.jsonl".into());
+    let key_b = pi_client_desktop::runtime::SessionKey::File("/s/b.jsonl".into());
+    let a = pi_client_desktop::runtime::SessionState {
+        session_id: "a".into(),
+        composer: rune::TextEdit::new("draft in a"),
+        ..pi_client_desktop::runtime::SessionState::default()
+    };
+    state.runtimes.insert(
+        key_a.clone(),
+        pi_client_desktop::runtime::SessionRuntime::new(key_a.clone(), "/home/u/src/pi-rune".into(), a),
+    );
+    state.active_session = Some(key_b.clone());
+    state.composer = rune::TextEdit::new("active b");
+    pi_client_desktop::pi::open_session_key(&mut state, key_a.clone());
+    assert_eq!(state.active_session, Some(key_a));
+    assert_eq!(state.session_id, "a");
+    assert_eq!(state.composer.text.as_str(), "draft in a");
+    assert!(state.runtimes.contains_key(&key_b), "previous active session parked in registry");
+    assert_eq!(
+        state.runtimes.get(&key_b).unwrap().state.composer.text.as_str(),
+        "active b"
+    );
 }

@@ -276,12 +276,15 @@ pub fn ask_where(_state: &mut State, path: &Path, title: &str, tx: &mut Tx) {
         if is_open(s, &path) {
             export_to(s, &output);
         } else {
-            // The switch has to land first; the chosen file waits with it.
+            // Open the session first; its state response triggers the pending export.
+            crate::pi::open_session_path(s, &path);
             s.pending_export = Some(crate::state::PendingExport {
                 session: path.to_string_lossy().into_owned(),
                 output,
             });
-            crate::pi::switch_session(s, &path);
+            if let Some(supervisor) = s.supervisor.as_mut() {
+                supervisor.send("state", &pi_protocol::Command::GetState);
+            }
         }
     });
 }

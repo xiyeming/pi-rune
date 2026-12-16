@@ -94,8 +94,12 @@ pub fn menu(state: &State) -> Menu {
             menu = menu.separator();
         }
         let mut item = Item::new(row.id.clone(), crate::i18n::t(&row.label));
-        if let Some(streaming) = crate::runtime::background_status(state, std::path::Path::new(&row.id)) {
-            let tag = if streaming { crate::i18n::t("running in background") } else { crate::i18n::t("kept alive") };
+        if let Some(status) = crate::runtime::project_status(state, std::path::Path::new(&row.id)) {
+            let tag = match status {
+                crate::runtime::SessionStatus::Working => crate::i18n::t("running in background"),
+                crate::runtime::SessionStatus::WaitingInput => crate::i18n::t("waiting for input"),
+                _ => crate::i18n::t("kept alive"),
+            };
             let note = row.note.clone();
             item = item.note(format!("● {tag} · {note}"));
         }

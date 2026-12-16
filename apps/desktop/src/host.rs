@@ -397,6 +397,7 @@ impl opencode_ui::toast::ToastHost for State {
             crate::state::Notice::Reveal(_) => ("toast-reveal", "Show in folder".to_owned()),
             crate::state::Notice::Unhide(_) => ("toast-undo", "Undo".to_owned()),
             crate::state::Notice::OpenUrl(_) => ("toast-release", crate::i18n::t("Open release")),
+            crate::state::Notice::OpenSession(_) => ("toast-open-session", "Open".to_owned()),
         };
         opencode_ui::toast::ActionMeta {
             key,
@@ -417,6 +418,9 @@ impl opencode_ui::toast::ToastHost for State {
             crate::state::Notice::Unhide(path) => crate::pi::unhide_session(self, &path),
             crate::state::Notice::OpenUrl(url) => {
                 let _ = tx.open_url(&url);
+            }
+            crate::state::Notice::OpenSession(path) => {
+                crate::pi::open_session_path(self, &path);
             }
         }
         opencode_ui::toast::dismiss_id(self, id);

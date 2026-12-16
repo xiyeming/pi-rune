@@ -16,30 +16,44 @@ use crate::state::State;
 
 /// Starts pi in `dir` (defaulting to the process working directory) and asks for its state.
 pub fn start(state: &mut State, waker: Waker, dir: Option<PathBuf>) {
+    // Kept for the rest of the run: spawns and background sessions use the same frame waker.
+    state.pi_waker = Some(waker.clone());
+    let cwd = dir.or_else(|| std::env::current_dir().ok());
+    let Some(cwd) = cwd else {
+        state.note_fault("cannot start pi: no working directory", None);
+        return;
+    };
+    let canonical = crate::projects::check_dir(&cwd).unwrap_or_else(|_| cwd.clone());
+    state.cwd = Some(canonical.to_string_lossy().into_owned());
+    state.prompts.ensure(state.cwd.as_deref());
+    state.files = crate::files::index(&canonical);
+    adopt_project(state, &canonical);
+    refresh_all_sessions(state);
+    let id = state.next_draft_id;
+    state.next_draft_id += 1;
+    let key = crate::runtime::SessionKey::Draft { project: canonical.clone(), id };
+    state.active_session = Some(key.clone());
+    state.last_sessions.insert(canonical.clone(), key);
+    state.sessions = state
+        .project_sessions
+        .get(&canonical)
+        .cloned()
+        .unwrap_or_default();
+    spawn_child(state, &canonical, waker, None);
+}
+
+/// Spawns a pi child in `project`, optionally resuming `resume` before asking for its state.
+fn spawn_child(state: &mut State, project: &std::path::Path, waker: Waker, resume: Option<&std::path::Path>) {
     let wake = {
         let waker = waker.clone();
         move || waker()
     };
-    // Kept for the rest of the run: switching projects starts a new child, and `start` is the only
-    // place the waker arrives.
-    state.pi_waker = Some(waker.clone());
-    let cwd = dir.or_else(|| std::env::current_dir().ok());
-    // Extra pi flags for a session: a fixture extension, a different model, a scratch session
-    // directory. Not a setting — an environment variable a developer sets for one run.
+    state.pi_waker = Some(waker);
     let extra: Vec<String> = std::env::var("PI_CLIENT_PI_ARGS")
         .unwrap_or_default()
         .split_whitespace()
         .map(str::to_owned)
         .collect();
-    if let Some(cwd) = &cwd {
-        state.cwd = Some(cwd.to_string_lossy().into_owned());
-        state.prompts.ensure(state.cwd.as_deref());
-        state.files = crate::files::index(cwd);
-        adopt_project(state, cwd);
-        // The project's sessions come with it: the same rescan the sidebar uses (hidden ones out,
-        // the chosen sort applied). A raw `scan` here would forget both.
-        refresh_sessions(state);
-    }
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
     args.extend(extra);
     let guard = crate::guard::launch(&state.prefs);
@@ -52,15 +66,26 @@ pub fn start(state: &mut State, waker: Waker, dir: Option<PathBuf>) {
         PathBuf::from("pi"),
         args,
         guard.env,
-        cwd.as_deref(),
+        Some(project),
     );
     if let Some(warning) = launch.warning {
         state.note_fault(warning, None);
     }
     let mut supervisor = Supervisor::spawn(
-        Config { program: launch.program, args: launch.args, cwd, env: launch.env },
+        Config {
+            program: launch.program,
+            args: launch.args,
+            cwd: Some(project.to_path_buf()),
+            env: launch.env,
+        },
         wake,
     );
+    if let Some(file) = resume {
+        supervisor.send(
+            "resume",
+            &Command::SwitchSession { session_path: file.to_string_lossy().into_owned() },
+        );
+    }
     supervisor.send("state", &Command::GetState);
     supervisor.send("messages", &Command::GetMessages);
     supervisor.send("models", &Command::GetAvailableModels);
@@ -75,7 +100,6 @@ pub fn start(state: &mut State, waker: Waker, dir: Option<PathBuf>) {
 /// list has never seen is still a project worth remembering.
 fn adopt_project(state: &mut State, dir: &std::path::Path) {
     let canonical = crate::projects::check_dir(dir).unwrap_or_else(|_| dir.to_path_buf());
-    // Names are computed against the list as it stands, so two `app` folders read differently.
     let name = crate::projects::display_name(&canonical, &state.projects.list);
     state.projects.touch(&canonical, name);
     state.projects.active = Some(canonical);
@@ -85,64 +109,170 @@ fn adopt_project(state: &mut State, dir: &std::path::Path) {
     }
 }
 
-/// Opens `dir` as this client's only project context: one pi child, running there.
-///
-/// Switching is a **restart**: pi's working directory is its process `cwd`, and no RPC changes it
-/// (`docs/rpc-commands.md`). So the old child is stopped, everything that belonged to it is
-/// cleared, and a new child is started in the new directory.
+/// Saves the active session's fields into the runtime registry, dropping an untouched draft.
+fn park_active_session(state: &mut State) {
+    let Some(key) = state.active_session.clone() else { return };
+    let empty_draft = matches!(key, crate::runtime::SessionKey::Draft { .. })
+        && state.identity.session_file.is_none()
+        && state.transcript.messages.is_empty()
+        && state.supervisor.is_none();
+    let project = crate::runtime::active_project(state).unwrap_or_default();
+    let captured = crate::runtime::SessionState::capture(state);
+    if empty_draft {
+        return;
+    }
+    let runtime = crate::runtime::SessionRuntime::new(key.clone(), project, captured);
+    state.runtimes.insert(key, runtime);
+}
+
+/// Makes `project` the active workspace, parking the previous project's workspace UI state.
+fn ensure_workspace(state: &mut State, project: &std::path::Path) {
+    let current = state
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| state.projects.active.clone());
+    if current.as_deref() == Some(project) {
+        return;
+    }
+    if let Some(old) = current {
+        let workspace = crate::runtime::WorkspaceState::capture(state);
+        state.workspaces.insert(old, workspace);
+    }
+    if let Some(workspace) = state.workspaces.remove(project) {
+        workspace.restore(state);
+    } else {
+        crate::runtime::WorkspaceState::default().restore(state);
+    }
+    state.cwd = Some(project.to_string_lossy().into_owned());
+    state.prompts.ensure(state.cwd.as_deref());
+    state.files = crate::files::index(project);
+    state.sessions = state.project_sessions.get(project).cloned().unwrap_or_default();
+    state.projects.active = Some(project.to_path_buf());
+}
+
+/// Activates the session at `path` (spawning a child in its project if needed).
+pub fn open_session_path(state: &mut State, path: &std::path::Path) {
+    open_session_key(state, crate::runtime::SessionKey::File(path.to_path_buf()));
+}
+
+/// Activates an existing session or draft. Other sessions keep running in the background.
+pub fn open_session_key(state: &mut State, key: crate::runtime::SessionKey) {
+    if state.active_session.as_ref() == Some(&key) {
+        return;
+    }
+    let project = crate::runtime::project_of(state, &key);
+    park_active_session(state);
+    ensure_workspace(state, &project);
+    let existing = state.runtimes.remove(&key);
+    let restore = existing.map(|runtime| runtime.state).unwrap_or_default();
+    restore.restore(state);
+    state.active_session = Some(key.clone());
+    state.last_sessions.insert(project.clone(), key.clone());
+    state.session_selecting = false;
+    state.session_selection.clear();
+    state.touch_rows();
+    state.touch_chrome();
+    if let Some(file) = key.path().map(std::path::Path::to_path_buf)
+        && state.supervisor.is_none()
+        && let Some(waker) = state.pi_waker.clone()
+    {
+        spawn_child(state, &project, waker, Some(&file));
+    }
+}
+
+/// Switches to `dir`: opens its last active/newest session, or creates a lazy draft.
 pub fn switch_project(state: &mut State, dir: &std::path::Path) {
     let Ok(canonical) = crate::projects::check_dir(dir) else {
         state.note_said("Project not found", dir.to_string_lossy().into_owned());
         return;
     };
-    if state.projects.active.as_deref() == Some(canonical.as_path())
-        && state.supervisor.is_some()
-    {
-        return;
-    }
-
-    let Some(waker) = state.pi_waker.clone() else {
-        state.note_fault("cannot switch projects: no frame waker", None);
-        return;
-    };
     let name = crate::projects::display_name(&canonical, &state.projects.list);
     state.projects.touch(&canonical, name.clone());
-    match crate::runtime::swap_to(state, &canonical) {
-        crate::runtime::SwapOutcome::Live => {
-            // Catch up on any messages that finished while this project was in the background.
-            if let Some(sup) = state.supervisor.as_mut() {
-                sup.send("state", &pi_protocol::Command::GetState);
-                sup.send("messages", &pi_protocol::Command::GetMessages);
-            }
-            state.touch_rows();
-            state.touch_chrome();
-        }
-        crate::runtime::SwapOutcome::Slept(session_file) => {
-            start(state, waker, Some(canonical.clone()));
-            if let Some(file) = session_file
-                && let Some(sup) = state.supervisor.as_mut()
-            {
-                sup.send("resume", &pi_protocol::Command::SwitchSession { session_path: file });
-            }
-        }
-        crate::runtime::SwapOutcome::Fresh => {
-            if state.dialog.is_some() {
-                state.defer_cancel_quietly();
-                state.dialog = None;
-            }
-            if let Some(supervisor) = state.supervisor.as_mut() {
-                supervisor.shutdown();
-            }
-            state.supervisor = None;
-            reset_for_project(state);
-            start(state, waker, Some(canonical));
-        }
+    refresh_all_sessions(state);
+    let key = state
+        .last_sessions
+        .get(&canonical)
+        .cloned()
+        .or_else(|| {
+            state
+                .project_sessions
+                .get(&canonical)
+                .and_then(|sessions| sessions.first())
+                .map(|session| crate::runtime::SessionKey::File(session.path.clone()))
+        })
+        .unwrap_or_else(|| {
+            let id = state.next_draft_id;
+            state.next_draft_id += 1;
+            crate::runtime::SessionKey::Draft { project: canonical.clone(), id }
+        });
+    open_session_key(state, key);
+    if state.projects.active.as_deref() != Some(canonical.as_path()) {
+        state.projects.active = Some(canonical.clone());
     }
     let dir = crate::projects::config_dir();
     if let Err(error) = crate::projects::save(&dir, &state.projects) {
         state.note_fault(format!("could not save projects: {error}"), None);
     }
     state.note_said("Switched project", name);
+}
+
+/// Creates a new lazy session in the active project: no pi child starts until the first prompt.
+pub fn new_session(state: &mut State) {
+    let Some(project) = crate::runtime::active_project(state)
+        .or_else(|| state.projects.list.first().map(|p| p.path.clone()))
+    else {
+        state.note_said("New session", "open a project first");
+        return;
+    };
+    let old_model = state.current_model.clone();
+    let old_commands = state.commands.clone();
+    let old_levels = state.thinking_levels.clone();
+    park_active_session(state);
+    ensure_workspace(state, &project);
+    let id = state.next_draft_id;
+    state.next_draft_id += 1;
+    let key = crate::runtime::SessionKey::Draft { project: project.clone(), id };
+    let fresh = crate::runtime::SessionState {
+        session_id: "new".into(),
+        current_model: old_model,
+        commands: old_commands,
+        thinking_levels: old_levels,
+        ..crate::runtime::SessionState::default()
+    };
+    fresh.restore(state);
+    state.active_session = Some(key.clone());
+    state.last_sessions.insert(project.clone(), key);
+    state.projects.active = Some(project);
+    state.touch_rows();
+    state.touch_chrome();
+}
+
+/// Migrates the active draft key once pi reports the session file it created.
+pub fn sync_active_session_key(state: &mut State) {
+    let Some(file) = state.identity.session_file.clone() else { return };
+    let new_key = crate::runtime::SessionKey::File(PathBuf::from(&file));
+    let Some(old) = state.active_session.clone() else { return };
+    if old == new_key {
+        return;
+    }
+    if matches!(old, crate::runtime::SessionKey::Draft { .. }) {
+        if let crate::runtime::SessionKey::Draft { project, .. } = old {
+            state.last_sessions.insert(project, new_key.clone());
+        }
+        state.active_session = Some(new_key);
+        state.sessions_dirty = true;
+    }
+}
+
+/// Saves the active session under its current key (used by background polling and project close).
+pub fn park_active_for_background(state: &mut State) {
+    park_active_session(state);
+}
+
+/// Restores a captured session state into the active State (used by background polling).
+pub fn restore_session_state(state: &mut State, session: crate::runtime::SessionState) {
+    session.restore(state);
 }
 
 /// Adds `dir` to the list and opens it.
@@ -291,13 +421,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         crate::git_panel::open_diff(state, &path);
         changed = true;
     }
-    crate::runtime::sleep_idle(state);
-    for parked in state.parked.values_mut() {
-        if let Some(sup) = parked.snapshot.supervisor.as_mut() {
-            sup.poll(Instant::now());
-            let _ = sup.drain_notes();
-        }
-    }
+    // Background sessions are polled below, after the active one.
     if state.diagnostics.open {
         crate::diagnostics::refresh(state);
     }
@@ -392,10 +516,43 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    let Some(supervisor) = state.supervisor.as_mut() else {
-        return changed;
-    };
+    if poll_agent(state) {
+        changed = true;
+        sync_active_session_key(state);
+    }
+    let background = poll_background(state);
+    changed |= background.changed;
+    for (key, title) in background.finished {
+        state.note_background_finished(&key, &title);
+        changed = true;
+    }
+    for (key, title) in background.waiting {
+        state.note_background_input(&key, &title);
+        changed = true;
+    }
+    let background_animating = state.dialog.is_some()
+        || state
+            .runtimes
+            .values()
+            .any(|runtime| runtime.state.streaming || runtime.state.dialog.is_some());
+    if background_animating {
+        tx.wake_after(std::time::Duration::from_millis(33));
+        changed = true;
+    }
+    enforce_live_cap(state);
+    if changed && !state.settled {
+        state.settled = true;
+        tx.instant();
+    }
+    changed
+}
 
+/// Polls the active session's supervisor and applies whatever arrived.
+fn poll_agent(state: &mut State) -> bool {
+    let mut changed = false;
+    let Some(supervisor) = state.supervisor.as_mut() else {
+        return false;
+    };
     let restarted = supervisor.poll(Instant::now());
     let notes = supervisor.drain_notes();
     let records = supervisor.drain();
@@ -495,11 +652,137 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    if changed && !state.settled {
-        state.settled = true;
-        tx.instant();
-    }
     changed
+}
+
+struct BackgroundPoll {
+    changed: bool,
+    finished: Vec<(crate::runtime::SessionKey, String)>,
+    waiting: Vec<(crate::runtime::SessionKey, String)>,
+}
+
+fn session_title(state: &State, runtime: &crate::runtime::SessionRuntime) -> String {
+    runtime
+        .state
+        .window_title
+        .clone()
+        .or_else(|| runtime.state.identity.session_name.clone())
+        .or_else(|| {
+            runtime.key.path().and_then(|path| {
+                let sessions = state
+                    .project_sessions
+                    .get(&runtime.project)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                sessions
+                    .iter()
+                    .find(|session| session.path == path)
+                    .map(|session| session.title.clone())
+            })
+        })
+        .or_else(|| {
+            runtime
+                .key
+                .path()
+                .and_then(|path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_else(|| crate::i18n::t("Session"))
+}
+
+/// Polls every background session by swapping its session fields into the active `State` for one
+/// synchronous pass. Runs currently streaming in the background keep applying records, detect
+/// completion and queue notices while the user looks at another project/session.
+fn poll_background(state: &mut State) -> BackgroundPoll {
+    let mut out = BackgroundPoll {
+        changed: false,
+        finished: Vec::new(),
+        waiting: Vec::new(),
+    };
+    if state.runtimes.values().all(|runtime| runtime.state.supervisor.is_none()) {
+        return out;
+    }
+    let mut runtimes: Vec<crate::runtime::SessionRuntime> =
+        std::mem::take(&mut state.runtimes).into_values().collect();
+    let active = crate::runtime::SessionState::capture(state);
+    let mut migrated = Vec::new();
+    for runtime in runtimes.iter_mut() {
+        if runtime.state.supervisor.is_none() {
+            continue;
+        }
+        let session = std::mem::take(&mut runtime.state);
+        session.restore(state);
+        let before_streaming = state.streaming || runtime.was_streaming;
+        let before_dialog = state.dialog.is_some();
+        let before_faults = state.faults.len();
+        let changed = poll_agent(state);
+        let now_streaming = state.streaming;
+        let now_dialog = state.dialog.is_some();
+        let title = session_title(state, runtime);
+        if before_streaming && !now_streaming && state.supervisor.is_some() {
+            runtime.unread = true;
+            out.finished.push((runtime.key.clone(), title.clone()));
+            out.changed = true;
+        }
+        if !before_dialog && now_dialog {
+            out.waiting.push((runtime.key.clone(), title));
+            out.changed = true;
+        }
+        if state.faults.len() > before_faults && !now_streaming {
+            runtime.unread = true;
+            out.changed = true;
+        }
+        runtime.state = crate::runtime::SessionState::capture(state);
+        if matches!(runtime.key, crate::runtime::SessionKey::Draft { .. })
+            && let Some(file) = runtime.state.identity.session_file.clone()
+        {
+            let new_key = crate::runtime::SessionKey::File(std::path::PathBuf::from(&file));
+            if let crate::runtime::SessionKey::Draft { project, .. } = &runtime.key {
+                state.last_sessions.insert(project.clone(), new_key.clone());
+            }
+            migrated.push((runtime.key.clone(), new_key.clone()));
+            runtime.key = new_key;
+            state.sessions_dirty = true;
+        }
+        runtime.was_streaming = now_streaming;
+        runtime.had_dialog = now_dialog;
+        runtime.last_active = Instant::now();
+        if changed {
+            out.changed = true;
+        }
+        if runtime.state.supervisor.is_some()
+            && !runtime.state.streaming
+            && runtime.state.dialog.is_none()
+            && runtime.last_active.elapsed() >= crate::runtime::IDLE_SLEEP
+        {
+            if let Some(mut supervisor) = runtime.state.supervisor.take() {
+                supervisor.shutdown();
+            }
+            out.changed = true;
+        }
+    }
+    active.restore(state);
+    state.runtimes = runtimes
+        .into_iter()
+        .map(|runtime| (runtime.key.clone(), runtime))
+        .collect();
+    if !migrated.is_empty() {
+        state.touch_chrome();
+    }
+    out
+}
+
+/// Keeps the live child count bounded by sleeping the oldest idle background session.
+fn enforce_live_cap(state: &mut State) {
+    while crate::runtime::live_count(state) > crate::runtime::MAX_LIVE_SESSIONS {
+        let Some(key) = crate::runtime::oldest_idle_runtime(state) else {
+            break;
+        };
+        if let Some(runtime) = state.runtimes.get_mut(&key)
+            && let Some(mut supervisor) = runtime.state.supervisor.take()
+        {
+            supervisor.shutdown();
+        }
+    }
 }
 
 /// Sends the composer's text and attachments. Mid-run it steers instead of failing: pi rejects a
@@ -508,6 +791,21 @@ pub fn submit(state: &mut State) {
     let Some((tag, command)) = command_for(state) else {
         return;
     };
+    if state.supervisor.is_none() {
+        let Some(project) = crate::runtime::active_project(state) else {
+            state.note_fault("cannot send: no project open", None);
+            return;
+        };
+        let Some(waker) = state.pi_waker.clone() else {
+            state.note_fault("cannot start pi: no frame waker", None);
+            return;
+        };
+        let resume = state
+            .active_session
+            .as_ref()
+            .and_then(|key| key.path().map(std::path::Path::to_path_buf));
+        spawn_child(state, &project, waker, resume.as_deref());
+    }
     if let Some(supervisor) = state.supervisor.as_mut() {
         supervisor.send(tag, &command);
     }
@@ -611,10 +909,7 @@ pub fn stop(state: &mut State) {
 /// pi swaps the whole runtime behind `switch_session`, so everything this window cached describes a
 /// session that no longer exists: clear it and re-read, exactly as a restart does.
 pub fn switch_session(state: &mut State, path: &std::path::Path) {
-    let Some(supervisor) = state.supervisor.as_mut() else {
-        return;
-    };
-    supervisor.send("switch", &Command::SwitchSession { session_path: path.to_string_lossy().into_owned() });
+    open_session_path(state, path);
 }
 
 /// Closes the project: stops the child and returns the window to the welcome page.
@@ -782,7 +1077,12 @@ pub fn delete_sessions_in(state: &mut State, paths: &[std::path::PathBuf], confi
     let mut errors = 0usize;
     let hidden_changed = !hidden.is_empty();
     for path in paths {
-        if open.as_deref() == Some(path.to_string_lossy().as_ref()) {
+        let in_runtime = state.active_session.as_ref().and_then(|key| key.path()) == Some(path.as_path())
+            || state
+                .runtimes
+                .values()
+                .any(|runtime| runtime.key.path() == Some(path.as_path()));
+        if open.as_deref() == Some(path.to_string_lossy().as_ref()) || in_runtime {
             skipped_open += 1;
             continue;
         }
@@ -825,8 +1125,14 @@ pub fn delete_sessions_in(state: &mut State, paths: &[std::path::PathBuf], confi
 pub fn delete_session(state: &mut State, path: &std::path::Path) {
     // pi holds the open session's file open and appends to it: deleting that one would either fail
     // or leave pi writing to a deleted inode.
-    if state.identity.session_file.as_deref() == Some(path.to_string_lossy().as_ref()) {
-        state.note_said("Not deleted", "it is the open session — switch to another one first");
+    let live = state.identity.session_file.as_deref() == Some(path.to_string_lossy().as_ref())
+        || state.active_session.as_ref().and_then(|key| key.path()) == Some(path)
+        || state
+            .runtimes
+            .values()
+            .any(|runtime| runtime.key.path() == Some(path));
+    if live {
+        state.note_said("Not deleted", "it is open in a session — close it first");
         return;
     }
     match crate::sessions::delete_file(path) {
@@ -862,12 +1168,56 @@ pub fn set_sort(state: &mut State, key: Option<crate::sessions::SortKey>, ascend
     state.touch_chrome();
 }
 
+/// Scans one project's sessions minus hidden ones, sorted as chosen.
+fn scan_project_sessions(state: &State, cwd: &std::path::Path) -> Vec<crate::sessions::Session> {
+    let config = crate::projects::config_dir();
+    let hidden = crate::sessions::load_hidden(&config);
+    let mut sessions: Vec<crate::sessions::Session> = crate::sessions::scan(cwd)
+        .into_iter()
+        .filter(|session| !hidden.iter().any(|path| path == &session.path))
+        .collect();
+    if state.session_sort.key == crate::sessions::SortKey::Custom {
+        crate::sessions::apply_order(&mut sessions, &crate::sessions::load_order(&config));
+    } else {
+        crate::sessions::apply_sort(&mut sessions, state.session_sort);
+    }
+    sessions
+}
+
+/// Re-reads every project's sessions and refreshes the active project's mirror (`state.sessions`).
+pub fn refresh_all_sessions(state: &mut State) {
+    let mut projects: Vec<PathBuf> = state.projects.list.iter().map(|p| p.path.clone()).collect();
+    if let Some(cwd) = &state.cwd {
+        let path = PathBuf::from(cwd);
+        if !projects.contains(&path) {
+            projects.push(path);
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    for project in &projects {
+        map.insert(project.clone(), scan_project_sessions(state, project));
+    }
+    state.project_sessions = map;
+    if let Some(active) = state.cwd.as_deref().map(PathBuf::from) {
+        state.sessions = state
+            .project_sessions
+            .get(&active)
+            .cloned()
+            .unwrap_or_default();
+    } else {
+        state.sessions.clear();
+    }
+    let existing: std::collections::BTreeSet<std::path::PathBuf> =
+        state.sessions.iter().map(|session| session.path.clone()).collect();
+    state
+        .session_selection
+        .retain(|path| existing.contains(path));
+    state.touch_chrome();
+}
+
 /// Re-reads the project's sessions, minus the ones the client hides.
 pub fn refresh_sessions(state: &mut State) {
-    let Some(cwd) = state.cwd.clone() else {
-        return;
-    };
-    refresh_sessions_in(state, &crate::sessions::sessions_root(), &crate::projects::config_dir(), std::path::Path::new(&cwd));
+    refresh_all_sessions(state);
 }
 
 /// [`refresh_sessions`] against an explicit sessions root, for tests.
@@ -883,37 +1233,19 @@ pub fn refresh_sessions_in(
             .into_iter()
             .filter(|session| !hidden.iter().any(|path| path == &session.path))
             .collect();
-    // The chosen sort decides the order. Only the manual mode reads `session-order.json`: a drag
-    // that left an order behind does not outrank the sort the user picked afterwards.
     if state.session_sort.key == crate::sessions::SortKey::Custom {
         crate::sessions::apply_order(&mut sessions, &crate::sessions::load_order(config));
     } else {
         crate::sessions::apply_sort(&mut sessions, state.session_sort);
     }
-    state.sessions = sessions;
+    state.sessions = sessions.clone();
+    state.project_sessions.insert(cwd.to_path_buf(), sessions);
     let existing: std::collections::BTreeSet<std::path::PathBuf> =
         state.sessions.iter().map(|session| session.path.clone()).collect();
     state
         .session_selection
         .retain(|path| existing.contains(path));
     state.touch_chrome();
-}
-
-/// Starts a fresh session in the current project: pi writes a new session file, and the client
-/// forgets the old transcript only once pi has answered (its `get_state`/`get_messages` below).
-///
-/// Sending nothing and merely clearing the transcript — which is what "New session" did at first —
-/// leaves pi appending the next turn to the old session file.
-pub fn new_session(state: &mut State) {
-    let Some(supervisor) = state.supervisor.as_mut() else {
-        state.note_said("New session", "open a project first");
-        return;
-    };
-    supervisor.send("new", &Command::NewSession { parent_session: None });
-    // Nothing else happens here: the transcript is cleared and the identity/history re-read when
-    // pi's `new_session` response lands (`apply_response`, tag `new`). Clearing before the answer
-    // would wipe a running turn for a switch that an extension may still cancel, and asking for
-    // state right beside the command reads the *old* session back (see `docs/pitfalls.md` #88).
 }
 
 /// Forgets everything about the session that was open, before reading the new one.

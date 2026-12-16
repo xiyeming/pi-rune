@@ -47,6 +47,8 @@ pub enum Notice {
     Unhide(std::path::PathBuf),
     /// Open a release page in the desktop's browser.
     OpenUrl(String),
+    /// Open a background session from a toast action.
+    OpenSession(std::path::PathBuf),
 }
 
 /// A text widget an extension set, and where it asked for it.
@@ -305,7 +307,18 @@ pub struct State {
     pub rename: Option<crate::session_menu::Rename>,
     /// The folders this client opens, and which one the pi child is running in.
     pub projects: crate::projects::Projects,
-    pub parked: std::collections::HashMap<std::path::PathBuf, crate::runtime::ParkedProject>,
+    /// The active session key (a file, or a not-yet-saved draft).
+    pub active_session: Option<crate::runtime::SessionKey>,
+    /// Background/dormant sessions by key. The active session lives in the top-level fields.
+    pub runtimes: std::collections::BTreeMap<crate::runtime::SessionKey, crate::runtime::SessionRuntime>,
+    /// Every project's session list (sorted/filtered as the sidebar shows it).
+    pub project_sessions: std::collections::BTreeMap<std::path::PathBuf, Vec<crate::sessions::Session>>,
+    /// Parked project workspaces (files/git/tasks/terminals).
+    pub workspaces: std::collections::BTreeMap<std::path::PathBuf, crate::runtime::WorkspaceState>,
+    /// Last active session per project, so reopening a project restores it.
+    pub last_sessions: std::collections::BTreeMap<std::path::PathBuf, crate::runtime::SessionKey>,
+    /// Monotonic id for lazily started new sessions.
+    pub next_draft_id: u64,
     /// The frame waker `pi::start` needs, kept so switching projects can start a new child.
     pub pi_waker: Option<rune::Waker>,
     /// The session row being dragged: where it started and where it would land.
@@ -441,7 +454,12 @@ impl Default for State {
             font_picker: None,
             palette: None,
             popup: opencode_ui::popup::Popup::new(),
-            parked: std::collections::HashMap::new(),
+            active_session: None,
+            runtimes: std::collections::BTreeMap::new(),
+            project_sessions: std::collections::BTreeMap::new(),
+            workspaces: std::collections::BTreeMap::new(),
+            last_sessions: std::collections::BTreeMap::new(),
+            next_draft_id: 1,
             projects: crate::projects::Projects::default(),
             pi_waker: None,
             session_drag: None,
@@ -773,6 +791,52 @@ impl State {
         if self.prefs.notices {
             opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
         }
+        self.touch_chrome();
+    }
+
+    /// Background session finished: toast + optional desktop notification + sound.
+    pub fn note_background_finished(&mut self, key: &crate::runtime::SessionKey, title: &str) {
+        let mut entry = opencode_ui::toast::Entry::new(
+            "Session finished",
+            Some(title.to_owned()),
+            false,
+        );
+        if let Some(path) = key.path() {
+            entry.buttons = vec![opencode_ui::toast::ToastButton::primary(
+                crate::i18n::t("Open"),
+                Notice::OpenSession(path.to_path_buf()),
+            )];
+        }
+        if self.prefs.notices {
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
+        }
+        if self.prefs.desktop_notifications {
+            crate::notify::desktop_notify(&crate::i18n::t("Session finished"), title);
+        }
+        crate::notify::play_sound(&self.prefs);
+        self.touch_chrome();
+    }
+
+    /// Background session is blocked on an extension dialog / permission prompt.
+    pub fn note_background_input(&mut self, key: &crate::runtime::SessionKey, title: &str) {
+        let mut entry = opencode_ui::toast::Entry::new(
+            "Session needs input",
+            Some(title.to_owned()),
+            false,
+        );
+        if let Some(path) = key.path() {
+            entry.buttons = vec![opencode_ui::toast::ToastButton::primary(
+                crate::i18n::t("Open"),
+                Notice::OpenSession(path.to_path_buf()),
+            )];
+        }
+        if self.prefs.notices {
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
+        }
+        if self.prefs.desktop_notifications {
+            crate::notify::desktop_notify(&crate::i18n::t("Session needs input"), title);
+        }
+        crate::notify::play_sound(&self.prefs);
         self.touch_chrome();
     }
 

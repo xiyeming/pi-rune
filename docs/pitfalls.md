@@ -997,6 +997,13 @@
 - **修复**：对齐参考实现——Map 只画已用上下文 buckets（`<1.8%` 折叠成 Other，且 Other 占比 `<0.8%` 直接省略），不再把剩余空间塞进 Map（剩余空间留在顶部 rail 与图例）；外面包 3pt tray；tile 边缘取整并内缩 1pt；每个 tile `clip_rounded`，只有 `tw>=46 && th>=22` 才画标签、`tw>=56 && th>=42` 才画百分比/数值，小格只保留色块与 help tooltip。
 - **验证**：`--scene usage-low`（6.9k / 1M）静帧；新增 headless 测试检查 `tm-free` 不存在、所有 `tm-tile-*` 都落在 `usage-treemap` 内且互不重叠。
 
+### 122. 多会话后台运行时的换入换出
+- **不能复用 `ProjectSnapshot` 做会话并发**：旧 `parked` 只按项目停泊，且 `pi::poll` 只为 active supervisor 排空记录，后台会话的 transcript/状态不会更新；一个 pi 进程也只能持有一个 session。
+- **实现方式**：`SessionState`（会话字段，含 Supervisor）与 `WorkspaceState`（cwd/files/git/tasks/terminals）分离；后台 `SessionRuntime` 存在 `State::runtimes`，轮询时把它的 `SessionState` 换入 active `State` 同步跑 `poll_agent`/`apply` 再换回。换入期间不要让 `apply` 去改 `active_session` key：`sync_active_session_key` 只应在 active poll 之后调用，否则会把 active Draft 错迁移成后台会话文件。后台 Draft 迁移 key 后需要在轮询结束重建 `runtimes` map。
+- **懒启动**：新建会话只建 `SessionKey::Draft`，不 spawn；`pi::submit` 在 `supervisor.is_none()` 时先 spawn 再发 prompt，`state` 响应回来才把 Draft 迁移到真实 session file。
+- **动态状态/通知**：后台完成由 `was_streaming → !streaming` 判定并置 unread；等待输入由 `dialog` 出现判定；toast/桌面通知/音效在恢复 active 后触发。动画需要 `pi::poll` 在后台 streaming/dialog 时 `wake_after(33ms)` 并返回 changed，否则 spinner 不转。
+- **注意**：后台 `apply` 也会调用 `state.sessions_dirty=true`，下一帧 `refresh_all_sessions` 会重扫所有项目；若项目/会话很多可加按项目 dirty 与 mtime 缓存。删除会话时必须同时检查 `state.runtimes`，不能只判断 active。
+
 ---
 
 ## 复查入口

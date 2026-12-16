@@ -29,6 +29,7 @@ pub mod i18n;
 pub mod keys;
 pub mod mcp;
 pub mod menu;
+pub mod notify;
 pub mod palette;
 pub mod session_menu;
 pub mod session_tree;
@@ -423,6 +424,7 @@ pub fn run(dir: Option<PathBuf>) {
             demo_scene(s);
             s.sidebar_open = true;
         }),
+        ("project-tree", project_tree_scene),
         ("session-batch", session_batch_scene),
         ("session-batch-delete", session_batch_delete_scene),
         ("session-menu", session_menu_scene),
@@ -856,6 +858,79 @@ fn palette_scene(state: &mut State) {
         index: 0,
     });
     state.touch_chrome();
+}
+
+fn project_tree_scene(state: &mut State) {
+    projects_scene(state);
+    let session = |path: &str, id: &str, title: &str, updated: u64| crate::sessions::Session {
+        path: std::path::PathBuf::from(path),
+        id: id.into(),
+        name: None,
+        title: title.into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::UNIX_EPOCH + std::time::Duration::from_secs(updated),
+    };
+    let pi = std::path::PathBuf::from("/home/u/src/pi-rune");
+    let api = std::path::PathBuf::from("/home/u/src/acme-api");
+    let web = std::path::PathBuf::from("/home/u/src/acme-web");
+    state.cwd = Some(pi.to_string_lossy().into_owned());
+    state.projects.active = Some(pi.clone());
+    state.project_sessions.insert(
+        api.clone(),
+        vec![
+            session("/home/u/.pi/agent/sessions/--home-u-src-acme-api--/1_race.jsonl", "race", "Fix reconnect race", 1_700_000_200),
+            session("/home/u/.pi/agent/sessions/--home-u-src-acme-api--/2_auth.jsonl", "auth", "Refactor auth middleware", 1_700_000_100),
+        ],
+    );
+    state.project_sessions.insert(
+        pi.clone(),
+        vec![session("/home/u/.pi/agent/sessions/--home-u-src-pi-rune--/1_tree.jsonl", "tree", "Project tree and background sessions", 1_700_000_300)],
+    );
+    state.project_sessions.insert(
+        web.clone(),
+        vec![session("/home/u/.pi/agent/sessions/--home-u-src-acme-web--/1_checkout.jsonl", "checkout", "Checkout flow polish", 1_700_000_050)],
+    );
+    state.sessions = state.project_sessions.get(&pi).cloned().unwrap_or_default();
+    state.active_session = Some(crate::runtime::SessionKey::File(
+        std::path::PathBuf::from("/home/u/.pi/agent/sessions/--home-u-src-pi-rune--/1_tree.jsonl"),
+    ));
+    if let Some(key) = state.active_session.clone() {
+        state.last_sessions.insert(pi.clone(), key);
+    }
+    // Background work in other projects: working (spinner) and waiting-for-input states.
+    let working = crate::runtime::SessionState {
+        streaming: true,
+        session_id: "race".into(),
+        ..crate::runtime::SessionState::default()
+    };
+    let mut race = crate::runtime::SessionRuntime::new(
+        crate::runtime::SessionKey::File(std::path::PathBuf::from("/home/u/.pi/agent/sessions/--home-u-src-acme-api--/1_race.jsonl")),
+        api,
+        working,
+    );
+    race.last_active = std::time::Instant::now();
+    state.runtimes.insert(race.key.clone(), race);
+    let waiting_dialog = pi_protocol::ui::UiRequest::from_value(&serde_json::json!({
+        "type":"extension_ui_request","id":"q1","method":"confirm","title":"Deploy?", "message":""
+    }))
+    .map(|request| crate::state::Dialog {
+        request,
+        answer: rune::TextEdit::default(),
+        typing: false,
+        rich: None,
+    });
+    let waiting_state = crate::runtime::SessionState {
+        session_id: "checkout".into(),
+        dialog: waiting_dialog,
+        ..crate::runtime::SessionState::default()
+    };
+    let waiting = crate::runtime::SessionRuntime::new(
+        crate::runtime::SessionKey::File(std::path::PathBuf::from("/home/u/.pi/agent/sessions/--home-u-src-acme-web--/1_checkout.jsonl")),
+        std::path::PathBuf::from("/home/u/src/acme-web"),
+        waiting_state,
+    );
+    state.runtimes.insert(waiting.key.clone(), waiting);
+    state.clock = 0.6;
 }
 
 fn batch_sessions_fixture(state: &mut State) {
