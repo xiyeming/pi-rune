@@ -1416,18 +1416,23 @@ fn security(state: &State, p: &Pal) -> El {
         ),
     ];
 
-    let bwrap_ok = crate::sandbox::bwrap_installed();
+    let backend = crate::sandbox::backend_name();
+    let sandbox_ok = crate::sandbox::installed();
     let sandbox_rows = vec![
         setting(
             p,
             "sandbox-pi",
             &crate::i18n::t("Sandbox pi process"),
-            &crate::i18n::t("Run pi inside bubblewrap: read-only root filesystem, only the workspace and ~/.pi writable, private /tmp, and credential folders masked. Applies the next time pi starts (reopen the project or restart the app)."),
+            &format!(
+                "{} {}",
+                crate::i18n::t("Run pi inside the OS sandbox: read-only system files, only the workspace and ~/.pi writable, private temp directory, credential folders masked, network optional."),
+                crate::i18n::t("Applies the next time pi starts (reopen the project or restart the app).")
+            ),
             switch(p, "sandbox-switch", state.prefs.sandbox, move |s| {
                 let next = !s.prefs.sandbox;
-                if next && !crate::sandbox::bwrap_installed() {
+                if next && !crate::sandbox::installed() {
                     s.note_fault(
-                        "Sandbox unavailable: install bubblewrap (bwrap) first".to_owned(),
+                        format!("Sandbox unavailable: {} is not installed", crate::sandbox::backend_name()),
                         None,
                     );
                     return;
@@ -1451,15 +1456,15 @@ fn security(state: &State, p: &Pal) -> El {
         setting(
             p,
             "sandbox-status",
-            &crate::i18n::t("bubblewrap"),
-            &if bwrap_ok {
-                crate::i18n::t("bwrap is available. Without it the sandbox cannot be enabled.")
+            backend,
+            &if sandbox_ok {
+                crate::i18n::t("The sandbox backend is available. Without it the sandbox cannot be enabled.")
             } else {
-                crate::i18n::t("bwrap was not found on PATH. Install the bubblewrap package to enable the sandbox.")
+                crate::i18n::t("The sandbox backend was not found. Install bubblewrap on Linux to enable isolation; macOS ships sandbox-exec and Windows uses AppContainer.")
             },
-            text(if bwrap_ok { crate::i18n::t("Available") } else { crate::i18n::t("Missing") })
+            text(if sandbox_ok { crate::i18n::t("Available") } else { crate::i18n::t("Missing") })
                 .font(opencode_ui::style::UI)
-                .color(if bwrap_ok { p.success } else { p.warning }),
+                .color(if sandbox_ok { p.success } else { p.warning }),
         ),
     ];
 

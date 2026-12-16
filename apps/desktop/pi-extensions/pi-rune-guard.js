@@ -11,37 +11,51 @@
 // bubblewrap profile in Settings › Security for an OS boundary.
 
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 
 const CONFIG_PATH = process.env.PI_RUNE_GUARD_CONFIG || resolve(homedir(), ".config", "pi-rune", "permissions.json");
 const CHOICES = ["Allow once", "Allow for this session", "Always allow", "Deny"];
 const DANGEROUS = [
-  /\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)/,
-  /\bsudo\b/,
-  /\bsu\s+-?\b/,
-  /\bdoas\b/,
-  /\b(chmod|chown)\b[^\n]*777/,
-  /\bmkfs(\.|\s)/,
-  /\bdd\b[^\n]*\bof=\/dev\//,
-  /\b(curl|wget)\b[^\n]*\|\s*(ba|z|da)?sh\b/,
-  /\bgit\s+push\b[^\n]*(--force|-f\b)/,
-  /\b(shutdown|reboot|halt|poweroff)\b/,
-  /\b(pkill|killall)\b/,
-  /\b(crontab|systemctl|launchctl)\b/,
+  /\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)/i,
+  /\bsudo\b/i,
+  /\bsu\s+-?\b/i,
+  /\bdoas\b/i,
+  /\b(chmod|chown)\b[^\n]*777/i,
+  /\bmkfs(\.|\s)/i,
+  /\bdd\b[^\n]*\bof=\/dev\//i,
+  /\b(curl|wget)\b[^\n]*\|\s*(ba|z|da)?sh\b/i,
+  /\bgit\s+push\b[^\n]*(-f\b|--force)/i,
+  /\b(shutdown|reboot|halt|poweroff)\b/i,
+  /\b(pkill|killall)\b/i,
+  /\b(crontab|systemctl|launchctl)\b/i,
   /:\(\)\s*\{.*\};\s*:/,
-  />\s*\/dev\/sd[a-z]/,
+  />\s*\/dev\/sd[a-z]/i,
+  // Windows / PowerShell
+  /\b(remove-item|ri|del|erase|rd|rmdir)\b[^\n]*(-recurse|-r\b|\/s\b)/i,
+  /\bformat\s+[a-z]:/i,
+  /\b(diskpart|bcdedit|taskkill|takeown)\b/i,
+  /\breg\s+delete\b/i,
+  /\bnet\s+user\b/i,
+  /\bicacls\b[^\n]*\/grant/i,
+  /\b(iex|invoke-expression)\b/i,
+  /\bstart-process\b[^\n]*-verb\s+runas/i,
+  /\b(powershell|pwsh)\b[^\n]*-(enc|encodedcommand)\b/i,
+  /\b(curl|wget|irm|invoke-webrequest)\b[^\n]*\|\s*(iex|invoke-expression|powershell|pwsh)\b/i,
+  /\bset-executionpolicy\b/i,
 ];
 const SENSITIVE_MENTIONS = [
-  /(^|[\s"'`=:])(~|\$HOME)?\/?\.ssh(\/|\b)/,
-  /\.aws(\/|\b)/,
-  /\.gnupg(\/|\b)/,
-  /auth\.json\b/,
-  /\.pi\/agent(\/|\b)/,
-  /\.config\/pi-rune(\/|\b)/,
-  /(^|[\s"'`=:])(~|\$HOME)?\/?\.env(\.[a-z0-9_-]+)?(\b|$)/i,
-  /\/etc\/(shadow|sudoers|passwd)\b/,
-  /id_(rsa|ed25519|ecdsa)\b/,
+  /\.ssh([\\/]|\b)/i,
+  /\.aws([\\/]|\b)/i,
+  /\.gnupg([\\/]|\b)/i,
+  /auth\.json\b/i,
+  /\.pi[\\/]agent([\\/]|\b)/i,
+  /\.config[\\/]pi-rune([\\/]|\b)/i,
+  /(^|[\s"'`=:])[^\s"'`]*\.env(\.[a-z0-9_-]+)?(\b|$)/i,
+  /\/etc\/(shadow|sudoers|passwd)\b/i,
+  /[a-z]:\\windows\\system32\\config\b/i,
+  /id_(rsa|ed25519|ecdsa)\b/i,
+  /appdata[\\/](roaming|local)[\\/](microsoft[\\/]credentials|google[\\/]chrome|mozilla)/i,
 ];
 const SENSITIVE_PATHS = [
   ".ssh", ".aws", ".gnupg", ".pi", ".config/pi-rune", ".docker", ".kube", ".netrc", ".git-credentials",
@@ -65,9 +79,15 @@ function saveAlways(key) {
     const config = loadConfig();
     if (!config.allow.includes(key)) config.allow.push(key);
     mkdirSync(dirname(CONFIG_PATH), { recursive: true });
-    const temp = CONFIG_PATH + ".tmp";
-    writeFileSync(temp, JSON.stringify({ mode: config.mode, allow: config.allow }, null, 2) + "\n");
-    renameSync(temp, CONFIG_PATH);
+    const body = JSON.stringify({ mode: config.mode, allow: config.allow }, null, 2) + "\n";
+    try {
+      const temp = CONFIG_PATH + ".tmp";
+      writeFileSync(temp, body);
+      renameSync(temp, CONFIG_PATH);
+    } catch {
+      // Some sandboxes allow modifying this file but not creating siblings.
+      writeFileSync(CONFIG_PATH, body);
+    }
   } catch {
     // A failed write only loses the persistent grant; the current call is still approved once.
   }
@@ -124,15 +144,28 @@ function insideWorkspace(abs, cwd) {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+function isUnder(abs, root) {
+  const rel = relative(root, abs);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
 function sensitivePath(abs) {
   const home = homedir();
   for (const suffix of SENSITIVE_PATHS) {
-    const root = resolve(home, suffix);
-    if (abs === root || abs.startsWith(root + "/")) return true;
+    if (isUnder(abs, resolve(home, suffix))) return true;
   }
-  const base = abs.split("/").pop() || "";
-  if (/^\.env(\..+)?$/i.test(base) || /^id_(rsa|ed25519|ecdsa)$/.test(base)) return true;
-  return /^\/(etc\/(shadow|sudoers|passwd)|root\/)/.test(abs);
+  const base = basename(abs);
+  if (/^\.env(\..+)?$/i.test(base) || /^id_(rsa|ed25519|ecdsa)$/i.test(base)) return true;
+  if (/^(auth\.json|credentials(\.json)?|\.netrc|\.git-credentials)$/i.test(base)) return true;
+  if (process.platform === "win32") {
+    const lower = abs.toLowerCase().replace(/\//g, "\\");
+    if (lower.startsWith("c:\\windows\\system32\\config") || /\\appdata\\(roaming|local)\\(microsoft\\credentials|google\\chrome|mozilla)(\\|$)/.test(lower)) {
+      return true;
+    }
+  } else if (/^\/(etc\/(shadow|sudoers|passwd)|root\/)/.test(abs)) {
+    return true;
+  }
+  return false;
 }
 
 function mentionsSensitive(text) {
@@ -142,7 +175,7 @@ function mentionsSensitive(text) {
 function dangerousCommand(command) {
   if (DANGEROUS.some((pattern) => pattern.test(command))) return true;
   if (mentionsSensitive(command)) return true;
-  return /(^|[\s;|&])(cat|less|more|head|tail|sed|awk|grep|cp|mv|rm|vim?|nano|open|source)\b/.test(command) && /\.env(\.[a-z0-9_-]+)?(\b|$)/i.test(command);
+  return /(^|[\s;|&])(cat|less|more|head|tail|sed|awk|grep|cp|mv|rm|vim?|nano|open|source|type|more|get-content|gc)\b/i.test(command) && /\.env(\.[a-z0-9_-]+)?(\b|$)/i.test(command);
 }
 
 function summarize(value, limit = 800) {

@@ -983,12 +983,20 @@
 - **`-e` 加载的内置扩展不写 `~/.pi/agent`**：显式 `-e` 在 `-ne/--no-extensions` 下仍会加载，因此 guard 模式用 `permissions.json` 的 `mode` 字段动态开关（`off` 时直接返回），改模式无需重启 pi；不要往用户 `~/.pi/agent/extensions` 静默写文件。
 - **扩展源码不要 `console.log`**：RPC 模式 stdout 是 JSONL 协议流，扩展的日志只能走 `log`/stderr 或 `ctx.ui.notify`，否则会污染协议。
 
+### 120. 跨平台沙箱与审批的坑
+- **沙箱里必须能读到 guard 扩展和权限文件**：不能把 `~/.config/pi-rune` 整个用 tmpfs/deny 遮掉（`-e .../pi-rune-guard/index.js` 与 `PI_RUNE_GUARD_CONFIG` 都在里面）；Linux 只遮 `.config/pi-rune/plugins-data`，macOS 只对 `plugins-data`/凭据目录 deny，Windows 仅对 `extensions` 目录与 `permissions.json` 授权。权限文件保持只读，避免模型工具在沙箱内改写 allow 规则绕过审批；因此沙箱内 `Always allow` 只保留会话级（写盘失败被扩展捕获）。
+- **macOS Seatbelt 是 last-match-wins**：`(allow default)(deny file-write*)(allow file-write* (subpath ...))` 的顺序不能反，后面的宽 allow 会覆盖前面的 deny；敏感目录的 deny 必须在 allow 之后。`/tmp`、`/var`、`/etc` 在 macOS 上解析为 `/private/...`，写入路径和 allow 规则都要 `canonicalize`；`/dev/null`、`/dev/tty`、`/dev/fd` 要显式允许写，否则普通命令都会失败。SBPL 没有 `setenv`，环境变量由客户端注入；`sandbox-exec` 已被 Apple 标记弃用但 macOS 12+ 仍自带。
+- **Windows AppContainer 的约束**：`SECURITY_CAPABILITIES`、`SID_AND_ATTRIBUTES`、能力 SID 必须存活到 `CreateProcessW` 返回；`PROC_THREAD_ATTRIBUTE_LIST` 需要机器字对齐（用 `Vec<usize>` 而不是 `Vec<u8>`）；`STARTUPINFOEXW.cb` 设为 `sizeof(STARTUPINFOEXW)`；helper 的标准输入输出先 `DuplicateHandle(..., bInheritHandle=1)` 再 `STARTF_USESTDHANDLES`，否则 RPC 管道不通。用 Job Object + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 防止 helper 被杀后留下孤儿 pi；`TEMP/TMP/TMPDIR` 指向授予 M 权限的私有目录；网络需要 `internetClient`/`privateNetworkClientServer` 能力 SID，且 AppContainer 默认阻断 loopback（本地模型服务需额外 loopback 豁免）。
+- **workspace/`icacls` 的副作用**：AppContainer 通过 `icacls /grant *SID:(OI)(CI)M /T` 授予工作区访问，退出时 `/remove:g` 清理；崩溃可能残留 ACE（同一 SID 重复授权会被合并或需清理），且大目录 `/T` 递归较慢。AppContainer 只能读显式授权的路径，用户目录里不在 PATH 系统目录中的工具可能需要额外只读授权。
+- **`forbid(unsafe_code)` 与 Win32 FFI**：workspace 禁 unsafe，所以 Windows FFI 隔离在独立 crate `crates/pi-sandbox-win`（不继承 workspace lints），桌面端只调用其安全接口；helper 复用同一 `pi-client.exe` 的隐藏参数 `--pi-sandbox-helper`，避免多打一个二进制。交叉检查 `cargo check -p pi-sandbox-win --target x86_64-pc-windows-gnu` 可以不需要 mingw 链接器；完整 desktop Windows check 仍需要 mingw 或 Windows CI。
+- **guard 扩展跨平台**：路径判断用 `path.relative` 而不是拼 `/`；Windows 敏感路径用 `basename` 与 `\` 正则；命令危险模式要覆盖 PowerShell（`Remove-Item -Recurse`、`iex`、`Start-Process -Verb RunAs`、`reg delete`、`format`、`icacls /grant` 等），并且所有正则加 `/i`。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 320 个测试，上述守卫都在里面
+cargo test                      # 323 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

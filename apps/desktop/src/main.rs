@@ -7,6 +7,20 @@
 use std::path::PathBuf;
 
 fn main() {
+    // Hidden helper mode for the Windows AppContainer sandbox: the desktop launches its own
+    // binary with `--pi-sandbox-helper ...` as a stdio proxy around the sandboxed pi child.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.get(1).is_some_and(|arg| arg == "--pi-sandbox-helper") {
+        #[cfg(windows)]
+        {
+            std::process::exit(pi_sandbox_win::run_helper(&raw_args[2..]));
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("pi-sandbox-helper is only used on Windows");
+            std::process::exit(1);
+        }
+    }
     // Rune's own tooling flags decide it before they are forwarded: a snapshot run must not spawn
     // a `pi` child, or the picture depends on this machine's sessions and on a process starting.
     let tooling = std::env::args().skip(1).any(|arg| {

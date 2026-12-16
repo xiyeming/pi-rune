@@ -47,3 +47,6 @@ net-trust = { path = "../../../opencode-rune/crates/net-trust" }
 
 [lints]
 workspace = true
+
+[target.'cfg(windows)'.dependencies]
+pi-sandbox-win = { path = "../../crates/pi-sandbox-win" }
