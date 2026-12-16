@@ -817,6 +817,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Remove from list", "从列表中移除"),
     ("Select sessions", "批量管理"),
     ("Done selecting", "完成选择"),
+    ("Done", "完成"),
     ("Selected", "已选"),
     ("Select all", "全选"),
     ("Clear selection", "取消全选"),

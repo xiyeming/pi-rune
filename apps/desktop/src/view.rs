@@ -555,9 +555,56 @@ pub fn filtered_sessions(state: &State) -> Vec<&crate::sessions::Session> {
         .collect()
 }
 
-/// The multi-select bar under the sidebar nav: selection count, select all/clear, and the two
-/// batch actions (remove from list vs delete permanently). Both actions open the confirm card.
-fn session_batch_bar(state: &State, p: &Pal) -> El {
+/// The normal sidebar nav: filter, new session, import, and the batch-management entry. The
+/// batch entry is hidden when there are no sessions to manage.
+fn session_nav(state: &State, p: &Pal) -> El {
+    col()
+        .key("sidebar-nav")
+        .w_full()
+        .gap(2.0)
+        .child(
+            nav_row(p, "session-filter", &rune_theme_opencode::icons::MAGNIFYING_GLASS).child(
+                opencode_ui::style::field(&state.session_filter, UI)
+                    .key("session-filter-field")
+                    .label(crate::i18n::t("Filter sessions…"))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .color(p.text)
+                    .caret(p.text, p.selection)
+                    .selection_style(p.field_selection)
+                    .placeholder(crate::i18n::t("Filter sessions…"), p.faint)
+                    .on_edit_opt(|s: &mut State| Some(&mut s.session_filter)),
+            ),
+        )
+        .child(
+            nav_row(p, "new-session", &rune_theme_opencode::icons::NEW_SESSION)
+                .child(text(crate::i18n::t("New session")).font(UI).color(p.muted))
+                .on_press(|s: &mut State, _tx: &mut Tx| crate::pi::new_session(s)),
+        )
+        .child(
+            nav_row(p, "import-session", &rune_theme_opencode::icons::ARROW_DOWN_TO_LINE)
+                .child(text(crate::i18n::t("Import session…")).font(UI).color(p.muted))
+                .on_press(|_s: &mut State, tx: &mut Tx| crate::host::import_sessions(tx)),
+        )
+        .children((!state.sessions.is_empty()).then(|| {
+            nav_row(p, "session-select-mode", &rune_theme_opencode::icons::CHECK)
+                .child(
+                    text(crate::i18n::t("Select sessions"))
+                        .font(UI)
+                        .color(p.muted),
+                )
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    s.session_selecting = true;
+                    s.session_selection.clear();
+                    s.touch_chrome();
+                })
+        }))
+}
+
+/// The multi-select top bar: Done on the left, selected count, Select all / Clear on the right.
+/// The old nav folds away while selecting so the list keeps its room.
+fn session_batch_header(state: &State, p: &Pal) -> El {
     let filtered = filtered_sessions(state);
     let total = filtered.len();
     let selected_count = state.session_selection.len();
@@ -567,21 +614,46 @@ fn session_batch_bar(state: &State, p: &Pal) -> El {
             .all(|session| state.session_selection.contains(&session.path));
     let filtered_paths: Vec<std::path::PathBuf> =
         filtered.iter().map(|session| session.path.clone()).collect();
-    let head = row()
-        .key("session-batch-head")
+    row()
+        .key("session-batch")
         .w_full()
-        .h(24.0)
+        .h(30.0)
         .px(4.0)
         .gap(6.0)
         .center_y()
         .child(
-            text(format!("{}: {selected_count}", crate::i18n::t("Selected")))
+            text(crate::i18n::t("Done"))
+                .key("session-batch-done")
+                .role("button")
+                .label(crate::i18n::t("Done"))
+                .font(opencode_ui::style::UI_MED)
+                .color(p.accent)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover(p.hover)
+                .hit()
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    s.session_selecting = false;
+                    s.session_selection.clear();
+                    s.touch_chrome();
+                }),
+        )
+        .child(
+            text(format!("{} {selected_count}", crate::i18n::t("Selected")))
                 .font(UI)
-                .color(p.text),
+                .color(if selected_count > 0 { p.text } else { p.muted }),
         )
         .child(el().grow(1.0))
         .child(
             text(crate::i18n::t(if all_selected {
+                "Clear selection"
+            } else {
+                "Select all"
+            }))
+            .key("session-batch-all")
+            .role("button")
+            .label(crate::i18n::t(if all_selected {
                 "Clear selection"
             } else {
                 "Select all"
@@ -605,40 +677,45 @@ fn session_batch_bar(state: &State, p: &Pal) -> El {
                 }
                 s.touch_chrome();
             }),
-        );
+        )
+}
+
+/// The sticky actions above Settings while selecting: remove from list or delete permanently.
+fn session_batch_footer(state: &State, p: &Pal) -> El {
+    let selected_count = state.session_selection.len();
     let kit = opencode_ui::palette::kit(p);
     let disabled_alpha = if selected_count == 0 { 0.45 } else { 1.0 };
-    let actions = row()
-        .key("session-batch-actions")
+    col()
+        .key("session-batch-footer")
         .w_full()
         .gap(6.0)
+        .child(el().w_full().h(0.5).fill(p.border))
         .child(
-            button(crate::i18n::t("Remove from list"), ButtonVariant::Neutral)
-                .on_press(|s: &mut State, _tx: &mut Tx| {
-                    open_batch_confirm(s, false);
-                })
-                .build(&kit)
-                .key("session-batch-remove")
-                .grow(1.0)
-                .opacity(disabled_alpha),
+            row()
+                .key("session-batch-actions")
+                .w_full()
+                .gap(6.0)
+                .child(
+                    button(crate::i18n::t("Remove from list"), ButtonVariant::Neutral)
+                        .on_press(|s: &mut State, _tx: &mut Tx| {
+                            open_batch_confirm(s, false);
+                        })
+                        .build(&kit)
+                        .key("session-batch-remove")
+                        .grow(1.0)
+                        .opacity(disabled_alpha),
+                )
+                .child(
+                    button(crate::i18n::t("Delete permanently"), ButtonVariant::Danger)
+                        .on_press(|s: &mut State, _tx: &mut Tx| {
+                            open_batch_confirm(s, true);
+                        })
+                        .build(&kit)
+                        .key("session-batch-delete")
+                        .grow(1.0)
+                        .opacity(disabled_alpha),
+                ),
         )
-        .child(
-            button(crate::i18n::t("Delete permanently"), ButtonVariant::Danger)
-                .on_press(|s: &mut State, _tx: &mut Tx| {
-                    open_batch_confirm(s, true);
-                })
-                .build(&kit)
-                .key("session-batch-delete")
-                .grow(1.0)
-                .opacity(disabled_alpha),
-        );
-    col()
-        .key("session-batch")
-        .w_full()
-        .gap(4.0)
-        .padding(2.0)
-        .child(head)
-        .child(actions)
 }
 
 /// Builds the confirmation card for selected sessions (`permanent == false` hides them from the
@@ -774,7 +851,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                 // Tints, not slabs: `row_active`/`hover` are near-white in the dark theme, and at
                 // the panel's alpha they washed the whole row out.
                 .fill(if selected {
-                    p.accent.alpha(0.22)
+                    p.accent.alpha(0.16)
                 } else if open {
                     p.row_active.alpha(state.prefs.panel_alpha * 0.55)
                 } else {
@@ -798,9 +875,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                         .fill(if selected { p.accent } else { rune::Color::TRANSPARENT })
                         .center()
                         .children(selected.then(|| {
-                            text("✓")
-                                .font(opencode_ui::style::UI_SMALL)
-                                .color(p.bg_base)
+                            rune::icon(&rune_theme_opencode::icons::CHECK, 12.0).color(p.bg_base)
                         }))
                 } else {
                     row()
@@ -817,7 +892,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                 })
                 .child(
                     text(session.title.clone())
-                        .font(if open { opencode_ui::style::UI_MED } else { UI })
+                        .font(if open || selected { opencode_ui::style::UI_MED } else { UI })
                         .color(if open || selected { p.text } else { p.muted })
                         .truncate_fade()
                         .grow(1.0)
@@ -919,6 +994,11 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
     if blur > 0.0 {
         card = card.backdrop_blur(blur);
     }
+    let nav = if state.session_selecting {
+        session_batch_header(state, p)
+    } else {
+        session_nav(state, p)
+    };
     let mut card = card
         .padding(8.0)
         .gap(8.0)
@@ -938,64 +1018,11 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                         .shrink()
                         .min_w(0.0),
                 )
-                .child(session_sort_button(state, p))
+                .children((!state.session_selecting).then(|| session_sort_button(state, p)))
                 .child(sidebar_toggle(state, p, false)),
         )
-        // The sidebar's own nav, in the reference's row grammar: 30 pt, `px(8)`, a 16 pt leading
-        // glyph, the label beside it, a hover fill — no boxes. A bordered button in a list reads
-        // as a form control; here these rows are the same kind of thing as the sessions below.
-        .child(
-            col()
-                .key("sidebar-nav")
-                .w_full()
-                .gap(2.0)
-                .child(nav_row(p, "session-filter", &rune_theme_opencode::icons::MAGNIFYING_GLASS).child(
-                    opencode_ui::style::field(&state.session_filter, UI)
-                        .key("session-filter-field")
-                        .label(crate::i18n::t("Filter sessions…"))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .color(p.text)
-                        .caret(p.text, p.selection)
-                        .selection_style(p.field_selection)
-                        .placeholder(crate::i18n::t("Filter sessions…"), p.faint)
-                        .on_edit_opt(|s: &mut State| Some(&mut s.session_filter)),
-                ))
-                .child(
-                    nav_row(p, "new-session", &rune_theme_opencode::icons::NEW_SESSION)
-                        .child(text(crate::i18n::t("New session")).font(UI).color(p.muted))
-                        .on_press(|s: &mut State, _tx: &mut Tx| crate::pi::new_session(s)),
-                )
-                .child(
-                    nav_row(p, "import-session", &rune_theme_opencode::icons::ARROW_DOWN_TO_LINE)
-                        .child(text(crate::i18n::t("Import session…")).font(UI).color(p.muted))
-                        .on_press(|_s: &mut State, tx: &mut Tx| crate::host::import_sessions(tx)),
-                )
-                .child(
-                    nav_row(p, "session-select-mode", &rune_theme_opencode::icons::CHECK)
-                        .fill(if state.session_selecting {
-                            p.row_active.alpha(0.4)
-                        } else {
-                            rune::Color::TRANSPARENT
-                        })
-                        .child(
-                            text(crate::i18n::t(if state.session_selecting {
-                                "Done selecting"
-                            } else {
-                                "Select sessions"
-                            }))
-                            .font(UI)
-                            .color(if state.session_selecting { p.text } else { p.muted }),
-                        )
-                        .on_press(|s: &mut State, _tx: &mut Tx| {
-                            s.session_selecting = !s.session_selecting;
-                            s.session_selection.clear();
-                            s.touch_chrome();
-                        }),
-                ),
-        )
-        .children(state.session_selecting.then(|| session_batch_bar(state, p)))
+        // Normal navigation, or the multi-select top bar while batch managing.
+        .child(nav)
         // The reference's scroller with an overlay thumb (`Bar::ScrollView`): a gutter bar takes
         // 8 pt off the rows' right edge, so a list would read as 8 in on the left and 16 on the
         // right.
@@ -1009,6 +1036,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                     list,
                 ),
         )
+        .children(state.session_selecting.then(|| session_batch_footer(state, p)))
         // Settings sits at the list's foot, as a rail's own entry does.
         .child(
             row()

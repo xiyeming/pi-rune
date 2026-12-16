@@ -1751,16 +1751,41 @@ fn session_batch_controls_appear_in_select_mode() {
         .session_selection
         .insert(std::path::PathBuf::from("/s/1.jsonl"));
     let rt = runtime(state);
-    assert!(rt.presented("session-batch").is_some(), "batch bar is visible");
+    assert!(rt.presented("session-batch").is_some(), "batch header is visible");
+    assert!(rt.presented("session-batch-done").is_some());
+    assert!(rt.presented("session-batch-all").is_some());
     assert!(rt.presented("session-batch-remove").is_some());
     assert!(rt.presented("session-batch-delete").is_some());
-    assert!(rt.presented("session-select-mode").is_some());
+    assert!(rt.presented("session-select-mode").is_none(), "normal nav folds away");
     let shown = texts(&rt);
-    assert!(shown.contains("Selected: 1"), "{shown}");
+    assert!(shown.contains("Selected 1"), "{shown}");
+    assert!(shown.contains("Done"), "{shown}");
     assert!(shown.contains("Remove from list"), "{shown}");
     assert!(shown.contains("Delete permanently"), "{shown}");
     let labels = labels_by_role(&rt, "option");
     assert!(labels.iter().any(|label| label.contains("selected") && label.contains("first session")), "{labels:?}");
+    let (remove, _) = rt.presented("session-batch-remove").unwrap();
+    let (delete, _) = rt.presented("session-batch-delete").unwrap();
+    let (settings, _) = rt.presented("sidebar-settings").unwrap();
+    assert!(remove[1] > 100.0 && delete[1] > 100.0, "actions sit above settings, not under nav");
+    assert!(remove[1] < settings[1] && delete[1] < settings[1]);
+}
+
+#[test]
+fn batch_entry_is_visible_with_sessions_and_hidden_without_them() {
+    let mut with_sessions = project_state();
+    with_sessions.sessions = vec![pi_client_desktop::sessions::Session {
+        path: std::path::PathBuf::from("/s/1.jsonl"),
+        id: "s1".into(),
+        name: None,
+        title: "first session".into(),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        updated: std::time::SystemTime::UNIX_EPOCH,
+    }];
+    let rt = runtime(with_sessions);
+    assert!(rt.presented("session-select-mode").is_some(), "batch entry in normal nav");
+    let rt = runtime(project_state());
+    assert!(rt.presented("session-select-mode").is_none(), "nothing to select");
 }
 
 #[test]
