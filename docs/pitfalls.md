@@ -1038,7 +1038,7 @@
 ### 128. 直接 `!` 命令的结果没有显示在时间线
 - **现象**：权限弹窗点「允许一次」后弹窗关闭，`!` 命令实际执行成功，但会话界面完全没变化，像没有响应。
 - **原因**：客户端把 `!` 命令作为 RPC `bash` 发送；pi 不会发布 `message_end`，只发 `bash_execution_update`（`id` 匹配命令 id，`delta` 是输出片段）、最终 `response(command: "bash")`（`BashResult`），并在 `get_messages` 里以 `role: "bashExecution"` 存消息。`apply` 之前既不处理 `bash` 响应/`bash_execution_update`，`history`/`apply_message_end` 也忽略 `bashExecution`，所以命令的成功/失败/输出都没有任何行。
-- **修复**：发送 `Command::Bash` 拿到命令 id 后立即插入 `Message::Note` + `Part::tool("shell", Running)`（metadata 带 `opencode-kit.shellMessage: true`、`status`、`output` 等，按 opencode-kit 的 shell message 约定）；`bash_execution_update` 累加 `delta` 到 metadata.output 并 `touch_text`；`bash` 响应更新最终 output/exit/status/`failed` 并 `touch_rows`；`history` 把 `bashExecution` 转成同样的 Note。权限批准后立刻看到 shell 行与输出/失败状态。
+- **修复**：发送 `Command::Bash` 拿到命令 id 后立即插入 `Message::Note` + `Part::tool("shell", Running)`（metadata 带 `opencode-kit.shellMessage: true`、`status`、`output` 等，按 opencode-kit 的 shell message 约定）；`bash_execution_update` 累加 `delta` 到 metadata.output 并 `touch_text`；`bash` 响应更新最终 output/exit/status/`failed` 并 `touch_rows`；`history` 把 `bashExecution` 转成同样的 Note。另外默认 Compact 时间线会把 shell 调用折叠成「Ran N command」，所以 `TimelineHost::timeline_detail` 把 Shell 类别改为 Separate + expanded：`!` 命令和 shell 工具调用直接展开显示命令与输出，无需再点开折叠行。权限批准后立刻看到 shell 行与输出/失败状态。
 - **验证**：新增 apply/history 单测与 session 渲染测试（`Ran N command` 行出现），权限批准一次后会看到对应命令结果行。
 
 ---

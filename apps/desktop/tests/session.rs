@@ -644,12 +644,25 @@ fn a_direct_shell_command_shows_a_shell_row_in_the_timeline() {
     state.identity_loaded = true;
     state.identity.model = Some("a model".into());
     pi_client_desktop::apply::shell_started(&mut state, "bash-1", "echo hello-shell");
+    pi_client_desktop::apply::apply(
+        &mut state,
+        pi_protocol::record::Record::Event(Event::new(
+            "bash_execution_update".into(),
+            json!({"type":"bash_execution_update","id":"bash-1","delta":"hello-shell\n"}),
+        )),
+    );
+    let response = serde_json::from_value::<pi_protocol::record::Response>(json!({
+        "id":"bash-1","type":"response","command":"bash","success":true,
+        "data":{"output":"hello-shell\n","exitCode":0,"cancelled":false,"truncated":false}
+    })).unwrap();
+    pi_client_desktop::apply::apply(&mut state, pi_protocol::record::Record::Response(response));
     let rt = runtime(state);
     let shown = texts(&rt);
     assert!(
-        shown.contains("Ran") && shown.contains("command"),
-        "direct shell execution must add a shell row after a permission grant: {shown}"
+        shown.contains("hello-shell"),
+        "direct shell execution must show its command/output after a permission grant: {shown}"
     );
+    assert!(shown.contains("echo") || shown.contains("Shell"), "{shown}");
 }
 
 #[test]

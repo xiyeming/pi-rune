@@ -454,6 +454,7 @@ pub fn history(state: &mut State, messages: &[Value]) -> bool {
                     stamp,
                     Some(stamp),
                 ));
+
             }
             _ => {
                 let text = content_text(message);
