@@ -215,6 +215,21 @@ pub fn run(dir: Option<PathBuf>) {
             s.identity.model = Some("kimi/kimi-for-coding".into());
             s.usage.open = true;
         }),
+        ("usage-low", |s| {
+            projects_scene(s);
+            s.session_stats = Some(pi_protocol::response::SessionStats {
+                context_usage: Some(pi_protocol::response::ContextUsage {
+                    tokens: Some(6_900),
+                    context_window: Some(1_000_000),
+                    percent: Some(0.69),
+                }),
+                ..Default::default()
+            });
+            s.identity.context_percent = Some(0.69);
+            s.identity.cost = Some(0.012);
+            s.identity.model = Some("kimi/kimi-for-coding".into());
+            s.usage.open = true;
+        }),
         ("git-changes", |s| {
             projects_scene(s);
             s.git_panel.open = true;

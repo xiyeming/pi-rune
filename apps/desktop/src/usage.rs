@@ -347,7 +347,7 @@ fn map_buckets(blocks: &[Block], denom: u64) -> Vec<Block> {
         .into_values()
         .map(|(label, category, tokens)| Block { label, detail: String::new(), category, tokens })
         .collect();
-    if small_sum > 0 {
+    if small_sum > 0 && small_sum as f64 / denom.max(1) as f64 >= 0.008 {
         out.push(Block { label: crate::i18n::t("Other"), detail: String::new(), category: Category::System, tokens: small_sum });
     }
     out.sort_by_key(|b| std::cmp::Reverse(b.tokens));
@@ -594,60 +594,98 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let blocks = build_blocks(state, used, window);
     let totals = category_totals(&blocks);
 
-    // Reference `getMapLayout`: 96 pt horizontal strip of category buckets (<1.8% -> Other),
-    // plus the remaining free-space tile at the right edge; 1 pt moat, 2-4 pt corner radius.
-    let canvas_w = w - 36.0;
+    // Reference `getMapLayout` (`plugins/context/tab_charts.js`): the map shows only *used*
+    // context buckets (tiny <1.8% blocks folded into Other), inside a 3 pt tray; remaining/free
+    // space lives in the header rail and legend, never as a tile that can overlap the used map.
+    let tray_w = (w - 36.0).max(160.0);
+    let map_w = (tray_w - 6.0).max(120.0);
     let canvas_h = 96.0;
     let buckets = map_buckets(&blocks, used.max(1));
-    let free_tokens = window.saturating_sub(used);
-    let free_share = if window > 0 { free_tokens as f32 / window as f32 } else { 0.0 };
-    let free_w = if free_share >= 0.015 { canvas_w * free_share } else { 0.0 };
-    let known_w = (canvas_w - free_w).max(40.0);
     let items: Vec<(usize, u64)> = buckets.iter().enumerate().map(|(i, b)| (i, b.tokens)).collect();
-    let tiles = squarify(&items, known_w, canvas_h);
-    let mut canvas = el().key("usage-treemap").w_full().h(canvas_h).clip_rounded(4.0);
+    let tiles = squarify(&items, map_w, canvas_h);
+    let mut canvas = el().key("usage-treemap").w_full().h(canvas_h).clip_rounded(3.0);
     for tile in tiles {
         let b = &buckets[tile.index];
         let tint = b.category.color(p);
-        let tw = (tile.w - 2.0).max(2.0);
-        let th = (tile.h - 2.0).max(2.0);
-        let rad = (tw.min(th) * 0.45).clamp(2.0, 4.0);
         let share = b.tokens as f64 / used.max(1) as f64 * 100.0;
-        canvas = canvas.child(
-            col()
-                .key(format!("tm-tile-{}", tile.index))
-                .absolute(tile.x + 1.0, tile.y + 1.0)
-                .w(tw)
-                .h(th)
-                .radius(rad)
-                .fill(tint.alpha(0.22))
-                .border(1.0, tint.alpha(0.45))
-                .padding(7.0)
-                .child(text(b.label.clone()).font(UI_MED).color(p.text).truncate_fade())
-                .child(el().grow(1.0))
-                .children((tw >= 48.0 && th >= 42.0).then(|| {
-                    row().gap(6.0).center_y()
-                        .child(text(format!("{share:.0}%")).font(UI_MED).color(p.text))
-                        .child(text(fmt_tokens(b.tokens)).font(LABEL).color(p.muted))
-                })),
-        );
+        // Snap the hitbox edges to whole points (reference extends the last column/row to the
+        // map edge), then inset by a 1 pt moat so adjacent tiles never overlap.
+        let hx = tile.x.round().clamp(0.0, map_w);
+        let hy = tile.y.round().clamp(0.0, canvas_h);
+        let right = if tile.x + tile.w >= map_w - 0.5 {
+            map_w
+        } else {
+            (tile.x + tile.w).round().clamp(hx, map_w)
+        };
+        let bottom = if tile.y + tile.h >= canvas_h - 0.5 {
+            canvas_h
+        } else {
+            (tile.y + tile.h).round().clamp(hy, canvas_h)
+        };
+        let tw = (right - hx - 2.0).max(1.0);
+        let th = (bottom - hy - 2.0).max(1.0);
+        let rad = (tw.min(th) * 0.4).clamp(1.5, 4.0);
+        let show_name = tw >= 46.0 && th >= 22.0;
+        let show_values = tw >= 56.0 && th >= 42.0;
+        let mut tile_el = col()
+            .key(format!("tm-tile-{}", tile.index))
+            .absolute(hx + 1.0, hy + 1.0)
+            .w(tw)
+            .h(th)
+            .radius(rad)
+            .fill(tint.alpha(0.28))
+            .border(1.0, tint.alpha(0.52))
+            .clip_rounded(rad)
+            .help(format!("{} · {} ({share:.1}%)", b.label, fmt_tokens(b.tokens)));
+        if show_name {
+            let tight = tw >= 90.0 && th >= 56.0;
+            tile_el = tile_el
+                .padding(if tight { 8.0 } else { 6.0 })
+                .gap(1.0)
+                .child(
+                    text(b.label.clone())
+                        .font(if tight { UI_MED } else { LABEL })
+                        .color(p.text)
+                        .w_full()
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate_fade(),
+                );
+            if show_values {
+                tile_el = tile_el
+                    .child(el().grow(1.0))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(5.0)
+                            .center_y()
+                            .child(
+                                text(format!("{share:.0}%"))
+                                    .font(if tight { UI_MED } else { LABEL })
+                                    .color(p.text),
+                            )
+                            .child(el().grow(1.0))
+                            .children((tw >= 82.0).then(|| {
+                                text(fmt_tokens(b.tokens))
+                                    .font(LABEL)
+                                    .color(p.muted)
+                                    .min_w(0.0)
+                                    .shrink()
+                                    .truncate_fade()
+                            })),
+                    );
+            }
+        }
+        canvas = canvas.child(tile_el);
     }
-    if free_w > 2.0 {
-        canvas = canvas.child(
-            col()
-                .key("tm-free")
-                .absolute(known_w + 1.0, 1.0)
-                .w((free_w - 2.0).max(2.0))
-                .h(canvas_h - 2.0)
-                .radius(3.0)
-                .fill(p.layer1)
-                .border(1.0, p.border)
-                .padding(6.0)
-                .child(text(crate::i18n::t("Free space")).font(LABEL).color(p.faint).truncate_fade())
-                .child(el().grow(1.0))
-                .children((free_w >= 48.0).then(|| text(format!("{:.0}%", free_share * 100.0)).font(UI_MED).color(p.muted))),
-        );
-    }
+    let tray = col()
+        .key("usage-map-tray")
+        .w_full()
+        .padding(3.0)
+        .radius(7.0)
+        .fill(p.layer1)
+        .border(0.5, p.border_muted)
+        .child(canvas);
 
     // 1) "Used context" segmented horizontal bar (top blocks) + reconcile note.
     let est_sum: u64 = blocks.iter().filter(|b| b.category != Category::Free).map(|b| b.tokens).sum();
@@ -736,7 +774,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 .child(
                     col().key("usage-scroll").w_full().grow(1.0).shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).gap(9.0)
                         .child(row().w_full().h(18.0).center_y().child(text(crate::i18n::t("Used context")).font(LABEL).color(p.muted)))
-                        .child(canvas)
+                        .child(tray)
                         .child(
                             row().w_full().h(16.0).gap(10.0).center_y()
                                 .children(totals.iter().map(|(cat, tokens)| {

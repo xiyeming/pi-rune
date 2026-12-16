@@ -1898,3 +1898,61 @@ fn the_thinking_level_chip_and_menu_are_localised() {
     let labels = labels_by_role(&rt, "button");
     assert!(labels.iter().any(|label| label == "思考等级: 高"), "{labels:?}");
 }
+
+
+#[test]
+fn context_map_has_no_free_tile_and_tiles_stay_inside_without_overlap() {
+    // Regression: at ~1% used context the old map squeezed used tiles into a 40 pt minimum strip
+    // and painted an additional "free" tile over the same frame, clipping a small block into an
+    // L shape. The map now mirrors the reference: used buckets only, inside a tray.
+    let mut state = project_state();
+    state.usage.open = true;
+    state.session_stats = Some(pi_protocol::response::SessionStats {
+        context_usage: Some(pi_protocol::response::ContextUsage {
+            tokens: Some(6_900),
+            context_window: Some(1_000_000),
+            percent: Some(0.69),
+        }),
+        ..Default::default()
+    });
+    let long = "hello world repeated for context usage ".repeat(40);
+    state.transcript.messages.push(user("u1", &long));
+    let rt = runtime_at(state, (1000.0, 760.0));
+    assert!(rt.presented("usage-map-tray").is_some(), "map sits in a tray");
+    assert!(rt.presented("tm-free").is_none(), "free space is never a tile inside the map");
+    let (canvas, _) = rt.presented("usage-treemap").expect("the treemap");
+    let keys: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.clone())
+        .filter(|k| k.starts_with("tm-tile-"))
+        .collect();
+    assert!(!keys.is_empty(), "the low-usage map still draws its used buckets");
+    let mut rects = Vec::new();
+    for key in &keys {
+        let (rect, _) = rt.presented(key).expect("tile rect");
+        assert!(rect[0] >= canvas[0] - 0.5, "{key} pokes left: {rect:?} vs {canvas:?}");
+        assert!(rect[1] >= canvas[1] - 0.5, "{key} pokes top: {rect:?} vs {canvas:?}");
+        assert!(
+            rect[0] + rect[2] <= canvas[0] + canvas[2] + 0.5,
+            "{key} pokes right: {rect:?} vs {canvas:?}"
+        );
+        assert!(
+            rect[1] + rect[3] <= canvas[1] + canvas[3] + 0.5,
+            "{key} pokes bottom: {rect:?} vs {canvas:?}"
+        );
+        rects.push((key.clone(), rect));
+    }
+    for a in 0..rects.len() {
+        for b in (a + 1)..rects.len() {
+            let (ka, ra) = &rects[a];
+            let (kb, rb) = &rects[b];
+            let overlap_w = (ra[0] + ra[2]).min(rb[0] + rb[2]) - ra[0].max(rb[0]);
+            let overlap_h = (ra[1] + ra[3]).min(rb[1] + rb[3]) - ra[1].max(rb[1]);
+            assert!(
+                overlap_w <= 0.5 || overlap_h <= 0.5,
+                "{ka} overlaps {kb}: {ra:?} / {rb:?}"
+            );
+        }
+    }
+}

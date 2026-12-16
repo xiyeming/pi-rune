@@ -991,6 +991,12 @@
 - **`forbid(unsafe_code)` 与 Win32 FFI**：workspace 禁 unsafe，所以 Windows FFI 隔离在独立 crate `crates/pi-sandbox-win`（不继承 workspace lints），桌面端只调用其安全接口；helper 复用同一 `pi-client.exe` 的隐藏参数 `--pi-sandbox-helper`，避免多打一个二进制。交叉检查 `cargo check -p pi-sandbox-win --target x86_64-pc-windows-gnu` 可以不需要 mingw 链接器；完整 desktop Windows check 仍需要 mingw 或 Windows CI。
 - **guard 扩展跨平台**：路径判断用 `path.relative` 而不是拼 `/`；Windows 敏感路径用 `basename` 与 `\` 正则；命令危险模式要覆盖 PowerShell（`Remove-Item -Recurse`、`iex`、`Start-Process -Verb RunAs`、`reg delete`、`format`、`icacls /grant` 等），并且所有正则加 `/i`。
 
+### 121. 低占比 treemap 的 free tile 遮挡与 L 形块
+- **现象**：上下文用量只有 ~1% 时，`usage.rs` 的 Map 里出现一个被裁成 L 形的小块。
+- **原因**：我们在参考实现 `opencode-rune/plugins/context/tab_charts.js` 的 used-bucket treemap 上额外塞了一个「剩余空间」tile；同时把 `known_w = (canvas_w - free_w).max(40.0)` 强夹到 40pt，但 `free_w` 仍按真实比例计算，导致 free tile 从 41pt 开始、超出画布被裁；更根本的是已用块被压进 40pt 宽的窄条，而每个 tile 无条件套 `padding(7)` + 文本标签，小格内容撑破自身矩形，被后画的 free tile 盖住一角就成了 L 形。
+- **修复**：对齐参考实现——Map 只画已用上下文 buckets（`<1.8%` 折叠成 Other，且 Other 占比 `<0.8%` 直接省略），不再把剩余空间塞进 Map（剩余空间留在顶部 rail 与图例）；外面包 3pt tray；tile 边缘取整并内缩 1pt；每个 tile `clip_rounded`，只有 `tw>=46 && th>=22` 才画标签、`tw>=56 && th>=42` 才画百分比/数值，小格只保留色块与 help tooltip。
+- **验证**：`--scene usage-low`（6.9k / 1M）静帧；新增 headless 测试检查 `tm-free` 不存在、所有 `tm-tile-*` 都落在 `usage-treemap` 内且互不重叠。
+
 ---
 
 ## 复查入口
