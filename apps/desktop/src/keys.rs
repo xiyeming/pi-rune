@@ -178,6 +178,13 @@ pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if let Some(handled) = crate::project_ui::confirm_keys(state, ev, _tx) {
         return handled;
     }
+    // Leaving multi-select gives Escape back to the conversation afterwards.
+    if ev.key == Key::Escape && state.session_selecting && state.confirm.is_none() {
+        state.session_selecting = false;
+        state.session_selection.clear();
+        state.touch_chrome();
+        return true;
+    }
     // A drawer covers the conversation: closing it comes before interrupting the turn.
     if ev.key == Key::Escape && state.sidebar_open {
         state.sidebar_open = false;

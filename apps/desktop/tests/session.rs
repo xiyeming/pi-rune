@@ -1723,3 +1723,137 @@ fn no_settings_page_leaves_an_english_label_behind_in_chinese() {
         }
     }
 }
+
+
+#[test]
+fn session_batch_controls_appear_in_select_mode() {
+    let mut state = project_state();
+    state.sessions = vec![
+        pi_client_desktop::sessions::Session {
+            path: std::path::PathBuf::from("/s/1.jsonl"),
+            id: "s1".into(),
+            name: None,
+            title: "first session".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            updated: std::time::SystemTime::UNIX_EPOCH,
+        },
+        pi_client_desktop::sessions::Session {
+            path: std::path::PathBuf::from("/s/2.jsonl"),
+            id: "s2".into(),
+            name: None,
+            title: "second session".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            updated: std::time::SystemTime::UNIX_EPOCH,
+        },
+    ];
+    state.session_selecting = true;
+    state
+        .session_selection
+        .insert(std::path::PathBuf::from("/s/1.jsonl"));
+    let rt = runtime(state);
+    assert!(rt.presented("session-batch").is_some(), "batch bar is visible");
+    assert!(rt.presented("session-batch-remove").is_some());
+    assert!(rt.presented("session-batch-delete").is_some());
+    assert!(rt.presented("session-select-mode").is_some());
+    let shown = texts(&rt);
+    assert!(shown.contains("Selected: 1"), "{shown}");
+    assert!(shown.contains("Remove from list"), "{shown}");
+    assert!(shown.contains("Delete permanently"), "{shown}");
+    let labels = labels_by_role(&rt, "option");
+    assert!(labels.iter().any(|label| label.contains("selected") && label.contains("first session")), "{labels:?}");
+}
+
+#[test]
+fn batch_confirm_cards_distinguish_list_removal_from_permanent_delete() {
+    let mut state = project_state();
+    state.confirm = Some(pi_client_desktop::state::Confirm {
+        title: "Remove selected sessions from the list?".to_owned(),
+        subject: "2 sessions".to_owned(),
+        detail: "first session · second session".to_owned(),
+        note: "The session files stay on disk. Settings › General can restore hidden sessions.".to_owned(),
+        ok: "Remove".to_owned(),
+        danger: false,
+        action: pi_client_desktop::state::ConfirmAction::HideSessions(vec![
+            "/s/1.jsonl".into(),
+            "/s/2.jsonl".into(),
+        ]),
+    });
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("Remove selected sessions from the list?"), "{shown}");
+    assert!(shown.contains("session files stay on disk"), "{shown}");
+    assert!(rt.presented("confirm-ok").is_some());
+
+    let mut state = project_state();
+    state.identity.session_file = Some("/s/1.jsonl".to_owned());
+    state.confirm = Some(pi_client_desktop::state::Confirm {
+        title: "Delete selected sessions permanently?".to_owned(),
+        subject: "2 sessions".to_owned(),
+        detail: "first session · second session".to_owned(),
+        note: "The .jsonl files are deleted. This cannot be undone. The open session is skipped.".to_owned(),
+        ok: "Delete".to_owned(),
+        danger: true,
+        action: pi_client_desktop::state::ConfirmAction::DeleteSessions(vec![
+            "/s/1.jsonl".into(),
+            "/s/2.jsonl".into(),
+        ]),
+    });
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("Delete selected sessions permanently?"), "{shown}");
+    assert!(shown.contains("cannot be undone"), "{shown}");
+    assert!(shown.contains("open session is skipped"), "{shown}");
+}
+
+#[test]
+fn batch_hide_and_delete_write_what_they_say() {
+    let dir = std::env::temp_dir().join(format!("pi-rune-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("1.jsonl");
+    let second = dir.join("2.jsonl");
+    std::fs::write(&first, "{}\n").unwrap();
+    std::fs::write(&second, "{}\n").unwrap();
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+
+    let mut state = State::default();
+    state.sessions = vec![
+        pi_client_desktop::sessions::Session {
+            path: first.clone(),
+            id: "s1".into(),
+            name: None,
+            title: "one".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            updated: std::time::SystemTime::UNIX_EPOCH,
+        },
+        pi_client_desktop::sessions::Session {
+            path: second.clone(),
+            id: "s2".into(),
+            name: None,
+            title: "two".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            updated: std::time::SystemTime::UNIX_EPOCH,
+        },
+    ];
+    state.session_selecting = true;
+    state.session_selection.insert(first.clone());
+    pi_client_desktop::pi::hide_sessions_in(&mut state, std::slice::from_ref(&first), &config);
+    assert!(!state.session_selecting, "batch hides leave select mode");
+    assert!(state.session_selection.is_empty());
+    let hidden = pi_client_desktop::sessions::load_hidden(&config);
+    assert!(hidden.contains(&first), "the hidden list remembers the row");
+    assert!(first.exists(), "the file stays on disk");
+
+    state.session_selecting = true;
+    state.identity.session_file = Some(first.to_string_lossy().into_owned());
+    state.session_selection.insert(first.clone());
+    state.session_selection.insert(second.clone());
+    pi_client_desktop::pi::delete_sessions_in(&mut state, &[first.clone(), second.clone()], &config);
+    assert!(first.exists(), "the open session is skipped");
+    assert!(!second.exists(), "the closed session file is deleted");
+    let hidden = pi_client_desktop::sessions::load_hidden(&config);
+    assert!(hidden.contains(&first), "the skipped open session keeps its hidden entry");
+    assert!(!hidden.contains(&second), "deleted sessions leave hidden.json");
+    let _ = std::fs::remove_dir_all(&dir);
+}

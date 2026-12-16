@@ -16,7 +16,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 |---|---|
 | **Transcript** | OpenCode's own `session-view` timeline: streamed reveal, disclosures, tool rows, compaction/retry/interrupt rows, usage footer, jump-to-latest |
 | **Composer** | the reference's composer: attachment chips, path pills, `/` `@` `+` menus, `!` shell mode, model & thinking-level pickers |
-| **Sessions** | swimlane over `~/.pi/agent/sessions/--<cwd>--`: filter, sort (updated / created / name × ascending), drag to reorder, right-click menu (open, rename, export HTML, copy path, hide, delete), hide with Undo, localised relative times (刚刚 / N秒 / N分 / N小时 / N天) |
+| **Sessions** | swimlane over `~/.pi/agent/sessions/--<cwd>--`: filter, sort (updated / created / name × ascending), drag to reorder, right-click menu (open, rename, export HTML, copy path, hide, delete), multi-select batch remove-from-list / permanent delete (both confirmed; the open session is skipped on permanent delete), hide with Undo, localised relative times (刚刚 / N秒 / N分 / N小时 / N天) |
 | **Projects** | the `pi` child's `cwd` is the project; switch parks the whole child + view state so returning is instant; list in `~/.config/pi-rune/projects.json`; welcome page with recent projects when none is open; idle children sleep after 10 minutes |
 | **Extension UI** | `confirm`/`select`/`input`/`editor` dialogs (docks for answerable ones), plus fire-and-forget `notify` → notices, `setStatus` → header chips, `setWidget` → cards above/below the composer, `setTitle`, `set_editor_text` |
 | **Notices** | the reference's toast stack: exported files open with `tx.open_path`, hidden sessions restore with Undo, update notices open the release page |
@@ -99,7 +99,7 @@ Screenshots are regenerated from the headless scenes with `scripts/screenshots.s
 ## Tests
 
 ```sh
-cargo test                       # 323 tests: protocol framing, supervisor, reducer, layout geometry
+cargo test                       # 326 tests: protocol framing, supervisor, reducer, layout geometry
 cargo clippy --all-targets       # clean
 ```
 

@@ -188,6 +188,8 @@ fn reset_for_project(state: &mut State) {
     state.evicted = 0;
     state.history_pending = true;
     state.pending_export = None;
+    state.session_selecting = false;
+    state.session_selection.clear();
     state.session_id.clear();
     // A draft is the old project's, and its attachments point into the old directory.
     state.composer = rune::TextEdit::default();
@@ -734,6 +736,91 @@ pub fn unhide_session(state: &mut State, path: &std::path::Path) {
     state.note_said("Session restored", "it is back in the list");
 }
 
+/// Removes several sessions from the list (files stay on disk). Used after the confirm card.
+pub fn hide_sessions(state: &mut State, paths: &[std::path::PathBuf]) {
+    hide_sessions_in(state, paths, &crate::projects::config_dir());
+}
+
+/// [`hide_sessions`] against an explicit config directory, for tests.
+pub fn hide_sessions_in(state: &mut State, paths: &[std::path::PathBuf], config: &std::path::Path) {
+    let mut hidden = crate::sessions::load_hidden(config);
+    for path in paths {
+        if !hidden.iter().any(|item| item == path) {
+            hidden.push(path.clone());
+        }
+    }
+    if let Err(error) = crate::sessions::save_hidden(config, &hidden) {
+        state.note_fault(format!("could not hide sessions: {error}"), None);
+        return;
+    }
+    refresh_sessions(state);
+    state.session_selecting = false;
+    state.session_selection.clear();
+    let count = paths.len();
+    if count == 1 {
+        state.note_hidden(&paths[0]);
+    } else if count > 0 {
+        state.note_said(
+            "Sessions removed from the list".to_owned(),
+            format!("{count} {} · the files stay on disk", crate::i18n::t("sessions")),
+        );
+    }
+    state.touch_chrome();
+}
+
+/// Permanently deletes several session files, skipping the session pi has open.
+pub fn delete_sessions(state: &mut State, paths: &[std::path::PathBuf]) {
+    delete_sessions_in(state, paths, &crate::projects::config_dir());
+}
+
+/// [`delete_sessions`] against an explicit config directory, for tests.
+pub fn delete_sessions_in(state: &mut State, paths: &[std::path::PathBuf], config: &std::path::Path) {
+    let open = state.identity.session_file.clone();
+    let mut hidden = crate::sessions::load_hidden(config);
+    let mut deleted = 0usize;
+    let mut skipped_open = 0usize;
+    let mut errors = 0usize;
+    let hidden_changed = !hidden.is_empty();
+    for path in paths {
+        if open.as_deref() == Some(path.to_string_lossy().as_ref()) {
+            skipped_open += 1;
+            continue;
+        }
+        match crate::sessions::delete_file(path) {
+            Ok(()) => {
+                deleted += 1;
+                hidden.retain(|item| item != path);
+            }
+            Err(error) => {
+                errors += 1;
+                state.note_fault(format!("could not delete session: {error}"), None);
+            }
+        }
+    }
+    if hidden_changed && let Err(error) = crate::sessions::save_hidden(config, &hidden) {
+        state.note_fault(format!("could not update hidden sessions: {error}"), None);
+    }
+    refresh_sessions(state);
+    state.session_selecting = false;
+    state.session_selection.clear();
+    if deleted > 0 {
+        state.note_said(
+            "Sessions deleted".to_owned(),
+            format!("{deleted} {} · files removed", crate::i18n::t("sessions")),
+        );
+    }
+    if skipped_open > 0 {
+        state.note_said(
+            "Open session skipped".to_owned(),
+            "it is still open — switch away before deleting",
+        );
+    }
+    if deleted == 0 && skipped_open == 0 && errors == 0 && !paths.is_empty() {
+        state.note_said("No sessions deleted", "select at least one session");
+    }
+    state.touch_chrome();
+}
+
 /// Deletes a session's file for good. The card that asked for it said so; this does not ask again.
 pub fn delete_session(state: &mut State, path: &std::path::Path) {
     // pi holds the open session's file open and appends to it: deleting that one would either fail
@@ -804,6 +891,11 @@ pub fn refresh_sessions_in(
         crate::sessions::apply_sort(&mut sessions, state.session_sort);
     }
     state.sessions = sessions;
+    let existing: std::collections::BTreeSet<std::path::PathBuf> =
+        state.sessions.iter().map(|session| session.path.clone()).collect();
+    state
+        .session_selection
+        .retain(|path| existing.contains(path));
     state.touch_chrome();
 }
 

@@ -16,7 +16,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 |---|---|
 | **会话时间线** | 复用 OpenCode 自己的 `session-view`：流式排字、折叠、工具行、压缩/重试/中断行、用量脚注、跳到底部 |
 | **输入框** | 参考实现的 composer：附件 chip、路径 pill、`/` `@` `+` 菜单、`!` shell 模式、模型与推理档选择器 |
-| **会话列表** | 扫描 `~/.pi/agent/sessions/--<cwd>--`：筛选、排序（更新时间/创建时间/名称 × 正序倒序）、拖动排序、右键菜单（打开、重命名、导出 HTML、复制路径、隐藏、删除）、隐藏可 Undo、中文相对时间（刚刚 / N秒 / N分 / N小时 / N天） |
+| **会话列表** | 扫描 `~/.pi/agent/sessions/--<cwd>--`：筛选、排序（更新时间/创建时间/名称 × 正序倒序）、拖动排序、右键菜单（打开、重命名、导出 HTML、复制路径、隐藏、删除）、批量选择后「列表删除/永久删除」（均有确认；永久删除跳过当前打开会话）、隐藏可 Undo、中文相对时间（刚刚 / N秒 / N分 / N小时 / N天） |
 | **项目** | `pi` 子进程的 `cwd` 就是项目；切换时停泊整个子进程与界面状态，切回瞬时恢复；列表存 `~/.config/pi-rune/projects.json`；没有项目时是欢迎页并列出最近项目；空闲 10 分钟自动休眠 |
 | **扩展 UI** | `confirm`/`select`/`input`/`editor` 对话框（可用按钮回答的进 dock），以及 fire-and-forget 的 `notify` → 通知、`setStatus` → 表头 chip、`setWidget` → 输入框上下卡片、`setTitle`、`set_editor_text` |
 | **通知** | 参考实现的通知栈：可打开导出文件、Undo 恢复被隐藏会话、更新提示可打开发布页 |
@@ -98,7 +98,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 ## 测试
 
 ```sh
-cargo test                       # 323 个测试：协议分帧、进程监护、reducer、布局几何
+cargo test                       # 326 个测试：协议分帧、进程监护、reducer、布局几何
 cargo clippy --all-targets       # 0 warning
 ```
 

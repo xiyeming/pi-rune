@@ -555,6 +555,158 @@ pub fn filtered_sessions(state: &State) -> Vec<&crate::sessions::Session> {
         .collect()
 }
 
+/// The multi-select bar under the sidebar nav: selection count, select all/clear, and the two
+/// batch actions (remove from list vs delete permanently). Both actions open the confirm card.
+fn session_batch_bar(state: &State, p: &Pal) -> El {
+    let filtered = filtered_sessions(state);
+    let total = filtered.len();
+    let selected_count = state.session_selection.len();
+    let all_selected = total > 0
+        && filtered
+            .iter()
+            .all(|session| state.session_selection.contains(&session.path));
+    let filtered_paths: Vec<std::path::PathBuf> =
+        filtered.iter().map(|session| session.path.clone()).collect();
+    let head = row()
+        .key("session-batch-head")
+        .w_full()
+        .h(24.0)
+        .px(4.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(format!("{}: {selected_count}", crate::i18n::t("Selected")))
+                .font(UI)
+                .color(p.text),
+        )
+        .child(el().grow(1.0))
+        .child(
+            text(crate::i18n::t(if all_selected {
+                "Clear selection"
+            } else {
+                "Select all"
+            }))
+            .font(opencode_ui::style::UI_SMALL)
+            .color(p.accent)
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .hover(p.hover)
+            .hit()
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                if all_selected {
+                    for path in &filtered_paths {
+                        s.session_selection.remove(path);
+                    }
+                } else {
+                    for path in &filtered_paths {
+                        s.session_selection.insert(path.clone());
+                    }
+                }
+                s.touch_chrome();
+            }),
+        );
+    let kit = opencode_ui::palette::kit(p);
+    let disabled_alpha = if selected_count == 0 { 0.45 } else { 1.0 };
+    let actions = row()
+        .key("session-batch-actions")
+        .w_full()
+        .gap(6.0)
+        .child(
+            button(crate::i18n::t("Remove from list"), ButtonVariant::Neutral)
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    open_batch_confirm(s, false);
+                })
+                .build(&kit)
+                .key("session-batch-remove")
+                .grow(1.0)
+                .opacity(disabled_alpha),
+        )
+        .child(
+            button(crate::i18n::t("Delete permanently"), ButtonVariant::Danger)
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    open_batch_confirm(s, true);
+                })
+                .build(&kit)
+                .key("session-batch-delete")
+                .grow(1.0)
+                .opacity(disabled_alpha),
+        );
+    col()
+        .key("session-batch")
+        .w_full()
+        .gap(4.0)
+        .padding(2.0)
+        .child(head)
+        .child(actions)
+}
+
+/// Builds the confirmation card for selected sessions (`permanent == false` hides them from the
+/// list, leaving the files; `permanent == true` deletes the `.jsonl` files).
+fn open_batch_confirm(state: &mut State, permanent: bool) {
+    if state.session_selection.is_empty() {
+        return;
+    }
+    let paths: Vec<std::path::PathBuf> = state.session_selection.iter().cloned().collect();
+    let count = paths.len();
+    let titles: Vec<String> = state
+        .sessions
+        .iter()
+        .filter(|session| state.session_selection.contains(&session.path))
+        .map(|session| session.title.clone())
+        .collect();
+    let mut detail = titles
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if titles.len() > 3 {
+        detail.push_str(" · …");
+    }
+    if detail.is_empty() {
+        detail = format!("{} {}", count, crate::i18n::t("sessions"));
+    }
+    let open_selected = state.identity.session_file.as_deref().is_some_and(|open| {
+        paths
+            .iter()
+            .any(|path| path.to_string_lossy() == open)
+    });
+    let (title, note, ok, danger, action) = if permanent {
+        (
+            "Delete selected sessions permanently?".to_owned(),
+            if open_selected {
+                "The .jsonl files are deleted. This cannot be undone. The open session is skipped."
+            } else {
+                "The .jsonl files are deleted. This cannot be undone."
+            }
+            .to_owned(),
+            "Delete".to_owned(),
+            true,
+            crate::state::ConfirmAction::DeleteSessions(paths),
+        )
+    } else {
+        (
+            "Remove selected sessions from the list?".to_owned(),
+            "The session files stay on disk. Settings › General can restore hidden sessions."
+                .to_owned(),
+            "Remove".to_owned(),
+            false,
+            crate::state::ConfirmAction::HideSessions(paths),
+        )
+    };
+    state.confirm = Some(crate::state::Confirm {
+        title,
+        subject: format!("{count} {}", crate::i18n::t("sessions")),
+        detail,
+        note,
+        ok,
+        danger,
+        action,
+    });
+    state.touch_chrome();
+}
+
 fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
     // `sessions` is the content; the bar belongs to the reference's scroller, kept visible so
     // "are there more?" is answerable without a wheel.
@@ -580,8 +732,10 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                 .padding(8.0),
         );
     }
+    let selecting = state.session_selecting;
     for (index, session) in sessions.iter().enumerate() {
         let open = state.identity.session_file.as_deref() == Some(session.path.to_string_lossy().as_ref());
+        let selected = selecting && state.session_selection.contains(&session.path);
         let path = session.path.clone();
         // Where the drag would land, drawn where it would land.
         if let Some(drag) = state.session_drag.as_ref()
@@ -596,12 +750,19 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
             .session_drag
             .as_ref()
             .is_some_and(|drag| drag.from == index && drag.to != index);
-        list = list.child(
-            row()
+        let session_row = row()
                 .opacity(if dragged { 0.45 } else { 1.0 })
                 .key(format!("session-{}", session.id))
                 .role("option")
-                .label(session.title.clone())
+                .label(if selecting {
+                    format!(
+                        "{}, {}",
+                        session.title,
+                        crate::i18n::t(if selected { "selected" } else { "not selected" })
+                    )
+                } else {
+                    session.title.clone()
+                })
                 .w_full()
                 .h(28.0)
                 .px(8.0)
@@ -612,7 +773,9 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                 // an opaque fill would punch a hole in the glass.
                 // Tints, not slabs: `row_active`/`hover` are near-white in the dark theme, and at
                 // the panel's alpha they washed the whole row out.
-                .fill(if open {
+                .fill(if selected {
+                    p.accent.alpha(0.22)
+                } else if open {
                     p.row_active.alpha(state.prefs.panel_alpha * 0.55)
                 } else {
                     rune::Color::TRANSPARENT
@@ -621,9 +784,25 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                 // A row truncates, so the whole title stays a hover away — and the path, which is
                 // what tells two same-named sessions apart.
                 .help(format!("{}\n{}", session.title, session.path.display()))
-                // The reference's recent-tab row: a 16 pt badge, a medium-weight title that fades
-                // at its end, and a quiet trailing stamp.
-                .child(
+                // The reference's recent-tab row: a 16 pt badge (or a tick box in multi-select
+                // mode), a medium-weight title that fades at its end, and a quiet trailing stamp.
+                .child(if selecting {
+                    row()
+                        .key("select-box")
+                        .size(18.0, 18.0)
+                        .radius(5.0)
+                        .border(
+                            1.0,
+                            if selected { p.accent } else { p.border },
+                        )
+                        .fill(if selected { p.accent } else { rune::Color::TRANSPARENT })
+                        .center()
+                        .children(selected.then(|| {
+                            text("✓")
+                                .font(opencode_ui::style::UI_SMALL)
+                                .color(p.bg_base)
+                        }))
+                } else {
                     row()
                         .key("badge")
                         .size(18.0, 18.0)
@@ -634,12 +813,12 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                             text(initial(&session.title))
                                 .font(opencode_ui::style::UI_SMALL)
                                 .color(p.muted),
-                        ),
-                )
+                        )
+                })
                 .child(
                     text(session.title.clone())
                         .font(if open { opencode_ui::style::UI_MED } else { UI })
-                        .color(if open { p.text } else { p.muted })
+                        .color(if open || selected { p.text } else { p.muted })
                         .truncate_fade()
                         .grow(1.0)
                         .shrink()
@@ -649,6 +828,15 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                 .on_press({
                     let path = path.clone();
                     move |s: &mut State| {
+                        if selecting {
+                            if s.session_selection.contains(&path) {
+                                s.session_selection.remove(&path);
+                            } else {
+                                s.session_selection.insert(path.clone());
+                            }
+                            s.touch_chrome();
+                            return;
+                        }
                         pi::switch_session(s, &path);
                         // A drawer that stayed open would cover the session it just opened.
                         if s.sidebar_open {
@@ -657,8 +845,13 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                         }
                     }
                 })
-                // Dragging a row reorders the list; the order is the client's and is remembered.
-                // `dy` is window points, so a row's pitch turns it into a row delta.
+        ;
+        let session_row = if selecting {
+            session_row
+        } else {
+            // Dragging a row reorders the list; the order is the client's and is remembered.
+            // `dy` is window points, so a row's pitch turns it into a row delta.
+            session_row
                 .on_drag(move |s: &mut State, drag, _tx| {
                     let pitch = ROW_PITCH;
                     match drag.phase {
@@ -707,8 +900,9 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                             tx,
                         )
                     }
-                }),
-        );
+                })
+        };
+        list = list.child(session_row);
     }
 
     let (surface, blur) = crate::settings::panel_look(&state.prefs, p.bg_base);
@@ -777,8 +971,31 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                     nav_row(p, "import-session", &rune_theme_opencode::icons::ARROW_DOWN_TO_LINE)
                         .child(text(crate::i18n::t("Import session…")).font(UI).color(p.muted))
                         .on_press(|_s: &mut State, tx: &mut Tx| crate::host::import_sessions(tx)),
+                )
+                .child(
+                    nav_row(p, "session-select-mode", &rune_theme_opencode::icons::CHECK)
+                        .fill(if state.session_selecting {
+                            p.row_active.alpha(0.4)
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
+                        .child(
+                            text(crate::i18n::t(if state.session_selecting {
+                                "Done selecting"
+                            } else {
+                                "Select sessions"
+                            }))
+                            .font(UI)
+                            .color(if state.session_selecting { p.text } else { p.muted }),
+                        )
+                        .on_press(|s: &mut State, _tx: &mut Tx| {
+                            s.session_selecting = !s.session_selecting;
+                            s.session_selection.clear();
+                            s.touch_chrome();
+                        }),
                 ),
         )
+        .children(state.session_selecting.then(|| session_batch_bar(state, p)))
         // The reference's scroller with an overlay thumb (`Bar::ScrollView`): a gutter bar takes
         // 8 pt off the rows' right edge, so a list would read as 8 in on the left and 16 on the
         // right.

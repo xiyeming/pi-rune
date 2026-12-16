@@ -408,6 +408,8 @@ pub fn run(dir: Option<PathBuf>) {
             demo_scene(s);
             s.sidebar_open = true;
         }),
+        ("session-batch", session_batch_scene),
+        ("session-batch-delete", session_batch_delete_scene),
         ("session-menu", session_menu_scene),
         ("rename", rename_scene),
     ];
@@ -839,6 +841,59 @@ fn palette_scene(state: &mut State) {
         index: 0,
     });
     state.touch_chrome();
+}
+
+fn batch_sessions_fixture(state: &mut State) {
+    projects_scene(state);
+    state.sessions = vec![
+        crate::sessions::Session {
+            path: std::path::PathBuf::from("/home/u/.pi/agent/sessions/--home-u-app--/1_a.jsonl"),
+            id: "a".into(),
+            name: None,
+            title: "仔细分析 @opencode-rune 的会话渲染".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            updated: std::time::SystemTime::now(),
+        },
+        crate::sessions::Session {
+            path: std::path::PathBuf::from("/home/u/.pi/agent/sessions/--home-u-app--/2_b.jsonl"),
+            id: "b".into(),
+            name: None,
+            title: "exit".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            updated: std::time::SystemTime::now(),
+        },
+        crate::sessions::Session {
+            path: std::path::PathBuf::from("/home/u/.pi/agent/sessions/--home-u-app--/3_c.jsonl"),
+            id: "c".into(),
+            name: None,
+            title: "重构终端标签栏".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            updated: std::time::SystemTime::now(),
+        },
+    ];
+    state.identity.session_file = Some(state.sessions[1].path.to_string_lossy().into_owned());
+    state.session_selecting = true;
+    state.session_selection.insert(state.sessions[0].path.clone());
+    state.session_selection.insert(state.sessions[2].path.clone());
+    state.touch_chrome();
+}
+
+fn session_batch_scene(state: &mut State) {
+    batch_sessions_fixture(state);
+}
+
+fn session_batch_delete_scene(state: &mut State) {
+    batch_sessions_fixture(state);
+    let selected: Vec<std::path::PathBuf> = state.session_selection.iter().cloned().collect();
+    state.confirm = Some(crate::state::Confirm {
+        title: "Delete selected sessions permanently?".to_owned(),
+        subject: "2 sessions".to_owned(),
+        detail: "仔细分析 @opencode-rune 的会话渲染 · 重构终端标签栏".to_owned(),
+        note: "The .jsonl files are deleted. This cannot be undone. The open session is skipped.".to_owned(),
+        ok: "Delete".to_owned(),
+        danger: true,
+        action: crate::state::ConfirmAction::DeleteSessions(selected),
+    });
 }
 
 /// A session row's menu, on a row that is not the open session.

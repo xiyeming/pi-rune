@@ -87,6 +87,10 @@ pub enum ConfirmAction {
     ForgetProject(std::path::PathBuf),
     /// Hide a session from the list: the file stays.
     HideSession(std::path::PathBuf),
+    /// Hide several sessions from the list: the files stay.
+    HideSessions(Vec<std::path::PathBuf>),
+    /// Delete several session files for good (the open session is skipped).
+    DeleteSessions(Vec<std::path::PathBuf>),
     /// Delete a session's file for good.
     DeleteSession(std::path::PathBuf),
     /// Move a workspace file or folder to the OS trash.
@@ -304,6 +308,10 @@ pub struct State {
     pub pi_waker: Option<rune::Waker>,
     /// The session row being dragged: where it started and where it would land.
     pub session_drag: Option<SessionDrag>,
+    /// Multi-select mode in the session list (batch hide/delete).
+    pub session_selecting: bool,
+    /// Paths ticked in multi-select mode.
+    pub session_selection: std::collections::BTreeSet<std::path::PathBuf>,
     /// A client-side decision the window is waiting on ("Remove from list?", "Delete for good?").
     pub confirm: Option<Confirm>,
     /// Extension status entries (`ctx.ui.setStatus`), by key: shown as quiet chips in the header.
@@ -434,6 +442,8 @@ impl Default for State {
             projects: crate::projects::Projects::default(),
             pi_waker: None,
             session_drag: None,
+            session_selecting: false,
+            session_selection: std::collections::BTreeSet::new(),
             confirm: None,
             statuses: std::collections::BTreeMap::new(),
             widgets: std::collections::BTreeMap::new(),
