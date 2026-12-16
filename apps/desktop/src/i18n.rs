@@ -114,6 +114,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Client plugins declare filesystem and network permissions in plugin.json, and the host also asks before file, network, clipboard and external-open requests. Always-allow grants are stored per plugin version in plugins-data.", "客户端插件在 plugin.json 中声明文件与网络权限，宿主还会在文件、网络、剪贴板和外部打开请求前询问。总是允许的授权按插件版本保存在 plugins-data 中。"),
     ("Open plugins data", "打开插件数据目录"),
     ("Permission request", "权限请求"),
+    ("Permission required", "需要权限"),
     ("Allow", "允许"),
     ("Deny", "拒绝"),
     ("Allow once", "允许一次"),

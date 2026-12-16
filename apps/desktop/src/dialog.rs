@@ -23,7 +23,7 @@ use std::ops::Range;
 use opencode_ui::dialog::{DialogSize, TITLE};
 use opencode_ui::palette::{kit, Pal};
 use opencode_ui::style::{CODE, UI, UI_SMALL};
-use opencode_ui::widgets::{button, dialog_card, modal, sized_modal, DialogKind, Fit, BODY, BODY_MED, LABEL};
+use opencode_ui::widgets::{button, dialog_card, sized_modal, DialogKind, Fit, BODY, LABEL};
 use pi_protocol::ui::{UiBody, UiRequest};
 use rune::{Color, Cx, El, Span, Tx, col, el, icon, row, spacer, text};
 use rune_kit::ButtonVariant;
@@ -52,9 +52,6 @@ pub fn docked(request: &UiRequest) -> bool {
     if RichAsk::parse(request).is_some() {
         return true;
     }
-    if PermissionAsk::parse(request).is_some() {
-        return false;
-    }
     matches!(request.body, UiBody::Select { .. } | UiBody::Confirm { .. })
 }
 
@@ -68,6 +65,9 @@ pub fn face(state: &State, p: &Pal) -> Option<Vec<El>> {
 
     if let Some(rich) = &dialog.rich {
         return Some(vec![rich_face(state, p, dialog, rich)]);
+    }
+    if let Some(permission) = PermissionAsk::parse(request) {
+        return Some(vec![permission_face(state, p, &permission)]);
     }
     let mut body = col().key("pi-dock").w_full().padding(12.0).gap(10.0);
     body = body.child(
@@ -416,9 +416,6 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<Vec<El>> {
     // The first frame has no measurement yet: `sized_modal` clamps against whatever it gets.
     let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
     let win = [win[0].max(0.0), win[1].max(0.0)];
-    if let Some(permission) = PermissionAsk::parse(request) {
-        return Some(permission_modal(state, p, &permission, win));
-    }
     let (size, fit) = size(request);
 
     let card = dialog_card(p, kind(request))
@@ -813,16 +810,10 @@ impl PermissionAsk {
         })
     }
 
-    /// The dialog footer matches the existing permission modal's order:
-    /// Deny, Allow once, Allow for this session, Always allow. Slot 0 is Deny (the safe default).
+    /// The reference permission dock shows Deny, Always allow, Allow for this session, Allow once
+    /// left to right; slot 0 is Deny (the safe default).
     pub fn option_for_slot(&self, slot: usize) -> usize {
-        match slot {
-            0 => 3,
-            1 => 0,
-            2 => 1,
-            3 => 2,
-            _ => slot.min(3),
-        }
+        self.options.len().saturating_sub(1).saturating_sub(slot)
     }
 }
 
@@ -1096,7 +1087,7 @@ fn permission_code_block(p: &Pal, permission: &PermissionAsk) -> El {
             col()
                 .key("permission-code-body")
                 .w_full()
-                .max_h(180.0)
+                .max_h(160.0)
                 .px(10.0)
                 .pb(10.0)
                 .scroll(rune::ScrollSpec { stick_bottom: false })
@@ -1183,13 +1174,9 @@ fn permission_meta(p: &Pal, permission: &PermissionAsk) -> El {
     meta
 }
 
-fn permission_modal(
-    state: &State,
-    p: &Pal,
-    permission: &PermissionAsk,
-    win: [f32; 2],
-) -> Vec<El> {
-    let width = (win[0] - 32.0).clamp(0.0, 560.0);
+fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
+    let title_font = rune::TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04);
+    let hint_font = rune::TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
     let selected = state.menu_index.min(permission.options.len().saturating_sub(1));
     let question = if permission.question.is_empty() {
         crate::i18n::t("Permission request")
@@ -1202,48 +1189,46 @@ fn permission_modal(
     } else {
         format!("{kind} · {}", permission.tool)
     };
+    let header = row()
+        .key("permission-header")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            el().key("permission-icon").size(20.0, 20.0).center().child(
+                icon(&ic::WARNING, 16.0).color(p.warning),
+            ),
+        )
+        .child(
+            text(crate::i18n::t("Permission required"))
+                .key("permission-title")
+                .font(title_font)
+                .color(p.text)
+                .shrink(),
+        );
     let mut body = col()
         .key("permission-body")
         .w_full()
-        .padding(18.0)
-        .gap(12.0)
+        .pl(28.0)
+        .gap(4.0)
         .child(
-            row()
-                .key("permission-header")
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    el().key("permission-icon").size(20.0, 20.0).center().child(
-                        icon(&ic::WARNING, 16.0).color(p.warning),
-                    ),
-                )
-                .child(
-                    text(crate::i18n::t("Permission request"))
-                        .key("permission-title")
-                        .font(TITLE)
-                        .color(p.text),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    text(context)
-                        .key("permission-context")
-                        .font(UI_SMALL)
-                        .color(p.muted),
-                ),
+            text(context)
+                .key("permission-hint")
+                .font(hint_font)
+                .color(p.muted)
+                .wrap(),
         )
         .child(
-            text(question.clone())
+            text(question)
                 .key("permission-question")
-                .font(BODY_MED)
-                .color(p.text)
-                .wrap()
-                .w_full(),
+                .font(hint_font)
+                .color(p.muted)
+                .wrap(),
         );
     if permission.kind == PermissionKind::File {
-        body = body.child(permission_file_block(p, permission));
+        body = body.child(col().w_full().pt(4.0).child(permission_file_block(p, permission)));
     } else if !permission.detail.is_empty() {
-        body = body.child(permission_code_block(p, permission));
+        body = body.child(col().w_full().pt(4.0).child(permission_code_block(p, permission)));
     }
     body = body.child(permission_meta(p, permission));
 
@@ -1252,7 +1237,7 @@ fn permission_modal(
         let index = permission.option_for_slot(slot);
         let label = permission.options.get(index).cloned().unwrap_or_default();
         let variant = match index {
-            2 => ButtonVariant::Contrast,
+            0 => ButtonVariant::Contrast,
             3 => ButtonVariant::Ghost,
             _ => ButtonVariant::Neutral,
         };
@@ -1273,26 +1258,29 @@ fn permission_modal(
             index,
         ));
     }
-    body = body.child(
-        row()
-            .key("permission-footer")
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(el().grow(1.0))
-            .child(actions),
-    );
+    let footer = row()
+        .key("permission-footer")
+        .w_full()
+        .padding(8.0)
+        .center_y()
+        .child(spacer())
+        .child(actions);
 
-    let card = dialog_card(p, DialogKind::Form)
-        .key("permission-card")
-        .w(width)
-        .border(1.0, p.border)
-        .label(question)
-        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
-            answer(s, Answer::Cancelled, tx);
-        })
-        .child(body);
-    modal("permission", p, card, None)
+    col()
+        .key("permission")
+        .w_full()
+        .child(
+            col()
+                .key("permission-main")
+                .w_full()
+                .px(16.0)
+                .pt(14.0)
+                .pb(12.0)
+                .gap(12.0)
+                .child(header)
+                .child(body),
+        )
+        .child(footer)
 }
 
 /// An option the user may answer by typing instead (`Other…`, `其他`, `自定义`).
@@ -1516,8 +1504,8 @@ mod tests {
         assert_eq!(ask.detail, "/etc/passwd");
         assert!(ask.outside && ask.sensitive);
         assert_eq!(ask.option_for_slot(0), 3, "slot 0 is Deny, the safe default");
-        assert_eq!(ask.option_for_slot(1), 0, "slot 1 is Allow once");
-        assert_eq!(ask.option_for_slot(3), 2, "slot 3 is Always allow");
+        assert_eq!(ask.option_for_slot(1), 2, "slot 1 is Always allow");
+        assert_eq!(ask.option_for_slot(3), 0, "slot 3 is Allow once");
         let plain = request(json!({
             "type":"extension_ui_request","id":"p2","method":"select",
             "title":"Pick one","options":["A","B"]

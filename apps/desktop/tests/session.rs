@@ -599,7 +599,7 @@ fn a_permission_request_renders_as_a_structured_card_with_capped_command() {
     let rt = runtime(state);
     let shown = texts(&rt);
 
-    assert!(shown.contains("权限请求"), "{shown}");
+    assert!(shown.contains("需要权限"), "{shown}");
     assert!(shown.contains("允许执行 Shell 命令？"), "{shown}");
     assert!(shown.contains("Shell 命令 · bash"), "{shown}");
     assert!(shown.contains("/home/u/project"), "{shown}");
@@ -610,8 +610,10 @@ fn a_permission_request_renders_as_a_structured_card_with_capped_command() {
         assert!(shown.contains(button), "missing action {button}: {shown}");
     }
     for key in [
-        "permission-card",
+        "permission",
         "permission-icon",
+        "permission-title",
+        "permission-hint",
         "permission-code",
         "permission-code-head",
         "permission-code-lang",
@@ -628,9 +630,9 @@ fn a_permission_request_renders_as_a_structured_card_with_capped_command() {
         assert!(rt.presented(key).is_some(), "missing {key}");
     }
     let modals: Vec<_> = rt.elements().into_iter().filter(|e| e.role == "dialog").collect();
-    assert_eq!(modals.len(), 1, "a permission request is a normal dialog card");
+    assert!(modals.is_empty(), "a permission request docks over the composer");
     let (input, _) = rt.presented("permission-code-body").expect("capped code block");
-    assert!(input[3] <= 182.0, "long command block is {} tall, should cap at 180", input[3]);
+    assert!(input[3] <= 162.0, "long command block is {} tall, should cap at 160", input[3]);
     let (once, _) = rt.presented("permission-action-once").expect("allow once");
     let (deny, _) = rt.presented("permission-action-deny").expect("deny");
     assert!(deny[0] < once[0], "Deny sits left of Allow once: deny={deny:?} once={once:?}");
@@ -647,7 +649,7 @@ fn permission_footer_fits_narrow_windows_in_english() {
         "options":["Allow once","Allow for this session","Always allow","Deny"]
     }));
     let rt = runtime_at(state, (560.0, 720.0));
-    let (card, _) = rt.presented("permission-card").expect("permission card");
+    let (card, _) = rt.presented("permission").expect("permission card");
     for key in [
         "permission-action-deny",
         "permission-action-always",
