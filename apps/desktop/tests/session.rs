@@ -639,6 +639,37 @@ fn a_permission_request_renders_as_a_structured_card_with_capped_command() {
 }
 
 #[test]
+fn a_direct_shell_command_shows_a_shell_row_in_the_timeline() {
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    pi_client_desktop::apply::shell_started(&mut state, "bash-1", "echo hello-shell");
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(
+        shown.contains("Ran") && shown.contains("command"),
+        "direct shell execution must add a shell row after a permission grant: {shown}"
+    );
+}
+
+#[test]
+fn clicking_allow_once_answers_and_closes_the_permission_dock() {
+    let title = format!(
+        "Allow shell command?\npi-rune:permission:v1\n{}",
+        json!({"kind":"shell","tool":"bash","workspace":"/ws","command":"rm -rf /tmp/none"})
+    );
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"perm-click","method":"select","title":title,
+        "options":["Allow once","Allow for this session","Always allow","Deny"]
+    }));
+    let mut rt = runtime(state);
+    assert!(rt.presented("permission-action-once").is_some());
+    rt.click("permission-action-once");
+    rt.frame(0.0);
+    rt.update(|s, _| assert!(s.dialog.is_none(), "clicking Allow once did not answer the request"));
+}
+
+#[test]
 fn permission_footer_fits_narrow_windows_in_english() {
     let title = format!(
         "Allow shell command?\npi-rune:permission:v1\n{}",

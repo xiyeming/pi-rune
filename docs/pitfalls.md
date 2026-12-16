@@ -1035,6 +1035,12 @@
 - **代码块与文件引用**：shell→`bash`、tool input pretty JSON→`json`、否则 `text`，用 `rune_kit::syntax::Highlighter` + `pal.syntax` 着色，`pal.code_bg`/`pal.border`/6pt 圆角/`CODE`、顶部语言标签 + Copy、max-h 160 滚动折行。文件权限路径使用结构一致的 `pal.code_bg` 面板 + `pal.v2.text_code_path` 前景；命令/JSON 中的绝对/相对路径和 `:line:col` 经 tokenizer 识别后只叠加 `pal.v2.text_code_path` 前景（不再铺 `bg_code_path` 实底，避免看起来像文本选中块），忽略 URL/flag。
 - **验证**：`--scene permission`、`--scene permission-file` 900x720 与 560x720，session 布局测试（代码块高度、按钮不溢出、文件引用/flags）、dialog 解析与高亮单测、keys 导航测试。
 
+### 128. 直接 `!` 命令的结果没有显示在时间线
+- **现象**：权限弹窗点「允许一次」后弹窗关闭，`!` 命令实际执行成功，但会话界面完全没变化，像没有响应。
+- **原因**：客户端把 `!` 命令作为 RPC `bash` 发送；pi 不会发布 `message_end`，只发 `bash_execution_update`（`id` 匹配命令 id，`delta` 是输出片段）、最终 `response(command: "bash")`（`BashResult`），并在 `get_messages` 里以 `role: "bashExecution"` 存消息。`apply` 之前既不处理 `bash` 响应/`bash_execution_update`，`history`/`apply_message_end` 也忽略 `bashExecution`，所以命令的成功/失败/输出都没有任何行。
+- **修复**：发送 `Command::Bash` 拿到命令 id 后立即插入 `Message::Note` + `Part::tool("shell", Running)`（metadata 带 `opencode-kit.shellMessage: true`、`status`、`output` 等，按 opencode-kit 的 shell message 约定）；`bash_execution_update` 累加 `delta` 到 metadata.output 并 `touch_text`；`bash` 响应更新最终 output/exit/status/`failed` 并 `touch_rows`；`history` 把 `bashExecution` 转成同样的 Note。权限批准后立刻看到 shell 行与输出/失败状态。
+- **验证**：新增 apply/history 单测与 session 渲染测试（`Ran N command` 行出现），权限批准一次后会看到对应命令结果行。
+
 ---
 
 ## 复查入口

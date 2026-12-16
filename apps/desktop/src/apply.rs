@@ -13,7 +13,7 @@ use pi_protocol::event::{AssistantEventKind, Event, EventKind};
 use pi_protocol::record::{Record, Response};
 use pi_protocol::response;
 use pi_protocol::ui::{UiBody, UiRequest};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::state::{Dialog, State};
 
@@ -149,6 +149,15 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             state.touch_rows();
             state.touch_chrome();
             loaded
+        }
+        Some("bash") => {
+            let Some(id) = response.id.clone() else {
+                return false;
+            };
+            let Some(parsed) = response.into_parsed::<response::BashResult>() else {
+                return false;
+            };
+            apply_shell_result(state, &id, &parsed)
         }
         Some("clear") => {
             // pi hands back what it dropped so the client can put it in the editor. Losing the
@@ -423,6 +432,29 @@ pub fn history(state: &mut State, messages: &[Value]) -> bool {
             }
             // Our tool rows own tool output; a `toolResult` message would duplicate it.
             "toolResult" => {}
+            "bashExecution" => {
+                let command = message.get("command").and_then(Value::as_str).unwrap_or("");
+                let output = message.get("output").and_then(Value::as_str).unwrap_or("");
+                let exit = message
+                    .get("exitCode")
+                    .and_then(Value::as_i64)
+                    .map(|code| code as i32);
+                let cancelled = message.get("cancelled").and_then(Value::as_bool).unwrap_or(false);
+                let truncated = message.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+                let status = if cancelled { "killed" } else { "exited" };
+                let stamp = timestamp(message);
+                out.push(shell_note(
+                    &id,
+                    command,
+                    output,
+                    status,
+                    exit,
+                    cancelled,
+                    truncated,
+                    stamp,
+                    Some(stamp),
+                ));
+            }
             _ => {
                 let text = content_text(message);
                 if !text.is_empty() {
@@ -501,6 +533,153 @@ fn parts_of(message: &Value, tools: &std::collections::HashMap<String, (String, 
         _ => {}
     }
     Parts::from_vec(out)
+}
+
+/// Metadata shape opencode-kit's shell tool summary reads for a composer `!` command
+/// (`SessionShellMessage`).
+fn shell_metadata(
+    status: &str,
+    exit: Option<i32>,
+    cancelled: bool,
+    truncated: bool,
+    output: &str,
+) -> Value {
+    let mut meta = json!({
+        "status": status,
+        "truncated": truncated,
+        "output": output,
+        "opencode-kit.shellMessage": true,
+    });
+    if let Some(exit) = exit {
+        meta["exit"] = json!(exit);
+    }
+    if cancelled {
+        meta["cancelled"] = json!(true);
+    }
+    meta
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shell_note(
+    id: &str,
+    command: &str,
+    output: &str,
+    status: &str,
+    exit: Option<i32>,
+    cancelled: bool,
+    truncated: bool,
+    created: i64,
+    completed: Option<i64>,
+) -> Message {
+    let running = status == "running";
+    let tool_status = if running { ToolStatus::Running } else { ToolStatus::Completed };
+    let mut step = Assistant {
+        id: id.to_owned(),
+        created,
+        completed: completed.map(OptTimestamp::some).unwrap_or_default(),
+        ..Assistant::default()
+    };
+    step.parts = vec![Part::tool(
+        id,
+        "shell",
+        tool_status,
+        Vec::new(),
+        ToolPayload::new(
+            "shell",
+            json!({ "command": command }),
+            shell_metadata(status, exit, cancelled, truncated, output),
+        ),
+    )]
+    .into();
+    Message::Note {
+        id: id.to_owned(),
+        text: format!("$ {command}"),
+        failed: cancelled || status == "timeout" || exit.is_some_and(|code| code != 0),
+        step: Box::new(step),
+    }
+}
+
+/// Adds the shell row for a direct `!` command before pi has answered, so the grant itself is
+/// visibly acknowledged even while the command is still running.
+pub fn shell_started(state: &mut State, id: &str, command: &str) {
+    let now = state.now_ms();
+    state
+        .transcript
+        .messages
+        .push(shell_note(id, command, "", "running", None, false, false, now, None));
+    state.touch_rows();
+}
+
+fn apply_shell_delta(state: &mut State, id: &str, delta: &str) -> bool {
+    if delta.is_empty() {
+        return false;
+    }
+    let changed = state
+        .with_tool_mut(id, |part| {
+            let Part::Tool(tool) = part else {
+                return false;
+            };
+            let input = tool.payload.input();
+            let mut meta = tool.payload.metadata();
+            let previous = meta.get("output").and_then(Value::as_str).unwrap_or("");
+            let mut output = String::with_capacity(previous.len() + delta.len());
+            output.push_str(previous);
+            output.push_str(delta);
+            meta["output"] = json!(output);
+            meta["status"] = json!("running");
+            meta["opencode-kit.shellMessage"] = json!(true);
+            tool.payload = ToolPayload::new("shell", input, meta);
+            true
+        })
+        .unwrap_or(false);
+    if changed {
+        state.touch_text();
+    }
+    changed
+}
+
+fn apply_shell_result(state: &mut State, id: &str, result: &response::BashResult) -> bool {
+    let now = state.now_ms();
+    let mut changed = false;
+    for message in state.transcript.messages.iter_mut().rev() {
+        let Message::Note { failed, step, .. } = message else {
+            continue;
+        };
+        let mut hit = false;
+        step.parts.update_each(|_, part| {
+            if let Part::Tool(tool) = part
+                && &*tool.id == id
+            {
+                let input = tool.payload.input();
+                let previous = tool.payload.metadata().get("output").and_then(Value::as_str).unwrap_or("").to_owned();
+                let output = if result.truncated && previous.len() > result.output.len() {
+                    previous
+                } else {
+                    result.output.clone()
+                };
+                let status = if result.cancelled { "killed" } else { "exited" };
+                tool.status = ToolStatus::Completed;
+                tool.payload = ToolPayload::new(
+                    "shell",
+                    input,
+                    shell_metadata(status, result.exit_code, result.cancelled, result.truncated, &output),
+                );
+                *failed = result.cancelled || result.exit_code.is_some_and(|code| code != 0);
+                step.completed = OptTimestamp::some(now);
+                hit = true;
+                return true;
+            }
+            false
+        });
+        if hit {
+            changed = true;
+            break;
+        }
+    }
+    if changed {
+        state.touch_rows();
+    }
+    changed
 }
 
 fn apply_event(state: &mut State, event: &Event) -> bool {
@@ -722,6 +901,13 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
                 state.touch_chrome();
             }
             changed
+        }
+        EventKind::BashExecutionUpdate => {
+            let Some(id) = event.str_field("id") else {
+                return false;
+            };
+            let delta = event.str_field("delta").unwrap_or("");
+            apply_shell_delta(state, id, delta)
         }
         _ => false,
     }
@@ -1240,6 +1426,52 @@ mod tests {
         assert_eq!(compaction.summary, "Summary of conversation...");
         assert!(compaction.tokens.is_some(), "the compaction's own usage is kept");
         assert!(state.compaction.is_none(), "the flight marker clears");
+    }
+
+    #[test]
+    fn direct_shell_commands_become_shell_notes_with_streamed_output() {
+        let mut state = State::default();
+        shell_started(&mut state, "bash-1", "echo hello");
+        assert!(matches!(state.transcript.messages.last(), Some(Message::Note { failed: false, .. })));
+        apply(&mut state, ev(json!({"type":"bash_execution_update","id":"bash-1","delta":"hello\n"})));
+        let response = serde_json::from_value::<Response>(json!({
+            "id":"bash-1","type":"response","command":"bash","success":true,
+            "data":{"output":"hello\n","exitCode":0,"cancelled":false,"truncated":false}
+        })).unwrap();
+        assert!(apply(&mut state, Record::Response(response)));
+        let Some(Message::Note { failed, step, .. }) = state.transcript.messages.last() else {
+            panic!("shell note");
+        };
+        assert!(!failed);
+        assert!(step.completed.is_some());
+        let Some(Part::Tool(tool)) = step.parts.first() else { panic!("shell tool part") };
+        assert_eq!(tool.status, ToolStatus::Completed);
+        let meta = tool.payload.metadata();
+        assert_eq!(meta.get("output").and_then(Value::as_str), Some("hello\n"));
+        assert_eq!(meta.get("status").and_then(Value::as_str), Some("exited"));
+    }
+
+    #[test]
+    fn failed_and_history_shell_commands_keep_their_state() {
+        let mut state = State::default();
+        shell_started(&mut state, "bash-2", "false");
+        let response = serde_json::from_value::<Response>(json!({
+            "id":"bash-2","type":"response","command":"bash","success":true,
+            "data":{"output":"blocked\n","exitCode":1,"cancelled":false,"truncated":false}
+        })).unwrap();
+        apply(&mut state, Record::Response(response));
+        let Some(Message::Note { failed, .. }) = state.transcript.messages.last() else { panic!() };
+        assert!(failed);
+
+        let mut state = State::default();
+        history(&mut state, &[json!({
+            "role":"bashExecution","command":"ls","output":"a.txt\n","exitCode":0,
+            "cancelled":false,"truncated":false,"timestamp":1234
+        })]);
+        let Some(Message::Note { failed, text, step, .. }) = state.transcript.messages.last() else { panic!() };
+        assert!(!failed);
+        assert_eq!(text, "$ ls");
+        assert!(step.completed.is_some());
     }
 
     #[test]

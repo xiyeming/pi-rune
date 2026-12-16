@@ -810,8 +810,15 @@ pub fn submit(state: &mut State) {
     for op in pending_todos {
         send_todo_op(state, op);
     }
-    if let Some(supervisor) = state.supervisor.as_mut() {
-        supervisor.send(tag, &command);
+    let bash_command = match &command {
+        Command::Bash { command, .. } if tag == "bash" => Some(command.clone()),
+        _ => None,
+    };
+    let sent = state.supervisor.as_mut().and_then(|supervisor| supervisor.send(tag, &command));
+    if let Some(id) = sent.as_deref()
+        && let Some(command) = bash_command.as_deref()
+    {
+        crate::apply::shell_started(state, id, command);
     }
     state.composer = rune::TextEdit::default();
     // The bytes are on their way to pi; holding them here would only grow the window.
