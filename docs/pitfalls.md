@@ -1041,6 +1041,12 @@
 - **修复**：发送 `Command::Bash` 拿到命令 id 后立即插入 `Message::Note` + `Part::tool("shell", Running)`（metadata 带 `opencode-kit.shellMessage: true`、`status`、`output` 等，按 opencode-kit 的 shell message 约定）；`bash_execution_update` 累加 `delta` 到 metadata.output 并 `touch_text`；`bash` 响应更新最终 output/exit/status/`failed` 并 `touch_rows`；`history` 把 `bashExecution` 转成同样的 Note。另外默认 Compact 时间线会把 shell 调用折叠成「Ran N command」，所以 `TimelineHost::timeline_detail` 把 Shell 类别改为 Separate + expanded：`!` 命令和 shell 工具调用直接展开显示命令与输出，无需再点开折叠行。权限批准后立刻看到 shell 行与输出/失败状态。
 - **验证**：新增 apply/history 单测与 session 渲染测试（`Ran N command` 行出现），权限批准一次后会看到对应命令结果行。
 
+### 129. 停止任务时 UI 死锁与子进程树残留
+- **症状**：运行 Gradle/Java 等长期任务后点「停止任务」，权限确认框消失但整个客户端立即卡死（主线程 futex_wait，后台线程 wait4），窗口无法关闭。
+- **原因**：`tasks_ui::run` 的 waiter 先 `wait_handle.lock().take()` 再调用 `Child::wait()`；Rust 的临时 `MutexGuard` 在 `if let` 块内一直存活，于是 waiter 持锁等子进程退出；同时 `stop()` 在 UI 线程尝试 `cell.lock()` 去 kill 子进程，双方互相等待形成死锁。另外只 kill `sh` 会留下 Gradle/Java 孙进程。
+- **修复**：waiter 改为每 50ms 在短锁内 `try_wait()`，不持锁等待；`stop()` 取出 Child 后立即释放锁，把 kill/wait 放到后台线程；新增 `kill_tree` 收集并终止后代进程（Unix 用 `ps -eo pid=,ppid=` + `kill -TERM/-KILL`，Windows 用 `taskkill /T /F`），等 `done` 在后台落定。新增停止长任务不阻塞 UI 的回归测试。
+- **注意**：老的 `/usr/bin/pi-client` 0.0.4 仍带这个死锁；升级到包含修复的版本，或手动结束旧进程。任务运行中关闭窗口也应走同一停止路径，避免留下子进程。
+
 ---
 
 ## 复查入口

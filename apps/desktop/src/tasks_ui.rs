@@ -214,12 +214,33 @@ pub fn run(state: &mut State, task: &Task) {
             let handle = Arc::new(Mutex::new(Some(child)));
             let wait_handle = handle.clone();
             let (wait_done, wait_ok) = (done.clone(), ok.clone());
-            std::thread::spawn(move || {
-                if let Some(mut c) = wait_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let status = c.wait();
-                    wait_ok.store(status.map(|s| s.success()).unwrap_or(false), Ordering::Relaxed);
+            // Poll try_wait under a short lock. Taking the Child and holding the mutex across
+            // wait() deadlocks stop(): the UI thread blocks on the same mutex while the waiter
+            // waits for a long-running Gradle/Java child that only stop() can kill.
+            std::thread::spawn(move || loop {
+                {
+                    let mut guard = wait_handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(c) = guard.as_mut() else {
+                        // stop() took ownership and owns the done/ok flags.
+                        return;
+                    };
+                    match c.try_wait() {
+                        Ok(Some(status)) => {
+                            wait_ok.store(status.success(), Ordering::Relaxed);
+                            wait_done.store(true, Ordering::Relaxed);
+                            *guard = None;
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            wait_ok.store(false, Ordering::Relaxed);
+                            wait_done.store(true, Ordering::Relaxed);
+                            *guard = None;
+                            return;
+                        }
+                    }
                 }
-                wait_done.store(true, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(50));
             });
             let cmd_line = format!("{} {}", command, args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
             state.tasks.history.insert(task.label.clone(), TaskHistory {
@@ -262,6 +283,54 @@ pub fn request_stop(state: &mut State, run_id: u64) {
     }
 }
 
+/// Terminates `pid`'s process tree (build wrappers often leave Java/Node grandchildren behind).
+fn kill_tree(pid: u32) {
+    if cfg!(windows) {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return;
+    }
+    let descendants = descendants_of(pid);
+    for child in descendants.iter().rev() {
+        let _ = Command::new("kill").arg("-TERM").arg(child.to_string()).status();
+    }
+    // The direct child is killed by the caller; give descendants a moment to exit, then force
+    // any survivors so a stopped bootRun cannot keep its port or pipes.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    for child in descendants.iter().rev() {
+        let _ = Command::new("kill").arg("-KILL").arg(child.to_string()).status();
+    }
+}
+
+#[cfg(not(windows))]
+fn descendants_of(pid: u32) -> Vec<u32> {
+    let Ok(output) = Command::new("ps").args(["-eo", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut pairs = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(child), Some(parent)) = (parts.next(), parts.next()) else { continue };
+        let (Ok(child), Ok(parent)) = (child.parse::<u32>(), parent.parse::<u32>()) else { continue };
+        pairs.push((child, parent));
+    }
+    let mut out = Vec::new();
+    let mut frontier = vec![pid];
+    while let Some(parent) = frontier.pop() {
+        for &(child, ppid) in &pairs {
+            if ppid == parent && !out.contains(&child) {
+                out.push(child);
+                frontier.push(child);
+            }
+        }
+    }
+    out
+}
+
 pub fn stop(state: &mut State, run_id: u64) {
     let handle = state
         .tasks
@@ -270,12 +339,22 @@ pub fn stop(state: &mut State, run_id: u64) {
         .find(|r| r.run_id == run_id)
         .map(|r| (r.child.clone(), r.ok.clone(), r.done.clone(), r.label.clone()));
     if let Some((cell, ok, done, label)) = handle {
-        if let Some(mut child) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let child = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = child {
+            let pid = child.id();
+            // Do the kill + wait off the UI thread so a slow wrapper/pipe can never freeze the
+            // window; the waiter above sees `None` and leaves done/ok to this thread.
+            std::thread::spawn(move || {
+                kill_tree(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                ok.store(false, Ordering::Relaxed);
+                done.store(true, Ordering::Relaxed);
+            });
+        } else {
+            ok.store(false, Ordering::Relaxed);
+            done.store(true, Ordering::Relaxed);
         }
-        ok.store(false, Ordering::Relaxed);
-        done.store(true, Ordering::Relaxed);
         state.note_said("Task stopped", label);
     }
     state.touch_chrome();
@@ -1126,4 +1205,40 @@ pub fn debug_open_long_task(state: &mut State) {
         env_rows: vec![EnvRow::default()],
         error: None,
     });
+}
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stopping_a_long_running_task_returns_immediately() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-task-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = State::default();
+        state.cwd = Some(dir.display().to_string());
+        let task = Task {
+            id: "custom:sleep".into(),
+            label: "sleep".into(),
+            command: if cfg!(windows) { "ping" } else { "sleep" }.into(),
+            args: if cfg!(windows) { vec!["-n".into(), "30".into()] } else { vec!["30".into()] },
+            cwd: None,
+            env: Default::default(),
+            source: tasks::TaskSource::Custom,
+        };
+        run(&mut state, &task);
+        let run_id = state.tasks.runs[0].run_id;
+        let start = Instant::now();
+        stop(&mut state, run_id);
+        assert!(start.elapsed() < Duration::from_millis(500), "stop blocked the UI thread");
+        let done = state.tasks.runs[0].done.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(done.load(Ordering::Relaxed), "stopped task never reported done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
