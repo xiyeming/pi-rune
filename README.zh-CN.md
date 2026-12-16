@@ -71,7 +71,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 
 [GitHub Releases](https://github.com/xiyeming/pi-rune/releases) 提供 **x86_64** 与 **arm64** 两种架构的预构建包：
 
-- **Linux**：`.deb`、`.rpm`、`.AppImage`、`.tar.gz` + `PKGBUILD`（Arch/Omarchy）
+- **Linux**：`.deb`、`.rpm`、`.pkg.tar.zst`（Arch/Omarchy，可直接 `pacman -U`）、`.AppImage`、`.tar.gz` + `PKGBUILD`
 - **Windows**：NSIS `.exe` 安装包、`.msi`（x64）、便携 `.zip`
 - **macOS**：`.dmg`、`.pkg`、压缩的 `.app`
 

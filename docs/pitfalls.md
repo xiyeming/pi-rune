@@ -1012,6 +1012,10 @@
 - **面板编辑通道**：pi RPC 没有自定义 RPC 命令，客户端发 `/pi-rune-todo {json}`（扩展 `registerCommand` 拦截，disposition `handled`，不触发 LLM），`apply.rs` 从 `/` 菜单过滤掉该隐藏命令；懒启动草稿没有子进程时把操作压成一条 `replace` 快照，首次提交时 flush。
 - **实时事件**：`entry_appended` 事件在 `apply_event` 里解析 `entry.type == custom && customType == pi-rune-todos`，后台运行时同样走 `apply` 更新对应 runtime 的 `todos`。
 
+### 124. Release 资产命名与 Arch 二进制包
+- **cargo-packager 命名分裂**：`Packager.toml` 的 `name` 只用于多应用过滤，deb/AppImage/pacman/NSIS/MSI 的实际文件名取自主二进制名 `pi-client`，而 DMG/`.app` 与自写 RPM/pacOS 脚本使用 `product-name = pi-rune`；发布前必须在 rename 步骤把 `pi-client*` 前缀统一改成 `pi-rune*`，并同步改写生成的 PKGBUILD 里的 `source=()` 文件名。
+- **cargo-packager 的 pacman 不是二进制包**：它只生成 `*.tar.gz` + `PKGBUILD` 源码配方，不能直接 `pacman -U`；用 `scripts/build-pacman.sh` 生成标准 `.pkg.tar.zst`（`.PKGINFO`、`.MTREE`、`/usr/bin/pi-client`、desktop 与 icon；依赖含 `bubblewrap`），CI 的 Linux job 需要 `bsdtar`/`zstd`/`fakeroot`。用 `pacman -Qip` / `pacman -Qlp` 验证元数据和文件列表。
+
 ---
 
 ## 复查入口

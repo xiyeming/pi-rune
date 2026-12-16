@@ -72,7 +72,7 @@ jobs:
             clang cmake pkg-config nasm \
             libfontconfig1-dev libxkbcommon-dev libwayland-dev \
             libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev \
-            rpm squashfs-tools desktop-file-utils libarchive-tools
+            rpm squashfs-tools desktop-file-utils libarchive-tools zstd fakeroot
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.99"
@@ -133,6 +133,11 @@ jobs:
         shell: bash
         working-directory: ToolsProjects/pi-rune/pi-client
         run: ./scripts/build-rpm.sh "${VERSION}" "$(uname -m)"
+      - name: Build Arch package
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: ./scripts/build-pacman.sh "${VERSION}" "$(uname -m)"
       - name: Build macOS .pkg installer
         if: runner.os == 'macOS'
         shell: bash
@@ -166,6 +171,19 @@ jobs:
         working-directory: ToolsProjects/pi-rune/pi-client
         run: |
           shopt -s nullglob
+          # cargo-packager names deb/AppImage/pacman/NSIS/MSI outputs after the main binary
+          # (pi-client), while the product and our RPM/pkg/AppImage/zip scripts use pi-rune.
+          # Normalize every asset to the pi-rune prefix before upload.
+          for f in dist/*; do
+            base=$(basename "$f")
+            if [[ "$base" == pi-client* ]]; then
+              mv "$f" "dist/pi-rune${base#pi-client}"
+            fi
+          done
+          # PKGBUILD source= entries referenced the renamed tarballs.
+          for f in dist/*.PKGBUILD; do
+            sed -i 's/pi-client_/pi-rune_/g' "$f"
+          done
           for f in dist/*; do
             base=$(basename "$f")
             if [[ "$base" != *"${VERSION}"* ]]; then

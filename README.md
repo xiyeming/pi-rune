@@ -71,7 +71,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 
 Prebuilt packages on both **x86_64** and **arm64** are published on [GitHub Releases](https://github.com/xiyeming/pi-rune/releases):
 
-- **Linux**: `.deb`, `.rpm`, `.AppImage`, `.tar.gz` + `PKGBUILD` (Arch/Omarchy)
+- **Linux**: `.deb`, `.rpm`, `.pkg.tar.zst` (Arch/Omarchy, `pacman -U`), `.AppImage`, `.tar.gz` + `PKGBUILD`
 - **Windows**: NSIS `.exe` installer, `.msi` (x64), portable `.zip`
 - **macOS**: `.dmg`, `.pkg`, zipped `.app`
 
