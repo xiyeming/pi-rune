@@ -81,16 +81,24 @@ fn spawn_child(state: &mut State, project: &std::path::Path, waker: Waker, resum
         wake,
     );
     if let Some(file) = resume {
+        // The tag must be "switch": the switch response handler resets the fresh session's state
+        // and only then asks for get_state/get_messages, so the history belongs to the target
+        // session. Sending state/messages alongside switch_session raced with the switch and left
+        // historical sessions unable to accept replies.
         supervisor.send(
-            "resume",
+            "switch",
             &Command::SwitchSession { session_path: file.to_string_lossy().into_owned() },
         );
+        supervisor.send("models", &Command::GetAvailableModels);
+        supervisor.send("commands", &Command::GetCommands);
+        supervisor.send("levels", &Command::GetAvailableThinkingLevels);
+    } else {
+        supervisor.send("state", &Command::GetState);
+        supervisor.send("messages", &Command::GetMessages);
+        supervisor.send("models", &Command::GetAvailableModels);
+        supervisor.send("commands", &Command::GetCommands);
+        supervisor.send("levels", &Command::GetAvailableThinkingLevels);
     }
-    supervisor.send("state", &Command::GetState);
-    supervisor.send("messages", &Command::GetMessages);
-    supervisor.send("models", &Command::GetAvailableModels);
-    supervisor.send("commands", &Command::GetCommands);
-    supervisor.send("levels", &Command::GetAvailableThinkingLevels);
     state.history_pending = true;
     state.supervisor = Some(supervisor);
     state.touch_chrome();
