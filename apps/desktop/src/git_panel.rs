@@ -24,6 +24,7 @@ pub enum Tab {
     Changes,
     Files,
     Run,
+    Todo,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +71,9 @@ pub struct GitPanel {
     pub commit_expanded: bool,
     /// Active plugin-contributed panel tab key (`plugin_id/panel_id`).
     pub plugin_tab: Option<String>,
+    pub todo_filter: crate::todos::TodoFilter,
+    pub todo_input: TextEdit,
+    pub todo_editing: Option<(String, TextEdit)>,
 }
 
 impl Default for GitPanel {
@@ -98,6 +102,9 @@ impl Default for GitPanel {
             commit_msg: TextEdit::default(),
             commit_expanded: false,
             plugin_tab: None,
+            todo_filter: crate::todos::TodoFilter::default(),
+            todo_input: TextEdit::default(),
+            todo_editing: None,
         }
     }
 }
@@ -489,12 +496,29 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         .map(str::to_owned);
     let has_plugin = active_plugin.is_some();
     let mut tabs = row().key("git-tabs").gap(2.0).center_y();
-    for (label, tab) in [(crate::i18n::t("Changes"), Tab::Changes), (crate::i18n::t("Files"), Tab::Files), (crate::i18n::t("Run"), Tab::Run)] {
+    let todo_tab_label = format!(
+        "{} {}/{}",
+        crate::i18n::t("Todo"),
+        state.todos.done(),
+        state.todos.items.len()
+    );
+    for (label, tab) in [
+        (crate::i18n::t("Changes"), Tab::Changes),
+        (crate::i18n::t("Files"), Tab::Files),
+        (crate::i18n::t("Run"), Tab::Run),
+        (todo_tab_label, Tab::Todo),
+    ] {
         let active = gp.tab == tab && !has_plugin;
         tabs = tabs.child(
             // A row, not the text itself: `center_y` centres children, and a bare text leaf has
             // none, so its glyphs sat at the top of the 26 pt pill instead of the middle.
             row()
+                .key(format!("git-tab-{}", match tab {
+                    Tab::Changes => "changes",
+                    Tab::Files => "files",
+                    Tab::Run => "run",
+                    Tab::Todo => "todo",
+                }))
                 .h(26.0)
                 .px(8.0)
                 .center_y()
@@ -547,7 +571,9 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
     }
 
     let mut list = col().key("git-list").w_full().gap(1.0).padding(8.0);
-    if gp.tab == Tab::Changes {
+    if gp.tab == Tab::Todo {
+        list = list.child(crate::todos::panel(state, p));
+    } else if gp.tab == Tab::Changes {
         if !gp.is_repo {
             list = list.child(text(crate::i18n::t("Not a git repository")).font(UI).color(p.muted).padding(8.0));
         } else if gp.changes.is_empty() {
@@ -757,7 +783,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 }))
 
         )
-        .children((!has_plugin && gp.tab != Tab::Run).then(|| {
+        .children((!has_plugin && !matches!(gp.tab, Tab::Run | Tab::Todo)).then(|| {
             row()
                 .key("git-branch-bar")
                 .w_full()

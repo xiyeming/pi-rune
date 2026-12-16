@@ -174,6 +174,10 @@ pub struct State {
     /// The one session this window shows. The reused timeline asks for it by name.
     pub session_id: String,
     pub transcript: Transcript,
+    /// Current session's todo list, mirrored from `pi-rune-todos` custom entries.
+    pub todos: crate::todos::TodoState,
+    /// Todo ops queued while the action's session has no live pi child (lazy draft).
+    pub pending_todo_ops: Vec<serde_json::Value>,
     /// Index into `transcript.messages` of the assistant turn still streaming.
     pub open_reply: Option<usize>,
     pub streaming: bool,
@@ -373,6 +377,8 @@ impl Default for State {
             identity: Identity::default(),
             session_id: "pi-session".into(),
             transcript: Transcript::default(),
+            todos: crate::todos::TodoState::default(),
+            pending_todo_ops: Vec::new(),
             open_reply: None,
             streaming: false,
             queue: pi_protocol::event::QueueUpdate::default(),

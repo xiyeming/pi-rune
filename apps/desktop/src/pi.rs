@@ -91,6 +91,7 @@ fn spawn_child(state: &mut State, project: &std::path::Path, waker: Waker, resum
     supervisor.send("models", &Command::GetAvailableModels);
     supervisor.send("commands", &Command::GetCommands);
     supervisor.send("levels", &Command::GetAvailableThinkingLevels);
+    supervisor.send("entries", &Command::GetEntries { since: None });
     state.history_pending = true;
     state.supervisor = Some(supervisor);
     state.touch_chrome();
@@ -806,12 +807,40 @@ pub fn submit(state: &mut State) {
             .and_then(|key| key.path().map(std::path::Path::to_path_buf));
         spawn_child(state, &project, waker, resume.as_deref());
     }
+    let pending_todos = std::mem::take(&mut state.pending_todo_ops);
+    for op in pending_todos {
+        send_todo_op(state, op);
+    }
     if let Some(supervisor) = state.supervisor.as_mut() {
         supervisor.send(tag, &command);
     }
     state.composer = rune::TextEdit::default();
     // The bytes are on their way to pi; holding them here would only grow the window.
     state.clear_attachments();
+    state.touch_chrome();
+}
+
+/// Sends a todo panel operation to the bundled `pi-rune-todos` extension through its hidden
+/// `/pi-rune-todo` command. A lazy draft has no child yet, so it keeps a single full `replace`
+/// snapshot that is flushed when the first prompt spawns pi.
+pub fn send_todo_op(state: &mut State, op: serde_json::Value) {
+    if let Some(supervisor) = state.supervisor.as_mut() {
+        let message = format!("/pi-rune-todo {}", op);
+        let behavior = if state.streaming {
+            Some(pi_protocol::prelude::StreamingBehavior::FollowUp)
+        } else {
+            None
+        };
+        supervisor.send(
+            "todo_cmd",
+            &Command::Prompt { message, images: None, streaming_behavior: behavior },
+        );
+    } else {
+        state.pending_todo_ops = vec![serde_json::json!({
+            "op": "replace",
+            "todos": state.todos.to_json().get("items").cloned().unwrap_or_else(|| serde_json::json!([])),
+        })];
+    }
     state.touch_chrome();
 }
 

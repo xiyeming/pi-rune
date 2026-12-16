@@ -16,6 +16,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 |---|---|
 | **会话时间线** | 复用 OpenCode 自己的 `session-view`：流式排字、折叠、工具行、压缩/重试/中断行、用量脚注、跳到底部 |
 | **输入框** | 参考实现的 composer：附件 chip、路径 pill、`/` `@` `+` 菜单、`!` shell 模式、模型与推理档选择器 |
+| **待办 Todo** | 内置 `pi-rune-todos` 扩展，提供兼容 OpenCode 的 `todowrite` 工具；会话待办以 `pi-rune-todos` custom entry 持久化（压缩不丢、fork/分支各自独立、每轮自动注入系统提示词）；右侧 Todo 面板支持进度、追加/完成/编辑/删除/清除/筛选，并通过隐藏命令与扩展实时同步 |
 | **会话列表** | 侧栏项目树：项目可展开/折叠，下挂会话列表并聚合活动状态；多项目多会话各自独立后台运行（首次发送消息才懒启动，最多 6 个 live 进程，空闲休眠），行内动态显示工作中 spinner / 等待输入脉冲 / 未读 / 错误状态点，后台完成有 toast、系统桌面通知与可配置音效（预设或自定义音频文件）；筛选、排序、项目内拖动、右键菜单、批量「列表删除/永久删除」（确认）、隐藏 Undo、中文相对时间 |
 | **项目** | `pi` 子进程的 `cwd` 就是项目；切换时停泊整个子进程与界面状态，切回瞬时恢复；列表存 `~/.config/pi-rune/projects.json`；没有项目时是欢迎页并列出最近项目；空闲 10 分钟自动休眠 |
 | **扩展 UI** | `confirm`/`select`/`input`/`editor` 对话框（可用按钮回答的进 dock），以及 fire-and-forget 的 `notify` → 通知、`setStatus` → 表头 chip、`setWidget` → 输入框上下卡片、`setTitle`、`set_editor_text` |
@@ -98,7 +99,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 ## 测试
 
 ```sh
-cargo test                       # 341 个测试：协议分帧、进程监护、reducer、布局几何
+cargo test                       # 347 个测试：协议分帧、进程监护、reducer、布局几何
 cargo clippy --all-targets       # 0 warning
 ```
 

@@ -44,6 +44,7 @@ pub mod tasks_ui;
 pub mod updates;
 pub mod term;
 pub mod toggle;
+pub mod todos;
 pub mod project_ui;
 pub mod projects;
 pub mod runtime;
@@ -425,6 +426,7 @@ pub fn run(dir: Option<PathBuf>) {
             s.sidebar_open = true;
         }),
         ("project-tree", project_tree_scene),
+        ("todo", todo_scene),
         ("session-batch", session_batch_scene),
         ("session-batch-delete", session_batch_delete_scene),
         ("session-menu", session_menu_scene),
@@ -858,6 +860,21 @@ fn palette_scene(state: &mut State) {
         index: 0,
     });
     state.touch_chrome();
+}
+
+fn todo_scene(state: &mut State) {
+    projects_scene(state);
+    state.git_panel.open = true;
+    state.git_panel.tab = crate::git_panel::Tab::Todo;
+    state.todos = crate::todos::TodoState {
+        revision: 5,
+        items: vec![
+            crate::todos::TodoItem { id: "1".into(), content: "分析会话运行时与压缩流程".into(), status: crate::todos::TodoStatus::Completed, priority: "high".into() },
+            crate::todos::TodoItem { id: "2".into(), content: "实现 pi-rune-todos 扩展与持久化".into(), status: crate::todos::TodoStatus::InProgress, priority: "high".into() },
+            crate::todos::TodoItem { id: "3".into(), content: "右侧 Todo 面板管理".into(), status: crate::todos::TodoStatus::Pending, priority: "medium".into() },
+            crate::todos::TodoItem { id: "4".into(), content: "压缩后验证进度不丢失".into(), status: crate::todos::TodoStatus::Pending, priority: "".into() },
+        ],
+    };
 }
 
 fn project_tree_scene(state: &mut State) {

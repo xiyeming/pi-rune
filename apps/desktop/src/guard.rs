@@ -11,6 +11,7 @@ use crate::settings::{ApprovalMode, Prefs};
 
 /// `contributes`-style plain JS extension; pi loads it via `-e` with no npm dependencies.
 const EXTENSION: &str = include_str!("../pi-extensions/pi-rune-guard.js");
+const TODOS_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-todos.js");
 
 pub fn permissions_path() -> PathBuf {
     crate::projects::config_dir().join("permissions.json")
@@ -20,6 +21,13 @@ pub fn extension_path() -> PathBuf {
     crate::projects::config_dir()
         .join("extensions")
         .join("pi-rune-guard")
+        .join("index.js")
+}
+
+pub fn todos_extension_path() -> PathBuf {
+    crate::projects::config_dir()
+        .join("extensions")
+        .join("pi-rune-todos")
         .join("index.js")
 }
 
@@ -46,6 +54,11 @@ pub fn ensure_installed() -> Result<(), String> {
     let current = std::fs::read_to_string(&path).ok();
     if current.as_deref() != Some(EXTENSION) {
         write_atomic(&path, EXTENSION)?;
+    }
+    let todos_path = todos_extension_path();
+    let current_todos = std::fs::read_to_string(&todos_path).ok();
+    if current_todos.as_deref() != Some(TODOS_EXTENSION) {
+        write_atomic(&todos_path, TODOS_EXTENSION)?;
     }
     Ok(())
 }
@@ -79,6 +92,8 @@ pub fn launch(prefs: &Prefs) -> GuardLaunch {
             args: vec![
                 "-e".to_owned(),
                 extension_path().to_string_lossy().into_owned(),
+                "-e".to_owned(),
+                todos_extension_path().to_string_lossy().into_owned(),
             ],
             env: vec![(
                 "PI_RUNE_GUARD_CONFIG".to_owned(),
@@ -104,6 +119,10 @@ mod tests {
         assert!(EXTENSION.contains("blockedKind: \"permission\""));
         assert!(!EXTENSION.contains("@earendil-works/pi-coding-agent"));
         assert!(!EXTENSION.contains("typebox"));
+        assert!(TODOS_EXTENSION.contains("pi.registerTool"));
+        assert!(TODOS_EXTENSION.contains("todowrite"));
+        assert!(TODOS_EXTENSION.contains("pi.appendEntry"));
+        assert!(TODOS_EXTENSION.contains("pi-rune-todo"));
     }
 
     #[test]

@@ -80,6 +80,8 @@ pub struct SessionState {
     pub widgets: BTreeMap<String, Widget>,
     pub window_title: Option<String>,
     pub pending_export: Option<crate::state::PendingExport>,
+    pub todos: crate::todos::TodoState,
+    pub pending_todo_ops: Vec<serde_json::Value>,
 }
 
 impl Default for SessionState {
@@ -117,6 +119,8 @@ impl Default for SessionState {
             widgets: BTreeMap::new(),
             window_title: None,
             pending_export: None,
+            todos: crate::todos::TodoState::default(),
+            pending_todo_ops: Vec::new(),
         }
     }
 }
@@ -158,6 +162,8 @@ impl SessionState {
             widgets: std::mem::take(&mut state.widgets),
             window_title: state.window_title.take(),
             pending_export: state.pending_export.take(),
+            todos: std::mem::take(&mut state.todos),
+            pending_todo_ops: std::mem::take(&mut state.pending_todo_ops),
         }
     }
 
@@ -195,6 +201,8 @@ impl SessionState {
         state.widgets = self.widgets;
         state.window_title = self.window_title;
         state.pending_export = self.pending_export;
+        state.todos = self.todos;
+        state.pending_todo_ops = self.pending_todo_ops;
     }
 }
 

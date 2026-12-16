@@ -1005,6 +1005,13 @@
 - **动态状态/通知**：后台完成由 `was_streaming → !streaming` 判定并置 unread；等待输入由 `dialog` 出现判定；toast/桌面通知/音效在恢复 active 后触发。动画需要 `pi::poll` 在后台 streaming/dialog 时 `wake_after(33ms)` 并返回 changed，否则 spinner 不转。
 - **注意**：后台 `apply` 也会调用 `state.sessions_dirty=true`，下一帧 `refresh_all_sessions` 会重扫所有项目；若项目/会话很多可加按项目 dirty 与 mtime 缓存。删除会话时必须同时检查 `state.runtimes`，不能只判断 active。
 
+### 123. 会话 Todo 的持久化与实时同步
+- **不要只放工具结果 details 或客户端插件 storage**：前者会随老消息被 compaction 丢弃，后者不是 per-session/分支感知且模型无法更新。
+- **权威存储是 custom entry**：`pi.appendEntry("pi-rune-todos", state)` 每次变更写完整快照；`get_entries` 返回所有分支（包含 abandoned），客户端必须从 `leafId` 沿 `parentId` 回溯当前分支再取最新 custom entry，旧会话 fallback 读 `todowrite` toolResult.details。
+- **压缩后模型也要知道进度**：custom entry 只进 session 文件不进 LLM context；`before_agent_start` 每次把当前 todo 表注入系统提示词，并在 `session_compact` 后补一条 checkpoint entry，客户端在 `compaction_end` 不清理 `SessionState.todos`。
+- **面板编辑通道**：pi RPC 没有自定义 RPC 命令，客户端发 `/pi-rune-todo {json}`（扩展 `registerCommand` 拦截，disposition `handled`，不触发 LLM），`apply.rs` 从 `/` 菜单过滤掉该隐藏命令；懒启动草稿没有子进程时把操作压成一条 `replace` 快照，首次提交时 flush。
+- **实时事件**：`entry_appended` 事件在 `apply_event` 里解析 `entry.type == custom && customType == pi-rune-todos`，后台运行时同样走 `apply` 更新对应 runtime 的 `todos`。
+
 ---
 
 ## 复查入口

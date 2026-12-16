@@ -37,6 +37,7 @@ fn refresh_active(state: &mut State) {
         supervisor.send("get_tree", &pi_protocol::Command::GetTree);
         supervisor.send("state", &pi_protocol::Command::GetState);
         supervisor.send("messages", &pi_protocol::Command::GetMessages);
+        supervisor.send("entries", &pi_protocol::Command::GetEntries { since: None });
     }
 }
 

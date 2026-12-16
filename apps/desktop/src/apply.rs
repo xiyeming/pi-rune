@@ -76,6 +76,20 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             }
             true
         }
+        Some("entries") => {
+            let Some(data) = response.data.as_ref() else {
+                return false;
+            };
+            let Some(todos) = crate::todos::todo_from_entries(data) else {
+                return false;
+            };
+            let changed = state.todos != todos;
+            state.todos = todos;
+            if changed {
+                state.touch_chrome();
+            }
+            changed
+        }
         Some("state") => {
             let Some(parsed) = response.into_parsed::<response::State>() else {
                 return false;
@@ -231,7 +245,9 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             let Some(parsed) = response.into_parsed::<response::Commands>() else {
                 return false;
             };
-            state.commands = parsed.commands;
+            let mut commands = parsed.commands;
+            commands.retain(|command| command.name != "pi-rune-todo");
+            state.commands = commands;
             state.touch_chrome();
             true
         }
@@ -687,6 +703,20 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
             state.identity.session_name = event.str_field("name").map(str::to_owned);
             state.touch_chrome();
             true
+        }
+        EventKind::EntryAppended => {
+            let Some(entry) = event.entry() else {
+                return false;
+            };
+            let Some(todos) = crate::todos::parse_todo_entry(entry) else {
+                return false;
+            };
+            let changed = state.todos != todos;
+            state.todos = todos;
+            if changed {
+                state.touch_chrome();
+            }
+            changed
         }
         _ => false,
     }

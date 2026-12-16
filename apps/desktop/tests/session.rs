@@ -2164,3 +2164,73 @@ fn switching_sessions_preserves_drafts_and_session_state_without_waking_children
         "active b"
     );
 }
+
+
+#[test]
+fn todo_right_panel_manages_items_and_updates_locally() {
+    let mut state = project_state();
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Todo;
+    state.todos = pi_client_desktop::todos::TodoState {
+        revision: 1,
+        items: vec![
+            pi_client_desktop::todos::TodoItem { id: "1".into(), content: "first task".into(), status: pi_client_desktop::todos::TodoStatus::Pending, priority: String::new() },
+            pi_client_desktop::todos::TodoItem { id: "2".into(), content: "second task".into(), status: pi_client_desktop::todos::TodoStatus::Completed, priority: String::new() },
+        ],
+    };
+    let mut rt = runtime_home_with_project(state);
+    assert!(rt.presented("git-tab-todo").is_some(), "Todo tab in right panel");
+    assert!(rt.presented("todo-add-input").is_some());
+    assert!(rt.presented("todo-item-1").is_some());
+    assert!(rt.presented("todo-item-2").is_some());
+    rt.click("todo-check-1");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert_eq!(s.todos.done(), 2, "checkbox completes the task");
+        assert!(!s.pending_todo_ops.is_empty(), "queued for lazy/active sync");
+    });
+    rt.update(|s, _| s.git_panel.todo_input = rune::TextEdit::new("third task"));
+    rt.frame(0.0);
+    rt.click("todo-add-button");
+    rt.frame(0.0);
+    assert!(texts(&rt).contains("third task"), "added task appears in the panel");
+    rt.update(|s, _| assert_eq!(s.todos.items.len(), 3));
+    rt.click("todo-filter-open");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert_eq!(s.git_panel.todo_filter, pi_client_desktop::todos::TodoFilter::Open);
+    });
+
+    let mut filtered = project_state();
+    filtered.git_panel.open = true;
+    filtered.git_panel.tab = pi_client_desktop::git_panel::Tab::Todo;
+    filtered.git_panel.todo_filter = pi_client_desktop::todos::TodoFilter::Open;
+    filtered.todos = pi_client_desktop::todos::TodoState {
+        revision: 1,
+        items: vec![
+            pi_client_desktop::todos::TodoItem { id: "1".into(), content: "pending task".into(), status: pi_client_desktop::todos::TodoStatus::Pending, priority: String::new() },
+            pi_client_desktop::todos::TodoItem { id: "2".into(), content: "done task".into(), status: pi_client_desktop::todos::TodoStatus::Completed, priority: String::new() },
+        ],
+    };
+    let rt = runtime_home_with_project(filtered);
+    assert!(rt.presented("todo-item-1").is_some());
+    assert!(rt.presented("todo-item-2").is_none(), "done task hidden by Open filter");
+}
+
+#[test]
+fn todo_entry_appended_event_updates_the_session_state() {
+    let mut state = State::default();
+    let record = record(json!({
+        "type":"entry_appended",
+        "entry": {
+            "type":"custom",
+            "customType":"pi-rune-todos",
+            "id":"e1","parentId":null,
+            "data":{"revision":2,"items":[{"id":"1","content":"live update","status":"in_progress"}]}
+        }
+    }));
+    assert!(apply(&mut state, record));
+    assert_eq!(state.todos.revision, 2);
+    assert_eq!(state.todos.items[0].content, "live update");
+    assert_eq!(state.todos.items[0].status, pi_client_desktop::todos::TodoStatus::InProgress);
+}
