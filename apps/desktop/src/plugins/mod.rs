@@ -14,7 +14,7 @@ use rune::{El, TextEdit, Tx, col, row, text};
 use serde_json::{Value, json};
 
 use crate::state::State;
-use manifest::{Manifest, PaletteItem};
+use manifest::{FileViewerContribution, Manifest, PaletteItem};
 use supervisor::{PluginProcess, Status};
 
 #[derive(Clone)]
@@ -87,6 +87,18 @@ pub struct PluginsState {
     /// Async host responses (network fetch) delivered back to plugins on the UI thread.
     pub host_tx: Option<std::sync::mpsc::Sender<(String, Value)>>,
     pub host_rx: Option<std::sync::mpsc::Receiver<(String, Value)>>,
+    /// Events queued for plugins whose process has not started yet.
+    pub pending: std::collections::BTreeMap<String, Vec<Value>>,
+    /// Files opened through a plugin-contributed file viewer.
+    pub file_views: std::collections::BTreeMap<String, FileViewEntry>,
+}
+
+#[derive(Clone)]
+pub struct FileViewEntry {
+    pub plugin_id: String,
+    pub viewer_id: String,
+    pub rel: String,
+    pub title: String,
 }
 
 pub fn panel_key(plugin_id: &str, panel_id: &str) -> String {
@@ -323,7 +335,17 @@ pub fn has_permission(state: &State, plugin_id: &str, permission: &str) -> bool 
 }
 
 pub fn send_to(state: &mut State, plugin_id: &str, value: &Value) {
-    let Some(process) = state.plugins.processes.get(plugin_id) else { return };
+    let Some(process) = state.plugins.processes.get(plugin_id) else {
+        let queue = state
+            .plugins
+            .pending
+            .entry(plugin_id.to_owned())
+            .or_default();
+        if queue.len() < 64 {
+            queue.push(value.clone());
+        }
+        return;
+    };
     if let Err(err) = process.send(value) {
         state
             .plugins
@@ -370,6 +392,11 @@ pub fn start_plugin(state: &mut State, id: &str) {
                 state.plugins.runtime_errors.insert(id.to_owned(), err.clone());
                 state.note_fault(format!("plugin {id}: {err}"), None);
             }
+            if let Some(queue) = state.plugins.pending.remove(id) {
+                for queued in queue {
+                    let _ = process.send(&queued);
+                }
+            }
             state.plugins.processes.insert(id.to_owned(), process);
             state.plugins.runtime_errors.remove(id);
         }
@@ -389,6 +416,9 @@ pub fn stop_plugin(state: &mut State, id: &str) {
         .plugins
         .panels
         .retain(|key, _| !key.starts_with(&format!("{id}/")));
+    state.plugins.file_views.retain(|key, view| {
+        view.plugin_id != id && !key.starts_with(&format!("file:{id}:"))
+    });
     if state
         .git_panel
         .plugin_tab
@@ -712,15 +742,26 @@ pub fn shortcut_pressed(state: &mut State, ev: &rune::KeyEvent) -> bool {
 /// Installs or replaces a panel's tree (used by `render` messages and scene/test helpers).
 pub fn set_panel_tree(state: &mut State, plugin_id: &str, panel_id: &str, title: &str, tree: Value) {
     let key = panel_key(plugin_id, panel_id);
+    set_panel_tree_at(state, &key, plugin_id, panel_id, title, tree);
+}
+
+pub fn set_panel_tree_at(
+    state: &mut State,
+    key: &str,
+    plugin_id: &str,
+    panel_id: &str,
+    title: &str,
+    tree: Value,
+) {
     let (mut forms, mut bools, mut strings) = state
         .plugins
         .panels
-        .remove(&key)
+        .remove(key)
         .map(|panel| (panel.forms, panel.bools, panel.strings))
         .unwrap_or_default();
     ui::collect_fields(&tree, &mut forms, &mut bools, &mut strings);
     state.plugins.panels.insert(
-        key,
+        key.to_owned(),
         PanelState {
             plugin_id: plugin_id.to_owned(),
             panel_id: panel_id.to_owned(),
@@ -731,6 +772,77 @@ pub fn set_panel_tree(state: &mut State, plugin_id: &str, panel_id: &str, title:
             strings,
         },
     );
+}
+
+/// Why a plugin file viewer key is active for `rel`, if any enabled plugin claims its extension.
+pub fn file_viewer_for(state: &State, rel: &str) -> Option<(String, FileViewerContribution)> {
+    let ext = Path::new(rel)
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())?;
+    for entry in &state.plugins.entries {
+        if !is_enabled(state, &entry.id) {
+            continue;
+        }
+        let Some(manifest) = &entry.manifest else { continue };
+        for viewer in &manifest.contributes.file_viewers {
+            if viewer.extensions.iter().any(|candidate| {
+                candidate.trim_start_matches('.').to_ascii_lowercase() == ext
+            }) {
+                return Some((entry.id.clone(), viewer.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// Sends a `file.open` event to a plugin file viewer and registers the render key.
+pub fn open_file_viewer(state: &mut State, rel: &str, abs: &Path) -> bool {
+    let Some((plugin_id, viewer)) = file_viewer_for(state, rel) else {
+        return false;
+    };
+    let key = format!("file:{plugin_id}:{}:{}", viewer.id, rel);
+    let content = std::fs::read(abs)
+        .ok()
+        .map(|bytes| {
+            let bytes = if bytes.len() > 1024 * 1024 { &bytes[..1024 * 1024] } else { &bytes[..] };
+            String::from_utf8_lossy(bytes).into_owned()
+        })
+        .unwrap_or_default();
+    let title = if viewer.title.is_empty() { viewer.id.clone() } else { viewer.title.clone() };
+    state.plugins.file_views.insert(
+        key.clone(),
+        FileViewEntry {
+            plugin_id: plugin_id.clone(),
+            viewer_id: viewer.id.clone(),
+            rel: rel.to_owned(),
+            title: title.clone(),
+        },
+    );
+    send_to(
+        state,
+        &plugin_id,
+        &json!({
+            "type": "event",
+            "name": "file.open",
+            "key": key,
+            "viewer": viewer.id,
+            "path": rel,
+            "abs": abs.display().to_string(),
+            "name": Path::new(rel).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            "content": content,
+        }),
+    );
+    true
+}
+
+/// Returns the active plugin viewer key for a file, if an enabled plugin provides one.
+pub fn file_view_key(state: &State, rel: &str) -> Option<String> {
+    state
+        .plugins
+        .file_views
+        .iter()
+        .find(|(_, view)| view.rel == rel && is_enabled(state, &view.plugin_id))
+        .map(|(key, _)| key.clone())
 }
 
 pub fn panel(state: &State, p: &Pal, key: &str) -> El {
@@ -1207,6 +1319,22 @@ fn handle_line(state: &mut State, tx: &mut Tx, plugin_id: &str, line: &str) -> b
             else {
                 return false;
             };
+            if !tree.is_object() {
+                return false;
+            }
+            // A file-viewer render answers a `file.open` request: its `panel` is the request key.
+            if let Some(view) = state
+                .plugins
+                .file_views
+                .get(panel_id)
+                .cloned()
+                .filter(|view| view.plugin_id == plugin_id)
+            {
+                let title = if view.title.is_empty() { view.rel.clone() } else { view.title.clone() };
+                set_panel_tree_at(state, panel_id, plugin_id, panel_id, &title, tree);
+                state.touch_chrome();
+                return true;
+            }
             let Some(manifest) = entry.manifest.as_ref() else { return false };
             let Some(contributed) = manifest
                 .contributes
@@ -1221,9 +1349,6 @@ fn handle_line(state: &mut State, tx: &mut Tx, plugin_id: &str, line: &str) -> b
                 );
                 return false;
             };
-            if !tree.is_object() {
-                return false;
-            }
             set_panel_tree(state, plugin_id, panel_id, &contributed.title, tree);
             state.touch_chrome();
             true
@@ -1908,6 +2033,25 @@ mod tests {
         }];
         state.cwd = Some("/tmp/pi-rune-fs-test".into());
         state
+    }
+
+    #[test]
+    fn file_viewers_select_by_extension_and_enabled_state() {
+        let mut state = state_with_plugin(&["panel.right"]);
+        let manifest = manifest::parse(
+            r#"{
+                "api": "1", "id": "demo.test", "name": "Demo",
+                "main": { "command": ["true"] },
+                "contributes": { "fileViewers": [{ "id": "logs", "title": "Log viewer", "extensions": [".log", "txt"] }] }
+            }"#,
+        )
+        .expect("manifest");
+        state.plugins.entries[0].manifest = Some(manifest);
+        assert!(file_viewer_for(&state, "debug.log").is_none(), "disabled plugin");
+        state.plugins.simulated.insert("demo.test".into());
+        assert!(file_viewer_for(&state, "debug.log").is_some());
+        assert!(file_viewer_for(&state, "notes.TXT").is_some(), "extension match is case-insensitive");
+        assert!(file_viewer_for(&state, "lib.rs").is_none());
     }
 
     #[test]

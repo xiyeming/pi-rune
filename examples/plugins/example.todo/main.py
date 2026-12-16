@@ -67,6 +67,19 @@ for line in sys.stdin:
         render()
     elif kind == "event" and message.get("name") in ("palette.action", "shortcut"):
         render()
+    elif kind == "event" and message.get("name") == "file.open":
+        send({
+            "type": "render",
+            "panel": message.get("key"),
+            "tree": {
+                "type": "col",
+                "gap": 8,
+                "children": [
+                    {"type": "text", "text": str(message.get("name") or "file"), "tone": "text"},
+                    {"type": "code", "text": str(message.get("content") or "")},
+                ],
+            },
+        })
     elif kind == "event" and message.get("name") == "settings.changed":
         values = message.get("values") or {}
         if isinstance(values, dict):

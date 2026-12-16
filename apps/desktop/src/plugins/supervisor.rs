@@ -54,12 +54,17 @@ impl PluginProcess {
         let stderr = child.stderr.take().ok_or("no stderr")?;
 
         // stdin writer: the UI only queues lines; a blocked pipe never stalls a frame.
+        let debug = std::env::var_os("PIRUNE_PLUGIN_DEBUG").is_some();
+        let debug_id = manifest.id.clone();
         let (tx, line_rx) = mpsc::sync_channel::<String>(256);
         std::thread::Builder::new()
             .name(format!("plugin-in-{}", manifest.id))
             .stack_size(256 * 1024)
             .spawn(move || {
                 while let Ok(line) = line_rx.recv() {
+                    if debug {
+                        eprintln!("plugin {debug_id} >> {line}");
+                    }
                     if stdin.write_all(line.as_bytes()).is_err()
                         || stdin.write_all(b"\n").is_err()
                         || stdin.flush().is_err()
@@ -73,6 +78,8 @@ impl PluginProcess {
         // stdout reader: line-framed with a hard cap; wakes the UI after each line.
         let (line_tx, rx) = mpsc::channel::<String>();
         let waker_out = waker.clone();
+        let debug_out = debug;
+        let debug_out_id = manifest.id.clone();
         std::thread::Builder::new()
             .name(format!("plugin-out-{}", manifest.id))
             .stack_size(256 * 1024)
@@ -92,8 +99,13 @@ impl PluginProcess {
                                 let line = String::from_utf8_lossy(&buf)
                                     .trim_end_matches('\r')
                                     .to_owned();
-                                if !line.trim().is_empty() && line_tx.send(line).is_err() {
-                                    return;
+                                if !line.trim().is_empty() {
+                                    if debug_out {
+                                        eprintln!("plugin {debug_out_id} << {line}");
+                                    }
+                                    if line_tx.send(line).is_err() {
+                                        return;
+                                    }
                                 }
                                 if let Some(wake) = &waker_out {
                                     wake();

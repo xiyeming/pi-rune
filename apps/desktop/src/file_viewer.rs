@@ -77,6 +77,7 @@ pub fn open(state: &mut State, rel: &str) -> Result<(), String> {
     let cwd = state.cwd.as_deref().map(PathBuf::from).ok_or("no project open")?;
     let cache = image_cache(state);
     let view = FileView::load(&cwd, rel, &cache)?;
+    crate::plugins::open_file_viewer(state, rel, &view.abs);
     if state.prefs.file_open_mode == crate::settings::FileOpenMode::Tab {
         if let Some(at) = state.open_files.iter().position(|v| v.rel == rel) {
             state.active_file = Some(at);
@@ -149,6 +150,9 @@ fn code_surface(view: &FileView, state: &State, content: El) -> El {
 }
 
 pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -> El {
+    if let Some(key) = crate::plugins::file_view_key(state, &view.rel) {
+        return crate::plugins::panel(state, p, &key);
+    }
     // `kit(p)` caches by theme generation, so overriding `Pal` colours never reaches the editor.
     // Mutate the `Kit` surfaces directly: the gutter paints `layer_01` and the code pane `bg_base`.
     let alpha = state.prefs.code_alpha.clamp(0.3, 1.0);

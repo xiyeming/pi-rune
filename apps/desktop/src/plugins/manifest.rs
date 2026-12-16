@@ -37,6 +37,17 @@ pub struct Contributions {
     pub settings: Vec<SettingsGroup>,
     #[serde(default)]
     pub shortcuts: Vec<ShortcutContribution>,
+    #[serde(rename = "fileViewers", alias = "file_viewers", default)]
+    pub file_viewers: Vec<FileViewerContribution>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct FileViewerContribution {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -171,6 +182,15 @@ pub fn validate(manifest: &Manifest) -> Result<(), String> {
             }
         }
     }
+    let mut viewer_ids = std::collections::HashSet::new();
+    for viewer in &manifest.contributes.file_viewers {
+        if viewer.id.trim().is_empty() || !viewer_ids.insert(viewer.id.as_str()) {
+            return Err(format!("duplicate or empty fileViewer id {:?}", viewer.id));
+        }
+        if viewer.extensions.is_empty() {
+            return Err(format!("fileViewer {:?} needs at least one extension", viewer.id));
+        }
+    }
     let mut shortcut_ids = std::collections::HashSet::new();
     for shortcut in &manifest.contributes.shortcuts {
         if shortcut.id.trim().is_empty() || !shortcut_ids.insert(shortcut.id.as_str()) {
@@ -242,7 +262,22 @@ mod tests {
         let manifest = parse(raw).expect("valid");
         assert_eq!(manifest.contributes.settings[0].rows.len(), 2);
         assert_eq!(manifest.contributes.shortcuts[0].default, "ctrl+alt+d");
+        assert!(manifest.contributes.file_viewers.is_empty());
+        let with_viewer = parse(&raw.replace(
+            "\"shortcuts\":",
+            "\"fileViewers\": [{\"id\": \"demo.log\", \"extensions\": [\".log\"]}], \"shortcuts\":",
+        ))
+        .expect("valid viewer");
+        assert_eq!(with_viewer.contributes.file_viewers[0].id, "demo.log");
         assert!(parse(&raw.replace("ctrl+alt+d", "d")).is_err(), "modifier required");
+        assert!(
+            parse(&raw.replace(
+                "\"shortcuts\":",
+                "\"fileViewers\": [{\"id\": \"v\", \"extensions\": []}], \"shortcuts\":",
+            ))
+            .is_err(),
+            "viewer needs extensions"
+        );
     }
 
     #[test]

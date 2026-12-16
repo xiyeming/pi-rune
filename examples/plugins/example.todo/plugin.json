@@ -85,6 +85,15 @@
           }
         ]
       }
+    ],
+    "fileViewers": [
+      {
+        "id": "todo",
+        "title": "Todo file",
+        "extensions": [
+          "todo"
+        ]
+      }
     ]
   }
 }

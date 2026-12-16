@@ -1,6 +1,6 @@
 # pi-rune 插件系统设计
 
-> 状态：**M1 + 部分 M2 已实现**：清单解析与子进程 JSONL 运行时、声明式右侧面板、Palette 贡献、设置贡献行（switch/input/select，持久化到 `plugins-data/<id>/settings.json` 并推送 `settings.changed`）、插件快捷键贡献（接入设置→快捷键可录制/重置）、宿主对话框 `dialog.confirm/select/input/editor`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`notify`、`storage.*`、`open.*`、`prompt.send`，以及插件安装/替换/卸载、崩溃重试、日志和示例 Todo 插件 `examples/plugins/example.todo/`。尚未实现：文件查看器/主题/背景贡献与内嵌 JS 运行时（M3）。本文回答三个问题：**如何实现**、**能实现哪些能力**、**插件怎么写**。
+> 状态：**M1 + 部分 M2 已实现**：清单解析与子进程 JSONL 运行时、声明式右侧面板、Palette 贡献、设置贡献行（switch/input/select，持久化到 `plugins-data/<id>/settings.json` 并推送 `settings.changed`）、插件快捷键贡献（接入设置→快捷键可录制/重置）、宿主对话框 `dialog.confirm/select/input/editor`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`notify`、`storage.*`、`open.*`、`prompt.send`，以及插件安装/替换/卸载、崩溃重试、日志和示例 Todo 插件 `examples/plugins/example.todo/`。文件查看器贡献 `contributes.fileViewers` 已实现（按扩展名匹配，打开文件时发 `file.open` 事件并渲染插件返回的 JSON UI，示例见 `examples/plugins/example.todo/`）。尚未实现：主题/背景贡献与内嵌 JS 运行时（M3）。本文回答三个问题：**如何实现**、**能实现哪些能力**、**插件怎么写**。
 > 现有基础：pi 扩展（TypeScript，运行在 `pi` 进程内）已经可用；`pi-rune` 客户端已有命令面板、设置中心、右侧面板、终端、运行面板、文件查看器、自定义快捷键、通知等可挂载点。
 
 ## 1. 总体结论（推荐路线）
