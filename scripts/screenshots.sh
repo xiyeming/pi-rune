@@ -58,8 +58,13 @@ shot "$BASE" settings-shortcuts settings-shortcuts
 shot "$BASE" settings-about settings-about
 shot "$BASE" settings-security settings-security
 shot "$BASE" plugin-approval plugin-approval
+shot "$BASE" settings-notifications settings-notifications 900x1000
 shot "$BASE" settings-extensions extensions 900x1500
 shot "$BASE" plugins plugins
+shot "$BASE" project-tree project-tree
+shot "$BASE" todo todo
+shot "$BASE" session-batch session-batch
+shot "$BASE" session-batch-delete session-batch-delete
 TERM_CFG="$ROOT_CFG/terminal"
 write_cfg "$TERM_CFG" '{"terminal":"bottom","terminal_height":240}'
 shot "$TERM_CFG" terminal terminal 900x860

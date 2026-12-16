@@ -15,17 +15,17 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | | |
 |---|---|
 | **会话时间线** | 复用 OpenCode 自己的 `session-view`：流式排字、折叠、工具行、压缩/重试/中断行、用量脚注、跳到底部 |
-| **输入框** | 参考实现的 composer：附件 chip、路径 pill、`/` `@` `+` 菜单、`!` shell 模式、模型与推理档选择器 |
+| **输入框** | 参考实现的 composer：附件 chip、路径 pill、`/` `@` `+` 菜单、`!` shell 模式、模型与推理档选择器；思考等级已汉化，切换模型后按模型能力重新刷新（并跟随 pi 的 clamp） |
 | **待办 Todo** | 内置 `pi-rune-todos` 扩展，提供兼容 OpenCode 的 `todowrite` 工具；会话待办以 `pi-rune-todos` custom entry 持久化（压缩不丢、fork/分支各自独立、每轮自动注入系统提示词）；右侧 Todo 面板支持进度、追加/完成/编辑/删除/清除/筛选，并通过隐藏命令与扩展实时同步 |
 | **会话列表** | 侧栏项目树：项目可展开/折叠，下挂会话列表并聚合活动状态；多项目多会话各自独立后台运行（首次发送消息才懒启动，最多 6 个 live 进程，空闲休眠），行内动态显示工作中 spinner / 等待输入脉冲 / 未读 / 错误状态点，后台完成有 toast、系统桌面通知与可配置音效（预设或自定义音频文件）；筛选、排序、项目内拖动、右键菜单、批量「列表删除/永久删除」（确认）、隐藏 Undo、中文相对时间 |
-| **项目** | `pi` 子进程的 `cwd` 就是项目；切换时停泊整个子进程与界面状态，切回瞬时恢复；列表存 `~/.config/pi-rune/projects.json`；没有项目时是欢迎页并列出最近项目；空闲 10 分钟自动休眠 |
+| **项目** | 所有项目都在侧栏项目树中（展开/折叠状态持久化）；列表存 `~/.config/pi-rune/projects.json`；没有项目时是欢迎页并列出最近项目；每个项目独立工作区（文件、Git、任务、终端），会话各自独立运行时；新会话首次发送消息才懒启动，空闲 10 分钟自动休眠 |
 | **扩展 UI** | `confirm`/`select`/`input`/`editor` 对话框（可用按钮回答的进 dock），以及 fire-and-forget 的 `notify` → 通知、`setStatus` → 表头 chip、`setWidget` → 输入框上下卡片、`setTitle`、`set_editor_text` |
 | **通知** | 参考实现的通知栈：打开导出文件、Undo 恢复隐藏会话、后台会话通知可一键打开会话、更新提示打开发布页；系统桌面通知与提示音可在 设置 → 通知 配置（支持自定义音频文件） |
 | **命令面板** | ⌘K / ⇧⌘P：客户端动作 + pi 的 `get_commands`，带排序（前缀 > 词首 > 紧凑子序列） |
 | **多语言** | English + 简体中文（`i18n.rs`），以英文原文作键，未翻译回落英文 |
-| **设置** | 带左侧页面栏的面板级设置页：通用、提示词、外观、扩展、通知、快捷键、关于（诊断 + 检查更新）；快捷键页可点击录制自定义窗口快捷键并保存到 `settings.json` |
+| **设置** | 带左侧页面栏的面板级设置页：通用、**安全**、提示词、外观、扩展、通知、快捷键、关于（诊断 + 检查更新）；快捷键页可点击录制自定义窗口快捷键并保存到 `settings.json` |
 | **外观** | 主题（系统/深色/浅色）；11 种背景预设——**主题 / 纯色 / 渐变 / 呼吸 / 极光 / 聚光 / 星空 / 星际穿越 / 流体噪声 / 波浪 / 赛博网格**——以下拉框选择，含调色、星空色相/饱和/亮度/缩放速度、渐变方向、呼吸速度、动效速度/强度、背景压暗；可选**图片 / 动图 GIF / 视频**背景；面板透明度 + 毛玻璃；会话列表面板底色；界面/代码/终端字体、终端字号与全局缩放；代码/文件查看器背景、透明度与毛玻璃 |
-| **文件与 Git 面板** | 可调宽的右侧栏三个标签页：**变更**（冲突/已暂存/未暂存分组、内联提交框、`opencode-code-view::DiffViewer` 语法高亮 diff、提交历史查看器与提交文件 diff、完整 Git 菜单：提交、拉取/推送、分支、标签、回滚、放弃改动）、**文件**（懒加载工作区树、过滤、新建文件/文件夹、重命名、移到回收站、复制路径/相对路径、加入 `.gitignore`、展开/折叠全部）和**运行** |
+| **文件与 Git 面板** | 可调宽的右侧栏 **变更 / 文件 / 运行 / 待办** 四个标签页：**变更**（冲突/已暂存/未暂存分组、内联提交框、`opencode-code-view::DiffViewer` 语法高亮 diff、提交历史查看器与提交文件 diff、完整 Git 菜单：提交、拉取/推送、分支、标签、回滚、放弃改动）、**文件**（懒加载工作区树、过滤、新建文件/文件夹、重命名、移到回收站、复制路径/相对路径、加入 `.gitignore`、展开/折叠全部）和**运行**；**待办** 展示并管理当前会话 todo（进度、追加/完成/编辑/删除/清除/筛选，见「待办 Todo」） |
 | **运行面板** | 任务运行器：读取 `.zed/tasks.json`、`.vscode/tasks.json`（JSONC）、`Makefile` 目标及自定义 `.pi-rune/tasks.json`；过滤、来源下拉、按名称/来源排序、多任务并行、项目级与任务级环境变量（删除非空变量需确认）、可折叠日志、任务编辑弹窗、在终端中打开 |
 | **文件查看器与标签** | 文件可在弹窗或主窗口标签页打开：下划线标签条 + 固定「会话」标签、hover 显示关闭按钮、溢出渐隐 + 横向滚动 + 已打开文件下拉、右键关闭当前/其他/左边/右边/全部；Markdown 与 CSV 预览、图片/SVG 查看、语法高亮可编辑代码（`Ctrl+S`）、已保存徽标、面板可调宽 |
 | **终端** | 真实 PTY + Ghostty VT 表面，侧边或底部放置：多标签智能标题（目录名或 shell 名，重名自动编号，支持重命名弹窗）、后台输出未读圆点、下划线标签 + hover 关闭按钮 + 右键菜单（重命名、关闭当前/其他/左边/右边/全部）、标签下拉、滚轮回滚与滚动条、拖选/双击选词/三击选行、复制粘贴、逐格颜色与光标、带调整光标的拖拽边框 |
@@ -34,9 +34,9 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | **自动压缩** | 开关 + 50%–95% 阈值滑块；空闲会话上下文达到阈值时自动触发一次 `pi compact`，回落后解锁 |
 | **诊断** | 面板列出 pi stderr 尾部与客户端故障（含坏协议记录），支持一键复制全部 |
 | **插件（M1/M2）** | 客户端插件放在 `~/.config/pi-rune/plugins/<id>/`：`plugin.json` 清单 + JSONL 子进程；支持声明式 JSON UI 树渲染的右侧栏页签、命令面板项、设置贡献行、可录制快捷键、文件查看器、主题与 WGSL 背景；宿主 API 包括 `notify`、`dialog.*`、`storage.*`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`open.*`、`prompt.send`；扩展页支持安装/替换/卸载与状态、权限、重启、日志；详见 [docs/plugins.zh-CN.md](docs/plugins.zh-CN.md) 与 `examples/plugins/example.todo/` |
-| **MCP / 扩展 / 技能** | 「扩展」页读取全局与项目配置（项目优先），支持搜索、来源筛选、带计数的可折叠分区、长描述展开，展示来源/已发现工具/使用次数/路径缺失/覆盖全局警告并遮罩敏感参数；可表单增删改 MCP 服务器（Fetch/Playwright/Filesystem 模板、全局/项目作用域、参数与环境变量），添加或移除扩展/技能路径，每行操作菜单（编辑、复制命令/名称/路径/工具、显示或打开配置、移除），带确认的全部启用/禁用，`/reload` 刷新，复制 MCP 配置到其他项目或全局，以及 JSON 快照导入/导出 |
+| **MCP / 扩展 / 技能** | 「扩展」页读取全局与项目配置（项目优先），含 **Codemode** 分区（开关 / defaultTools、on/only 模式、内联工具声明预算），支持搜索、来源筛选、带计数的可折叠分区、长描述展开，展示来源/已发现工具/使用次数/路径缺失/覆盖全局警告并遮罩敏感参数；可表单增删改 MCP 服务器（Fetch/Playwright/Filesystem 模板、全局/项目作用域、参数与环境变量），添加或移除扩展/技能路径，每行操作菜单（编辑、复制命令/名称/路径/工具、显示或打开配置、移除），带确认的全部启用/禁用，`/reload` 刷新，复制 MCP 配置到其他项目或全局，以及 JSON 快照导入/导出 |
 | **提示词文件** | 直接编辑全局 `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` 与项目 `.pi/` 同名文件，原子写入并热重载 |
-| **安全** | 内置 `pi-rune-guard` pi 扩展（编译进客户端，释放到 `~/.config/pi-rune/extensions/`，通过 `-e` 加载），智能/严格模式下在高风险 shell 命令、工作区外或敏感文件访问与高风险 MCP 工具前询问；可选系统沙箱运行 pi 子进程（Linux 用 bubblewrap、macOS 用 Seatbelt sandbox-exec、Windows 用 AppContainer：系统文件只读、仅工作区与 `~/.pi` 可写、临时目录私有、屏蔽凭据目录、联网开关）；客户端插件在文件、网络、剪贴板和外部打开前运行时询问，并按版本记住总是允许的授权 —— 设置 → 安全 |
+| **安全** | 内置 `pi-rune-guard` pi 扩展（编译进客户端，释放到 `~/.config/pi-rune/extensions/`，与内置 `pi-rune-todos` 一起通过 `-e` 加载），智能/严格模式下在高风险 shell 命令、工作区外或敏感文件访问与高风险 MCP 工具前询问；可选系统沙箱运行 pi 子进程（Linux 用 bubblewrap、macOS 用 Seatbelt sandbox-exec、Windows 用 AppContainer：系统文件只读、仅工作区与 `~/.pi` 可写、临时目录私有、屏蔽凭据目录、联网开关）；客户端插件在文件、网络、剪贴板和外部打开前运行时询问，并按版本记住总是允许的授权 —— 设置 → 安全 |
 | **更新检查** | 启动时以及之后每 24 小时检查 `xiyeming/pi-rune` GitHub Releases；发现新版本时弹出应用内通知并带「打开发布页」，设置 → 关于显示状态与「立即检查」 |
 
 ### 截图
@@ -56,6 +56,9 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | ![赛博网格](docs/screenshots/cybergrid.png) **赛博网格** WGSL 着色器 | ![提交历史](docs/screenshots/git-history.png) **Git 提交历史**查看器 |
 | ![扩展](docs/screenshots/extensions.png) **扩展页**（搜索、筛选、MCP 编辑、警告） | ![插件面板](docs/screenshots/plugins.png) **客户端插件**（JSON UI 树渲染的 Todo 面板） |
 | ![安全](docs/screenshots/settings-security.png) **安全设置**（审批模式、bubblewrap 沙箱） | ![权限请求](docs/screenshots/plugin-approval.png) **插件权限请求** |
+| ![项目树](docs/screenshots/project-tree.png) **项目树**（嵌套会话、后台状态） | ![待办面板](docs/screenshots/todo.png) **右侧待办面板**（进度、追加、完成、筛选） |
+| ![批量管理](docs/screenshots/session-batch.png) **批量管理**（多选会话） | ![批量删除确认](docs/screenshots/session-batch-delete.png) **批量永久删除**确认 |
+| ![通知设置](docs/screenshots/settings-notifications.png) **通知与音效**（预设、自定义音频文件） | |
 
 ## 环境要求
 
@@ -111,7 +114,10 @@ cargo clippy --all-targets       # 0 warning
 crates/pi-protocol    线上类型 + JSONL 分帧（只按 LF、64 MiB 上限、跨块 UTF-8、U+2028 安全）
 crates/pi-supervisor  起 pi、泵 stdout/stdin/stderr、重启阶梯、有界队列
 crates/pi-adapter     持久化的 pi 消息 -> opencode-kit 模型（历史页）
+crates/pi-sandbox-win Windows AppContainer 辅助模式（FFI 与 workspace forbid-unsafe 隔离）
 apps/desktop          Rune 窗口：状态、reducer、视图、对话框、命令面板、设置、背景、面板
+apps/desktop/pi-extensions  内置 pi 扩展（pi-rune-guard、pi-rune-todos，通过 -e 加载）
+examples/plugins      示例 JSONL 客户端插件（Todo demo）
 scripts/              截图与 RPM 打包辅助脚本
 test/fixtures         一个可选的 pi 扩展，用来走通 UI 各条路径
 docs/                 踩坑记录（100+ 条）、复用说明、对话框说明、内存审计、截图
@@ -137,13 +143,20 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 - **MCP / 扩展 / 技能开关**与**提示词文件**（全局 + 项目）。
 - **字体与缩放**（系统字体扫描、分角色字体、终端独立字号、全局缩放）。
 - **可调宽面板**（左侧会话栏、右侧文件/Git 面板、终端），分割条显示调整光标。
-- **GitHub 发布更新检查**与 Linux x64/arm64 的 **RPM 安装包**。
+- **GitHub 发布更新检查**与 Linux x64/arm64 的 **RPM 安装包**；Node 24 GitHub Actions 与跨平台发布缓存。
+- **项目树 + 嵌套会话列表**、会话级后台运行时与懒启动、工作中/等待输入/未读/错误动态状态图标、项目级工作区（文件/Git/任务/终端）。
+- **会话 Todo 列表**（`pi-rune-todos` 扩展、`todowrite`、custom session entry、压缩/分支持久化、右侧面板管理）。
+- **系统桌面通知 + 可配置音效**（内置预设或自定义音频文件）——设置 → 通知。
+- **安全设置**：内置审批护栏（智能/严格）、Linux bubblewrap / macOS Seatbelt / Windows AppContainer 沙箱、插件运行时审批与按版本授权。
+- **Codemode 配置**（设置 → 扩展）、按模型刷新并汉化思考等级、会话批量列表删除/永久删除、可录制自定义窗口快捷键。
+- **插件系统 M1/M2**（右侧页签、命令面板、设置贡献、快捷键、文件查看器、主题/背景、宿主 API、安装/卸载）与 **MCP/扩展/技能完整管理**。
 
 接下来：
 
 - 更丰富的 Git 流程（行内 blame、Merge/Rebase 冲突引导）
 - 时间线细节（用户消息行内分叉按钮、扩展自定义条目渲染）
-- macOS / Windows 平台打磨
+- 插件 M3（主题/背景运行时校验、内嵌 JS 运行时、签名更新）
+- macOS / Windows 沙箱后端的真机验证
 
 ## 文档
 

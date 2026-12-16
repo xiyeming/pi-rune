@@ -15,17 +15,17 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | | |
 |---|---|
 | **Transcript** | OpenCode's own `session-view` timeline: streamed reveal, disclosures, tool rows, compaction/retry/interrupt rows, usage footer, jump-to-latest |
-| **Composer** | the reference's composer: attachment chips, path pills, `/` `@` `+` menus, `!` shell mode, model & thinking-level pickers |
+| **Composer** | the reference's composer: attachment chips, path pills, `/` `@` `+` menus, `!` shell mode, model & thinking-level pickers; thinking levels are localised and refreshed per model capabilities after model switches (clamped by pi) |
 | **Todos** | built-in `pi-rune-todos` extension with OpenCode-compatible `todowrite` tool; session todo state persisted as `pi-rune-todos` custom entries (survives compaction, branch/fork aware, re-injected into the system prompt each run); right-panel Todo tab with progress, add/complete/edit/delete/clear/filter and live `/pi-rune-todo` sync |
 | **Sessions** | sidebar project tree: projects expand/collapse with nested session lists and aggregated activity; sessions from every project run concurrently in independent background runtimes (lazy-started on first prompt, capped at 6 live processes, idle sleep), per-row animated Working spinner / WaitingInput pulse / Unread / Error dots, background completion toasts + OS notifications + configurable sound effects (presets or custom audio file); filter, sort, drag within project, right-click menu, multi-select batch remove-from-list / permanent delete (confirmed), hide with Undo, localised relative times |
-| **Projects** | the `pi` child's `cwd` is the project; switch parks the whole child + view state so returning is instant; list in `~/.config/pi-rune/projects.json`; welcome page with recent projects when none is open; idle children sleep after 10 minutes |
+| **Projects** | all projects live in the sidebar project tree (expand/collapse persisted); `~/.config/pi-rune/projects.json`; welcome page with recent projects when none is open; per-project workspaces (files, Git, tasks, terminals) and per-session runtimes; new sessions start lazily on first prompt and background sessions sleep after 10 minutes idle |
 | **Extension UI** | `confirm`/`select`/`input`/`editor` dialogs (docks for answerable ones), plus fire-and-forget `notify` → notices, `setStatus` → header chips, `setWidget` → cards above/below the composer, `setTitle`, `set_editor_text` |
 | **Notices** | the reference's toast stack: exported files open with `tx.open_path`, hidden sessions restore with Undo, background session toasts open the session, update notices open the release page; desktop notifications and sound effects configurable under Settings › Notifications (custom audio file supported) |
 | **Command palette** | ⌘K / ⇧⌘P: client actions + pi's `get_commands`, ranked (prefix > word start > tight subsequence) |
 | **Localisation** | English + 简体中文 (`i18n.rs`), English source strings as keys, untranslated strings fall back to English |
-| **Settings** | a panel-level screen with a left page rail: General, Prompts, Appearance, Extensions, Notifications, Shortcuts, About (diagnostics + update check); customisable window shortcuts are recorded in Shortcuts and saved to `settings.json` |
+| **Settings** | a panel-level screen with a left page rail: General, **Security**, Prompts, Appearance, Extensions, Notifications, Shortcuts, About (diagnostics + update check); customisable window shortcuts are recorded in Shortcuts and saved to `settings.json` |
 | **Appearance** | theme (System / Dark / Light); 11 background presets — **Theme / Solid / Gradient / Pulse / Aurora / Spotlight / Starfield / Warp / Fluid noise / Waves / Cyber grid** — as a dropdown, with palette pickers, star hue/saturation/lightness/speed, gradient direction, breathing speed, effect speed/intensity, dim; optional **image / animated GIF / video** background; panel opacity + frosted glass; session-column surface; UI/code/terminal fonts, terminal font size and whole-window zoom; code/file viewer background, opacity and blur |
-| **Files & Git panel** | resizable right rail with three tabs: **Changes** (conflicts/staged/unstaged groups, inline commit box, `opencode-code-view::DiffViewer` diffs, git history viewer with commit file diffs, full Git menu: commit, pull/push, branches, tags, rollback, discard), **Files** (lazy workspace tree, filter, new file/folder, rename, move to trash, copy path / relative path, add to `.gitignore`, expand/collapse all), and **Run** |
+| **Files & Git panel** | resizable right rail with **Changes / Files / Run / Todo** tabs: **Changes** (conflicts/staged/unstaged groups, inline commit box, `opencode-code-view::DiffViewer` diffs, git history viewer with commit file diffs, full Git menu: commit, pull/push, branches, tags, rollback, discard), **Files** (lazy workspace tree, filter, new file/folder, rename, move to trash, copy path / relative path, add to `.gitignore`, expand/collapse all), and **Run**; ​**Todo** manages the session checklist with progress, add/complete/edit/delete/clear/filter (see Todos) |
 | **Run panel** | task runner reading `.zed/tasks.json`, `.vscode/tasks.json` (JSONC), `Makefile` targets and custom `.pi-rune/tasks.json`: filter, source dropdown, sort by name/source, parallel runs, per-project and per-task env vars (deleting a non-empty variable asks first), collapsible logs, task editor dialogs, open in terminal |
 | **File viewer & tabs** | files open in a modal or as main-window tabs; underline tab strip with pinned Session tab, hover close buttons, overflow fade + horizontal scrolling + open-files dropdown, right-click close current/others/left/right/all; Markdown and CSV previews, image/SVG viewer, syntax-highlighted editable code (`Ctrl+S`), saved badge, resizable panels |
 | **Terminal** | real PTY + Ghostty VT surface placed side or bottom: multi-tab with smart titles (directory or shell name, numeric suffixes, rename dialog), unread-output dots, underline tabs with hover close buttons and right-click menu (rename, close current/others/left/right/all), tab dropdown, scrollback + scrollbar, drag/word/line selection, copy/paste, per-cell colours and cursor, drag-to-resize with resize-cursor splitters |
@@ -34,9 +34,9 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | **Auto-compaction** | toggle plus a 50–95% threshold slider; an idle session at or above the threshold triggers `pi compact` once per crossing |
 | **Diagnostics** | panel listing pi's stderr tail and client faults (including bad protocol records), with copy-all |
 | **Plugins (M1/M2)** | client plugins are folders under `~/.config/pi-rune/plugins/<id>/` with a `plugin.json` manifest and JSONL subprocess: declarative right-panel tabs, palette commands, settings rows, recordable shortcuts, file-viewer renderers, theme and WGSL background contributions; host APIs `notify`, `dialog.*`, `storage.*`, `state.get`, `fs.read/list/write`, `net.fetch`, `clipboard.read/write`, `open.*`, `prompt.send`; install/replace/uninstall and status/permissions/restart/logs in Settings › Extensions; see [docs/plugins.md](docs/plugins.md) and `examples/plugins/example.todo/` |
-| **MCP / extensions / skills** | Extensions page reads global and project config (project wins) with search, source filters, collapsible counted sections, long-description expand, origin/tool/usage/missing-path/override warnings and masked secrets; add/edit/remove MCP servers (form with Fetch/Playwright/Filesystem templates, Global/Project scope, args and env), add or remove skill/extension paths, per-row actions menu (edit, copy command/name/path/tools, reveal/open config, remove), enable/disable all with confirmation, refresh via `/reload`, copy MCP config to another project/global, and JSON snapshot import/export |
+| **MCP / extensions / skills** | Extensions page reads global and project config (project wins), includes a **Codemode** section (enable/defaultTools, on/only mode, inline tool-declaration budget) with search, source filters, collapsible counted sections, long-description expand, origin/tool/usage/missing-path/override warnings and masked secrets; add/edit/remove MCP servers (form with Fetch/Playwright/Filesystem templates, Global/Project scope, args and env), add or remove skill/extension paths, per-row actions menu (edit, copy command/name/path/tools, reveal/open config, remove), enable/disable all with confirmation, refresh via `/reload`, copy MCP config to another project/global, and JSON snapshot import/export |
 | **Prompt files** | edits global `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` and the project's `.pi/` copies with atomic writes |
-| **Security** | bundled `pi-rune-guard` pi extension (compiled into the client, materialised under `~/.config/pi-rune/extensions/`, loaded with `-e`) asks before risky shell commands, out-of-workspace/sensitive file access and risky MCP tools in Smart or Strict mode; optional OS sandbox for the pi child (bubblewrap on Linux, Seatbelt sandbox-exec on macOS, AppContainer on Windows: read-only system files, workspace + `~/.pi` writable, private temp, credential dirs masked, network toggle); client plugins ask at runtime before filesystem/network/clipboard/external-open access and remember always-allow grants per version — Settings › Security |
+| **Security** | bundled `pi-rune-guard` pi extension (compiled into the client, materialised under `~/.config/pi-rune/extensions/`, loaded with `-e` alongside the bundled `pi-rune-todos` extension) asks before risky shell commands, out-of-workspace/sensitive file access and risky MCP tools in Smart or Strict mode; optional OS sandbox for the pi child (bubblewrap on Linux, Seatbelt sandbox-exec on macOS, AppContainer on Windows: read-only system files, workspace + `~/.pi` writable, private temp, credential dirs masked, network toggle); client plugins ask at runtime before filesystem/network/clipboard/external-open access and remember always-allow grants per version — Settings › Security |
 | **Update check** | checks `xiyeming/pi-rune` GitHub Releases at startup and every 24 h; a newer version shows an in-app notice with **Open release**, and Settings › About shows status with **Check now** |
 
 ### Screenshots
@@ -56,6 +56,9 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | ![Cyber grid](docs/screenshots/cybergrid.png) **Cyber grid** WGSL shader | ![Git history](docs/screenshots/git-history.png) **Git commit history** viewer |
 | ![Extensions](docs/screenshots/extensions.png) **Extensions page** (search, filters, MCP editor, warnings) | ![Plugin panel](docs/screenshots/plugins.png) **Client plugin** (Todo panel rendered from JSON UI tree) |
 | ![Security](docs/screenshots/settings-security.png) **Security settings** (approval mode, bubblewrap sandbox) | ![Permission request](docs/screenshots/plugin-approval.png) **Plugin permission request** |
+| ![Project tree](docs/screenshots/project-tree.png) **Project tree** (nested sessions, background status) | ![Todo panel](docs/screenshots/todo.png) **Right-panel Todo** (progress, add, complete, filters) |
+| ![Batch remove](docs/screenshots/session-batch.png) **Batch management** (select sessions) | ![Batch delete confirm](docs/screenshots/session-batch-delete.png) **Batch delete** confirmation |
+| ![Notification settings](docs/screenshots/settings-notifications.png) **Notifications & sound** (presets, custom audio file) | |
 
 ## Requirements
 
@@ -113,10 +116,13 @@ not by "the text is somewhere in the tree".
 crates/pi-protocol    wire types + JSONL framing (LF-only, 64 MiB cap, split UTF-8, U+2028-safe)
 crates/pi-supervisor  spawns pi, pumps stdout/stdin/stderr, restart ladder, bounded queue
 crates/pi-adapter     persisted pi messages -> opencode-kit's model (history pages)
+crates/pi-sandbox-win Windows AppContainer helper mode (FFI isolated from unsafe-forbid workspace)
 apps/desktop          the Rune window: state, reducer, view, dialogs, palette, settings, backgrounds, panels
+apps/desktop/pi-extensions  bundled pi extensions (pi-rune-guard, pi-rune-todos, loaded with -e)
+examples/plugins      example JSONL client plugin (Todo demo)
 scripts/              screenshot + RPM packaging helpers
 test/fixtures         an optional pi extension used to exercise the UI paths
-docs/                 pitfalls (100+ entries), reuse notes, dialog notes, memory audit, screenshots
+docs/                 pitfalls (100+ entries), reuse notes, dialog notes, memory audit, plugins, screenshots
 ```
 
 Deliberate boundaries:
@@ -141,13 +147,20 @@ Landed since:
 - **MCP / extensions / skills toggles** and **prompt files** (global + project).
 - **Fonts & zoom** (system font scan, per-role fonts, terminal font size, whole-window zoom).
 - **Resizable panels** (left sidebar, right Files/Git panel, terminal) with resize cursors.
-- **GitHub release update check** and **RPM packages** for Linux x64/arm64.
+- **GitHub release update check** and **RPM packages** for Linux x64/arm64; Node-24 GitHub Actions and cross-platform release caching.
+- **Project tree + nested session lists**, per-session background runtimes with lazy start, animated working/waiting/unread/error indicators, and per-workspace panels (files, Git, tasks, terminals).
+- **Session Todo list** (`pi-rune-todos` extension, `todowrite`, custom session entries, compaction/branch persistence, right-panel management).
+- **Desktop notifications + configurable sound effects** (built-in presets or custom audio file) in Settings › Notifications.
+- **Security settings**: bundled permission guard (`smart`/`strict`), Linux bubblewrap / macOS Seatbelt / Windows AppContainer sandbox, plugin runtime approvals with per-version grants.
+- **Codemode configuration** (Settings › Extensions), per-model thinking-level refresh and localisation, batch session remove/delete, quick-configurable custom window shortcuts.
+- **Plugin system M1/M2** (right-panel tabs, palette, settings rows, shortcuts, file viewers, themes/backgrounds, host APIs, install/uninstall) and **MCP/extension/skill full management**.
 
 Next:
 
 - richer Git flows (inline blame, guided merge/rebase conflict resolution)
 - timeline refinements (inline fork button on user messages, custom extension entries)
-- platform polish on macOS and Windows
+- plugin M3 (themes/backgrounds runtime validation, embedded JS runtime, signed updates)
+- macOS and Windows runtime verification of the sandbox backends
 
 ## Docs
 
@@ -157,6 +170,7 @@ Next:
 - [docs/memory.md](docs/memory.md) — bounded containers and their guards (中文)
 - [docs/plugins.md](docs/plugins.md) · [中文](docs/plugins.zh-CN.md) — plugin system design, capability list and developer guide
 - [docs/projects-plan.md](docs/projects-plan.md) — project feature plan and settings centre notes
+- [docs/pitfalls.md](docs/pitfalls.md) — bug diary and guard-test notes (session runtimes, todo persistence, sandbox, release, UI)
 
 ## License / 许可证
 

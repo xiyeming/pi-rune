@@ -84,9 +84,20 @@ thread_local! {
 }
 
 fn setup(state: &mut State, waker: Waker) {
+    // A headless `--scene` may have authored the project list before setup runs; keep it so the
+    // still can show the multi-project tree instead of the machine's real config.
+    let scene_projects = if tooling() && !state.projects.list.is_empty() {
+        Some(state.projects.clone())
+    } else {
+        None
+    };
+    let scene_authored_projects = scene_projects.is_some();
     // The project list is the client's, so it is read before pi starts: the start directory is the
     // `--dir` argument when given, else the project that was open last, else the process's cwd.
     state.projects = projects::load(&projects::config_dir());
+    if let Some(projects) = scene_projects {
+        state.projects = projects;
+    }
     state.session_sort = sessions::load_sort(&projects::config_dir());
     state.prefs = settings::load(&projects::config_dir());
     crate::plugins::ensure_discovered(state);
@@ -122,8 +133,12 @@ fn setup(state: &mut State, waker: Waker) {
             asked.or(remembered).or_else(|| std::env::current_dir().ok())
         };
         // No scan either: the scene authored the list, and a still that reads this machine's
-        // session directory is a still of this machine, not of the UI.
-        if let Some(dir) = dir {
+        // session directory is a still of this machine, not of the UI. Keep the scene's projects
+        // and cwd when it authored them (e.g. the multi-project tree scene); otherwise borrow the
+        // launch/current directory like a real window.
+        if !scene_authored_projects
+            && let Some(dir) = dir
+        {
             state.cwd = Some(dir.to_string_lossy().into_owned());
             state.projects.active = Some(dir);
         }
@@ -863,7 +878,7 @@ fn palette_scene(state: &mut State) {
 }
 
 fn todo_scene(state: &mut State) {
-    projects_scene(state);
+    project_tree_scene(state);
     state.git_panel.open = true;
     state.git_panel.tab = crate::git_panel::Tab::Todo;
     state.todos = crate::todos::TodoState {
