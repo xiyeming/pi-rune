@@ -91,7 +91,6 @@ fn spawn_child(state: &mut State, project: &std::path::Path, waker: Waker, resum
     supervisor.send("models", &Command::GetAvailableModels);
     supervisor.send("commands", &Command::GetCommands);
     supervisor.send("levels", &Command::GetAvailableThinkingLevels);
-    supervisor.send("entries", &Command::GetEntries { since: None });
     state.history_pending = true;
     state.supervisor = Some(supervisor);
     state.touch_chrome();
@@ -1277,6 +1276,23 @@ pub fn refresh_sessions_in(
     state.touch_chrome();
 }
 
+/// Reloads the active session's todos from its session file (active branch only). Used on
+/// resume and whenever pi reports a different session file; avoids the huge `get_entries` frame.
+pub fn reload_todos(state: &mut State) -> bool {
+    let loaded = state
+        .identity
+        .session_file
+        .as_deref()
+        .and_then(|path| crate::todos::from_session_file(std::path::Path::new(path)))
+        .unwrap_or_default();
+    let changed = state.todos != loaded;
+    if changed {
+        state.todos = loaded;
+        state.touch_chrome();
+    }
+    changed
+}
+
 /// Forgets everything about the session that was open, before reading the new one.
 pub fn reset_session(state: &mut State) {
     state.transcript = opencode_kit::model::Transcript::default();
@@ -1287,6 +1303,7 @@ pub fn reset_session(state: &mut State) {
     state.dialog = None;
     state.pending_cancels.clear();
     state.evicted = 0;
+    state.todos = Default::default();
     state.history_pending = true;
     state.touch_rows();
     state.touch_chrome();

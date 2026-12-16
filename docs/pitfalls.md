@@ -1022,6 +1022,12 @@
 - **修复**：把客户端 `Prefs.language` 写入 `permissions.json`（`guard::sync_mode(mode, language)`），并在 spawn 时额外传 `PI_RUNE_LANG`；设置里切换语言时立即重写配置，guard 每次 `tool_call`/`user_bash` 重新读取语言。guard 内建 en / zh-CN 文案表，选项按当前语言生成并按同一语言回传值；`saveAlways` 必须保留 `language` 字段，否则用户点一次「总是允许」会把语言重置成英文。宿主侧补齐 `Allow`/`Continue`/`Dismiss` 条目，并把插件审批卡的 capability/summary 翻译成可读文案（保留 URL/HTTP 方法/路径等载荷）。
 - **验证**：Rust 单测覆盖 guard 配置序列化保留 allow + language，以及插件授权卡中文/英文文案；`node --check` + Node 脚本模拟 `ctx.ui.select` 验证中文、英文两种 prompt 的标题/选项及 `Always allow` 写回保留语言。
 
+### 126. 长会话 `get_entries` 超过 64 MiB 帧上限
+- **症状**：打开一个历史很长/工具输出很大的会话，诊断里出现 `bad record: frame exceeded 67108864 bytes`，Todo 与历史加载失败；该会话 JSONL 已达 87 MB（494 条 read 工具结果贡献 69 MB，但最新 compaction 之后活跃上下文只有约 1 MB）。
+- **原因**：客户端启动时为了恢复 Todo 发送 `GetEntries { since: None }`；`get_entries` 一次返回整棵树上的**全部 entries**（含每条消息的完整工具输出与废弃分支），响应是一个超过 64 MiB 的单帧 JSON，被 `pi-protocol` 的 `MAX_FRAME_BYTES` 拒绝。`session_tree` 的 refresh 也重复发了 `get_entries`。`get_messages` 只返回当前上下文，不是这次超限的来源。
+- **修复**：启动与分支刷新不再请求全量 `get_entries`；`todos::from_session_file` 直接流式读取会话 JSONL，只保留所有 entry 的 `id`/`parentId`（从行首 512 字节提取，避开巨大的 message 载荷）以及 `pi-rune-todos` 自定义 entry / `todowrite` 工具结果的 details，再从最后一条 entry 沿父链回溯到活跃分支取最新 Todo。`apply` 在 `get_state` 发现 `sessionFile` 变化时重读；`reset_session` 清空上一会话 Todo。新增守卫测试覆盖废弃分支、超大工具结果行与 todowrite fallback。
+- **注意**：`get_tree` 在打开会话树时仍会由 pi 返回完整树；超大会话若打开树视图仍可能触发同一帧上限，后续可改为本地流式构建树。
+
 ---
 
 ## 复查入口

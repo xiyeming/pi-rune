@@ -285,6 +285,110 @@ pub fn todo_from_entries(data: &Value) -> Option<TodoState> {
     tool_fallback
 }
 
+/// Loads the todo snapshot from a session JSONL file directly.
+///
+/// `get_entries` returns the entire session in one RPC frame. Long sessions can be hundreds of
+/// MiB (tool results dominate), which trips the 64 MiB frame cap and produces a `bad record`
+/// fault on startup. Read the file line by line instead, keeping only parent links and the small
+/// todo entries, then walk the active branch from the last entry (the leaf) to the root.
+pub fn from_session_file(path: &std::path::Path) -> Option<TodoState> {
+    use std::io::BufRead;
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    let mut parents: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+    let mut todos: std::collections::HashMap<String, TodoState> = std::collections::HashMap::new();
+    let mut leaf: Option<String> = None;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).ok()?;
+        if read == 0 {
+            break;
+        }
+        let text = line.trim_end_matches(['\n', '\r']);
+        if text.is_empty() {
+            continue;
+        }
+        let Some((id, parent)) = entry_head(text) else { continue };
+        parents.insert(id.clone(), parent);
+        leaf = Some(id.clone());
+        let custom = text.starts_with("{\"type\":\"custom\"") && text.contains("pi-rune-todos");
+        let tool = text.contains("\"toolName\":\"todowrite\"");
+        if !custom && !tool {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(text) else { continue };
+        if custom {
+            if let Some(todo) = parse_todo_entry(&entry) {
+                todos.insert(id, todo);
+            }
+        } else if entry.get("type").and_then(Value::as_str) == Some("message")
+            && let Some(message) = entry.get("message")
+            && message.get("role").and_then(Value::as_str) == Some("toolResult")
+            && message.get("toolName").and_then(Value::as_str) == Some("todowrite")
+            && let Some(details) = message.get("details")
+            && let Some(todo) = TodoState::parse(details)
+        {
+            todos.entry(id).or_insert(todo);
+        }
+    }
+    let mut cursor = leaf;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = cursor {
+        if !seen.insert(id.clone()) {
+            break;
+        }
+        if let Some(todo) = todos.get(&id) {
+            return Some(todo.clone());
+        }
+        cursor = parents.get(&id).and_then(|parent| parent.clone());
+    }
+    None
+}
+
+/// Extracts `id` and `parentId` from the head of a JSONL entry without parsing a huge `message`
+/// payload. Falls back to serde only for unusual layouts.
+fn entry_head(line: &str) -> Option<(String, Option<String>)> {
+    let mut end = line.len().min(512);
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &line[..end];
+    let parse = |head: &str| -> Option<(String, Option<String>)> {
+        let id_start = head.find("\"id\":")? + 5;
+        let id = json_string_at(&head[id_start..])?;
+        let parent_start = head.find("\"parentId\":")? + 11;
+        let rest = &head[parent_start..];
+        if rest.starts_with("null") {
+            return Some((id, None));
+        }
+        let parent = json_string_at(rest)?;
+        Some((id, Some(parent)))
+    };
+    if let Some(found) = parse(head) {
+        return Some(found);
+    }
+    // A session header has no parentId and is not part of the entry tree.
+    if line.starts_with("{\"type\":\"session\"") || line.len() > 1 << 20 {
+        return None;
+    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    let id = value.get("id")?.as_str()?.to_owned();
+    let parent = match value.get("parentId") {
+        Some(Value::Null) | None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        _ => return None,
+    };
+    Some((id, parent))
+}
+
+fn json_string_at(rest: &str) -> Option<String> {
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TodoFilter {
     #[default]
@@ -659,6 +763,56 @@ mod tests {
         let state = todo_from_entries(&data).expect("fallback");
         assert_eq!(state.items[0].content, "legacy");
         assert_eq!(state.items[0].status, TodoStatus::Completed);
+    }
+
+    #[test]
+    fn session_file_todos_follow_active_branch() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-todos-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let huge = "x".repeat(1 << 18);
+        let lines = [
+            json!({"type":"session","version":3,"id":"s","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp"}),
+            json!({"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"hi"}}),
+            json!({"type":"custom","id":"b","parentId":"a","customType":"pi-rune-todos","data":{"revision":1,"items":[{"id":"1","content":"active","status":"pending"}]}}),
+            json!({"type":"custom","id":"c","parentId":"a","customType":"pi-rune-todos","data":{"revision":2,"items":[{"id":"1","content":"abandoned","status":"completed"}]}}),
+            json!({"type":"message","id":"d","parentId":"b","message":{"role":"toolResult","toolName":"read","content":huge}}),
+            json!({"type":"message","id":"e","parentId":"d","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}),
+        ];
+        let body = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+        std::fs::write(&path, body).unwrap();
+        let loaded = from_session_file(&path).expect("todos");
+        assert_eq!(loaded.revision, 1);
+        assert_eq!(loaded.items[0].content, "active");
+        assert_eq!(loaded.items[0].status, TodoStatus::Pending);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_file_todos_fall_back_to_todowrite_details() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-todos-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let lines = [
+            json!({"type":"session","version":3,"id":"s"}),
+            json!({"type":"message","id":"a","parentId":null,"message":{"role":"toolResult","toolName":"todowrite","details":{"todos":[{"id":"1","content":"legacy","status":"completed"}]}}}),
+            json!({"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[]}}),
+        ];
+        std::fs::write(&path, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        let loaded = from_session_file(&path).expect("fallback");
+        assert_eq!(loaded.items[0].content, "legacy");
+        assert_eq!(loaded.items[0].status, TodoStatus::Completed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_head_handles_multibyte_at_the_prefix_boundary() {
+        let line = format!("{{\"type\":\"custom\",\"id\":\"a1\",\"parentId\":null,\"pad\":\"{}\"}}", "你".repeat(300));
+        let (id, parent) = entry_head(&line).expect("head");
+        assert_eq!(id, "a1");
+        assert!(parent.is_none());
     }
 
     #[test]

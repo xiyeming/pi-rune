@@ -94,12 +94,17 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             let Some(parsed) = response.into_parsed::<response::State>() else {
                 return false;
             };
-            // A different session file means the sidebar has a row to add (or retitle).
-            if state.identity.session_file != parsed.session_file {
+            // A different session file means the sidebar has a row to add (or retitle), and the
+            // todo snapshot has to be read from that file's active branch.
+            let file_changed = state.identity.session_file != parsed.session_file;
+            if file_changed {
                 state.sessions_dirty = true;
             }
             state.identity.session_id = parsed.session_id;
             state.identity.session_file = parsed.session_file;
+            if file_changed {
+                crate::pi::reload_todos(state);
+            }
             // An export asked for on a closed session waits for it to be the loaded one.
             if let Some(wanted) = state.pending_export.clone()
                 && state.identity.session_file.as_deref() == Some(wanted.session.as_str())
@@ -1311,6 +1316,34 @@ mod tests {
         assert_eq!(state.identity.model.as_deref(), Some("M"));
         assert_eq!(state.identity.thinking.as_deref(), Some("high"));
         assert_eq!(state.identity.session_id.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn get_state_loads_todos_from_the_session_file_without_a_huge_entry_list() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-apply-todos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let body = [
+            json!({"type":"session","version":3,"id":"s"}),
+            json!({"type":"custom","id":"a","parentId":null,"customType":"pi-rune-todos","data":{"revision":7,"items":[{"id":"1","content":"resume me","status":"in_progress"}]}}),
+            json!({"type":"message","id":"b","parentId":"a","message":{"role":"user","content":"hi"}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n") + "\n";
+        std::fs::write(&path, body).unwrap();
+        let mut state = State::default();
+        let response = serde_json::from_value::<Response>(json!({
+            "id":"state-1","type":"response","command":"get_state","success":true,
+            "data":{"sessionId":"s","sessionFile":path.display().to_string(),"isStreaming":false}
+        })).unwrap();
+        assert!(apply(&mut state, Record::Response(response)));
+        assert_eq!(state.todos.revision, 7);
+        assert_eq!(state.todos.items[0].content, "resume me");
+        assert_eq!(state.todos.items[0].status, crate::todos::TodoStatus::InProgress);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
