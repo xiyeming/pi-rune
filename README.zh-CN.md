@@ -32,7 +32,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | **上下文与费用弹窗** | 表头上下文条打开弹窗：上下文 Treemap、缓存命中行、「Added over time」柱状图，以及 Session / Setup & rules 账本（移植自 `opencode-rune/plugins/context`） |
 | **自动压缩** | 开关 + 50%–95% 阈值滑块；空闲会话上下文达到阈值时自动触发一次 `pi compact`，回落后解锁 |
 | **诊断** | 面板列出 pi stderr 尾部与客户端故障（含坏协议记录），支持一键复制全部 |
-| **插件（M1）** | 客户端插件放在 `~/.config/pi-rune/plugins/<id>/`：`plugin.json` 清单 + 可选 JSONL 子进程；支持声明式 JSON UI 树渲染的右侧栏页签、命令面板项、`notify` / `storage` / `open` / `prompt.send` / `clipboard.write` 宿主 API，以及扩展页中的状态/权限/重启/打开目录/启停；详见 [docs/plugins.zh-CN.md](docs/plugins.zh-CN.md) 与 `examples/plugins/example.todo/` |
+| **插件（M1/M2）** | 客户端插件放在 `~/.config/pi-rune/plugins/<id>/`：`plugin.json` 清单 + JSONL 子进程；支持声明式 JSON UI 树渲染的右侧栏页签、命令面板项、设置贡献行、可录制快捷键；宿主 API 包括 `notify`、`dialog.*`、`storage.*`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`open.*`、`prompt.send`；扩展页支持安装/替换/卸载与状态、权限、重启、日志；详见 [docs/plugins.zh-CN.md](docs/plugins.zh-CN.md) 与 `examples/plugins/example.todo/` |
 | **MCP / 扩展 / 技能** | 「扩展」页读取全局与项目配置（项目优先），支持搜索、来源筛选、带计数的可折叠分区、长描述展开，展示来源/已发现工具/使用次数/路径缺失/覆盖全局警告并遮罩敏感参数；可表单增删改 MCP 服务器（Fetch/Playwright/Filesystem 模板、全局/项目作用域、参数与环境变量），添加或移除扩展/技能路径，每行操作菜单（编辑、复制命令/名称/路径/工具、显示或打开配置、移除），带确认的全部启用/禁用，`/reload` 刷新，复制 MCP 配置到其他项目或全局，以及 JSON 快照导入/导出 |
 | **提示词文件** | 直接编辑全局 `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` 与项目 `.pi/` 同名文件，原子写入并热重载 |
 | **更新检查** | 启动时以及之后每 24 小时检查 `xiyeming/pi-rune` GitHub Releases；发现新版本时弹出应用内通知并带「打开发布页」，设置 → 关于显示状态与「立即检查」 |
@@ -96,7 +96,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 ## 测试
 
 ```sh
-cargo test                       # 309 个测试：协议分帧、进程监护、reducer、布局几何
+cargo test                       # 312 个测试：协议分帧、进程监护、reducer、布局几何
 cargo clippy --all-targets       # 0 warning
 ```
 

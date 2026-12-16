@@ -2118,29 +2118,60 @@ fn about(state: &State, p: &Pal) -> El {
 }
 
 fn shortcuts(state: &State, p: &Pal) -> El {
+    let mut entries: Vec<(String, String, String)> = crate::shortcuts::ACTIONS
+        .iter()
+        .map(|spec| {
+            (
+                spec.id.to_owned(),
+                crate::i18n::t(spec.label),
+                crate::i18n::t(spec.description),
+            )
+        })
+        .collect();
+    for entry in &state.plugins.entries {
+        if !crate::plugins::is_enabled(state, &entry.id) {
+            continue;
+        }
+        let Some(manifest) = &entry.manifest else { continue };
+        for shortcut in &manifest.contributes.shortcuts {
+            let key = crate::shortcuts::plugin_shortcut_key(&entry.id, &shortcut.id);
+            let description = if shortcut.description.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{} · {}", entry.name, shortcut.description)
+            };
+            entries.push((key, shortcut.label.clone(), description));
+        }
+    }
+
     let mut rows = Vec::new();
-    for spec in crate::shortcuts::ACTIONS {
-        let recording = state.shortcut_recording.as_deref() == Some(spec.id);
-        let current = crate::shortcuts::binding(&state.prefs, spec.id);
+    for (id, label, description) in &entries {
+        let sanitized: String = id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let key_id = id.clone();
+        let recording = state.shortcut_recording.as_deref() == Some(id.as_str());
+        let current = crate::shortcuts::binding_for(state, id);
         let label_now = if recording {
             crate::i18n::t("Press keys…")
         } else {
             crate::shortcuts::display(&current)
         };
-        let customized = state.prefs.shortcuts.contains_key(spec.id);
-        let id = spec.id;
-        let mut control = row().key(format!("shortcut-control-{id}")).gap(6.0).center_y();
+        let customized = state.prefs.shortcuts.contains_key(id);
+        let mut control = row().key(format!("shortcut-control-{sanitized}")).gap(6.0).center_y();
         if customized {
             control = control.child(action(
                 p,
-                &format!("shortcut-reset-{id}"),
+                &format!("shortcut-reset-{sanitized}"),
                 &crate::i18n::t("Reset"),
-                move |s, _tx| crate::shortcuts::reset(s, id),
+                move |s, _tx| crate::shortcuts::reset(s, &key_id),
             ));
         }
+        let record_id = id.clone();
         control = control.child(
             row()
-                .key(format!("shortcut-{id}"))
+                .key(format!("shortcut-{sanitized}"))
                 .role("button")
                 .label(label_now.clone())
                 .h(28.0)
@@ -2152,10 +2183,10 @@ fn shortcuts(state: &State, p: &Pal) -> El {
                 .hover(p.hover.alpha(0.6))
                 .hit()
                 .on_press(move |s: &mut State, _tx: &mut Tx| {
-                    if s.shortcut_recording.as_deref() == Some(id) {
+                    if s.shortcut_recording.as_deref() == Some(record_id.as_str()) {
                         s.shortcut_recording = None;
                     } else {
-                        s.shortcut_recording = Some(id.to_owned());
+                        s.shortcut_recording = Some(record_id.clone());
                     }
                     s.touch_chrome();
                 })
@@ -2167,9 +2198,9 @@ fn shortcuts(state: &State, p: &Pal) -> El {
         );
         rows.push(setting(
             p,
-            &format!("shortcut-{id}"),
-            &crate::i18n::t(spec.label),
-            &crate::i18n::t(spec.description),
+            &format!("shortcut-{sanitized}"),
+            label,
+            description,
             control,
         ));
     }
@@ -2193,8 +2224,10 @@ fn shortcuts(state: &State, p: &Pal) -> El {
 
     let mut page = col().key("shortcuts").w_full().gap(22.0);
     if let Some(id) = state.shortcut_recording.as_deref() {
-        let name = crate::shortcuts::action(id)
-            .map(|action| crate::i18n::t(action.label))
+        let name = entries
+            .iter()
+            .find(|(entry_id, _, _)| entry_id == id)
+            .map(|(_, label, _)| label.clone())
             .unwrap_or_default();
         page = page.child(
             row()

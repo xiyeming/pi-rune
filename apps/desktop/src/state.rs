@@ -101,6 +101,10 @@ pub enum ConfirmAction {
     ResourceRemove { kind: String, target: String },
     /// Disable every configured MCP server, extension and skill.
     DisableAllExtensions,
+    /// Install (or replace) a plugin from a local folder.
+    PluginInstall { source: std::path::PathBuf },
+    /// Remove an installed plugin folder.
+    PluginUninstall { id: String, dir: std::path::PathBuf },
     /// Terminate the running task's child process.
     StopTask(u64),
     GitDeleteBranch(String),

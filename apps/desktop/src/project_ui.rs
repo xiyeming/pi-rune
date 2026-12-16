@@ -355,6 +355,18 @@ pub fn confirm(state: &mut State) {
             crate::ext_ui::confirm_remove_resource(state, &kind, &target);
         }
         crate::state::ConfirmAction::DisableAllExtensions => crate::ext_ui::disable_all(state),
+        crate::state::ConfirmAction::PluginInstall { source } => {
+            match crate::plugins::install_from_folder(state, &source, true) {
+                Ok(id) => state.note_said(crate::i18n::t("Plugin installed"), id),
+                Err(err) => state.note_fault(format!("plugin: {err}"), None),
+            }
+        }
+        crate::state::ConfirmAction::PluginUninstall { id, dir } => {
+            match crate::plugins::uninstall_plugin(state, &id, &dir) {
+                Ok(()) => state.note_said(crate::i18n::t("Plugin uninstalled"), id),
+                Err(err) => state.note_fault(format!("plugin: {err}"), None),
+            }
+        }
         crate::state::ConfirmAction::CloseProject => crate::pi::go_home(state),
     }
 }

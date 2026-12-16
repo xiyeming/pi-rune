@@ -1002,6 +1002,31 @@ pub fn view(state: &State, p: &Pal) -> El {
         right = right.child(ghost(p, &format!("plugin-reveal-{id}"), &t("Reveal"), move |_s, tx| {
             let _ = tx.reveal_path(&reveal_dir);
         }));
+        {
+            let uninstall_id = id.clone();
+            let uninstall_name = entry.name.clone();
+            let uninstall_dir = entry.dir.clone();
+            let version_text = entry.version.clone();
+            right = right.child(ghost(p, &format!("plugin-uninstall-{id}"), &t("Uninstall"), move |s, _tx| {
+                let mut subject = uninstall_name.clone();
+                if !version_text.is_empty() {
+                    subject.push_str(&format!(" v{version_text}"));
+                }
+                s.confirm = Some(crate::state::Confirm {
+                    title: t("Uninstall plugin?"),
+                    subject,
+                    detail: uninstall_dir.display().to_string(),
+                    note: t("The plugin folder is removed; its data stays under plugins-data."),
+                    ok: t("Uninstall"),
+                    danger: true,
+                    action: crate::state::ConfirmAction::PluginUninstall {
+                        id: uninstall_id.clone(),
+                        dir: uninstall_dir.clone(),
+                    },
+                });
+                s.touch_chrome();
+            }));
+        }
         let switch_id = id.clone();
         right = right.child(switch(p, &format!("plugin-switch-{id}"), enabled, move |s| {
             crate::plugins::set_enabled(s, &switch_id, !enabled);
@@ -1037,10 +1062,192 @@ pub fn view(state: &State, p: &Pal) -> El {
         ));
     }
     let plugins_dir = crate::projects::config_dir().join("plugins");
-    let plugin_actions = vec![ghost(p, "ext-plugins-dir", &t("Open plugin folder"), move |_s, tx| {
-        let _ = std::fs::create_dir_all(&plugins_dir);
-        let _ = tx.reveal_path(&plugins_dir);
-    })];
+    let plugin_actions = vec![
+        ghost(p, "ext-plugin-install", &t("Install plugin…"), |_s, tx| {
+            let options = rune::FileDialogOptions {
+                title: t("Install plugin folder"),
+                ..Default::default()
+            };
+            tx.open_folder(options, |s: &mut State, answer, _tx: &mut Tx| {
+                let Ok(Some(source)) = answer else { return };
+                match crate::plugins::preview_install(&source) {
+                    Ok((id, exists)) => {
+                        if exists {
+                            s.confirm = Some(crate::state::Confirm {
+                                title: t("Replace plugin?"),
+                                subject: id,
+                                detail: source.display().to_string(),
+                                note: t("The existing plugin folder is replaced."),
+                                ok: t("Replace"),
+                                danger: true,
+                                action: crate::state::ConfirmAction::PluginInstall { source: source.clone() },
+                            });
+                            s.touch_chrome();
+                        } else {
+                            match crate::plugins::install_from_folder(s, &source, false) {
+                                Ok(id) => s.note_said(t("Plugin installed"), id),
+                                Err(err) => s.note_fault(format!("plugin: {err}"), None),
+                            }
+                        }
+                    }
+                    Err(err) => s.note_fault(format!("plugin: {err}"), None),
+                }
+            });
+        }),
+        ghost(p, "ext-plugins-dir", &t("Open plugin folder"), move |_s, tx| {
+            let _ = std::fs::create_dir_all(&plugins_dir);
+            let _ = tx.reveal_path(&plugins_dir);
+        }),
+    ];
+
+    // Plugin settings contributions (rendered for enabled plugins).
+    let mut setting_rows: Vec<El> = Vec::new();
+    let mut setting_count = 0usize;
+    for entry in &state.plugins.entries {
+        if !crate::plugins::is_enabled(state, &entry.id)
+            || !matches_filter(filter, "global")
+        {
+            continue;
+        }
+        let Some(manifest) = &entry.manifest else { continue };
+        for group in &manifest.contributes.settings {
+            for row_def in &group.rows {
+                if !matches_query(
+                    &query,
+                    &[
+                        &entry.name,
+                        &entry.id,
+                        &row_def.label,
+                        &row_def.description,
+                        &row_def.id,
+                    ],
+                ) {
+                    continue;
+                }
+                setting_count += 1;
+                let key_pair = (entry.id.clone(), row_def.id.clone());
+                let sanitized = format!("{}-{}", entry.id, row_def.id)
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>();
+                let current =
+                    crate::plugins::setting_value(state, &entry.id, &row_def.id).unwrap_or(serde_json::Value::Null);
+                let control = match row_def.kind.as_str() {
+                    "switch" => {
+                        let on = current.as_bool().unwrap_or(false);
+                        let plugin = entry.id.clone();
+                        let rid = row_def.id.clone();
+                        switch(p, &format!("plugin-setting-switch-{sanitized}"), on, move |s| {
+                            crate::plugins::set_setting_value(s, &plugin, &rid, serde_json::json!(!on));
+                        })
+                    }
+                    "select" => {
+                        let selected = current.as_str().unwrap_or("").to_owned();
+                        let selected_label = row_def
+                            .options
+                            .iter()
+                            .find(|option| option.value == selected)
+                            .map(|option| {
+                                if option.label.is_empty() {
+                                    option.value.clone()
+                                } else {
+                                    option.label.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| selected.clone());
+                        let anchor = format!("plugin-setting-select-{sanitized}");
+                        let anchor_key = anchor.clone();
+                        let plugin = entry.id.clone();
+                        let rid = row_def.id.clone();
+                        let options = row_def.options.clone();
+                        row()
+                            .key(anchor)
+                            .role("button")
+                            .label(selected_label.clone())
+                            .h(28.0)
+                            .px(9.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(6.0)
+                            .fill(p.layer2.alpha(0.55))
+                            .hover(p.hover.alpha(0.6))
+                            .hit()
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                let mut menu = opencode_ui::popup::Menu::new(t("Select an option"));
+                                for option in &options {
+                                    let label = if option.label.is_empty() {
+                                        option.value.clone()
+                                    } else {
+                                        option.label.clone()
+                                    };
+                                    menu = menu.item(
+                                        opencode_ui::popup::Item::new(option.value.clone(), label)
+                                            .checked(option.value == selected),
+                                    );
+                                }
+                                let plugin = plugin.clone();
+                                let rid = rid.clone();
+                                opencode_ui::popup::open_drawn(
+                                    s,
+                                    menu,
+                                    opencode_ui::popup::PopupAnchor::Key(anchor_key.clone()),
+                                    tx,
+                                    move |s, picked, _tx| {
+                                        let Some(value) = picked.map(str::to_owned) else { return };
+                                        crate::plugins::set_setting_value(s, &plugin, &rid, serde_json::json!(value));
+                                    },
+                                );
+                            })
+                            .child(text(selected_label).font(UI).color(p.text))
+                            .child(text("▾").font(LABEL).color(p.muted))
+                    }
+                    _ => {
+                        let fallback = TextEdit::new(current.as_str().unwrap_or(""));
+                        let edit = state
+                            .plugins
+                            .setting_forms
+                            .get(&key_pair)
+                            .unwrap_or(&fallback);
+                        let pair = key_pair.clone();
+                        row()
+                            .h(28.0)
+                            .px(8.0)
+                            .radius(6.0)
+                            .fill(p.layer2.alpha(0.45))
+                            .center_y()
+                            .child(
+                                opencode_ui::style::field(edit, UI)
+                                    .key(format!("plugin-setting-input-{sanitized}"))
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .color(p.text)
+                                    .caret(p.text, p.selection)
+                                    .placeholder(row_def.placeholder.clone(), p.faint)
+                                    .on_edit_opt(move |s: &mut State| s.plugins.setting_forms.get_mut(&pair)),
+                            )
+                    }
+                };
+                let title = if row_def.label.is_empty() {
+                    row_def.id.clone()
+                } else {
+                    row_def.label.clone()
+                };
+                let description = if row_def.description.is_empty() {
+                    format!("{} · {}", entry.name, row_def.id)
+                } else {
+                    format!("{} · {}", entry.name, row_def.description)
+                };
+                setting_rows.push(crate::settings::setting(
+                    p,
+                    &format!("plugin-setting-{sanitized}"),
+                    &title,
+                    &description,
+                    control,
+                ));
+            }
+        }
+    }
 
     let mcp_actions = vec![
         ghost(p, "ext-mcp-add", &t("Add server…"), |s, _tx| open_editor(s, None)),
@@ -1092,6 +1299,15 @@ pub fn view(state: &State, p: &Pal) -> El {
             .child(section_card(p, state, "plugins", plugin_rows));
     } else {
         page = page.child(section_head(state, p, "plugins", "Plugins", visible_plugins, plugin_actions.clone()));
+    }
+    if setting_count > 0 {
+        if !state.ext.collapsed.contains("plugin-settings") {
+            page = page
+                .child(section_head(state, p, "plugin-settings", "Plugin settings", setting_count, Vec::new()))
+                .child(section_card(p, state, "plugin-settings", setting_rows));
+        } else {
+            page = page.child(section_head(state, p, "plugin-settings", "Plugin settings", setting_count, Vec::new()));
+        }
     }
     page
 }

@@ -4,6 +4,7 @@ import json
 import sys
 
 items = [{"id": "1", "title": "Try pi-rune plugins", "done": False}]
+settings = {"show_done": True, "heading": "Session todos", "density": "cozy"}
 
 
 def send(message):
@@ -13,7 +14,8 @@ def send(message):
 
 def render():
     rows = []
-    for item in items:
+    visible = [item for item in items if settings.get("show_done", True) or not item["done"]]
+    for item in visible:
         rows.append({
             "type": "list",
             "key": "item-" + item["id"],
@@ -32,7 +34,7 @@ def render():
             "type": "col",
             "gap": 10,
             "children": [
-                {"type": "text", "text": "Session todos", "tone": "text"},
+                {"type": "text", "text": str(settings.get("heading") or "Session todos"), "tone": "text"},
                 {"type": "col", "gap": 4, "children": rows},
                 {"type": "row", "gap": 6, "children": [
                     {"type": "input", "key": "new", "placeholder": "New task…"},
@@ -50,6 +52,9 @@ for line in sys.stdin:
         continue
     kind = message.get("type")
     if kind == "init":
+        incoming = message.get("settings") or {}
+        if isinstance(incoming, dict):
+            settings.update(incoming)
         send({"type": "ready", "version": "0.1.0"})
         items = []
         send({"type": "command", "method": "storage.get", "key": "items", "id": "boot"})
@@ -60,7 +65,12 @@ for line in sys.stdin:
         elif not items:
             items = [{"id": "1", "title": "Try pi-rune plugins", "done": False}]
         render()
-    elif kind == "event" and message.get("name") == "palette.action":
+    elif kind == "event" and message.get("name") in ("palette.action", "shortcut"):
+        render()
+    elif kind == "event" and message.get("name") == "settings.changed":
+        values = message.get("values") or {}
+        if isinstance(values, dict):
+            settings.update(values)
         render()
     elif kind == "event" and message.get("name") == "panel.action":
         action = message.get("action")

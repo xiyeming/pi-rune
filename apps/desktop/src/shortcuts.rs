@@ -101,7 +101,7 @@ pub fn display(spec: &str) -> String {
     parts.join("+")
 }
 
-/// The effective binding for an action (override or default).
+/// The effective binding for a built-in action (override or default).
 pub fn binding(prefs: &Prefs, id: &str) -> String {
     prefs
         .shortcuts
@@ -110,8 +110,39 @@ pub fn binding(prefs: &Prefs, id: &str) -> String {
         .unwrap_or_else(|| action(id).map(|action| action.default).unwrap_or("").to_owned())
 }
 
-pub fn matches(prefs: &Prefs, ev: &KeyEvent, id: &str) -> bool {
-    let Some(binding) = parse(&binding(prefs, id)) else {
+pub fn plugin_shortcut_key(plugin_id: &str, action_id: &str) -> String {
+    format!("plugin:{plugin_id}:{action_id}")
+}
+
+/// Default for either a built-in action id or a `plugin:<plugin>:<action>` key.
+pub fn default_for_state(state: &State, id: &str) -> Option<String> {
+    if let Some(action) = action(id) {
+        return Some(action.default.to_owned());
+    }
+    let rest = id.strip_prefix("plugin:")?;
+    let (plugin_id, action_id) = rest.split_once(':')?;
+    let entry = state.plugins.entries.iter().find(|entry| entry.id == plugin_id)?;
+    let manifest = entry.manifest.as_ref()?;
+    manifest
+        .contributes
+        .shortcuts
+        .iter()
+        .find(|shortcut| shortcut.id == action_id)
+        .map(|shortcut| shortcut.default.clone())
+}
+
+pub fn binding_for(state: &State, id: &str) -> String {
+    state
+        .prefs
+        .shortcuts
+        .get(id)
+        .cloned()
+        .or_else(|| default_for_state(state, id))
+        .unwrap_or_default()
+}
+
+pub fn binding_matches(ev: &KeyEvent, spec: &str) -> bool {
+    let Some(binding) = parse(spec) else {
         return false;
     };
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
@@ -126,6 +157,10 @@ pub fn matches(prefs: &Prefs, ev: &KeyEvent, id: &str) -> bool {
         }
         _ => false,
     }
+}
+
+pub fn matches(prefs: &Prefs, ev: &KeyEvent, id: &str) -> bool {
+    binding_matches(ev, &binding(prefs, id))
 }
 
 /// Builds a canonical binding from a recorded press, or `None` for an unusable chord.
@@ -156,8 +191,7 @@ pub fn from_event(ev: &KeyEvent) -> Option<String> {
     Some(parts.join("+"))
 }
 
-fn set_raw(prefs: &mut Prefs, id: &str, spec: &str) {
-    let default = action(id).map(|action| action.default).unwrap_or("");
+fn set_raw(prefs: &mut Prefs, id: &str, spec: &str, default: &str) {
     if spec == default {
         prefs.shortcuts.remove(id);
     } else {
@@ -165,26 +199,72 @@ fn set_raw(prefs: &mut Prefs, id: &str, spec: &str) {
     }
 }
 
-/// Applies a binding to `prefs`; if another action already holds it, the two swap.
+/// Applies a binding to `prefs` for a built-in action (used by unit tests; plugin keys go through `assign`).
 pub fn apply_binding(prefs: &mut Prefs, id: &str, spec: &str) {
+    let default = action(id).map(|action| action.default).unwrap_or("");
+    apply_binding_with_default(prefs, id, spec, default, &[]);
+}
+
+fn apply_binding_with_default(
+    prefs: &mut Prefs,
+    id: &str,
+    spec: &str,
+    default: &str,
+    plugin_shortcuts: &[(String, String)],
+) {
     if parse(spec).is_none() {
         return;
     }
-    let old = binding(prefs, id);
+    let old = prefs
+        .shortcuts
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| default.to_owned());
+    // A built-in owner of the chord swaps with this action.
     if let Some(other) = ACTIONS
         .iter()
         .find(|other| other.id != id && binding(prefs, other.id) == spec)
     {
         let other_id = other.id;
-        set_raw(prefs, other_id, &old);
+        let other_default = other.default;
+        set_raw(prefs, other_id, &old, other_default);
     }
-    set_raw(prefs, id, spec);
+    // A plugin shortcut owner also swaps (explicit key + default).
+    for (other_id, other_default) in plugin_shortcuts {
+        if other_id != id && binding_for_key(prefs, other_id, other_default) == spec {
+            set_raw(prefs, other_id, &old, other_default);
+        }
+    }
+    set_raw(prefs, id, spec, default);
 }
 
-/// Assigns a recorded binding and persists it.
+fn binding_for_key(prefs: &Prefs, key: &str, default: &str) -> String {
+    prefs.shortcuts.get(key).cloned().unwrap_or_else(|| default.to_owned())
+}
+
+/// Assigns a recorded binding (built-in or plugin shortcut) and persists it.
 pub fn assign(state: &mut State, id: &str, spec: &str) {
     state.shortcut_recording = None;
-    apply_binding(&mut state.prefs, id, spec);
+    let default = default_for_state(state, id).unwrap_or_default();
+    let plugins: Vec<(String, String)> = state
+        .plugins
+        .entries
+        .iter()
+        .filter_map(|entry| entry.manifest.as_ref().map(|m| (entry.id.clone(), m)))
+        .flat_map(|(id, manifest)| {
+            manifest
+                .contributes
+                .shortcuts
+                .iter()
+                .map(move |shortcut| {
+                    (
+                        plugin_shortcut_key(&id, &shortcut.id),
+                        shortcut.default.clone(),
+                    )
+                })
+        })
+        .collect();
+    apply_binding_with_default(&mut state.prefs, id, spec, &default, &plugins);
     crate::settings::save_prefs(state);
     state.touch_chrome();
 }

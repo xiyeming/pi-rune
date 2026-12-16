@@ -310,6 +310,7 @@ pub fn run(dir: Option<PathBuf>) {
         }),
         ("settings-extensions", |s| {
             projects_scene(s);
+            crate::plugins::scene_demo(s);
             let cwd = std::env::current_dir().unwrap_or_default();
             let ext_path = cwd.join("apps/desktop/src/lib.rs").display().to_string();
             let skill_path = cwd.join("README.md").display().to_string();

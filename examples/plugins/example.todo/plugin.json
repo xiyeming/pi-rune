@@ -5,16 +5,86 @@
   "version": "0.1.0",
   "description": "A minimal todo list panel for pi-rune plugins.",
   "author": "pi-rune",
-  "main": { "command": ["python3", "main.py"] },
-  "permissions": ["notify", "storage", "panel.right", "state.read"],
+  "main": {
+    "command": [
+      "python3",
+      "main.py"
+    ]
+  },
+  "permissions": [
+    "notify",
+    "storage",
+    "panel.right",
+    "state.read",
+    "fs.read:<project>",
+    "net.fetch:api.github.com"
+  ],
   "contributes": {
     "palette": [
-      { "id": "todo.open", "title": "Open Todo panel", "note": "Track session todos", "keywords": "todo task list", "panel": "todo" }
+      {
+        "id": "todo.open",
+        "title": "Open Todo panel",
+        "note": "Track session todos",
+        "keywords": "todo task list",
+        "panel": "todo"
+      }
     ],
     "panels": {
       "right": [
-        { "id": "todo", "title": "Todo", "icon": "checklist" }
+        {
+          "id": "todo",
+          "title": "Todo",
+          "icon": "checklist"
+        }
       ]
-    }
+    },
+    "shortcuts": [
+      {
+        "id": "todo.toggle",
+        "label": "Open Todo panel",
+        "description": "Show the Todo side panel",
+        "default": "ctrl+alt+t",
+        "panel": "todo"
+      }
+    ],
+    "settings": [
+      {
+        "page": "extensions",
+        "title": "Todo",
+        "rows": [
+          {
+            "type": "switch",
+            "id": "show_done",
+            "label": "Show completed tasks",
+            "description": "Hide finished todos from the panel",
+            "default": true
+          },
+          {
+            "type": "input",
+            "id": "heading",
+            "label": "Heading text",
+            "description": "Title shown above the list",
+            "default": "Session todos",
+            "placeholder": "Heading"
+          },
+          {
+            "type": "select",
+            "id": "density",
+            "label": "Density",
+            "options": [
+              {
+                "value": "cozy",
+                "label": "Cozy"
+              },
+              {
+                "value": "compact",
+                "label": "Compact"
+              }
+            ],
+            "default": "cozy"
+          }
+        ]
+      }
+    ]
   }
 }

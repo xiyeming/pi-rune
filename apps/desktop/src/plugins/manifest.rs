@@ -33,6 +33,55 @@ pub struct Contributions {
     pub palette: Vec<PaletteItem>,
     #[serde(default)]
     pub panels: Panels,
+    #[serde(default)]
+    pub settings: Vec<SettingsGroup>,
+    #[serde(default)]
+    pub shortcuts: Vec<ShortcutContribution>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SettingsGroup {
+    #[serde(default)]
+    pub page: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub rows: Vec<SettingRow>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SelectOption {
+    pub value: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SettingRow {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub default: serde_json::Value,
+    #[serde(default)]
+    pub placeholder: String,
+    #[serde(default)]
+    pub options: Vec<SelectOption>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ShortcutContribution {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    pub default: String,
+    #[serde(default)]
+    pub panel: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -110,6 +159,27 @@ pub fn validate(manifest: &Manifest) -> Result<(), String> {
             return Err(format!("duplicate or empty panel id {:?}", panel.id));
         }
     }
+    let mut setting_ids = std::collections::HashSet::new();
+    for group in &manifest.contributes.settings {
+        let _ = &group.page;
+        for row in &group.rows {
+            if !matches!(row.kind.as_str(), "switch" | "input" | "select") {
+                return Err(format!("unknown setting row type {:?}", row.kind));
+            }
+            if row.id.trim().is_empty() || !setting_ids.insert(row.id.as_str()) {
+                return Err(format!("duplicate or empty setting id {:?}", row.id));
+            }
+        }
+    }
+    let mut shortcut_ids = std::collections::HashSet::new();
+    for shortcut in &manifest.contributes.shortcuts {
+        if shortcut.id.trim().is_empty() || !shortcut_ids.insert(shortcut.id.as_str()) {
+            return Err(format!("duplicate or empty shortcut id {:?}", shortcut.id));
+        }
+        if crate::shortcuts::parse(&shortcut.default).is_none() {
+            return Err(format!("invalid shortcut chord {:?}", shortcut.default));
+        }
+    }
     Ok(())
 }
 
@@ -153,6 +223,26 @@ mod tests {
         assert_eq!(manifest.id, "example.todo");
         assert_eq!(manifest.contributes.panels.right.len(), 1);
         assert_eq!(manifest.contributes.palette[0].panel.as_deref(), Some("todo"));
+    }
+
+    #[test]
+    fn accepts_settings_and_shortcut_contributions() {
+        let raw = r#"{
+            "api": "1", "id": "demo.ext", "name": "Demo",
+            "main": { "command": ["python3", "main.py"] },
+            "permissions": ["notify"],
+            "contributes": {
+                "settings": [{ "page": "extensions", "title": "Demo", "rows": [
+                    { "type": "switch", "id": "show", "label": "Show", "default": true },
+                    { "type": "select", "id": "mode", "options": [{"value": "a", "label": "A"}] }
+                ]}],
+                "shortcuts": [{ "id": "demo.open", "label": "Open demo", "default": "ctrl+alt+d", "panel": "main" }]
+            }
+        }"#;
+        let manifest = parse(raw).expect("valid");
+        assert_eq!(manifest.contributes.settings[0].rows.len(), 2);
+        assert_eq!(manifest.contributes.shortcuts[0].default, "ctrl+alt+d");
+        assert!(parse(&raw.replace("ctrl+alt+d", "d")).is_err(), "modifier required");
     }
 
     #[test]

@@ -5,12 +5,12 @@ pub mod manifest;
 pub mod supervisor;
 pub mod ui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use opencode_ui::palette::Pal;
 use opencode_ui::style::UI;
-use rune::{El, TextEdit, Tx, col, text};
+use rune::{El, TextEdit, Tx, col, row, text};
 use serde_json::{Value, json};
 
 use crate::state::State;
@@ -39,6 +39,34 @@ pub struct PanelState {
     pub strings: std::collections::BTreeMap<String, String>,
 }
 
+pub struct PluginDialog {
+    pub plugin_id: String,
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub options: Vec<(String, String)>,
+    pub placeholder: String,
+    pub edit: TextEdit,
+    pub selected: usize,
+}
+
+impl Default for PluginDialog {
+    fn default() -> Self {
+        Self {
+            plugin_id: String::new(),
+            id: String::new(),
+            kind: "confirm".into(),
+            title: String::new(),
+            body: String::new(),
+            options: Vec::new(),
+            placeholder: String::new(),
+            edit: TextEdit::default(),
+            selected: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct PluginsState {
     pub discovered: bool,
@@ -51,6 +79,14 @@ pub struct PluginsState {
     pub simulated: std::collections::BTreeSet<String>,
     pub last_cwd: Option<String>,
     pub last_session: Option<String>,
+    /// Plugin settings contributions: loaded flags, values, and input editors.
+    pub settings_loaded: std::collections::BTreeSet<String>,
+    pub settings_values: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>,
+    pub setting_forms: std::collections::BTreeMap<(String, String), TextEdit>,
+    pub dialog: Option<PluginDialog>,
+    /// Async host responses (network fetch) delivered back to plugins on the UI thread.
+    pub host_tx: Option<std::sync::mpsc::Sender<(String, Value)>>,
+    pub host_rx: Option<std::sync::mpsc::Receiver<(String, Value)>>,
 }
 
 pub fn panel_key(plugin_id: &str, panel_id: &str) -> String {
@@ -107,6 +143,162 @@ pub fn ensure_discovered(state: &mut State) {
             .then(a.id.cmp(&b.id))
     });
     state.plugins.entries = plugins;
+    ensure_all_settings(state);
+}
+
+pub fn ensure_all_settings(state: &mut State) {
+    let ids: Vec<String> = state.plugins.entries.iter().map(|entry| entry.id.clone()).collect();
+    for id in ids {
+        ensure_plugin_settings(state, &id);
+    }
+}
+
+fn settings_file(plugin_id: &str) -> PathBuf {
+    crate::projects::config_dir()
+        .join("plugins-data")
+        .join(plugin_id)
+        .join("settings.json")
+}
+
+fn read_settings_file(plugin_id: &str) -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(settings_file(plugin_id))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_settings_file(plugin_id: &str, values: &std::collections::BTreeMap<String, Value>) -> Result<(), String> {
+    let path = settings_file(plugin_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.pi-rune.tmp");
+    let text = serde_json::to_string_pretty(values).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+pub fn ensure_plugin_settings(state: &mut State, plugin_id: &str) {
+    if state.plugins.settings_loaded.contains(plugin_id) {
+        return;
+    }
+    state.plugins.settings_loaded.insert(plugin_id.to_owned());
+    let Some(entry) = state.plugins.entries.iter().find(|entry| entry.id == plugin_id) else {
+        return;
+    };
+    let Some(manifest) = entry.manifest.as_ref() else { return };
+    let stored = read_settings_file(plugin_id);
+    let mut values = std::collections::BTreeMap::new();
+    let mut forms = std::collections::BTreeMap::new();
+    for group in &manifest.contributes.settings {
+        for row in &group.rows {
+            let value = stored
+                .get(&row.id)
+                .cloned()
+                .unwrap_or_else(|| row.default.clone());
+            let value = match row.kind.as_str() {
+                "switch" => json!(value.as_bool().unwrap_or(false)),
+                "input" => json!(value.as_str().unwrap_or("")),
+                "select" => {
+                    let fallback = row
+                        .options
+                        .first()
+                        .map(|option| option.value.clone())
+                        .unwrap_or_default();
+                    let current = value.as_str().unwrap_or(&fallback);
+                    let valid = row.options.iter().any(|option| option.value == current);
+                    json!(if valid { current.to_owned() } else { fallback })
+                }
+                _ => value,
+            };
+            if row.kind == "input" {
+                forms.insert(
+                    (plugin_id.to_owned(), row.id.clone()),
+                    TextEdit::new(value.as_str().unwrap_or("")),
+                );
+            }
+            values.insert(row.id.clone(), value);
+        }
+    }
+    state.plugins.settings_values.insert(plugin_id.to_owned(), values);
+    state.plugins.setting_forms.extend(forms);
+}
+
+pub fn setting_value(state: &State, plugin_id: &str, row_id: &str) -> Option<Value> {
+    state
+        .plugins
+        .settings_values
+        .get(plugin_id)
+        .and_then(|map| map.get(row_id))
+        .cloned()
+}
+
+pub fn set_setting_value(state: &mut State, plugin_id: &str, row_id: &str, value: Value) {
+    ensure_plugin_settings(state, plugin_id);
+    if let Some(map) = state.plugins.settings_values.get_mut(plugin_id) {
+        map.insert(row_id.to_owned(), value);
+        if let Some(forms) = state
+            .plugins
+            .setting_forms
+            .get_mut(&(plugin_id.to_owned(), row_id.to_owned()))
+            && let Some(text_value) = map.get(row_id).and_then(Value::as_str)
+        {
+            forms.text = text_value.to_owned();
+        }
+        if let Some(values) = state.plugins.settings_values.get(plugin_id).cloned() {
+            if let Err(err) = write_settings_file(plugin_id, &values) {
+                state.note_fault(format!("plugin {plugin_id}: settings: {err}"), None);
+            }
+            send_to(
+                state,
+                plugin_id,
+                &json!({"type": "event", "name": "settings.changed", "values": values}),
+            );
+        }
+    }
+    state.touch_chrome();
+}
+
+fn sync_setting_inputs(state: &mut State) -> bool {
+    let mut changed = false;
+    let ids: Vec<String> = state.plugins.settings_values.keys().cloned().collect();
+    for plugin_id in ids {
+        let Some(entry) = state.plugins.entries.iter().find(|entry| entry.id == plugin_id).cloned() else { continue };
+        let Some(manifest) = entry.manifest.as_ref() else { continue };
+        let mut values = state.plugins.settings_values.get(&plugin_id).cloned().unwrap_or_default();
+        let mut dirty = false;
+        for group in &manifest.contributes.settings {
+            for row in &group.rows {
+                if row.kind != "input" {
+                    continue;
+                }
+                if let Some(edit) = state.plugins.setting_forms.get(&(plugin_id.clone(), row.id.clone())) {
+                    let current = edit.text.clone();
+                    let stored = values.get(&row.id).and_then(Value::as_str).unwrap_or("");
+                    if stored != current {
+                        values.insert(row.id.clone(), json!(current));
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        if dirty {
+            if let Some(slot) = state.plugins.settings_values.get_mut(&plugin_id) {
+                *slot = values.clone();
+            }
+            if let Err(err) = write_settings_file(&plugin_id, &values) {
+                state.note_fault(format!("plugin {plugin_id}: settings: {err}"), None);
+            }
+            send_to(
+                state,
+                &plugin_id,
+                &json!({"type": "event", "name": "settings.changed", "values": values}),
+            );
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn is_enabled(state: &State, id: &str) -> bool {
@@ -161,6 +353,7 @@ pub fn start_plugin(state: &mut State, id: &str) {
     let waker = state.pi_waker.clone();
     match PluginProcess::spawn(&manifest, &entry.dir, waker) {
         Ok(process) => {
+            ensure_plugin_settings(state, id);
             let init = json!({
                 "type": "init",
                 "api": manifest.api,
@@ -171,6 +364,7 @@ pub fn start_plugin(state: &mut State, id: &str) {
                 "permissions": manifest.permissions,
                 "session_id": state.identity.session_id,
                 "session_file": state.identity.session_file,
+                "settings": state.plugins.settings_values.get(id).cloned().unwrap_or_default(),
             });
             if let Err(err) = process.send(&init) {
                 state.plugins.runtime_errors.insert(id.to_owned(), err.clone());
@@ -399,6 +593,122 @@ pub fn send_change(state: &mut State, key: &str, field: &str, value: Value) {
     );
 }
 
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads a candidate plugin folder and reports its manifest id and whether it would replace one.
+pub fn preview_install(source: &Path) -> Result<(String, bool), String> {
+    let raw = std::fs::read_to_string(source.join("plugin.json"))
+        .map_err(|e| format!("plugin.json: {e}"))?;
+    let manifest = manifest::parse(&raw)?;
+    let dest = crate::projects::config_dir().join("plugins").join(&manifest.id);
+    Ok((manifest.id, dest.exists()))
+}
+
+pub fn install_from_folder(state: &mut State, source: &Path, replace: bool) -> Result<String, String> {
+    let raw = std::fs::read_to_string(source.join("plugin.json"))
+        .map_err(|e| format!("plugin.json: {e}"))?;
+    let manifest = manifest::parse(&raw)?;
+    let dest = crate::projects::config_dir().join("plugins").join(&manifest.id);
+    if dest.exists() {
+        if !replace {
+            return Err(format!("plugin {} is already installed", manifest.id));
+        }
+        std::fs::remove_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    copy_dir_all(source, &dest)?;
+    refresh_plugins(state);
+    Ok(manifest.id)
+}
+
+pub fn uninstall_plugin(state: &mut State, id: &str, dir: &Path) -> Result<(), String> {
+    let base = crate::projects::config_dir().join("plugins");
+    let canon_base = normalize_path(&base);
+    let canon_dir = normalize_path(dir);
+    if !canon_dir.starts_with(&canon_base) || canon_dir == canon_base {
+        return Err("refusing to remove a directory outside the plugins folder".to_owned());
+    }
+    stop_plugin(state, id);
+    std::fs::remove_dir_all(&canon_dir).map_err(|e| format!("{}: {e}", canon_dir.display()))?;
+    state.plugins.entries.retain(|entry| entry.id != id);
+    state.plugins.runtime_errors.remove(id);
+    state.plugins.settings_loaded.remove(id);
+    state.plugins.settings_values.remove(id);
+    state
+        .plugins
+        .setting_forms
+        .retain(|(plugin, _), _| plugin != id);
+    state.touch_chrome();
+    Ok(())
+}
+
+/// Stops everything, re-scans `plugins/`, and lets the next poll start enabled plugins again.
+pub fn refresh_plugins(state: &mut State) {
+    let ids: Vec<String> = state.plugins.processes.keys().cloned().collect();
+    for id in ids {
+        stop_plugin(state, &id);
+    }
+    state.plugins.entries.clear();
+    state.plugins.discovered = false;
+    state.plugins.settings_loaded.clear();
+    state.plugins.settings_values.clear();
+    state.plugins.setting_forms.clear();
+    state.plugins.panels.clear();
+    state.plugins.simulated.clear();
+    state.git_panel.plugin_tab = None;
+    ensure_discovered(state);
+    state.touch_chrome();
+}
+
+/// Checks enabled plugin shortcut contributions against a key event; returns true when handled.
+pub fn shortcut_pressed(state: &mut State, ev: &rune::KeyEvent) -> bool {
+    let mut hits: Vec<(String, String, Option<String>)> = Vec::new();
+    for entry in &state.plugins.entries {
+        if !is_enabled(state, &entry.id) {
+            continue;
+        }
+        let Some(manifest) = &entry.manifest else { continue };
+        for shortcut in &manifest.contributes.shortcuts {
+            let key = crate::shortcuts::plugin_shortcut_key(&entry.id, &shortcut.id);
+            let spec = crate::shortcuts::binding_for(state, &key);
+            if crate::shortcuts::binding_matches(ev, &spec) {
+                hits.push((entry.id.clone(), shortcut.id.clone(), shortcut.panel.clone()));
+            }
+        }
+    }
+    let Some((plugin_id, action_id, panel)) = hits.into_iter().next() else {
+        return false;
+    };
+    if let Some(panel_id) = panel {
+        let key = panel_key(&plugin_id, &panel_id);
+        state.git_panel.open = true;
+        state.git_panel.plugin_tab = Some(key);
+    }
+    send_to(
+        state,
+        &plugin_id,
+        &json!({"type": "event", "name": "shortcut", "id": action_id}),
+    );
+    state.touch_chrome();
+    true
+}
+
 /// Installs or replaces a panel's tree (used by `render` messages and scene/test helpers).
 pub fn set_panel_tree(state: &mut State, plugin_id: &str, panel_id: &str, title: &str, tree: Value) {
     let key = panel_key(plugin_id, panel_id);
@@ -499,6 +809,355 @@ fn write_storage(plugin_id: &str, value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+fn dialog_answer(state: &mut State, result: Value) -> bool {
+    let Some(dialog) = state.plugins.dialog.take() else {
+        return false;
+    };
+    let mut message = json!({"type": "event", "name": "dialog.result", "id": dialog.id});
+    if let Value::Object(map) = result {
+        for (key, value) in map {
+            message[key] = value;
+        }
+    }
+    send_to(state, &dialog.plugin_id, &message);
+    state.touch_chrome();
+    true
+}
+
+/// Keyboard handling for the plugin dialog layer (Escape cancels, Enter confirms, arrows move).
+pub fn keys(state: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+    let Some(kind) = state.plugins.dialog.as_ref().map(|dialog| dialog.kind.clone()) else {
+        return false;
+    };
+    match ev.key {
+        rune::Key::Escape => {
+            dialog_answer(state, json!({"cancelled": true}));
+            true
+        }
+        rune::Key::Up if kind == "select" => {
+            if let Some(dialog) = state.plugins.dialog.as_mut() {
+                let len = dialog.options.len();
+                if len > 0 {
+                    dialog.selected = dialog.selected.checked_sub(1).unwrap_or(len - 1);
+                }
+            }
+            state.touch_chrome();
+            true
+        }
+        rune::Key::Down if kind == "select" => {
+            if let Some(dialog) = state.plugins.dialog.as_mut() {
+                let len = dialog.options.len();
+                if len > 0 {
+                    dialog.selected = (dialog.selected + 1) % len;
+                }
+            }
+            state.touch_chrome();
+            true
+        }
+        rune::Key::Enter => match kind.as_str() {
+            "confirm" => {
+                dialog_answer(state, json!({"value": true}));
+                true
+            }
+            "select" => {
+                let value = state
+                    .plugins
+                    .dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.options.get(dialog.selected).map(|(value, _)| value.clone()))
+                    .unwrap_or_default();
+                dialog_answer(state, json!({"value": value}));
+                true
+            }
+            "editor" if !(ev.mods.ctrl || ev.mods.cmd) => false,
+            "input" | "editor" => {
+                let value = state
+                    .plugins
+                    .dialog
+                    .as_ref()
+                    .map(|dialog| dialog.edit.text.clone())
+                    .unwrap_or_default();
+                dialog_answer(state, json!({"value": value}));
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Draws the plugin dialog (confirm / select / input / editor) over the window.
+pub fn dialog_layer(state: &State, cx: &mut rune::Cx<State>) -> Option<El> {
+    use opencode_ui::widgets::{BODY, DialogKind, Fit, button, dialog_card, sized_modal};
+    let dialog = state.plugins.dialog.as_ref()?;
+    let pal = crate::view::palette();
+    let p: &Pal = &pal;
+    let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
+    let mut body = col()
+        .key("plugin-dialog-body")
+        .w_full()
+        .padding(18.0)
+        .gap(10.0)
+        .child(
+            text(dialog.title.clone())
+                .font(opencode_ui::dialog::TITLE)
+                .color(p.text)
+                .wrap()
+                .w_full(),
+        );
+    if !dialog.body.is_empty() {
+        body = body.child(
+            text(dialog.body.clone())
+                .font(UI)
+                .color(p.muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+    match dialog.kind.as_str() {
+        "select" => {
+            for (index, (value, label)) in dialog.options.iter().enumerate() {
+                let on = index == dialog.selected;
+                let value_for_press = value.clone();
+                body = body.child(
+                    row()
+                        .key(format!("plugin-dialog-option-{index}"))
+                        .role("button")
+                        .label(label.clone())
+                        .w_full()
+                        .h(32.0)
+                        .px(10.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(if on { p.row_active.alpha(0.45) } else { rune::Color::TRANSPARENT })
+                        .hover(p.hover.alpha(0.45))
+                        .hit()
+                        .on_press(move |s: &mut State, _tx: &mut Tx| {
+                            dialog_answer(s, json!({"value": value_for_press.clone()}));
+                        })
+                        .child(text(label.clone()).font(UI).color(p.text)),
+                );
+            }
+        }
+        "input" => {
+            let field = opencode_ui::style::field(&dialog.edit, BODY)
+                .key("plugin-dialog-input")
+                .w_full()
+                .color(p.text)
+                .caret(p.text, p.selection)
+                .placeholder(dialog.placeholder.clone(), p.faint)
+                .on_edit_opt(|s: &mut State| s.plugins.dialog.as_mut().map(|d| &mut d.edit))
+                .on_submit(|s: &mut State, _tx: &mut Tx| {
+                    let value = s
+                        .plugins
+                        .dialog
+                        .as_ref()
+                        .map(|d| d.edit.text.clone())
+                        .unwrap_or_default();
+                    dialog_answer(s, json!({"value": value}));
+                });
+            body = body.child(
+                col()
+                    .w_full()
+                    .radius(6.0)
+                    .fill(p.layer2.alpha(0.45))
+                    .border(1.0, p.border)
+                    .px(8.0)
+                    .py(6.0)
+                    .child(field),
+            );
+        }
+        "editor" => {
+            let field = opencode_ui::style::field(&dialog.edit, BODY)
+                .key("plugin-dialog-input")
+                .w_full()
+                .min_h(90.0)
+                .return_inserts_newline(true)
+                .wrap()
+                .wrap_anywhere()
+                .color(p.text)
+                .caret(p.text, p.selection)
+                .placeholder(dialog.placeholder.clone(), p.faint)
+                .on_edit_opt(|s: &mut State| s.plugins.dialog.as_mut().map(|d| &mut d.edit));
+            body = body.child(
+                col()
+                    .w_full()
+                    .radius(6.0)
+                    .fill(p.layer2.alpha(0.45))
+                    .border(1.0, p.border)
+                    .px(8.0)
+                    .py(6.0)
+                    .max_h(200.0)
+                    .scroll(rune::ScrollSpec { stick_bottom: false })
+                    .child(field),
+            );
+        }
+        _ => {}
+    }
+    let mut footer = row().key("plugin-dialog-foot").w_full().gap(8.0).justify_end();
+    footer = footer.child(
+        button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost)
+            .on_press(|s: &mut State| {
+                dialog_answer(s, json!({"cancelled": true}));
+            })
+            .build(&opencode_ui::palette::kit(p)),
+    );
+    if dialog.kind != "select" {
+        footer = footer.child(
+            button(crate::i18n::t("Confirm"), rune_kit::ButtonVariant::Contrast)
+                .on_press(|s: &mut State| {
+                    let value = match s.plugins.dialog.as_ref().map(|d| d.kind.as_str()) {
+                        Some("input") | Some("editor") => {
+                            let text_value = s
+                                .plugins
+                                .dialog
+                                .as_ref()
+                                .map(|d| d.edit.text.clone())
+                                .unwrap_or_default();
+                            json!(text_value)
+                        }
+                        _ => json!(true),
+                    };
+                    dialog_answer(s, json!({"value": value}));
+                })
+                .build(&opencode_ui::palette::kit(p)),
+        );
+    }
+    body = body.child(footer);
+    let card = dialog_card(p, DialogKind::Form)
+        .key("plugin-dialog-card")
+        .w(440.0)
+        .border(1.0, p.border)
+        .modal_tx(true, |s: &mut State, _tx: &mut Tx| {
+            dialog_answer(s, json!({"cancelled": true}));
+        })
+        .child(body);
+    let children = sized_modal("plugin-dialog-modal", p, opencode_ui::dialog::DialogSize::Normal, Fit::Content, win, card);
+    Some(
+        col()
+            .key("plugin-dialog-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .children(children),
+    )
+}
+
+fn ensure_host_channel(state: &mut State) {
+    if state.plugins.host_rx.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.plugins.host_tx = Some(tx);
+        state.plugins.host_rx = Some(rx);
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+fn expand_template(state: &State, raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home_dir().join(rest);
+    }
+    if raw == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("<project>") {
+        let base = state.cwd.clone().map(PathBuf::from).unwrap_or_default();
+        return base.join(rest.trim_start_matches('/'));
+    }
+    let path = PathBuf::from(raw);
+    if path.is_relative()
+        && let Some(cwd) = state.cwd.as_deref()
+    {
+        return Path::new(cwd).join(path);
+    }
+    path
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(parent) = std::fs::canonicalize(parent)
+    {
+        return parent.join(name);
+    }
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn fs_allowed(state: &State, plugin_id: &str, op: &str, raw_path: &str) -> Result<PathBuf, String> {
+    let resolved = normalize_path(&expand_template(state, raw_path));
+    let manifest = state
+        .plugins
+        .entries
+        .iter()
+        .find(|entry| entry.id == plugin_id)
+        .and_then(|entry| entry.manifest.as_ref())
+        .ok_or_else(|| "unknown plugin".to_owned())?;
+    let prefix = format!("{op}:");
+    for permission in &manifest.permissions {
+        if let Some(root) = permission.strip_prefix(&prefix) {
+            let root = normalize_path(&expand_template(state, root));
+            if resolved.starts_with(&root) {
+                return Ok(resolved);
+            }
+        }
+    }
+    Err(format!("permission {op} not granted for {}", resolved.display()))
+}
+
+fn net_allowed(state: &State, plugin_id: &str, url: &str) -> bool {
+    let host = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next_back()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    let manifest = state
+        .plugins
+        .entries
+        .iter()
+        .find(|entry| entry.id == plugin_id)
+        .and_then(|entry| entry.manifest.as_ref());
+    let Some(manifest) = manifest else { return false };
+    manifest.permissions.iter().any(|permission| {
+        permission.strip_prefix("net.fetch:").is_some_and(|hosts| {
+            hosts.split(',').any(|allowed| {
+                let allowed = allowed.trim().to_ascii_lowercase();
+                allowed == "*"
+                    || allowed == host
+                    || allowed
+                        .strip_prefix("*.")
+                        .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
+            })
+        })
+    })
 }
 
 fn handle_line(state: &mut State, tx: &mut Tx, plugin_id: &str, line: &str) -> bool {
@@ -709,6 +1368,306 @@ fn handle_command(state: &mut State, tx: &mut Tx, plugin_id: &str, message: &Val
             }
             false
         }
+        "clipboard.read" => {
+            if !has_permission(state, plugin_id, "clipboard") {
+                return permission_error(state, plugin_id, method, "clipboard");
+            }
+            let plugin = plugin_id.to_owned();
+            let request_id = message.get("id").cloned();
+            tx.read_clipboard(move |s: &mut State, content: &rune::ClipboardContent, _tx: &mut Tx| {
+                let text = content.text();
+                let mut reply = json!({"type": "event", "name": "clipboard.value", "value": text});
+                if let Some(id) = &request_id {
+                    reply["id"] = id.clone();
+                }
+                send_to(s, &plugin, &reply);
+            });
+            false
+        }
+        "state.get" => {
+            if !has_permission(state, plugin_id, "state.read") {
+                return permission_error(state, plugin_id, method, "state.read");
+            }
+            let snapshot = json!({
+                "type": "event",
+                "name": "state.value",
+                "project": state.cwd,
+                "session_id": state.identity.session_id,
+                "session_file": state.identity.session_file,
+                "model": state.identity.model,
+                "thinking": state.identity.thinking,
+                "context_percent": state.identity.context_percent,
+                "cost": state.identity.cost,
+                "language": crate::i18n::active().id(),
+                "theme": state.prefs.theme.id(),
+            });
+            let mut reply = snapshot;
+            if let Some(id) = message.get("id") {
+                reply["id"] = id.clone();
+            }
+            send_to(state, plugin_id, &reply);
+            false
+        }
+        "dialog.confirm" | "dialog.select" | "dialog.input" | "dialog.editor" => {
+            if !has_permission(state, plugin_id, "notify") {
+                return permission_error(state, plugin_id, method, "notify");
+            }
+            let request_id = message.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            if request_id.is_empty() {
+                return false;
+            }
+            let options: Vec<(String, String)> = message
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            if let Some(value) = item.as_str() {
+                                Some((value.to_owned(), value.to_owned()))
+                            } else {
+                                let value = item.get("value").and_then(Value::as_str)?.to_owned();
+                                let label = item
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&value)
+                                    .to_owned();
+                                Some((value, label))
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let prefill = message
+                .get("prefill")
+                .and_then(Value::as_str)
+                .or_else(|| message.get("value").and_then(Value::as_str))
+                .unwrap_or("");
+            state.plugins.dialog = Some(PluginDialog {
+                plugin_id: plugin_id.to_owned(),
+                id: request_id,
+                kind: method.trim_start_matches("dialog.").to_owned(),
+                title: message.get("title").and_then(Value::as_str).unwrap_or("Plugin").to_owned(),
+                body: message
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| message.get("body").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_owned(),
+                options,
+                placeholder: message.get("placeholder").and_then(Value::as_str).unwrap_or("").to_owned(),
+                edit: TextEdit::new(prefill),
+                selected: 0,
+            });
+            state.touch_chrome();
+            true
+        }
+        "fs.read" | "fs.list" | "fs.write" => {
+            let op = match method {
+                "fs.read" => "fs.read",
+                "fs.list" => "fs.read",
+                _ => "fs.write",
+            };
+            let raw_path = message.get("path").and_then(Value::as_str).unwrap_or("");
+            let resolved = match fs_allowed(state, plugin_id, op, raw_path) {
+                Ok(path) => path,
+                Err(err) => {
+                    let mut reply = json!({"type": "error", "message": err});
+                    if let Some(id) = message.get("id") {
+                        reply["id"] = id.clone();
+                    }
+                    send_to(state, plugin_id, &reply);
+                    state.note_fault(format!("plugin {plugin_id}: {method}: permission denied"), None);
+                    return true;
+                }
+            };
+            let request_id = message.get("id").cloned();
+            let mut reply = json!({"type": "event", "name": "fs.value", "path": resolved.display().to_string()});
+            if let Some(id) = request_id {
+                reply["id"] = id;
+            }
+            match method {
+                "fs.read" => match std::fs::read(&resolved) {
+                    Ok(bytes) if bytes.len() <= 1024 * 1024 => {
+                        match String::from_utf8(bytes) {
+                            Ok(content) => reply["content"] = json!(content),
+                            Err(_) => reply["content"] = json!(String::from_utf8_lossy(&std::fs::read(&resolved).unwrap_or_default()).into_owned()),
+                        }
+                        reply["ok"] = json!(true);
+                    }
+                    Ok(_) => {
+                        reply["ok"] = json!(false);
+                        reply["error"] = json!("file is larger than 1 MiB");
+                    }
+                    Err(err) => {
+                        reply["ok"] = json!(false);
+                        reply["error"] = json!(err.to_string());
+                    }
+                },
+                "fs.list" => match std::fs::read_dir(&resolved) {
+                    Ok(dir) => {
+                        let entries: Vec<Value> = dir
+                            .flatten()
+                            .take(500)
+                            .map(|entry| {
+                                let path = entry.path();
+                                let is_dir = path.is_dir();
+                                json!({
+                                    "name": entry.file_name().to_string_lossy(),
+                                    "path": path.display().to_string(),
+                                    "dir": is_dir,
+                                })
+                            })
+                            .collect();
+                        reply["ok"] = json!(true);
+                        reply["entries"] = json!(entries);
+                    }
+                    Err(err) => {
+                        reply["ok"] = json!(false);
+                        reply["error"] = json!(err.to_string());
+                    }
+                },
+                _ => {
+                    let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+                    if content.len() > 1024 * 1024 {
+                        reply["ok"] = json!(false);
+                        reply["error"] = json!("content is larger than 1 MiB");
+                    } else {
+                        if let Some(parent) = resolved.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        match std::fs::write(&resolved, content.as_bytes()) {
+                            Ok(()) => reply["ok"] = json!(true),
+                            Err(err) => {
+                                reply["ok"] = json!(false);
+                                reply["error"] = json!(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            send_to(state, plugin_id, &reply);
+            false
+        }
+        "net.fetch" => {
+            let url = message.get("url").and_then(Value::as_str).unwrap_or("").to_owned();
+            if url.is_empty() {
+                return false;
+            }
+            if !net_allowed(state, plugin_id, &url) {
+                let mut reply = json!({"type": "error", "message": "permission denied for this host"});
+                if let Some(id) = message.get("id") {
+                    reply["id"] = id.clone();
+                }
+                send_to(state, plugin_id, &reply);
+                state.note_fault(format!("plugin {plugin_id}: net.fetch: permission denied"), None);
+                return true;
+            }
+            ensure_host_channel(state);
+            let Some(tx) = state.plugins.host_tx.clone() else { return false };
+            let plugin = plugin_id.to_owned();
+            let waker = state.pi_waker.clone();
+            let request_id = message.get("id").cloned();
+            let method_name = message
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let headers: Vec<(String, String)> = message
+                .get("headers")
+                .and_then(Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let body = message.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
+            std::thread::Builder::new()
+                .name("plugin-net".into())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    let agent = net_trust::build_agent(
+                        net_trust::agent_config()
+                            .timeout_global(Some(std::time::Duration::from_secs(10)))
+                            .http_status_as_error(false)
+                            .build(),
+                    );
+                    macro_rules! finish {
+                        ($request:expr) => {{
+                            match $request {
+                                Ok(mut response) => {
+                                    let status = response.status().as_u16();
+                                    let text_value = response
+                                        .body_mut()
+                                        .read_to_string()
+                                        .map(|mut body_text| {
+                                            if body_text.len() > 512 * 1024 {
+                                                let mut cut = 512 * 1024;
+                                                while !body_text.is_char_boundary(cut) {
+                                                    cut -= 1;
+                                                }
+                                                body_text.truncate(cut);
+                                            }
+                                            body_text
+                                        })
+                                        .unwrap_or_default();
+                                    (true, status, text_value, String::new())
+                                }
+                                Err(err) => (false, 0, String::new(), err.to_string()),
+                            }
+                        }};
+                    }
+                    let (ok, status, text_value, err_text) = match method_name.as_str() {
+                        "POST" => {
+                            let mut request = agent.post(&url);
+                            for (name, value) in &headers {
+                                request = request.header(name.as_str(), value.as_str());
+                            }
+                            finish!(request.send(body.as_bytes()))
+                        }
+                        "PUT" => {
+                            let mut request = agent.put(&url);
+                            for (name, value) in &headers {
+                                request = request.header(name.as_str(), value.as_str());
+                            }
+                            finish!(request.send(body.as_bytes()))
+                        }
+                        "DELETE" => {
+                            let mut request = agent.delete(&url);
+                            for (name, value) in &headers {
+                                request = request.header(name.as_str(), value.as_str());
+                            }
+                            finish!(request.call())
+                        }
+                        _ => {
+                            let mut request = agent.get(&url);
+                            for (name, value) in &headers {
+                                request = request.header(name.as_str(), value.as_str());
+                            }
+                            finish!(request.call())
+                        }
+                    };
+                    let mut reply = json!({"type": "event", "name": "net.value"});
+                    if let Some(id) = request_id {
+                        reply["id"] = id;
+                    }
+                    if ok {
+                        reply["ok"] = json!(true);
+                        reply["status"] = json!(status);
+                        reply["body"] = json!(text_value);
+                    } else {
+                        reply["ok"] = json!(false);
+                        reply["error"] = json!(err_text);
+                    }
+                    let _ = tx.send((plugin, reply));
+                    if let Some(wake) = waker {
+                        wake();
+                    }
+                })
+                .ok();
+            false
+        }
         _ => {
             send_to(
                 state,
@@ -756,6 +1715,26 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
             process.status = Status::Running;
         }
         restart_plugin(state, &id);
+        changed = true;
+    }
+    if sync_setting_inputs(state) {
+        changed = true;
+    }
+    ensure_host_channel(state);
+    let extras: Vec<(String, Value)> = state
+        .plugins
+        .host_rx
+        .as_ref()
+        .map(|rx| {
+            let mut out = Vec::new();
+            while let Ok(item) = rx.try_recv() {
+                out.push(item);
+            }
+            out
+        })
+        .unwrap_or_default();
+    for (plugin_id, message) in extras {
+        send_to(state, &plugin_id, &message);
         changed = true;
     }
     let ids: Vec<String> = state.plugins.processes.keys().cloned().collect();
@@ -846,7 +1825,13 @@ pub fn scene_demo(state: &mut State) {
             "permissions": ["notify", "storage", "panel.right", "state.read"],
             "contributes": {
                 "palette": [{ "id": "todo.open", "title": "Open Todo panel", "note": "Track session todos", "panel": "todo" }],
-                "panels": { "right": [{ "id": "todo", "title": "Todo" }] }
+                "panels": { "right": [{ "id": "todo", "title": "Todo" }] },
+                "shortcuts": [{ "id": "todo.toggle", "label": "Open Todo panel", "description": "Show the Todo side panel", "default": "ctrl+alt+t", "panel": "todo" }],
+                "settings": [{ "page": "extensions", "title": "Todo", "rows": [
+                    { "type": "switch", "id": "show_done", "label": "Show completed tasks", "description": "Hide finished todos from the panel", "default": true },
+                    { "type": "input", "id": "heading", "label": "Heading text", "description": "Title shown above the list", "default": "Session todos", "placeholder": "Heading" },
+                    { "type": "select", "id": "density", "label": "Density", "options": [{"value": "cozy", "label": "Cozy"}, {"value": "compact", "label": "Compact"}], "default": "cozy" }
+                ] }]
             }
         }"#,
     )
@@ -864,6 +1849,7 @@ pub fn scene_demo(state: &mut State) {
     }];
     state.prefs.plugins.insert("example.todo".into(), true);
     state.plugins.simulated.insert("example.todo".into());
+    ensure_plugin_settings(state, "example.todo");
     set_panel_tree(
         state,
         "example.todo",
@@ -898,6 +1884,75 @@ mod tests {
 
     fn example_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/example.todo")
+    }
+
+    fn state_with_plugin(permissions: &[&str]) -> State {
+        let mut state = State::default();
+        let raw = json!({
+            "api": "1", "id": "demo.test", "name": "Demo",
+            "main": { "command": ["true"] },
+            "permissions": permissions,
+        })
+        .to_string();
+        let manifest = manifest::parse(&raw).expect("manifest");
+        state.plugins.discovered = true;
+        state.plugins.entries = vec![PluginEntry {
+            id: "demo.test".into(),
+            name: "Demo".into(),
+            version: "0.1.0".into(),
+            description: String::new(),
+            author: String::new(),
+            dir: PathBuf::from("/tmp"),
+            manifest: Some(manifest),
+            error: None,
+        }];
+        state.cwd = Some("/tmp/pi-rune-fs-test".into());
+        state
+    }
+
+    #[test]
+    fn fs_and_net_permissions_are_enforced() {
+        let state = state_with_plugin(&["fs.read:<project>/notes", "net.fetch:api.github.com,*.example.com"]);
+        assert!(fs_allowed(&state, "demo.test", "fs.read", "<project>/notes/a.txt").is_ok());
+        assert!(fs_allowed(&state, "demo.test", "fs.read", "<project>/other/a.txt").is_err());
+        assert!(fs_allowed(&state, "demo.test", "fs.read", "/etc/passwd").is_err());
+        assert!(fs_allowed(&state, "demo.test", "fs.write", "<project>/notes/a.txt").is_err());
+        assert!(net_allowed(&state, "demo.test", "https://api.github.com/repos/x"));
+        assert!(net_allowed(&state, "demo.test", "https://sub.example.com/path"));
+        assert!(!net_allowed(&state, "demo.test", "https://evil.com/"));
+        assert!(!net_allowed(&state, "demo.test", "https://example.com/"));
+        let denied = state_with_plugin(&["notify"]);
+        assert!(!net_allowed(&denied, "demo.test", "https://api.github.com/"));
+    }
+
+    #[test]
+    fn dialog_keys_cancel_and_confirm() {
+        let mut state = state_with_plugin(&["notify"]);
+        let mut tx = Tx::default();
+        state.plugins.dialog = Some(PluginDialog {
+            plugin_id: "demo.test".into(),
+            id: "ask-1".into(),
+            kind: "confirm".into(),
+            title: "Allow?".into(),
+            body: "Sure?".into(),
+            ..PluginDialog::default()
+        });
+        let esc = rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() };
+        assert!(keys(&mut state, &esc, &mut tx));
+        assert!(state.plugins.dialog.is_none(), "cancel closes the dialog");
+        state.plugins.dialog = Some(PluginDialog {
+            plugin_id: "demo.test".into(),
+            id: "ask-2".into(),
+            kind: "select".into(),
+            options: vec![("a".into(), "A".into()), ("b".into(), "B".into())],
+            ..PluginDialog::default()
+        });
+        let down = rune::KeyEvent { key: rune::Key::Down, mods: rune::Mods::default() };
+        assert!(keys(&mut state, &down, &mut tx));
+        assert_eq!(state.plugins.dialog.as_ref().map(|d| d.selected), Some(1));
+        let enter = rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() };
+        assert!(keys(&mut state, &enter, &mut tx));
+        assert!(state.plugins.dialog.is_none());
     }
 
     #[test]

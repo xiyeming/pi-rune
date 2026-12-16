@@ -56,7 +56,7 @@ shot "$HOME_CFG" home home
 shot "$BASE" close-confirm close-confirm
 shot "$BASE" settings-shortcuts settings-shortcuts
 shot "$BASE" settings-about settings-about
-shot "$BASE" settings-extensions extensions
+shot "$BASE" settings-extensions extensions 900x1500
 shot "$BASE" plugins plugins
 TERM_CFG="$ROOT_CFG/terminal"
 write_cfg "$TERM_CFG" '{"terminal":"bottom","terminal_height":240}'

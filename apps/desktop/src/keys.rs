@@ -147,11 +147,17 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if crate::plugins::shortcut_pressed(state, ev) {
+        return true;
+    }
     crate::palette::on_key_capture(state, ev, tx)
 }
 
 /// Returns whether the key was consumed.
 pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if crate::plugins::keys(state, ev, _tx) {
+        return true;
+    }
     if crate::ext_ui::keys(state, ev, _tx) {
         return true;
     }
