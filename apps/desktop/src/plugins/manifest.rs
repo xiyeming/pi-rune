@@ -39,6 +39,27 @@ pub struct Contributions {
     pub shortcuts: Vec<ShortcutContribution>,
     #[serde(rename = "fileViewers", alias = "file_viewers", default)]
     pub file_viewers: Vec<FileViewerContribution>,
+    #[serde(default)]
+    pub themes: Vec<ThemeContribution>,
+    #[serde(default)]
+    pub backgrounds: Vec<BackgroundContribution>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ThemeContribution {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub tokens: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BackgroundContribution {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub wgsl: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -191,6 +212,32 @@ pub fn validate(manifest: &Manifest) -> Result<(), String> {
             return Err(format!("fileViewer {:?} needs at least one extension", viewer.id));
         }
     }
+    let mut theme_ids = std::collections::HashSet::new();
+    for theme in &manifest.contributes.themes {
+        if theme.id.trim().is_empty() || !theme_ids.insert(theme.id.as_str()) {
+            return Err(format!("duplicate or empty theme id {:?}", theme.id));
+        }
+        for (token, value) in &theme.tokens {
+            if !THEME_TOKENS.contains(&token.as_str()) {
+                return Err(format!("unknown theme token {token:?}"));
+            }
+            if crate::settings::parse_hex(value).is_none() {
+                return Err(format!("theme token {token:?} is not a hex colour: {value:?}"));
+            }
+        }
+    }
+    let mut background_ids = std::collections::HashSet::new();
+    for background in &manifest.contributes.backgrounds {
+        if background.id.trim().is_empty() || !background_ids.insert(background.id.as_str()) {
+            return Err(format!("duplicate or empty background id {:?}", background.id));
+        }
+        if background.wgsl.trim().is_empty()
+            || background.wgsl.contains("..")
+            || background.wgsl.starts_with('/')
+        {
+            return Err(format!("background wgsl path must stay inside the plugin folder: {:?}", background.wgsl));
+        }
+    }
     let mut shortcut_ids = std::collections::HashSet::new();
     for shortcut in &manifest.contributes.shortcuts {
         if shortcut.id.trim().is_empty() || !shortcut_ids.insert(shortcut.id.as_str()) {
@@ -202,6 +249,14 @@ pub fn validate(manifest: &Manifest) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Palette token names a plugin theme may override.
+pub const THEME_TOKENS: &[&str] = &[
+    "bg_base", "bg_deep", "layer1", "layer2", "layer3", "contrast", "text", "muted", "faint",
+    "accent", "icon", "icon_muted", "icon_faint", "border", "border_muted", "hover", "row_active",
+    "success", "danger", "warning", "info", "bg_accent", "scrim", "selection", "inline_code_bg",
+    "search_bg",
+];
 
 pub const KNOWN_PERMISSIONS: &[&str] = &[
     "state.read",
@@ -278,6 +333,24 @@ mod tests {
             .is_err(),
             "viewer needs extensions"
         );
+    }
+
+    #[test]
+    fn validates_theme_tokens_and_background_paths() {
+        let base = r##"{
+            "api": "1", "id": "demo.look", "name": "Look",
+            "main": { "command": ["true"] },
+            "contributes": {
+                "themes": [{ "id": "ocean", "label": "Ocean", "tokens": { "accent": "#7aa2f7", "bg_base": "#101720" } }],
+                "backgrounds": [{ "id": "grid", "label": "Grid", "wgsl": "grid.wgsl" }]
+            }
+        }"##;
+        let manifest = parse(base).expect("valid look");
+        assert_eq!(manifest.contributes.themes[0].tokens["accent"], "#7aa2f7");
+        assert_eq!(manifest.contributes.backgrounds[0].wgsl, "grid.wgsl");
+        assert!(parse(&base.replace("\"#7aa2f7\"", "\"nope\"")).is_err(), "bad colour");
+        assert!(parse(&base.replace("\"accent\"", "\"unknown_token\"")).is_err(), "unknown token");
+        assert!(parse(&base.replace("\"grid.wgsl\"", "\"../evil.wgsl\"")).is_err(), "path escape");
     }
 
     #[test]

@@ -91,6 +91,8 @@ pub struct PluginsState {
     pub pending: std::collections::BTreeMap<String, Vec<Value>>,
     /// Files opened through a plugin-contributed file viewer.
     pub file_views: std::collections::BTreeMap<String, FileViewEntry>,
+    pub last_streaming: bool,
+    pub last_message_count: usize,
 }
 
 #[derive(Clone)]
@@ -772,6 +774,121 @@ pub fn set_panel_tree_at(
             strings,
         },
     );
+}
+
+/// Enabled plugin theme contributions, keyed by `plugin_id:theme_id`.
+pub fn themes(state: &State) -> Vec<(String, crate::plugins::manifest::ThemeContribution)> {
+    let mut out = Vec::new();
+    for entry in &state.plugins.entries {
+        if !is_enabled(state, &entry.id) {
+            continue;
+        }
+        let Some(manifest) = &entry.manifest else { continue };
+        for theme in &manifest.contributes.themes {
+            out.push((format!("{}:{}", entry.id, theme.id), theme.clone()));
+        }
+    }
+    out
+}
+
+pub fn theme_for(state: &State, key: &str) -> Option<crate::plugins::manifest::ThemeContribution> {
+    let (plugin_id, theme_id) = key.split_once(':')?;
+    let entry = state
+        .plugins
+        .entries
+        .iter()
+        .find(|entry| entry.id == plugin_id && is_enabled(state, &entry.id))?;
+    entry
+        .manifest
+        .as_ref()?
+        .contributes
+        .themes
+        .iter()
+        .find(|theme| theme.id == theme_id)
+        .cloned()
+}
+
+/// Applies a plugin theme's token overrides on top of a base palette.
+pub fn apply_theme(mut pal: Pal, theme: &crate::plugins::manifest::ThemeContribution) -> Pal {
+    for (token, value) in &theme.tokens {
+        let Some(colour) = crate::settings::parse_hex(value) else { continue };
+        match token.as_str() {
+            "bg_base" => pal.bg_base = colour,
+            "bg_deep" => pal.bg_deep = colour,
+            "layer1" => pal.layer1 = colour,
+            "layer2" => pal.layer2 = colour,
+            "layer3" => pal.layer3 = colour,
+            "contrast" => pal.contrast = colour,
+            "text" => pal.text = colour,
+            "muted" => pal.muted = colour,
+            "faint" => pal.faint = colour,
+            "accent" => pal.accent = colour,
+            "icon" => pal.icon = colour,
+            "icon_muted" => pal.icon_muted = colour,
+            "icon_faint" => pal.icon_faint = colour,
+            "border" => pal.border = colour,
+            "border_muted" => pal.border_muted = colour,
+            "hover" => pal.hover = colour,
+            "row_active" => pal.row_active = colour,
+            "success" => pal.success = colour,
+            "danger" => pal.danger = colour,
+            "warning" => pal.warning = colour,
+            "info" => pal.info = colour,
+            "bg_accent" => pal.bg_accent = colour,
+            "scrim" => pal.scrim = colour,
+            "selection" => pal.selection = colour,
+            "inline_code_bg" => pal.inline_code_bg = colour,
+            "search_bg" => pal.search_bg = colour,
+            _ => {}
+        }
+    }
+    pal.frost = pal.bg_base.alpha(0.92);
+    pal.v1_text_base = pal.muted;
+    pal.v1_text_weak = pal.faint;
+    pal
+}
+
+/// Enabled plugin background contributions, keyed by `plugin_id:background_id`.
+pub fn backgrounds(state: &State) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in &state.plugins.entries {
+        if !is_enabled(state, &entry.id) {
+            continue;
+        }
+        let Some(manifest) = &entry.manifest else { continue };
+        for background in &manifest.contributes.backgrounds {
+            let label = if background.label.is_empty() {
+                background.id.clone()
+            } else {
+                format!("{} · {}", entry.name, background.label)
+            };
+            out.push((format!("{}:{}", entry.id, background.id), label));
+        }
+    }
+    out
+}
+
+/// Reads a plugin background's WGSL source, refusing paths outside its plugin directory.
+pub fn background_source(state: &State, key: &str) -> Option<String> {
+    let (plugin_id, background_id) = key.split_once(':')?;
+    let entry = state
+        .plugins
+        .entries
+        .iter()
+        .find(|entry| entry.id == plugin_id && is_enabled(state, &entry.id))?;
+    let manifest = entry.manifest.as_ref()?;
+    let background = manifest
+        .contributes
+        .backgrounds
+        .iter()
+        .find(|background| background.id == background_id)?;
+    let path = entry.dir.join(&background.wgsl);
+    let root = std::fs::canonicalize(&entry.dir).ok()?;
+    let path = std::fs::canonicalize(&path).ok()?;
+    if !path.starts_with(&root) {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 /// Why a plugin file viewer key is active for `rel`, if any enabled plugin claims its extension.
@@ -1933,6 +2050,29 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
         }
         state.plugins.last_session = session;
     }
+    // Forward coarse agent/transcript activity to running plugins.
+    if state.streaming != state.plugins.last_streaming {
+        state.plugins.last_streaming = state.streaming;
+        let name = if state.streaming { "agent.start" } else { "agent.settled" };
+        let ids: Vec<String> = state.plugins.processes.keys().cloned().collect();
+        for id in ids {
+            send_to(state, &id, &json!({"type": "event", "name": name}));
+        }
+        changed = true;
+    }
+    let message_count = state.transcript.messages.len();
+    if message_count != state.plugins.last_message_count {
+        state.plugins.last_message_count = message_count;
+        let ids: Vec<String> = state.plugins.processes.keys().cloned().collect();
+        for id in ids {
+            send_to(
+                state,
+                &id,
+                &json!({"type": "event", "name": "transcript.changed", "count": message_count}),
+            );
+        }
+        changed = true;
+    }
     changed
 }
 
@@ -2033,6 +2173,36 @@ mod tests {
         }];
         state.cwd = Some("/tmp/pi-rune-fs-test".into());
         state
+    }
+
+    #[test]
+    fn plugin_themes_and_backgrounds_are_resolved_for_enabled_plugins() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-plugin-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("grid.wgsl"), "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }").unwrap();
+        let mut state = state_with_plugin(&[]);
+        let manifest = manifest::parse(r##"{
+            "api": "1", "id": "demo.test", "name": "Demo",
+            "main": { "command": ["true"] },
+            "contributes": {
+                "themes": [{ "id": "ocean", "label": "Ocean", "tokens": { "accent": "#7aa2f7" } }],
+                "backgrounds": [{ "id": "grid", "label": "Grid", "wgsl": "grid.wgsl" }]
+            }
+        }"##).expect("manifest");
+        state.plugins.entries[0].manifest = Some(manifest);
+        state.plugins.entries[0].dir = dir.clone();
+        assert!(theme_for(&state, "demo.test:ocean").is_none(), "disabled plugin");
+        state.plugins.simulated.insert("demo.test".into());
+        let theme = theme_for(&state, "demo.test:ocean").expect("theme");
+        let base = opencode_ui::palette::pal(true);
+        let themed = apply_theme(*base, &theme);
+        assert_eq!(themed.accent, crate::settings::parse_hex("#7aa2f7").unwrap());
+        assert_eq!(themes(&state).len(), 1);
+        assert_eq!(backgrounds(&state).len(), 1);
+        assert!(background_source(&state, "demo.test:grid").is_some());
+        assert!(background_source(&state, "demo.test:../evil").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

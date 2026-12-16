@@ -211,6 +211,10 @@ pub struct Prefs {
     pub shortcuts: std::collections::BTreeMap<String, String>,
     /// Enabled client plugins (plugin id -> true; absent means disabled).
     pub plugins: std::collections::BTreeMap<String, bool>,
+    /// Selected plugin theme id (`contributes.themes`), when a plugin theme overrides the palette.
+    pub custom_theme: Option<String>,
+    /// Selected plugin background key (`plugin_id:background_id`) from `contributes.backgrounds`.
+    pub custom_background: Option<String>,
 }
 
 /// What the session column's own surface is: the theme's, or one colour.
@@ -399,6 +403,11 @@ fn lighten(colour: rune::Color) -> rune::Color {
 /// normal paint path (no GPU pipeline to maintain, no platform fallback), at the cost of being an
 /// approximation: a true fluid-noise or constellation look needs a shader and is not claimed here.
 pub fn effect_layers(state: &State, p: &Pal, win: [f32; 2]) -> Vec<El> {
+    if let Some(key) = state.prefs.custom_background.as_deref()
+        && let Some(source) = crate::plugins::background_source(state, key)
+    {
+        return vec![crate::shader_bg::layer_custom(key, &source, 1.0, &state.prefs, p)];
+    }
     let mode = state.prefs.background;
     if !mode.is_effect() {
         return Vec::new();
@@ -757,6 +766,8 @@ impl Default for Prefs {
             session_hex: "#141416".to_owned(),
             shortcuts: std::collections::BTreeMap::new(),
             plugins: std::collections::BTreeMap::new(),
+            custom_theme: None,
+            custom_background: None,
         }
     }
 }
@@ -957,6 +968,8 @@ pub fn load(dir: &std::path::Path) -> Prefs {
                     .collect()
             })
             .unwrap_or_default(),
+        custom_theme: value.get("custom_theme").and_then(serde_json::Value::as_str).map(str::to_owned),
+        custom_background: value.get("custom_background").and_then(serde_json::Value::as_str).map(str::to_owned),
         background_media: value
             .get("background_media")
             .and_then(serde_json::Value::as_str)
@@ -1013,6 +1026,8 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "session_hex": prefs.session_hex,
         "shortcuts": prefs.shortcuts,
         "plugins": prefs.plugins,
+        "custom_theme": prefs.custom_theme,
+        "custom_background": prefs.custom_background,
     }))
     .map_err(|error| error.to_string())?;
     let target = path_in(dir);
@@ -1518,22 +1533,55 @@ pub fn apply_fonts(tx: &mut rune::Tx, prefs: &Prefs) {
 
 fn appearance(state: &State, p: &Pal) -> El {
     let theme = state.prefs.theme;
+    let custom_theme = state.prefs.custom_theme.clone();
+    let plugin_themes = crate::plugins::themes(state);
     let mut chips = row().key("theme-chips").gap(4.0).center_y();
     for each in Theme::ALL {
         chips = chips.child(chip(
             p,
             &format!("theme-{}", each.id()),
             &crate::i18n::t(each.label()),
-            theme == each,
+            theme == each && custom_theme.is_none(),
             move |s, _tx| {
                 s.prefs.theme = each;
+                s.prefs.custom_theme = None;
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            },
+        ));
+    }
+    for (key, plugin_theme) in &plugin_themes {
+        let key_for_press = key.clone();
+        let label = if plugin_theme.label.is_empty() {
+            plugin_theme.id.clone()
+        } else {
+            plugin_theme.label.clone()
+        };
+        chips = chips.child(chip(
+            p,
+            &format!("theme-plugin-{}", key.replace([':', '.'], "-")),
+            &label,
+            custom_theme.as_deref() == Some(key.as_str()),
+            move |s, _tx| {
+                s.prefs.custom_theme = Some(key_for_press.clone());
                 crate::settings::save_prefs(s);
                 s.touch_chrome();
             },
         ));
     }
 
-    // Eleven presets do not fit as chips in a settings row; the current one opens a menu.
+    // Eleven presets do not fit as chips in a settings row; the current one opens a menu, and
+    // enabled plugins can add shader backgrounds to the same list.
+    let plugin_backgrounds = crate::plugins::backgrounds(state);
+    let current_background_label = if let Some(key) = state.prefs.custom_background.as_deref() {
+        plugin_backgrounds
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| crate::i18n::t(state.prefs.background.label()))
+    } else {
+        crate::i18n::t(state.prefs.background.label())
+    };
     let backgrounds = row()
         .key("background-select")
         .role("button")
@@ -1546,12 +1594,20 @@ fn appearance(state: &State, p: &Pal) -> El {
         .fill(p.layer2.alpha(0.55))
         .hover(p.hover)
         .hit()
-        .on_press(|s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let custom = s.prefs.custom_background.clone();
+            let plugin_choices = crate::plugins::backgrounds(s);
             let mut menu = opencode_ui::popup::Menu::new(crate::i18n::t("Background"));
             for mode in Background::ALL {
                 menu = menu.item(
                     opencode_ui::popup::Item::new(mode.id(), crate::i18n::t(mode.label()))
-                        .checked(s.prefs.background == mode),
+                        .checked(custom.is_none() && s.prefs.background == mode),
+                );
+            }
+            for (key, label) in &plugin_choices {
+                menu = menu.item(
+                    opencode_ui::popup::Item::new(format!("plugin-bg:{key}"), label.clone())
+                        .checked(custom.as_deref() == Some(key.as_str())),
                 );
             }
             opencode_ui::popup::open_drawn(
@@ -1560,13 +1616,22 @@ fn appearance(state: &State, p: &Pal) -> El {
                 opencode_ui::popup::PopupAnchor::Key("background-select".into()),
                 tx,
                 |s, picked, _tx| {
-                    let Some(mode) = picked.and_then(Background::parse) else {
-                        return;
-                    };
-                    if s.prefs.background == mode {
-                        return;
+                    let Some(picked) = picked else { return };
+                    if let Some(key) = picked.strip_prefix("plugin-bg:") {
+                        if s.prefs.custom_background.as_deref() == Some(key) {
+                            return;
+                        }
+                        s.prefs.custom_background = Some(key.to_owned());
+                        // Show the colour pickers for the shader's two theme colours.
+                        s.prefs.background = Background::Gradient;
+                    } else {
+                        let Some(mode) = Background::parse(picked) else { return };
+                        if s.prefs.background == mode && s.prefs.custom_background.is_none() {
+                            return;
+                        }
+                        s.prefs.background = mode;
+                        s.prefs.custom_background = None;
                     }
-                    s.prefs.background = mode;
                     // Background presets and custom image/video media are mutually exclusive:
                     // picking a preset stops and clears any media ground so it cannot cover the shader.
                     if s.prefs.background_media.is_some() || s.background_media.is_some() {
@@ -1578,9 +1643,8 @@ fn appearance(state: &State, p: &Pal) -> El {
                 },
             );
         })
-        .child(text(crate::i18n::t(state.prefs.background.label())).font(opencode_ui::style::UI).color(p.text))
+        .child(text(current_background_label).font(opencode_ui::style::UI).color(p.text))
         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 14.0).color(p.muted));
-
     let mut theme_rows = vec![
         setting(
             p,
@@ -2344,6 +2408,8 @@ mod tests {
             session_hex: "#101820".to_owned(),
             shortcuts: std::collections::BTreeMap::new(),
             plugins: std::collections::BTreeMap::new(),
+            custom_theme: None,
+            custom_background: None,
             terminal_width: 420.0,
             sidebar_width: 240.0,
             side_panel_width: 300.0,

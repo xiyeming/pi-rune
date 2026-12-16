@@ -112,17 +112,22 @@ pub fn source(mode: Background) -> &'static str {
 }
 
 pub fn layer(mode: Background, prefs: &Prefs, p: &Pal) -> El {
+    let scale = if mode == Background::Fluid { 2.4 } else { 1.0 };
+    layer_custom(mode.id(), source(mode), scale, prefs, p)
+}
+
+/// A plugin-supplied shader ground (`contributes.backgrounds`), sharing the built-in uniforms.
+pub fn layer_custom(key: &str, wgsl: &str, scale: f32, prefs: &Prefs, p: &Pal) -> El {
     let base = if p.dark { p.bg_base } else { p.bg_deep };
     let ca = parse_hex(&prefs.background_hex).unwrap_or(p.accent);
     let cb = parse_hex(&prefs.background_to_hex).unwrap_or(p.accent);
-    let scale = if mode == Background::Fluid { 2.4 } else { 1.0 };
     rune::el()
-        .key(format!("shader-ground-{}", mode.id()))
+        .key(format!("shader-ground-{}", key.replace([':', '/', '.'], "-")))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .shader(
-            rune::ElementShader::new(source(mode))
+            rune::ElementShader::new(wgsl)
                 .uniform_vec4([prefs.effect_speed.clamp(0.0, 3.0), prefs.effect_intensity.clamp(0.1, 1.5), scale, 0.0])
                 .uniform_color(ca)
                 .uniform_color(cb)

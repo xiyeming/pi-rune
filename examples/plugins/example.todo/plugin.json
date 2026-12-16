@@ -94,6 +94,31 @@
           "todo"
         ]
       }
+    ],
+    "themes": [
+      {
+        "id": "todo-ocean",
+        "label": "Todo Ocean",
+        "tokens": {
+          "accent": "#7aa2f7",
+          "bg_base": "#101720",
+          "bg_deep": "#0a0f16",
+          "layer1": "#141d28",
+          "layer2": "#1a2633",
+          "layer3": "#223240",
+          "border": "#2b3d4f",
+          "text": "#dbe7f5",
+          "muted": "#9ab0c8",
+          "faint": "#68809b"
+        }
+      }
+    ],
+    "backgrounds": [
+      {
+        "id": "todo-grid",
+        "label": "Todo Grid",
+        "wgsl": "grid.wgsl"
+      }
     ]
   }
 }

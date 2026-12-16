@@ -12,7 +12,7 @@
 //!   scrollable editor, toolbar and send/stop glyph, and the picker's model chip inside it.
 //! * **pickers** — `pickers::view::layer`, OpenCode's own model dialog.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use opencode_ui::palette::{kit, pal, Pal};
 use opencode_ui::style::UI;
@@ -32,10 +32,16 @@ const PANEL_RADIUS: f32 = 10.0;
 thread_local! {
     /// The appearance this frame is drawing, so `'static` callbacks can ask for the palette.
     static DARK: Cell<bool> = const { Cell::new(true) };
+    /// A plugin theme's palette for this frame (cleared when no custom theme is active).
+    static OVERRIDE: RefCell<Option<std::sync::Arc<Pal>>> = const { RefCell::new(None) };
 }
 
-/// The active palette. `pal` memoizes per appearance, so this is a cached `Arc` clone.
+/// The active palette. `pal` memoizes per appearance, so this is a cached `Arc` clone; a plugin
+/// theme override, when active, wins for `'static` callbacks too.
 pub(crate) fn palette() -> std::sync::Arc<Pal> {
+    if let Some(palette) = OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return palette;
+    }
     pal(DARK.with(Cell::get))
 }
 
@@ -69,7 +75,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     DARK.with(|slot| slot.set(dark));
     // Every string built this frame goes through the catalog in the chosen language.
     crate::i18n::apply(&state.prefs);
-    let pal_arc = palette();
+    let base_pal = pal(dark);
+    let pal_arc = match state.prefs.custom_theme.as_deref().and_then(|key| crate::plugins::theme_for(state, key)) {
+        Some(theme) => {
+            let themed = std::sync::Arc::new(crate::plugins::apply_theme(*base_pal, &theme));
+            OVERRIDE.with(|slot| *slot.borrow_mut() = Some(themed.clone()));
+            themed
+        }
+        None => {
+            OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+            base_pal
+        }
+    };
     let p: &Pal = &pal_arc;
 
     // The session column: the timeline area (with its sticky header and jump-to-latest pill) above
