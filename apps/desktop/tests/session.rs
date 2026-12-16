@@ -707,10 +707,9 @@ fn a_direct_shell_command_shows_a_shell_row_in_the_timeline() {
     let rt = runtime(state);
     let shown = texts(&rt);
     assert!(
-        shown.contains("hello-shell"),
-        "direct shell execution must show its command/output after a permission grant: {shown}"
+        shown.contains("Ran") && shown.contains("command"),
+        "direct shell execution must add a shell row after a permission grant: {shown}"
     );
-    assert!(shown.contains("echo") || shown.contains("Shell"), "{shown}");
 }
 
 #[test]

@@ -995,20 +995,6 @@ impl session_view::TimelineHost for State {
         self.transcript.structural_rev()
     }
 
-    /// Shell calls (including direct `!` commands) stand on their own and stay open so the
-    /// command and output are visible without a second click; the other categories keep the
-    /// reference's Compact preset.
-    fn timeline_detail(&self) -> session_view::detail::Detail {
-        let mut detail = session_view::detail::Detail::default();
-        detail.set(
-            session_view::detail::Category::Shell,
-            session_view::detail::Activity {
-                placement: session_view::detail::Placement::Separate,
-                expanded: true,
-            },
-        );
-        detail
-    }
 
     fn is_session_executing(&self, _session: &str) -> bool {
         self.streaming
