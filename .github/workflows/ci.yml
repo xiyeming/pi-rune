@@ -5,14 +5,17 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: ToolsProjects/pi-rune/pi-client
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: anomalyco/opencode-rune
           path: ToolsProjects/pi-rune/opencode-rune
@@ -27,7 +30,7 @@ jobs:
         with:
           toolchain: "1.99"
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: ToolsProjects/pi-rune/pi-client
       - name: Test
@@ -36,3 +39,25 @@ jobs:
       - name: Clippy
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo clippy --all-targets
+
+  # The repo has a 10 GB Actions cache budget shared by CI and Release. Each manifest change
+  # leaves another ~1.5 GB debug target cache behind, which evicts the release target caches
+  # (they are only touched on tags) and makes every release rebuild Rune from scratch. Keep
+  # only the newest test cache after a successful main run.
+  cache-cleanup:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Keep only the newest Rust test cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ids=$(gh api --paginate "repos/${{ github.repository }}/actions/caches?per_page=100" \
+            --jq '.actions_caches | map(select(.key | startswith("v0-rust-test-"))) | sort_by(.created_at) | reverse | .[1:] | .[].id')
+          for id in $ids; do
+            [ -n "$id" ] && gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" >/dev/null
+          done
