@@ -1009,9 +1009,9 @@ fn highlighted_code_spans(p: &Pal, lang: &str, source: &str, refs: &[Range<usize
     for range in refs {
         fg = override_fg(fg, range.clone(), p.v2.text_code_path);
     }
-    let bgs: Vec<(Range<usize>, Color)> =
-        refs.iter().map(|range| (range.clone(), p.v2.bg_code_path)).collect();
-    opencode_code_view::layer_spans(source.len(), &fg, &bgs)
+    // File references keep only the theme's code-path ink, like Markdown code links. A filled
+    // block behind every path looked like a text selection and fought the syntax colours.
+    opencode_code_view::layer_spans(source.len(), &fg, &[])
 }
 
 fn permission_code(permission: &PermissionAsk) -> (&'static str, String) {
@@ -1041,7 +1041,7 @@ fn permission_code_block(p: &Pal, permission: &PermissionAsk) -> El {
         .wrap_anywhere()
         .selectable(true);
     if !spans.is_empty() {
-        code_el = code_el.spans(spans).span_radius(2.0);
+        code_el = code_el.spans(spans);
     }
     col()
         .key("permission-code")
@@ -1107,7 +1107,8 @@ fn permission_file_block(p: &Pal, permission: &PermissionAsk) -> El {
         .gap(8.0)
         .center_y()
         .radius(6.0)
-        .fill(p.v2.bg_code_path)
+        .fill(p.code_bg)
+        .border(1.0, p.border)
         .help(full)
         .child(icon(&ic::OPEN_FILE, 16.0).color(p.v2.text_code_path))
         .child(
@@ -1542,7 +1543,7 @@ mod tests {
             .find(|span| span.start as usize <= target.start && span.end as usize >= target.end)
             .expect("file reference span");
         assert_eq!(path_span.color, Some(pal.v2.text_code_path));
-        assert_eq!(path_span.bg, Some(pal.v2.bg_code_path));
+        assert_eq!(path_span.bg, None, "file references use ink, not a selected-looking block");
         let json_src = "{\n  \"path\": \"/etc/passwd\"\n}";
         let json_spans = highlighted_code_spans(&pal, "json", json_src, &file_reference_ranges(json_src));
         assert!(json_spans.len() > 2);

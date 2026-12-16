@@ -1032,7 +1032,7 @@
 - **旧样式的问题**：guard 通过 `ctx.ui.select` 把整个 `标题 + 工具/工作区 + 完整命令` 塞进 `title`（换行拼接），客户端按普通 select 标题画出，长命令撑高面板、选项被挤走；随后自定义卡片出现过彩色 chip、双标题、左侧 Cancel、自定义代码框和居中 modal，与默认 UI 不一致。
 - **对齐参考实现**：按 `opencode-rune/crates/session-view/src/dock/permission.rs` 的 dock 结构重做 `permission_face`：composer 卡内 `px(16) pt(14)`、header 20pt 警告图标 + `13/530/20` 标题「需要权限」、正文 `pl(28)` gap 4、footer `padding(8)` 右对齐按钮。按钮顺序 `拒绝 / 总是允许 / 本次会话允许 / 允许一次`，默认焦点仍是拒绝，支持方向键/Enter/Esc；移除重复 Cancel 与自定义彩色 chip。仍使用 `dialog::docked` 的 composer 面板，不走居中 modal。
 - **结构化协议**：guard 在 title 第二行写入 `pi-rune:permission:v1`，第三行放 JSON；命令/输入上限提高到 16 KiB，旧格式自动回退普通 select。
-- **代码块与文件引用**：shell→`bash`、tool input pretty JSON→`json`、否则 `text`，用 `rune_kit::syntax::Highlighter` + `pal.syntax` 着色，`pal.code_bg`/`pal.border`/6pt 圆角/`CODE`、顶部语言标签 + Copy、max-h 160 滚动折行。文件权限路径使用 `pal.v2.bg_code_path` + `pal.v2.text_code_path`；命令/JSON 中的绝对/相对路径和 `:line:col` 经 tokenizer 识别后用 `layer_spans` 叠加 code-path 前景/背景，忽略 URL/flag。
+- **代码块与文件引用**：shell→`bash`、tool input pretty JSON→`json`、否则 `text`，用 `rune_kit::syntax::Highlighter` + `pal.syntax` 着色，`pal.code_bg`/`pal.border`/6pt 圆角/`CODE`、顶部语言标签 + Copy、max-h 160 滚动折行。文件权限路径使用结构一致的 `pal.code_bg` 面板 + `pal.v2.text_code_path` 前景；命令/JSON 中的绝对/相对路径和 `:line:col` 经 tokenizer 识别后只叠加 `pal.v2.text_code_path` 前景（不再铺 `bg_code_path` 实底，避免看起来像文本选中块），忽略 URL/flag。
 - **验证**：`--scene permission`、`--scene permission-file` 900x720 与 560x720，session 布局测试（代码块高度、按钮不溢出、文件引用/flags）、dialog 解析与高亮单测、keys 导航测试。
 
 ---
