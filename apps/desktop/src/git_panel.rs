@@ -8,12 +8,19 @@ use opencode_code_view::{CodeDocState, CodeViewer, DiffDocState, DiffViewer};
 use opencode_ui::dialog::DialogSize;
 use opencode_ui::palette::Pal;
 use opencode_ui::popup::{self, Item, Menu, PopupAnchor};
-use opencode_ui::style::{UI, UI_MED};
+use opencode_ui::style::{UI, UI_MED, UI_SMALL};
 use opencode_ui::widgets::{BODY, Fit, LABEL, sized_modal, button};
 use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::diff::FileDiff;
 
 use crate::state::State;
+
+/// Clock-with-arrow glyph for the History action in the right-panel header.
+static HISTORY: rune::Icon = rune::Icon {
+    name: "git-history",
+    view: 16.0,
+    body: r#"<path d="M3 8a5 5 0 1 0 1.5-3.55M3 3.2v2.3h2.3M8 5.2v3.1l2 1.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "venv", "dist", ".next", "__pycache__"];
 const MAX_TREE_ROWS: usize = 1500;
@@ -495,13 +502,17 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         .filter(|key| plugin_tabs.iter().any(|(candidate, _)| candidate == key))
         .map(str::to_owned);
     let has_plugin = active_plugin.is_some();
-    let mut tabs = row().key("git-tabs").gap(2.0).center_y();
-    let todo_tab_label = format!(
-        "{} {}/{}",
-        crate::i18n::t("Todo"),
-        state.todos.done(),
-        state.todos.items.len()
-    );
+    let mut tabs = row().key("git-tabs").gap(1.0).center_y();
+    let todo_tab_label = if state.todos.items.is_empty() {
+        crate::i18n::t("Todo")
+    } else {
+        format!(
+            "{} {}/{}",
+            crate::i18n::t("Todo"),
+            state.todos.done(),
+            state.todos.items.len()
+        )
+    };
     for (label, tab) in [
         (crate::i18n::t("Changes"), Tab::Changes),
         (crate::i18n::t("Files"), Tab::Files),
@@ -519,10 +530,11 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                     Tab::Run => "run",
                     Tab::Todo => "todo",
                 }))
-                .h(26.0)
-                .px(8.0)
+                .h(24.0)
+                .px(6.0)
                 .center_y()
-                .radius(6.0)
+                .radius(5.0)
+                .shrink()
                 .fill(if active { p.row_active.alpha(0.4) } else { rune::Color::TRANSPARENT })
                 .hover(p.hover.alpha(0.5))
                 .hit()
@@ -536,7 +548,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 })
                 .child(
                     text(label)
-                        .font(if active { UI_MED } else { UI })
+                        .font(if active { UI_MED } else { UI_SMALL })
                         .color(if active { p.text } else { p.muted }),
                 ),
         );
@@ -549,10 +561,11 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 .key(format!("git-plugin-tab-{}", key.replace(['/', '.'], "-")))
                 .role("button")
                 .label(title.clone())
-                .h(26.0)
-                .px(8.0)
+                .h(24.0)
+                .px(6.0)
                 .center_y()
-                .radius(6.0)
+                .radius(5.0)
+                .shrink()
                 .fill(if active { p.row_active.alpha(0.4) } else { rune::Color::TRANSPARENT })
                 .hover(p.hover.alpha(0.5))
                 .hit()
@@ -564,7 +577,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 })
                 .child(
                     text(title.clone())
-                        .font(if active { UI_MED } else { UI })
+                        .font(if active { UI_MED } else { UI_SMALL })
                         .color(if active { p.text } else { p.muted }),
                 ),
         );
@@ -741,6 +754,14 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 }
             }),
     );
+    let tabs_scroll = col()
+        .key("git-tabs-scroll")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(34.0)
+        .scroll_xy()
+        .child(tabs);
     frame
         .child(
             row()
@@ -748,22 +769,23 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 .w_full()
                 .h(40.0)
                 .pl(12.0)
-                .pr(8.0)
-                .gap(4.0)
+                .pr(6.0)
+                .gap(2.0)
                 .center_y()
-                .child(tabs)
-                .child(el().grow(1.0))
+                .child(tabs_scroll)
                 .children((!has_plugin && gp.tab == Tab::Changes && gp.is_repo).then(|| {
-                    row()
+                    el()
                         .key("git-history-open")
-                        .h(26.0)
-                        .px(8.0)
-                        .center_y()
-                        .radius(6.0)
+                        .role("button")
+                        .label(crate::i18n::t("History"))
+                        .help(crate::i18n::t("History"))
+                        .size(26.0, 26.0)
+                        .radius(5.0)
+                        .center()
                         .hover(p.hover)
                         .hit()
                         .on_press(|s: &mut State| crate::git_history::open(s, None))
-                        .child(text(crate::i18n::t("History")).font(UI).color(p.muted))
+                        .child(rune::icon(&HISTORY, 15.0).color(p.icon_muted))
                 }))
                 .children((!has_plugin && gp.tab == Tab::Files).then(|| {
                     row()

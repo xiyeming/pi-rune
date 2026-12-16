@@ -2234,3 +2234,20 @@ fn todo_entry_appended_event_updates_the_session_state() {
     assert_eq!(state.todos.items[0].content, "live update");
     assert_eq!(state.todos.items[0].status, pi_client_desktop::todos::TodoStatus::InProgress);
 }
+
+
+#[test]
+fn todo_tab_and_history_fit_in_the_right_panel_header() {
+    let mut state = project_state();
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Changes;
+    state.git_panel.is_repo = true;
+    state.git_panel.changes.clear();
+    let rt = runtime_home_with_project(state);
+    let (panel, _) = rt.presented("git-panel").expect("right panel");
+    let (history, _) = rt.presented("git-history-open").expect("history icon button");
+    let (todo, _) = rt.presented("git-tab-todo").expect("todo tab");
+    assert!(history[0] >= panel[0] && history[0] + history[2] <= panel[0] + panel[2] + 0.5, "history stays inside the panel");
+    assert!(todo[0] + todo[2] <= history[0] + 0.5, "tabs stop before the history icon");
+    assert!(history[2] <= 28.0, "history is a compact icon button");
+}
