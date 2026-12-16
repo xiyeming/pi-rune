@@ -236,15 +236,18 @@ fn dock_keys(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         return rich_keys(state, ev, tx);
     }
 
-    let (options, select, typing) = {
+    let (options, select, typing, permission) = {
         let dialog = state.dialog.as_ref()?;
         if !crate::dialog::docked(&dialog.request) {
             return None;
         }
         let typing = dialog.typing;
+        let permission = crate::dialog::PermissionAsk::parse(&dialog.request).is_some();
         match &dialog.request.body {
-            pi_protocol::ui::UiBody::Select { options, .. } => (options.len(), true, typing),
-            _ => (0, false, typing),
+            pi_protocol::ui::UiBody::Select { options, .. } => {
+                (options.len(), true, typing, permission)
+            }
+            _ => (0, false, typing, permission),
         }
     };
 
@@ -269,9 +272,26 @@ fn dock_keys(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
             state.touch_chrome();
             Some(true)
         }
+        // The permission card lays its actions out horizontally; Left/Right mirror Up/Down.
+        Key::Right if select && permission && options > 0 => {
+            state.menu_index = (state.menu_index + 1) % options;
+            state.touch_chrome();
+            Some(true)
+        }
+        Key::Left if select && permission && options > 0 => {
+            state.menu_index = state.menu_index.checked_sub(1).unwrap_or(options - 1);
+            state.touch_chrome();
+            Some(true)
+        }
         Key::Enter => {
             let answer = if select {
-                crate::dialog::Answer::Option(state.menu_index.min(options.saturating_sub(1)))
+                let slot = state.menu_index.min(options.saturating_sub(1));
+                let at = if permission {
+                    options.saturating_sub(1).saturating_sub(slot)
+                } else {
+                    slot
+                };
+                crate::dialog::Answer::Option(at)
             } else {
                 crate::dialog::Answer::Confirmed(true)
             };
@@ -365,5 +385,33 @@ mod tests {
 
         // Unfocused, typing is no longer the terminal's.
         assert!(!on_capture(&mut state, &key(Key::Text("x".into())), &mut tx));
+    }
+
+    #[test]
+    fn permission_actions_move_horizontally_and_default_to_deny() {
+        let title = format!(
+            "Allow shell command?\npi-rune:permission:v1\n{}",
+            serde_json::json!({"kind":"shell","tool":"bash","workspace":"/ws","command":"ls"})
+        );
+        let request = pi_protocol::ui::UiRequest::from_value(&serde_json::json!({
+            "type":"extension_ui_request","id":"p1","method":"select","title":title,
+            "options":["Allow once","Allow for this session","Always allow","Deny"]
+        }))
+        .unwrap();
+        let mut state = State::default();
+        state.dialog = Some(crate::state::Dialog {
+            request,
+            answer: rune::TextEdit::default(),
+            typing: false,
+            rich: None,
+        });
+        let mut tx = Tx::default();
+        assert_eq!(state.menu_index, 0, "slot 0 is Deny on the permission card");
+        assert!(on_key(&mut state, &key(Key::Right), &mut tx));
+        assert_eq!(state.menu_index, 1, "Right moves to Always allow");
+        assert!(on_key(&mut state, &key(Key::Left), &mut tx));
+        assert_eq!(state.menu_index, 0);
+        assert!(on_key(&mut state, &key(Key::Escape), &mut tx));
+        assert!(state.dialog.is_none(), "Escape cancels");
     }
 }

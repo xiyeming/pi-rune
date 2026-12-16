@@ -1028,6 +1028,12 @@
 - **修复**：启动与分支刷新不再请求全量 `get_entries`；`todos::from_session_file` 直接流式读取会话 JSONL，只保留所有 entry 的 `id`/`parentId`（从行首 512 字节提取，避开巨大的 message 载荷）以及 `pi-rune-todos` 自定义 entry / `todowrite` 工具结果的 details，再从最后一条 entry 沿父链回溯到活跃分支取最新 Todo。`apply` 在 `get_state` 发现 `sessionFile` 变化时重读；`reset_session` 清空上一会话 Todo。新增守卫测试覆盖废弃分支、超大工具结果行与 todowrite fallback。
 - **注意**：`get_tree` 在打开会话树时仍会由 pi 返回完整树；超大会话若打开树视图仍可能触发同一帧上限，后续可改为本地流式构建树。
 
+### 127. 权限请求 dock 的样式与安全默认值
+- **旧样式的问题**：guard 通过 `ctx.ui.select` 把整个 `标题 + 工具/工作区 + 完整命令` 塞进 `title`（换行拼接），客户端把它当普通 select 标题直接画出，长命令会撑高面板、把选项挤出屏幕；四个选项按普通编号列表显示，且 `menu_index` 默认 0 对应「允许一次」，按一次 Enter 就可能误批准。
+- **结构化协议**：guard 在 title 第二行写入约定标记 `pi-rune:permission:v1`，第三行放 JSON（`kind`/`tool`/`workspace`/`command`/`input`/`path`/`outside`/`sensitive`）；客户端 `PermissionAsk::parse` 只在 `select` 且恰好 4 个选项时识别，旧格式/普通 select 自动回退原列表。首行仍是本地化问题文本，终端 program status 也不受影响。
+- **卡片布局**：警告图标 +「权限请求」+ 类型 chip（Shell/终端/文件/工具）；问题、工作区、`工作区外`/`敏感位置` 徽标；命令/输入/路径放在最高 160pt（路径 96pt）的等宽滚动代码块里，不再无限撑高 dock；底部按钮按 `Deny / Always allow / Session / Allow once` 从左到右排，Deny 是默认焦点（slot 0 -> option 3），支持左侧 Cancel、方向键/左右键与 Enter/Esc；窄窗英文按钮也做溢出守卫测试。
+- **验证**：`--scene permission` 静帧（900x720 与 560x720）、session 布局测试（长命令高度上限、动作按钮顺序、英文窄窗不溢出、文件权限 flags）、dialog 解析测试与 keys 导航测试。
+
 ---
 
 ## 复查入口

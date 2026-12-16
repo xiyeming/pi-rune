@@ -20,10 +20,10 @@
 
 use opencode_ui::dialog::{DialogSize, TITLE};
 use opencode_ui::palette::{kit, Pal};
-use opencode_ui::style::UI;
+use opencode_ui::style::{CODE, UI, UI_MED, UI_SMALL};
 use opencode_ui::widgets::{button, dialog_card, sized_modal, DialogKind, Fit, BODY, LABEL};
 use pi_protocol::ui::{UiBody, UiRequest};
-use rune::{Color, Cx, El, Tx, col, el, row, spacer, text};
+use rune::{Color, Cx, El, Tx, col, el, icon, row, spacer, text};
 use rune_kit::ButtonVariant;
 
 use crate::state::State;
@@ -62,6 +62,9 @@ pub fn face(state: &State, p: &Pal) -> Option<Vec<El>> {
 
     if let Some(rich) = &dialog.rich {
         return Some(vec![rich_face(state, p, dialog, rich)]);
+    }
+    if let Some(permission) = PermissionAsk::parse(request) {
+        return Some(vec![permission_face(state, p, &permission)]);
     }
 
     let mut body = col().key("pi-dock").w_full().padding(12.0).gap(10.0);
@@ -721,6 +724,307 @@ impl RichAsk {
     }
 }
 
+/// The wire marker the bundled permission guard puts on the second line of a `select` title,
+/// followed by a JSON payload. The dock turns that payload into a structured permission card
+/// instead of dumping the raw title (which used to be the whole command) into the header.
+pub const PERMISSION_TITLE: &str = "pi-rune:permission:v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionKind {
+    Shell,
+    UserShell,
+    File,
+    Tool,
+}
+
+impl PermissionKind {
+    fn label(self) -> &'static str {
+        match self {
+            PermissionKind::Shell => "Shell command",
+            PermissionKind::UserShell => "Terminal command",
+            PermissionKind::File => "File access",
+            PermissionKind::Tool => "Tool call",
+        }
+    }
+}
+
+/// A structured permission request (the guard's `select` with the marker + JSON title).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermissionAsk {
+    pub kind: PermissionKind,
+    pub question: String,
+    pub tool: String,
+    pub workspace: Option<String>,
+    /// Command for shells, tool input for MCP/custom tools, absolute path for file access.
+    pub detail: String,
+    pub outside: bool,
+    pub sensitive: bool,
+    /// The guard's four choices in wire order: allow once, session, always, deny.
+    pub options: Vec<String>,
+}
+
+impl PermissionAsk {
+    pub fn parse(request: &UiRequest) -> Option<Self> {
+        let UiBody::Select { title, options } = &request.body else {
+            return None;
+        };
+        if options.len() != 4 {
+            return None;
+        }
+        let (head, payload) = title.split_once(PERMISSION_TITLE)?;
+        let value: serde_json::Value = serde_json::from_str(payload.trim()).ok()?;
+        let kind = match value.get("kind").and_then(serde_json::Value::as_str)? {
+            "shell" => PermissionKind::Shell,
+            "user_shell" => PermissionKind::UserShell,
+            "file" => PermissionKind::File,
+            "tool" => PermissionKind::Tool,
+            _ => return None,
+        };
+        let text = |name: &str| value.get(name).and_then(serde_json::Value::as_str).map(str::to_owned);
+        let detail = match kind {
+            PermissionKind::Shell | PermissionKind::UserShell => text("command"),
+            PermissionKind::File => text("path"),
+            PermissionKind::Tool => text("input"),
+        }
+        .unwrap_or_default();
+        Some(Self {
+            kind,
+            question: head.trim().to_owned(),
+            tool: text("tool").unwrap_or_default(),
+            workspace: text("workspace"),
+            detail,
+            outside: value.get("outside").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            sensitive: value.get("sensitive").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            options: options.clone(),
+        })
+    }
+
+    /// The footer shows the choices in reverse wire order (Deny first, Allow once last); slot 0
+    /// is therefore Deny, which is also the default keyboard selection.
+    pub fn option_for_slot(&self, slot: usize) -> usize {
+        self.options.len().saturating_sub(1).saturating_sub(slot)
+    }
+
+    fn detail_label(&self) -> &'static str {
+        match self.kind {
+            PermissionKind::Shell | PermissionKind::UserShell => "Command",
+            PermissionKind::File => "Path",
+            PermissionKind::Tool => "Input",
+        }
+    }
+}
+
+fn permission_option_note(index: usize) -> &'static str {
+    match index {
+        0 => "This call only",
+        1 => "For this session",
+        2 => "Save to allow rules",
+        _ => "Block this call",
+    }
+}
+
+fn permission_chip(key: &str, label: String, color: rune::Color) -> El {
+    row()
+        .key(key.to_owned())
+        .h(20.0)
+        .px(7.0)
+        .center_y()
+        .radius(5.0)
+        .fill(color.alpha(0.14))
+        .child(text(label).font(LABEL).color(color))
+}
+
+fn permission_action(
+    p: &Pal,
+    key: &str,
+    label: &str,
+    variant: ButtonVariant,
+    selected: bool,
+    note: String,
+    option_index: usize,
+) -> El {
+    let kit = kit(p);
+    let button_el = button(label.to_owned(), variant)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            answer(s, Answer::Option(option_index), tx);
+        })
+        .build(&kit);
+    row()
+        .key(key)
+        .padding(1.0)
+        .radius(10.0)
+        .border(1.0, if selected { p.accent } else { Color::TRANSPARENT })
+        .help(note)
+        .child(button_el)
+}
+
+/// The permission dock's own card: warning header, the question, workspace + target/command,
+/// and the four decisions as a footer of buttons (`Deny` is the safe default).
+fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
+    let selected = state.menu_index.min(permission.options.len().saturating_sub(1));
+    let header = row()
+        .key("permission-header")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            el().key("permission-icon").size(20.0, 20.0).center().child(
+                icon(&rune_theme_opencode::icons::WARNING, 16.0).color(p.warning),
+            ),
+        )
+        .child(
+            text(crate::i18n::t("Permission request"))
+                .key("permission-title")
+                .font(UI_MED)
+                .color(p.text),
+        )
+        .child(el().grow(1.0))
+        .child(permission_chip(
+            "permission-kind",
+            crate::i18n::t(permission.kind.label()),
+            p.accent,
+        ));
+
+    let question = if permission.question.is_empty() {
+        crate::i18n::t("Permission request")
+    } else {
+        permission.question.clone()
+    };
+    let mut context = col().key("permission-context").w_full().gap(6.0);
+    if let Some(workspace) = &permission.workspace {
+        context = context.child(
+            row()
+                .key("permission-workspace")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(crate::i18n::t("Workspace")).font(UI_SMALL).color(p.faint).shrink())
+                .child(
+                    text(workspace.clone())
+                        .key("permission-workspace-value")
+                        .font(UI_SMALL)
+                        .color(p.muted)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate_fade(),
+                ),
+        );
+    }
+    if permission.outside || permission.sensitive {
+        let mut flags = row().key("permission-flags").w_full().gap(6.0).center_y();
+        if permission.outside {
+            flags = flags.child(permission_chip(
+                "permission-outside",
+                crate::i18n::t("Outside workspace"),
+                p.warning,
+            ));
+        }
+        if permission.sensitive {
+            flags = flags.child(permission_chip(
+                "permission-sensitive",
+                crate::i18n::t("Sensitive location"),
+                p.danger,
+            ));
+        }
+        context = context.child(flags);
+    }
+
+    let mut body = col()
+        .key("permission")
+        .w_full()
+        .pl(28.0)
+        .gap(8.0)
+        .child(
+            text(question)
+                .key("permission-question")
+                .font(TITLE)
+                .color(p.text)
+                .wrap()
+                .w_full(),
+        )
+        .child(context);
+    if !permission.detail.is_empty() {
+        let max_h = if permission.kind == PermissionKind::File { 96.0 } else { 160.0 };
+        body = body.child(
+            col()
+                .key("permission-detail")
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text(crate::i18n::t(permission.detail_label()))
+                        .key("permission-detail-label")
+                        .font(LABEL)
+                        .color(p.muted),
+                )
+                .child(
+                    col()
+                        .key("permission-input")
+                        .w_full()
+                        .max_h(max_h)
+                        .fill(p.layer2.alpha(0.45))
+                        .border(1.0, p.border)
+                        .radius(8.0)
+                        .padding(10.0)
+                        .scroll(rune::ScrollSpec { stick_bottom: false })
+                        .child(
+                            text(permission.detail.clone())
+                                .key("permission-input-text")
+                                .font(CODE)
+                                .color(p.text)
+                                .wrap()
+                                .wrap_anywhere()
+                                .selectable(true),
+                        ),
+                ),
+        );
+    }
+
+    let mut actions = row().key("permission-actions").gap(4.0).center_y();
+    for slot in 0..permission.options.len() {
+        let index = permission.option_for_slot(slot);
+        let label = permission.options.get(index).cloned().unwrap_or_default();
+        let variant = match index {
+            0 => ButtonVariant::Contrast,
+            3 => ButtonVariant::Ghost,
+            _ => ButtonVariant::Neutral,
+        };
+        let key = match index {
+            0 => "permission-action-once",
+            1 => "permission-action-session",
+            2 => "permission-action-always",
+            3 => "permission-action-deny",
+            _ => "permission-action",
+        };
+        actions = actions.child(permission_action(
+            p,
+            key,
+            &label,
+            variant,
+            slot == selected,
+            crate::i18n::t(permission_option_note(index)),
+            index,
+        ));
+    }
+    let footer = row()
+        .key("permission-footer")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(ghost(p, "pi-dock-cancel", "Cancel", Answer::Cancelled, false))
+        .child(el().grow(1.0))
+        .child(actions);
+
+    col()
+        .key("pi-dock")
+        .w_full()
+        .padding(14.0)
+        .gap(12.0)
+        .child(header)
+        .child(body)
+        .child(footer)
+}
+
 /// An option the user may answer by typing instead (`Other…`, `其他`, `自定义`).
 ///
 /// pi's `select` has no "custom" flag, so this is a **convention** the client honours: an
@@ -922,6 +1226,32 @@ mod tests {
         }));
         assert_eq!(size(&r), (DialogSize::Normal, Fit::Content));
         assert!(matches!(kind(&r), DialogKind::Form));
+    }
+
+    #[test]
+    fn a_marked_select_parses_as_a_structured_permission_request() {
+        let r = request(json!({
+            "type":"extension_ui_request","id":"p1","method":"select",
+            "title": format!("允许写入文件？\npi-rune:permission:v1\n{}", json!({
+                "kind":"file","tool":"write","workspace":"/ws","path":"/etc/passwd",
+                "outside":true,"sensitive":true
+            })),
+            "options":["允许一次","本次会话允许","总是允许","拒绝"]
+        }));
+        let ask = PermissionAsk::parse(&r).expect("structured permission");
+        assert_eq!(ask.kind, PermissionKind::File);
+        assert_eq!(ask.question, "允许写入文件？");
+        assert_eq!(ask.tool, "write");
+        assert_eq!(ask.workspace.as_deref(), Some("/ws"));
+        assert_eq!(ask.detail, "/etc/passwd");
+        assert!(ask.outside && ask.sensitive);
+        assert_eq!(ask.option_for_slot(0), 3, "slot 0 is Deny, the safe default");
+        assert_eq!(ask.option_for_slot(3), 0, "slot 3 is Allow once");
+        let plain = request(json!({
+            "type":"extension_ui_request","id":"p2","method":"select",
+            "title":"Pick one","options":["A","B"]
+        }));
+        assert!(PermissionAsk::parse(&plain).is_none());
     }
 
     #[test]

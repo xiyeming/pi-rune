@@ -183,6 +183,7 @@ pub fn run(dir: Option<PathBuf>) {
         ("turn-retry", turn_retry_scene),
         ("dock-confirm", dock_confirm_scene),
         ("dock-select", dock_select_scene),
+        ("permission", permission_scene),
         ("dock-options", dock_options_scene),
         ("dock-typing", dock_typing_scene),
         ("ask-single", |s| rich_scene(s, "single", false)),
@@ -717,6 +718,24 @@ fn dock_select_scene(state: &mut State) {
         "type":"extension_ui_request","id":"dock-2","method":"select",
         "title":"Which branch?",
         "options":["main","feat/dock","fix/jitter"]
+    }));
+}
+
+/// The bundled guard's permission request, on the structured card dock.
+fn permission_scene(state: &mut State) {
+    demo_scene(state);
+    let title = format!(
+        "允许执行 Shell 命令？\npi-rune:permission:v1\n{}",
+        serde_json::json!({
+            "kind": "shell",
+            "tool": "bash",
+            "workspace": "/home/xiyeming/Projects/ToolsProjects/pi-rune",
+            "command": "cargo test --workspace\nrg -n \"fn main\" apps crates\nfind . -name '*.rs' | xargs wc -l"
+        })
+    );
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"permission-demo","method":"select","title":title,
+        "options":["允许一次","本次会话允许","总是允许","拒绝"]
     }));
 }
 

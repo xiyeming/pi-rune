@@ -129,6 +129,7 @@ mod tests {
         assert!(EXTENSION.contains("pi.on(\"tool_call\""));
         assert!(EXTENSION.contains("pi.on(\"user_bash\""));
         assert!(EXTENSION.contains("blockedKind: \"permission\""));
+        assert!(EXTENSION.contains("pi-rune:permission:v1"));
         assert!(EXTENSION.contains("允许一次"));
         assert!(EXTENSION.contains("允许执行 Shell 命令"));
         assert!(EXTENSION.contains("language: config.language"));

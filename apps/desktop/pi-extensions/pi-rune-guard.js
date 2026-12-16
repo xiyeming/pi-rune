@@ -15,6 +15,7 @@ import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 
 const CONFIG_PATH = process.env.PI_RUNE_GUARD_CONFIG || resolve(homedir(), ".config", "pi-rune", "permissions.json");
+const PERMISSION_MARKER = "pi-rune:permission:v1";
 
 // Locale table for the permission dock. The client writes its current language into
 // permissions.json (and PI_RUNE_LANG at spawn) so changing it applies live.
@@ -157,12 +158,13 @@ function allowedByConfig(config, keys) {
   return false;
 }
 
-async function approve(ctx, config, { key, keys, title, message }) {
+async function approve(ctx, config, { key, keys, question, payload }) {
   const allKeys = keys && keys.length > 0 ? keys : [key];
   if (sessionAllowed.has(key) || allowedByConfig(config, allKeys)) return true;
   if (!ctx.hasUI) return false;
   const t = textsFor(config.language);
-  const choice = await ctx.ui.select(`${title}\n\n${message}`, t.choices, { blockedKind: "permission" });
+  const title = `${question}\n${PERMISSION_MARKER}\n${JSON.stringify(payload)}`;
+  const choice = await ctx.ui.select(title, t.choices, { blockedKind: "permission" });
   if (choice === t.choices[0]) return true;
   if (choice === t.choices[1]) {
     sessionAllowed.add(key);
@@ -264,8 +266,13 @@ export default function (pi) {
       const key = `bash:${command}`;
       const ok = await approve(ctx, config, {
         key,
-        title: t.allowShell,
-        message: `${t.tool}: bash\n${t.workspace}: ${cwd}\n\n${summarize(command, 1600, t.empty)}`,
+        question: t.allowShell,
+        payload: {
+          kind: "shell",
+          tool: "bash",
+          workspace: cwd,
+          command: summarize(command, 1600, t.empty),
+        },
       });
       if (!ok) return { block: true, reason: t.deniedShell };
       return undefined;
@@ -283,8 +290,15 @@ export default function (pi) {
       const ok = await approve(ctx, config, {
         key,
         keys: [key, `fs:${abs}`],
-        title: t.allowAccess(name),
-        message: `${t.tool}: ${name}\n${t.path}: ${abs}\n${t.workspace}: ${cwd}${outside ? `\n\n${t.outside}` : ""}${sensitive ? `\n${t.sensitive}` : ""}`,
+        question: t.allowAccess(name),
+        payload: {
+          kind: "file",
+          tool: name,
+          workspace: cwd,
+          path: abs,
+          outside,
+          sensitive,
+        },
       });
       if (!ok) return { block: true, reason: t.deniedAccess(name, abs) };
       return undefined;
@@ -304,8 +318,13 @@ export default function (pi) {
     const ok = await approve(ctx, config, {
       key,
       keys: [key, `tool:*`],
-      title: t.allowTool(name),
-      message: `${t.tool}: ${name}\n${t.workspace}: ${cwd}\n\n${summarize(input, 1200, t.empty)}`,
+      question: t.allowTool(name),
+      payload: {
+        kind: "tool",
+        tool: name,
+        workspace: cwd,
+        input: summarize(input, 1200, t.empty),
+      },
     });
     if (!ok) return { block: true, reason: t.deniedTool(name) };
     return undefined;
@@ -322,8 +341,13 @@ export default function (pi) {
     const key = `user_bash:${command}`;
     const ok = await approve(ctx, config, {
       key,
-      title: t.allowShellBang,
-      message: `${t.userShell}: ${event.cwd || workspace()}\n\n${summarize(command, 1600, t.empty)}`,
+      question: t.allowShellBang,
+      payload: {
+        kind: "user_shell",
+        tool: "bash",
+        workspace: event.cwd || workspace(),
+        command: summarize(command, 1600, t.empty),
+      },
     });
     if (ok) return undefined;
     return {

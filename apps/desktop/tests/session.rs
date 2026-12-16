@@ -582,6 +582,106 @@ fn a_confirm_request_takes_the_composer_s_place_instead_of_a_modal() {
 }
 
 #[test]
+fn a_permission_request_renders_as_a_structured_card_with_capped_command() {
+    let command = (0..60)
+        .map(|i| format!("echo line {i} of a very long shell command that should scroll inside the permission card"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let title = format!(
+        "允许执行 Shell 命令？\npi-rune:permission:v1\n{}",
+        json!({"kind":"shell","tool":"bash","workspace":"/home/u/project","command":command})
+    );
+    let mut state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"perm-1","method":"select","title":title,
+        "options":["允许一次","本次会话允许","总是允许","拒绝"]
+    }));
+    state.prefs.language = pi_client_desktop::i18n::Language::SimplifiedChinese;
+    let rt = runtime(state);
+    let shown = texts(&rt);
+
+    assert!(shown.contains("权限请求"), "{shown}");
+    assert!(shown.contains("允许执行 Shell 命令？"), "{shown}");
+    assert!(shown.contains("Shell 命令"), "{shown}");
+    assert!(shown.contains("/home/u/project"), "{shown}");
+    assert!(shown.contains("命令"), "{shown}");
+    assert!(shown.contains("echo line 0"), "{shown}");
+    assert!(!shown.contains("pi-rune:permission:v1"), "raw marker must not be shown: {shown}");
+    for button in ["允许一次", "本次会话允许", "总是允许", "拒绝"] {
+        assert!(shown.contains(button), "missing action {button}: {shown}");
+    }
+    for key in [
+        "permission-icon",
+        "permission-kind",
+        "permission-question",
+        "permission-workspace",
+        "permission-input",
+        "permission-action-deny",
+        "permission-action-always",
+        "permission-action-session",
+        "permission-action-once",
+    ] {
+        assert!(rt.presented(key).is_some(), "missing {key}");
+    }
+    let (input, _) = rt.presented("permission-input").expect("capped code block");
+    assert!(input[3] <= 162.0, "long command block is {} tall, should cap at 160", input[3]);
+    let (once, _) = rt.presented("permission-action-once").expect("allow once");
+    let (deny, _) = rt.presented("permission-action-deny").expect("deny");
+    assert!(deny[0] < once[0], "Deny sits left of Allow once: deny={deny:?} once={once:?}");
+}
+
+#[test]
+fn permission_footer_fits_narrow_windows_in_english() {
+    let title = format!(
+        "Allow shell command?\npi-rune:permission:v1\n{}",
+        json!({"kind":"shell","tool":"bash","workspace":"/ws","command":"ls"})
+    );
+    let state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"perm-en","method":"select","title":title,
+        "options":["Allow once","Allow for this session","Always allow","Deny"]
+    }));
+    let rt = runtime_at(state, (560.0, 720.0));
+    let (dock, _) = rt.presented("pi-dock").expect("permission dock");
+    for key in [
+        "pi-dock-cancel",
+        "permission-action-deny",
+        "permission-action-always",
+        "permission-action-session",
+        "permission-action-once",
+    ] {
+        let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("{key} missing"));
+        assert!(
+            rect[0] >= dock[0] - 0.5 && rect[0] + rect[2] <= dock[0] + dock[2] + 0.5,
+            "{key} at {rect:?} overflows the dock {dock:?}"
+        );
+    }
+}
+
+#[test]
+fn a_file_permission_shows_path_and_outside_sensitive_flags() {
+    let title = format!(
+        "允许写入文件？\npi-rune:permission:v1\n{}",
+        json!({
+            "kind":"file","tool":"write","workspace":"/ws","path":"/etc/passwd",
+            "outside":true,"sensitive":true
+        })
+    );
+    let mut state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"perm-2","method":"select","title":title,
+        "options":["允许一次","本次会话允许","总是允许","拒绝"]
+    }));
+    state.prefs.language = pi_client_desktop::i18n::Language::SimplifiedChinese;
+    let rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("文件访问"), "{shown}");
+    assert!(shown.contains("路径"), "{shown}");
+    assert!(shown.contains("/etc/passwd"), "{shown}");
+    assert!(shown.contains("工作区外"), "{shown}");
+    assert!(shown.contains("敏感位置"), "{shown}");
+    assert!(rt.presented("permission-outside").is_some());
+    assert!(rt.presented("permission-sensitive").is_some());
+}
+
+#[test]
 fn an_input_request_still_opens_a_modal() {
     let state = state_with_dialog(json!({
         "type":"extension_ui_request","id":"m-1","method":"input","title":"Name this worktree"
