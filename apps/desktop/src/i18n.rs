@@ -267,6 +267,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Could not parse table", "无法解析表格"),
     ("Prompts", "提示词"),
     ("Session", "会话"),
+    ("Loading session…", "正在加载会话…"),
     ("Open files in", "文件打开方式"),
     ("Horizontal wheel direction", "横向滚轮方向"),
     ("Auto compaction", "自动压缩"),

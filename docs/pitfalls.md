@@ -1000,7 +1000,7 @@
 ### 122. 多会话后台运行时的换入换出
 - **不能复用 `ProjectSnapshot` 做会话并发**：旧 `parked` 只按项目停泊，且 `pi::poll` 只为 active supervisor 排空记录，后台会话的 transcript/状态不会更新；一个 pi 进程也只能持有一个 session。
 - **实现方式**：`SessionState`（会话字段，含 Supervisor）与 `WorkspaceState`（cwd/files/git/tasks/terminals）分离；后台 `SessionRuntime` 存在 `State::runtimes`，轮询时把它的 `SessionState` 换入 active `State` 同步跑 `poll_agent`/`apply` 再换回。换入期间不要让 `apply` 去改 `active_session` key：`sync_active_session_key` 只应在 active poll 之后调用，否则会把 active Draft 错迁移成后台会话文件。后台 Draft 迁移 key 后需要在轮询结束重建 `runtimes` map。
-- **恢复历史会话必须等 `switch_session` 响应**：新 spawn 的 pi 如果同时发送 `switch_session` 与 `get_state`/`get_messages`，state/messages 会与切换竞争，读到新进程的空会话，历史会话打开后无法正常回复；`spawn_child(resume)` 只能先发 tag 为 `switch` 的 `SwitchSession`，由 `Some("switch")` 响应处理再发 state/messages（models/commands/levels 可提前发）。
+- **恢复历史会话用 `--session <path>` 启动**：新 spawn 的 pi 如果同时发送 `switch_session` 与 `get_state`/`get_messages`，state/messages 会与切换竞争，读到新进程的空会话，历史会话打开后无法正常回复且多一次往返卡顿；`spawn_child(resume)` 直接把 `--session <path>` 传给 pi 启动参数，再查询 state/messages（models/commands/levels 同时发）。
 - **懒启动**：新建会话只建 `SessionKey::Draft`，不 spawn；`pi::submit` 在 `supervisor.is_none()` 时先 spawn 再发 prompt，`state` 响应回来才把 Draft 迁移到真实 session file。
 - **动态状态/通知**：后台完成由 `was_streaming → !streaming` 判定并置 unread；等待输入由 `dialog` 出现判定；toast/桌面通知/音效在恢复 active 后触发。动画需要 `pi::poll` 在后台 streaming/dialog 时 `wake_after(33ms)` 并返回 changed，否则 spinner 不转。
 - **注意**：后台 `apply` 也会调用 `state.sessions_dirty=true`，下一帧 `refresh_all_sessions` 会重扫所有项目；若项目/会话很多可加按项目 dirty 与 mtime 缓存。删除会话时必须同时检查 `state.runtimes`，不能只判断 active。

@@ -56,6 +56,12 @@ fn spawn_child(state: &mut State, project: &std::path::Path, waker: Waker, resum
         .collect();
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
     args.extend(extra);
+    if let Some(file) = resume {
+        // Resume directly at process start: one fewer RPC round-trip than spawning a fresh
+        // session and sending switch_session, and history is loaded before the first state query.
+        args.push("--session".to_owned());
+        args.push(file.to_string_lossy().into_owned());
+    }
     let guard = crate::guard::launch(&state.prefs);
     if let Some(warning) = guard.warning {
         state.note_fault(warning, None);
@@ -80,25 +86,11 @@ fn spawn_child(state: &mut State, project: &std::path::Path, waker: Waker, resum
         },
         wake,
     );
-    if let Some(file) = resume {
-        // The tag must be "switch": the switch response handler resets the fresh session's state
-        // and only then asks for get_state/get_messages, so the history belongs to the target
-        // session. Sending state/messages alongside switch_session raced with the switch and left
-        // historical sessions unable to accept replies.
-        supervisor.send(
-            "switch",
-            &Command::SwitchSession { session_path: file.to_string_lossy().into_owned() },
-        );
-        supervisor.send("models", &Command::GetAvailableModels);
-        supervisor.send("commands", &Command::GetCommands);
-        supervisor.send("levels", &Command::GetAvailableThinkingLevels);
-    } else {
-        supervisor.send("state", &Command::GetState);
-        supervisor.send("messages", &Command::GetMessages);
-        supervisor.send("models", &Command::GetAvailableModels);
-        supervisor.send("commands", &Command::GetCommands);
-        supervisor.send("levels", &Command::GetAvailableThinkingLevels);
-    }
+    supervisor.send("state", &Command::GetState);
+    supervisor.send("messages", &Command::GetMessages);
+    supervisor.send("models", &Command::GetAvailableModels);
+    supervisor.send("commands", &Command::GetCommands);
+    supervisor.send("levels", &Command::GetAvailableThinkingLevels);
     state.history_pending = true;
     state.supervisor = Some(supervisor);
     state.touch_chrome();

@@ -250,7 +250,22 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         panel_body
     };
-    let panel = panel.child(panel_body);
+    let mut panel = panel.child(panel_body);
+    if state.history_pending && state.transcript.messages.is_empty() && state.supervisor.is_some() {
+        panel = panel.child(
+            row()
+                .key("session-loading")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .child(
+                    text(crate::i18n::t("Loading session…"))
+                        .font(opencode_ui::style::UI)
+                        .color(p.muted),
+                ),
+        );
+    }
 
     // The swimlane: the session list beside the session column, both on the shell's card. Desktop
     // puts the list in its own 240 pt aside (`SIDEBAR_W`) and the padding between them is the card's.
