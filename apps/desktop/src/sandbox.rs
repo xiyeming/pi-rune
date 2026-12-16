@@ -332,7 +332,7 @@ fn resolve_program(program: &Path) -> PathBuf {
             if candidate.is_file() {
                 return candidate;
             }
-            let raw = dir.join(&name);
+            let raw = dir.join(&*name);
             if raw.is_file() {
                 return raw;
             }
