@@ -35,6 +35,8 @@ pub enum Action {
     Rename,
     Export,
     CopyPath,
+    /// Enter multi-select mode with this row already ticked.
+    BatchSelect,
     /// Client-side: take the row out of the list, leaving the file.
     Hide,
     /// Permanent: delete the `.jsonl`.
@@ -79,6 +81,12 @@ pub fn rows(state: &State, path: &Path) -> Vec<Row> {
         id: "copy-path",
         label: "Copy path",
         note: "",
+    });
+    out.push(Row {
+        action: Action::BatchSelect,
+        id: "batch-select",
+        label: "Select sessions…",
+        note: "select several to remove or delete",
     });
     // Two different things, said differently: one forgets a row, the other destroys a file. The
     // open session cannot be deleted at all — pi is appending to it — so it is not offered.
@@ -214,6 +222,14 @@ pub fn run(
             let copied = path.to_string_lossy().into_owned();
             tx.copy(copied.clone());
             state.note_said("Path copied", copied);
+        }
+        Action::BatchSelect => {
+            // Batch management lives in the row menu, not as a permanent sidebar button: the
+            // right-clicked session starts ticked so the user is already one selection in.
+            state.session_selecting = true;
+            state.session_selection.clear();
+            state.session_selection.insert(path.to_path_buf());
+            state.touch_chrome();
         }
         Action::Hide => {
             state.confirm = Some(crate::state::Confirm {
@@ -475,12 +491,12 @@ mod tests {
         let closed = state_with(Some("a"));
         assert_eq!(
             labels(&closed, "/s/b.jsonl"),
-            ["Open", "Rename…", "Export HTML…", "Copy path", "Remove from list", "Delete for good…"]
+            ["Open", "Rename…", "Export HTML…", "Copy path", "Select sessions…", "Remove from list", "Delete for good…"]
         );
         let open = state_with(Some("b"));
         assert_eq!(
             labels(&open, "/s/b.jsonl"),
-            ["Rename…", "Export HTML…", "Copy path", "Remove from list"],
+            ["Rename…", "Export HTML…", "Copy path", "Select sessions…", "Remove from list"],
             "the open session cannot be deleted: pi is appending to its file"
         );
     }
@@ -498,6 +514,20 @@ mod tests {
         let escape = KeyEvent { key: Key::Escape, mods: rune::Mods::default() };
         assert!(popup::key(&mut state, &escape, &mut tx));
         assert!(!state.popup.is_open());
+    }
+
+    #[test]
+    fn batch_select_from_the_menu_enters_batch_mode_with_that_row_ticked() {
+        let mut state = state_with(Some("a"));
+        let mut tx = Tx::default();
+        run(&mut state, Action::BatchSelect, Path::new("/s/b.jsonl"), "b", "title b", &mut tx);
+        assert!(state.session_selecting, "multi-select mode starts");
+        assert_eq!(
+            state.session_selection,
+            std::collections::BTreeSet::from([PathBuf::from("/s/b.jsonl")]),
+            "the right-clicked row is already selected"
+        );
+        assert!(!state.session_selection.contains(Path::new("/s/a.jsonl")));
     }
 
     #[test]

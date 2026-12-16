@@ -816,6 +816,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Path copied", "路径已复制"),
     ("Remove from list", "从列表中移除"),
     ("Select sessions", "批量管理"),
+    ("Select sessions…", "批量管理…"),
+    ("select several to remove or delete", "选择多个会话进行列表删除或永久删除"),
     ("Done selecting", "完成选择"),
     ("Done", "完成"),
     ("Selected", "已选"),

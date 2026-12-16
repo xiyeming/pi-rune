@@ -1769,12 +1769,13 @@ fn session_batch_controls_appear_in_select_mode() {
     let (settings, _) = rt.presented("sidebar-settings").unwrap();
     assert!(remove[1] > 100.0 && delete[1] > 100.0, "actions sit above settings, not under nav");
     assert!(remove[1] < settings[1] && delete[1] < settings[1]);
+    assert!(rt.presented("session-select-mode").is_none(), "no batch nav entry in the sidebar");
 }
 
 #[test]
-fn batch_entry_is_visible_with_sessions_and_hidden_without_them() {
-    let mut with_sessions = project_state();
-    with_sessions.sessions = vec![pi_client_desktop::sessions::Session {
+fn batch_management_has_no_permanent_sidebar_entry() {
+    let mut state = project_state();
+    state.sessions = vec![pi_client_desktop::sessions::Session {
         path: std::path::PathBuf::from("/s/1.jsonl"),
         id: "s1".into(),
         name: None,
@@ -1782,10 +1783,9 @@ fn batch_entry_is_visible_with_sessions_and_hidden_without_them() {
         created: std::time::SystemTime::UNIX_EPOCH,
         updated: std::time::SystemTime::UNIX_EPOCH,
     }];
-    let rt = runtime(with_sessions);
-    assert!(rt.presented("session-select-mode").is_some(), "batch entry in normal nav");
-    let rt = runtime(project_state());
-    assert!(rt.presented("session-select-mode").is_none(), "nothing to select");
+    let rt = runtime(state);
+    assert!(rt.presented("session-select-mode").is_none(), "batch management is in the row menu");
+    assert!(!texts(&rt).contains("批量管理"));
 }
 
 #[test]

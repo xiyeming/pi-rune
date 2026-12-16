@@ -555,8 +555,8 @@ pub fn filtered_sessions(state: &State) -> Vec<&crate::sessions::Session> {
         .collect()
 }
 
-/// The normal sidebar nav: filter, new session, import, and the batch-management entry. The
-/// batch entry is hidden when there are no sessions to manage.
+/// The normal sidebar nav: filter, new session, import. Batch management lives in a session
+/// row's context menu (right-click → Select sessions…) instead of a permanent nav button.
 fn session_nav(state: &State, p: &Pal) -> El {
     col()
         .key("sidebar-nav")
@@ -587,19 +587,6 @@ fn session_nav(state: &State, p: &Pal) -> El {
                 .child(text(crate::i18n::t("Import session…")).font(UI).color(p.muted))
                 .on_press(|_s: &mut State, tx: &mut Tx| crate::host::import_sessions(tx)),
         )
-        .children((!state.sessions.is_empty()).then(|| {
-            nav_row(p, "session-select-mode", &rune_theme_opencode::icons::CHECK)
-                .child(
-                    text(crate::i18n::t("Select sessions"))
-                        .font(UI)
-                        .color(p.muted),
-                )
-                .on_press(|s: &mut State, _tx: &mut Tx| {
-                    s.session_selecting = true;
-                    s.session_selection.clear();
-                    s.touch_chrome();
-                })
-        }))
 }
 
 /// The multi-select top bar: Done on the left, selected count, Select all / Clear on the right.
