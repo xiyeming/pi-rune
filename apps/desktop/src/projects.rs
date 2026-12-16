@@ -66,10 +66,25 @@ impl Projects {
     }
 }
 
+thread_local! {
+    /// Test-only override: integration tests that click settings controls must never write the
+    /// developer's real `~/.config/pi-rune/settings.json`.
+    static CONFIG_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Redirects [`config_dir`] for the current thread (used by headless UI tests).
+pub fn set_config_dir_override(dir: Option<PathBuf>) {
+    CONFIG_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = dir);
+}
+
 /// Where client configuration lives: `$XDG_CONFIG_HOME/pi-rune`, else `~/.config/pi-rune`.
 /// On first launch after the rename, copies files from the legacy `pi-client` directory
 /// (leaving the legacy directory intact so older builds still find their settings).
 pub fn config_dir() -> PathBuf {
+    if let Some(dir) = CONFIG_DIR_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return dir;
+    }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

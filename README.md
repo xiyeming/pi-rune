@@ -103,7 +103,7 @@ Screenshots are regenerated from the headless scenes with `scripts/screenshots.s
 ## Tests
 
 ```sh
-cargo test                       # 367 tests: protocol framing, supervisor, reducer, layout geometry
+cargo test                       # 368 tests: protocol framing, supervisor, reducer, layout geometry
 cargo clippy --all-targets       # clean
 ```
 

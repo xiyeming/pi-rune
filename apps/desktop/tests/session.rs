@@ -22,6 +22,26 @@ fn env() -> Env {
     Env { system_dark: true, scale: 2.0 }
 }
 
+thread_local! {
+    static TEST_CONFIG: std::cell::OnceCell<std::path::PathBuf> =
+        const { std::cell::OnceCell::new() };
+}
+
+/// Every headless window gets its own config directory, so clicking a settings control can never
+/// overwrite the developer's real `~/.config/pi-rune/settings.json`.
+fn isolate_config() {
+    TEST_CONFIG.with(|slot| {
+        let dir = slot.get_or_init(|| {
+            let raw = format!("{:?}", std::thread::current().id());
+            let id: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            let dir = std::env::temp_dir().join(format!("pi-rune-test-cfg-{}-{id}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        });
+        pi_client_desktop::projects::set_config_dir_override(Some(dir.clone()));
+    });
+}
+
 /// The shell, with a project open: most tests are about the session column, not the welcome page.
 fn runtime(state: State) -> Runtime<State> {
     runtime_at(state, (900.0, 720.0))
@@ -29,6 +49,7 @@ fn runtime(state: State) -> Runtime<State> {
 
 /// The shell with a project, but no supervisor (a dead or not-yet-started pi).
 fn runtime_home_with_project(mut state: State) -> Runtime<State> {
+    isolate_config();
     if state.projects.active.is_none() {
         state.projects.active = Some(std::path::PathBuf::from("/ws"));
     }
@@ -39,12 +60,14 @@ fn runtime_home_with_project(mut state: State) -> Runtime<State> {
 
 /// The welcome page: the one path that must *not* get a project.
 fn runtime_home(state: State) -> Runtime<State> {
+    isolate_config();
     let mut rt = Runtime::new(state, view, (900.0, 720.0), env());
     rt.frame(0.0);
     rt
 }
 
 fn runtime_at(mut state: State, size: (f32, f32)) -> Runtime<State> {
+    isolate_config();
     if state.projects.active.is_none() {
         state.projects.active = Some(std::path::PathBuf::from("/ws"));
     }
@@ -2450,4 +2473,15 @@ fn todo_tab_and_history_fit_in_the_right_panel_header() {
     assert!(history[0] >= panel[0] && history[0] + history[2] <= panel[0] + panel[2] + 0.5, "history stays inside the panel");
     assert!(todo[0] + todo[2] <= history[0] + 0.5, "tabs stop before the history icon");
     assert!(history[2] <= 28.0, "history is a compact icon button");
+}
+
+#[test]
+fn tests_use_an_isolated_config_dir() {
+    isolate_config();
+    let dir = pi_client_desktop::projects::config_dir();
+    assert!(
+        dir.to_string_lossy().contains("pi-rune-test-cfg-"),
+        "tests must not point at the real config dir: {}",
+        dir.display()
+    );
 }

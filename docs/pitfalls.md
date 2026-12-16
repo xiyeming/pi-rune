@@ -1053,6 +1053,12 @@
 - **修复**：行改成两行紧凑布局——左侧状态标签，中间上行 label、下行 muted 末行输出（分别 `truncate_fade` + tooltip 完整内容），右侧固定 22pt 停止/关闭按钮；行高固定 38pt。列表高度按整行数计算（最多 6 行完整显示，之后内部滚动），外层 `max_h = 24 + list_h + 2` 并 `clip_rounded(6)`，不再出现半行裁切或盖住下方任务列表。新增 5 个并发任务的 headless 几何测试与 `--scene tasks-running` 静帧。
 - **验证**：`tasks-active-runs` 高度 <= 232pt、底部不越过 `tasks-scroll` 顶部、每个 `active-run-*` 行及按钮都落在 strip 内。
 
+### 131. 测试点击设置控件会把真实用户配置写成默认英文
+- **现象**：在设置里切到简体中文，过一会儿/下次打开又变回英文；设置文件看起来像被重置。
+- **原因**：`tests/session.rs` 的 headless 测试点击设置控件（如通知音效）会触发 `save_prefs`，写入的是全局 `projects::config_dir()`；测试进程没有隔离配置目录，`State::default()` 的 English 默认值直接覆盖了开发机真实的 `~/.config/pi-rune/settings.json`。`settings::save` 还使用固定 `settings.json.tmp`，多实例并发保存可能互相覆盖临时文件。
+- **修复**：`projects::config_dir()` 增加线程局部测试覆盖 `set_config_dir_override`；`tests/session.rs` 每个测试线程初始化独立临时配置目录；`settings::save` 改为带 panic-safe 进程号的临时文件（`settings.json.<pid>.tmp`）再原子 rename。新增测试断言测试配置目录不指向真实配置。
+- **验证**：跑完整 `cargo test` 前后真实 `~/.config/pi-rune/settings.json` 的 mtime 不变；切换语言测试确认 `settings.json` 写入 `zh-CN`。
+
 ---
 
 ## 复查入口

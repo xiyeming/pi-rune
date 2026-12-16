@@ -1125,7 +1125,7 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
     }))
     .map_err(|error| error.to_string())?;
     let target = path_in(dir);
-    let temporary = target.with_extension("json.tmp");
+    let temporary = target.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
     std::fs::rename(&temporary, &target).map_err(|error| error.to_string())
 }
