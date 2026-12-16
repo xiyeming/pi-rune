@@ -280,6 +280,8 @@ pub struct State {
     /// ⌘K's box (client actions and pi's commands), when it is open.
     pub disabled_skills: std::collections::HashSet<String>,
     pub disabled_extensions: std::collections::HashSet<String>,
+    /// pi's codemode tool settings (`defaultTools` / `codemode.mode` / `codemode.inlineBudget`).
+    pub codemode: crate::toggle::CodemodeSettings,
     pub file_view: Option<crate::file_viewer::FileView>,
     pub file_prompt: Option<crate::file_ops::NamePrompt>,
     pub open_files: Vec<crate::file_viewer::FileView>,
@@ -421,6 +423,7 @@ impl Default for State {
             add_menu_open: false,
             disabled_skills: std::collections::HashSet::new(),
             disabled_extensions: std::collections::HashSet::new(),
+            codemode: crate::toggle::CodemodeSettings::default(),
             file_view: None,
             file_prompt: None,
             open_files: Vec::new(),

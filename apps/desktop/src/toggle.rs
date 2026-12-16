@@ -153,6 +153,154 @@ pub fn load_disabled(state: &mut crate::state::State) {
             }
         }
     }
+    state.codemode = codemode_settings();
+}
+
+/// pi's built-in `codemode` tool configuration (Read/write helpers live in settings.json).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodemodeSettings {
+    /// Whether `codemode` resolves as an active tool from `defaultTools`.
+    pub enabled: bool,
+    /// `codemode.mode == "only"`: hide normal tools and reach them through codemode.
+    pub only: bool,
+    /// `codemode.inlineBudget`: tokens allowed for tool declarations in the codemode prompt section.
+    pub inline_budget: u64,
+}
+
+/// pi's built-in default tool selection: `defaultTools` absent means these four.
+const DEFAULT_TOOLS: [&str; 4] = ["read", "bash", "edit", "write"];
+
+fn codemode_settings_at(path: &Path) -> CodemodeSettings {
+    let value = read_json(path).unwrap_or_else(|_| json!({}));
+    let default_tools = value.get("defaultTools").and_then(Value::as_array);
+    let selected: Vec<String> = if let Some(entries) = default_tools {
+        let has_plain = entries.is_empty()
+            || entries
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|entry| !entry.is_empty() && !entry.starts_with('+') && !entry.starts_with('-'));
+        let mut list: Vec<String> = if has_plain {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|entry| !entry.is_empty() && !entry.starts_with('+') && !entry.starts_with('-'))
+                .map(str::to_owned)
+                .collect()
+        } else {
+            DEFAULT_TOOLS.iter().map(|name| (*name).to_owned()).collect()
+        };
+        for entry in entries.iter().filter_map(Value::as_str) {
+            if let Some(name) = entry.strip_prefix('+') {
+                if !list.iter().any(|item| item == name) {
+                    list.push(name.to_owned());
+                }
+            } else if let Some(name) = entry.strip_prefix('-') {
+                list.retain(|item| item != name);
+            }
+        }
+        list
+    } else {
+        DEFAULT_TOOLS.iter().map(|name| (*name).to_owned()).collect()
+    };
+    let enabled = selected.iter().any(|item| item == "codemode");
+    let codemode = value.get("codemode");
+    let only = codemode
+        .and_then(|c| c.get("mode"))
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode == "only");
+    let inline_budget = codemode
+        .and_then(|c| c.get("inlineBudget"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    CodemodeSettings { enabled, only, inline_budget }
+}
+
+fn edit_default_tools(value: &mut Value, enabled: bool) -> Result<(), String> {
+    let obj = value.as_object_mut().ok_or("settings.json is not an object")?;
+    let had_key = obj.contains_key("defaultTools");
+    let entries: Vec<String> = obj
+        .get("defaultTools")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_plain = if entries.is_empty() {
+        had_key
+    } else {
+        entries
+            .iter()
+            .any(|entry| !entry.is_empty() && !entry.starts_with('+') && !entry.starts_with('-'))
+    };
+    let mut next: Vec<String> = entries
+        .into_iter()
+        .filter(|entry| entry != "codemode" && entry != "+codemode" && entry != "-codemode")
+        .collect();
+    if has_plain {
+        if enabled {
+            next.push("codemode".to_owned());
+        }
+    } else if enabled {
+        next.push("+codemode".to_owned());
+    } else if had_key {
+        // A delta entry keeps codemode off even if a lower layer (e.g. project settings) adds it.
+        next.push("-codemode".to_owned());
+    }
+    if had_key || enabled {
+        obj.insert(
+            "defaultTools".to_owned(),
+            Value::Array(next.into_iter().map(Value::String).collect()),
+        );
+    }
+    Ok(())
+}
+
+fn set_codemode_enabled_at(path: &Path, enabled: bool) -> Result<(), String> {
+    let mut value = read_json(path)?;
+    edit_default_tools(&mut value, enabled)?;
+    write_json(path, &value)
+}
+
+fn set_codemode_mode_at(path: &Path, only: bool) -> Result<(), String> {
+    let mut value = read_json(path)?;
+    let obj = value.as_object_mut().ok_or("settings.json is not an object")?;
+    let codemode = obj.entry("codemode").or_insert_with(|| json!({}));
+    let map = codemode.as_object_mut().ok_or("codemode is not an object")?;
+    map.insert("mode".to_owned(), json!(if only { "only" } else { "on" }));
+    write_json(path, &value)
+}
+
+fn set_codemode_inline_budget_at(path: &Path, budget: u64) -> Result<(), String> {
+    let mut value = read_json(path)?;
+    let obj = value.as_object_mut().ok_or("settings.json is not an object")?;
+    let codemode = obj.entry("codemode").or_insert_with(|| json!({}));
+    let map = codemode.as_object_mut().ok_or("codemode is not an object")?;
+    map.insert("inlineBudget".to_owned(), json!(budget));
+    write_json(path, &value)
+}
+
+/// Reads codemode configuration from pi's user settings.
+pub fn codemode_settings() -> CodemodeSettings {
+    codemode_settings_at(&settings_path())
+}
+
+/// Enables/disables the codemode tool in pi's user `settings.json` (`defaultTools`).
+pub fn set_codemode_enabled(enabled: bool) -> Result<(), String> {
+    set_codemode_enabled_at(&settings_path(), enabled)
+}
+
+/// Sets `codemode.mode` ("on" / "only").
+pub fn set_codemode_mode(only: bool) -> Result<(), String> {
+    set_codemode_mode_at(&settings_path(), only)
+}
+
+/// Sets `codemode.inlineBudget`.
+pub fn set_codemode_inline_budget(budget: u64) -> Result<(), String> {
+    set_codemode_inline_budget_at(&settings_path(), budget)
 }
 
 /// Reloads pi's resources in place (`session_shutdown(reason: "reload")` -> `session_start`),
@@ -178,5 +326,68 @@ mod tests {
         let value = serde_json::json!({ "extensions": ["-builtin:mcp", "/p/ext.ts"] });
         assert!(!super::resource_enabled(&value, "extensions", "builtin:mcp"));
         assert!(super::resource_enabled(&value, "extensions", "/p/ext.ts"));
+    }
+
+    #[test]
+    fn codemode_toggle_edits_default_tools_and_preserves_other_settings() {
+        let dir = std::env::temp_dir().join(format!("pi-codemode-toggle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        assert_eq!(super::codemode_settings_at(&path), super::CodemodeSettings::default());
+
+        super::set_codemode_enabled_at(&path, true).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["defaultTools"], serde_json::json!(["+codemode"]));
+        assert!(super::codemode_settings_at(&path).enabled);
+
+        super::set_codemode_enabled_at(&path, false).unwrap();
+        assert!(!super::codemode_settings_at(&path).enabled);
+
+        // A plain allowlist keeps its other tools and adds/removes codemode as a plain name.
+        std::fs::write(&path, r#"{"theme":"dark","defaultTools":["read","bash"]}"#).unwrap();
+        super::set_codemode_enabled_at(&path, true).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["defaultTools"], serde_json::json!(["read", "bash", "codemode"]));
+        assert_eq!(value["theme"], "dark");
+        assert!(super::codemode_settings_at(&path).enabled);
+        super::set_codemode_enabled_at(&path, false).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["defaultTools"], serde_json::json!(["read", "bash"]));
+        assert!(!super::codemode_settings_at(&path).enabled);
+
+        // Delta mode preserves other +/- entries.
+        std::fs::write(&path, r#"{"defaultTools":["-write"]}"#).unwrap();
+        super::set_codemode_enabled_at(&path, true).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["defaultTools"], serde_json::json!(["-write", "+codemode"]));
+        assert!(super::codemode_settings_at(&path).enabled);
+        super::set_codemode_enabled_at(&path, false).unwrap();
+        assert!(!super::codemode_settings_at(&path).enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codemode_mode_and_budget_round_trip_without_clobbering_other_keys() {
+        let dir = std::env::temp_dir().join(format!("pi-codemode-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark","codemode":{"inlineBudget":128}}"#).unwrap();
+        super::set_codemode_mode_at(&path, true).unwrap();
+        super::set_codemode_inline_budget_at(&path, 1000).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "dark");
+        assert_eq!(value["codemode"]["mode"], "only");
+        assert_eq!(value["codemode"]["inlineBudget"], 1000);
+        let settings = super::codemode_settings_at(&path);
+        assert!(settings.only);
+        assert_eq!(settings.inline_budget, 1000);
+        super::set_codemode_mode_at(&path, false).unwrap();
+        super::set_codemode_inline_budget_at(&path, 0).unwrap();
+        let settings = super::codemode_settings_at(&path);
+        assert!(!settings.only);
+        assert_eq!(settings.inline_budget, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1956,3 +1956,23 @@ fn context_map_has_no_free_tile_and_tiles_stay_inside_without_overlap() {
         }
     }
 }
+
+
+#[test]
+fn extensions_page_configures_codemode_switch_mode_and_budget() {
+    let mut state = project_state();
+    state.prefs.language = pi_client_desktop::i18n::Language::SimplifiedChinese;
+    state.settings_page = Some(pi_client_desktop::settings::Page::Extensions);
+    let rt = runtime(state);
+    assert!(rt.presented("ext-section-codemode").is_some(), "Codemode section is on the Extensions page");
+    assert!(rt.presented("codemode-switch").is_some(), "enable switch");
+    assert!(rt.presented("codemode-mode-on").is_some());
+    assert!(rt.presented("codemode-mode-only").is_some());
+    assert!(rt.presented("codemode-budget-0").is_some());
+    assert!(rt.presented("codemode-budget-2000").is_some());
+    let shown = texts(&rt);
+    assert!(shown.contains("Codemode 工具"), "{shown}");
+    assert!(shown.contains("内联工具声明"), "{shown}");
+    assert!(shown.contains("开启"), "{shown}");
+    assert!(shown.contains("仅脚本"), "{shown}");
+}

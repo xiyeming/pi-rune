@@ -574,11 +574,13 @@ pub fn view(state: &State, p: &Pal) -> El {
                             .min_w(0.0)
                             .color(p.text)
                             .caret(p.text, p.selection)
-                            .placeholder(t("Search MCP, extensions, skills…"), p.faint)
+                            .placeholder(t("Search MCP, extensions, skills, codemode…"), p.faint)
                             .on_edit(|s: &mut State| &mut s.ext.query),
                     ),
             )
             .child(ghost(p, "ext-refresh", &t("Refresh"), |s, _tx| {
+                s.codemode = crate::toggle::codemode_settings();
+                crate::toggle::load_disabled(s);
                 crate::toggle::reload_pi(s);
                 s.note_said(t("Reloaded"), t("Resources refreshed."));
             }))
@@ -1249,6 +1251,100 @@ pub fn view(state: &State, p: &Pal) -> El {
         }
     }
 
+    // ----- Codemode (pi's built-in extension tool, off by default) -----
+    let codemode_match = query.is_empty()
+        || "codemode".contains(&query)
+        || t("Codemode").to_lowercase().contains(&query);
+    let show_codemode = matches!(filter, SourceFilter::All | SourceFilter::Builtin) && codemode_match;
+    let codemode = state.codemode;
+    let mut codemode_rows = Vec::new();
+    if show_codemode {
+        codemode_rows.push(crate::settings::setting(
+            p,
+            "codemode-enabled",
+            &t("Codemode tool"),
+            &t("Let the model run JavaScript in a QuickJS sandbox that calls pi's other tools. Off by default. Written to ~/.pi/agent/settings.json and reloaded; disabling an already active tool may need a new session."),
+            switch(p, "codemode-switch", codemode.enabled, |s| {
+                let next = !s.codemode.enabled;
+                match crate::toggle::set_codemode_enabled(next) {
+                    Ok(()) => {
+                        s.codemode = crate::toggle::codemode_settings();
+                        crate::toggle::reload_pi(s);
+                        s.note_said(
+                            t(if next { "Codemode enabled" } else { "Codemode disabled" }),
+                            t("Written to pi settings and reloaded."),
+                        );
+                    }
+                    Err(error) => s.note_fault(format!("codemode: {error}"), None),
+                }
+            }),
+        ));
+        let mut mode_chips = row().key("codemode-mode-chips").gap(4.0).center_y();
+        for (only, label) in [(false, "On"), (true, "Only")] {
+            let active = codemode.only == only;
+            mode_chips = mode_chips.child(pill(
+                p,
+                if only { "codemode-mode-only" } else { "codemode-mode-on" },
+                &t(label),
+                active,
+                move |s, _tx| {
+                    if s.codemode.only == only {
+                        return;
+                    }
+                    match crate::toggle::set_codemode_mode(only) {
+                        Ok(()) => {
+                            s.codemode = crate::toggle::codemode_settings();
+                            crate::toggle::reload_pi(s);
+                            s.note_said(t("Codemode mode updated"), t("Written to pi settings and reloaded."));
+                        }
+                        Err(error) => s.note_fault(format!("codemode: {error}"), None),
+                    }
+                },
+            ));
+        }
+        codemode_rows.push(crate::settings::setting(
+            p,
+            "codemode-mode",
+            &t("Codemode mode"),
+            &t("On: keep tools declared and add notes for calling them from scripts. Only: hide normal tools from the model and reach them through codemode."),
+            mode_chips,
+        ));
+        let mut budget_chips = row().key("codemode-budget-chips").gap(4.0).center_y();
+        for (budget, label) in [(0u64, "0"), (500, "500"), (1000, "1k"), (2000, "2k")] {
+            let active = codemode.inline_budget == budget;
+            budget_chips = budget_chips.child(pill(
+                p,
+                &format!("codemode-budget-{budget}"),
+                label,
+                active,
+                move |s, _tx| {
+                    if s.codemode.inline_budget == budget {
+                        return;
+                    }
+                    match crate::toggle::set_codemode_inline_budget(budget) {
+                        Ok(()) => {
+                            s.codemode = crate::toggle::codemode_settings();
+                            crate::toggle::reload_pi(s);
+                            s.note_said(t("Codemode budget updated"), t("Written to pi settings and reloaded."));
+                        }
+                        Err(error) => s.note_fault(format!("codemode: {error}"), None),
+                    }
+                },
+            ));
+        }
+        codemode_rows.push(crate::settings::setting(
+            p,
+            "codemode-budget",
+            &t("Inline tool declarations"),
+            &format!(
+                "{} ({})",
+                t("Estimated tokens codemode may spend inlining tool declarations in the system prompt; 0 lists names only."),
+                codemode.inline_budget
+            ),
+            budget_chips,
+        ));
+    }
+
     let mcp_actions = vec![
         ghost(p, "ext-mcp-add", &t("Add server…"), |s, _tx| open_editor(s, None)),
         ghost(p, "ext-mcp-copy-to", &t("Copy to…"), open_copy_menu),
@@ -1265,7 +1361,7 @@ pub fn view(state: &State, p: &Pal) -> El {
         .w_full()
         .gap(18.0)
         .child(
-            text(t("What this project's pi can load: MCP servers, extensions, skills."))
+            text(t("What this project's pi can load: MCP servers, extensions, skills, codemode."))
                 .font(UI)
                 .color(p.muted)
                 .wrap(),
@@ -1292,6 +1388,15 @@ pub fn view(state: &State, p: &Pal) -> El {
             .child(section_card(p, state, "skills", skill_rows));
     } else {
         page = page.child(section_head(state, p, "skills", "Skills", visible_skill, skill_actions.clone()));
+    }
+    if show_codemode {
+        if !state.ext.collapsed.contains("codemode") {
+            page = page
+                .child(section_head(state, p, "codemode", "Codemode", 3, Vec::new()))
+                .child(section_card(p, state, "codemode", codemode_rows));
+        } else {
+            page = page.child(section_head(state, p, "codemode", "Codemode", 3, Vec::new()));
+        }
     }
     if !state.ext.collapsed.contains("plugins") {
         page = page
