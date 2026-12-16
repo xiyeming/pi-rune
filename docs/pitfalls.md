@@ -975,12 +975,20 @@
 - **设置**：Appearance 里星空/穿越显示 **色相 / 饱和度 / 亮度** 三个滑块，穿越另有 **穿越速度**（0.3–8×）。
 - **验证**：`--scene demo` + `background: starfield` → `/tmp/sc110-orbit.png`（240 颗、有大小分层）；`background: warp` → `/tmp/sc110-warp.png`（中心向外透视放大）。
 
+### 119. 安全/审批实现里的几个坑
+- **裸字符串里的 `"#`**：在 Rust `r#"..."#` 中写 JSON 颜色 `"#7aa2f7"` 会提前终止原始字符串，必须用 `r##"..."##`。
+- **`on_press` 回调丢 `Tx`**：Rune 的按钮同时支持 `Fn(&mut State)` 与 `Fn(&mut State, &mut Tx)`；权限弹窗的允许动作需要 `Tx`（`open.path`/剪贴板/prompt.send），写成单参数后用 `Tx::default()` 会静默丢掉副作用，必须用双参数签名。
+- **`bwrap --tmpfs` 目标必须存在且是目录**：对不存在的 `~/.aws` 等路径直接 `--tmpfs` 会报 `Can't create file ...: Read-only file system`；生成参数前要用 `path.is_dir()` 判断。`--ro-bind / /` 之后再 `--bind` 工作区与 `~/.pi` 覆盖即可，但工作区要放在屏蔽凭据目录之前绑定，或接受“工作区就是家目录”时的例外。
+- **`bwrap` 里只读根 + 不同 cwd**：沙箱进程继承宿主 cwd，若 cwd 不在 `--bind` 的可写路径里，写入会得到只读文件系统；绑定 `cwd` 本身而不要依赖 `/tmp`。
+- **`-e` 加载的内置扩展不写 `~/.pi/agent`**：显式 `-e` 在 `-ne/--no-extensions` 下仍会加载，因此 guard 模式用 `permissions.json` 的 `mode` 字段动态开关（`off` 时直接返回），改模式无需重启 pi；不要往用户 `~/.pi/agent/extensions` 静默写文件。
+- **扩展源码不要 `console.log`**：RPC 模式 stdout 是 JSONL 协议流，扩展的日志只能走 `log`/stderr 或 `ctx.ui.notify`，否则会污染协议。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 258 个测试，上述守卫都在里面
+cargo test                      # 320 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

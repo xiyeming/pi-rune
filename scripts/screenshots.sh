@@ -56,6 +56,8 @@ shot "$HOME_CFG" home home
 shot "$BASE" close-confirm close-confirm
 shot "$BASE" settings-shortcuts settings-shortcuts
 shot "$BASE" settings-about settings-about
+shot "$BASE" settings-security settings-security
+shot "$BASE" plugin-approval plugin-approval
 shot "$BASE" settings-extensions extensions 900x1500
 shot "$BASE" plugins plugins
 TERM_CFG="$ROOT_CFG/terminal"

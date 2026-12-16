@@ -67,6 +67,17 @@ impl Default for PluginDialog {
     }
 }
 
+#[derive(Clone)]
+pub struct PluginApproval {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub capability: String,
+    pub resource: String,
+    pub summary: String,
+    pub key: String,
+    pub command: Value,
+}
+
 #[derive(Default)]
 pub struct PluginsState {
     pub discovered: bool,
@@ -93,6 +104,10 @@ pub struct PluginsState {
     pub file_views: std::collections::BTreeMap<String, FileViewEntry>,
     pub last_streaming: bool,
     pub last_message_count: usize,
+    /// Capability requests waiting for the user's answer.
+    pub approvals: std::collections::VecDeque<PluginApproval>,
+    /// Grants approved for this run only (plugin id -> grant keys).
+    pub session_grants: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 #[derive(Clone)]
@@ -421,6 +436,7 @@ pub fn stop_plugin(state: &mut State, id: &str) {
     state.plugins.file_views.retain(|key, view| {
         view.plugin_id != id && !key.starts_with(&format!("file:{id}:"))
     });
+    state.plugins.approvals.retain(|approval| approval.plugin_id != id);
     if state
         .git_panel
         .plugin_tab
@@ -679,6 +695,9 @@ pub fn uninstall_plugin(state: &mut State, id: &str, dir: &Path) -> Result<(), S
     stop_plugin(state, id);
     std::fs::remove_dir_all(&canon_dir).map_err(|e| format!("{}: {e}", canon_dir.display()))?;
     state.plugins.entries.retain(|entry| entry.id != id);
+    state.plugins.session_grants.remove(id);
+    state.plugins.approvals.retain(|approval| approval.plugin_id != id);
+    let _ = std::fs::remove_file(grants_path(id));
     state.plugins.runtime_errors.remove(id);
     state.plugins.settings_loaded.remove(id);
     state.plugins.settings_values.remove(id);
@@ -1040,6 +1059,266 @@ fn write_storage(plugin_id: &str, value: &Value) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
+fn grants_path(plugin_id: &str) -> PathBuf {
+    crate::projects::config_dir()
+        .join("plugins-data")
+        .join(plugin_id)
+        .join("grants.json")
+}
+
+fn plugin_version(state: &State, plugin_id: &str) -> String {
+    state
+        .plugins
+        .entries
+        .iter()
+        .find(|entry| entry.id == plugin_id)
+        .map(|entry| entry.version.clone())
+        .filter(|version| !version.is_empty())
+        .unwrap_or_else(|| "0".to_owned())
+}
+
+fn read_grants(state: &State, plugin_id: &str) -> std::collections::BTreeSet<String> {
+    let version = plugin_version(state, plugin_id);
+    std::fs::read_to_string(grants_path(plugin_id))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(|value| value.get("version").and_then(Value::as_str) == Some(version.as_str()))
+        .and_then(|value| value.get("grants").and_then(Value::as_array).cloned())
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_always_grant(state: &State, plugin_id: &str, key: &str) -> Result<(), String> {
+    let version = plugin_version(state, plugin_id);
+    let mut grants = read_grants(state, plugin_id);
+    grants.insert(key.to_owned());
+    let path = grants_path(plugin_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(&json!({
+        "version": version,
+        "grants": grants.into_iter().collect::<Vec<_>>(),
+    }))
+    .map_err(|error| error.to_string())?;
+    let temporary = path.with_extension("json.pi-rune.tmp");
+    std::fs::write(&temporary, format!("{text}\n")).map_err(|error| error.to_string())?;
+    std::fs::rename(&temporary, &path).map_err(|error| error.to_string())
+}
+
+fn is_granted(state: &State, plugin_id: &str, key: &str) -> bool {
+    state
+        .plugins
+        .session_grants
+        .get(plugin_id)
+        .is_some_and(|grants| grants.contains(key))
+        || read_grants(state, plugin_id).contains(key)
+}
+
+fn approval_need(
+    state: &State,
+    plugin_id: &str,
+    capability: &str,
+    resource: &str,
+    key: String,
+    summary: String,
+    message: &Value,
+) -> Option<PluginApproval> {
+    if is_granted(state, plugin_id, &key) {
+        return None;
+    }
+    let plugin_name = state
+        .plugins
+        .entries
+        .iter()
+        .find(|entry| entry.id == plugin_id)
+        .map(|entry| entry.name.clone())
+        .unwrap_or_else(|| plugin_id.to_owned());
+    Some(PluginApproval {
+        plugin_id: plugin_id.to_owned(),
+        plugin_name,
+        capability: capability.to_owned(),
+        resource: resource.to_owned(),
+        summary,
+        key,
+        command: message.clone(),
+    })
+}
+
+fn url_host(url: &str) -> String {
+    url.split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next_back()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn approval_needed(state: &State, plugin_id: &str, message: &Value) -> Option<PluginApproval> {
+    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+    match method {
+        "fs.read" | "fs.list" | "fs.write" => {
+            let op = match method {
+                "fs.write" => "fs.write",
+                _ => "fs.read",
+            };
+            let raw_path = message.get("path").and_then(Value::as_str).unwrap_or("");
+            let resolved = fs_allowed(state, plugin_id, op, raw_path).ok()?;
+            let path = resolved.display().to_string();
+            let key = format!("{op}:{path}");
+            let summary = format!("{method} {}", if method == "fs.list" { "directory" } else { "file" });
+            approval_need(state, plugin_id, op, &path, key, summary, message)
+        }
+        "net.fetch" => {
+            let url = message.get("url").and_then(Value::as_str).unwrap_or("");
+            if url.is_empty() || !net_allowed(state, plugin_id, url) {
+                return None;
+            }
+            let host = url_host(url);
+            if host.is_empty() {
+                return None;
+            }
+            let http_method = message
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            approval_need(
+                state,
+                plugin_id,
+                "net.fetch",
+                &host,
+                format!("net.fetch:{host}"),
+                format!("{http_method} {url}"),
+                message,
+            )
+        }
+        "open.path" | "open.reveal" | "open.url" => {
+            if !has_permission(state, plugin_id, "open") {
+                return None;
+            }
+            let target = message.get("path").and_then(Value::as_str).unwrap_or("");
+            if target.is_empty() {
+                return None;
+            }
+            approval_need(
+                state,
+                plugin_id,
+                method,
+                target,
+                format!("{method}:{target}"),
+                format!("Requested by plugin: {method}"),
+                message,
+            )
+        }
+        "clipboard.read" => {
+            if !has_permission(state, plugin_id, "clipboard") {
+                return None;
+            }
+            approval_need(
+                state,
+                plugin_id,
+                "clipboard.read",
+                "clipboard",
+                "clipboard.read:system".to_owned(),
+                "Read the system clipboard".to_owned(),
+                message,
+            )
+        }
+        "prompt.send" => {
+            if !has_permission(state, plugin_id, "prompt.send") {
+                return None;
+            }
+            let text_value = message.get("text").and_then(Value::as_str).unwrap_or("");
+            if text_value.trim().is_empty() {
+                return None;
+            }
+            let preview: String = text_value.chars().take(160).collect();
+            approval_need(
+                state,
+                plugin_id,
+                "prompt.send",
+                &preview,
+                format!("prompt.send:{preview}"),
+                format!("Send a prompt to pi: {preview}"),
+                message,
+            )
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ApprovalDecision {
+    Once,
+    Session,
+    Always,
+    Deny,
+}
+
+fn answer_approval(state: &mut State, tx: &mut Tx, decision: ApprovalDecision) -> bool {
+    let Some(request) = state.plugins.approvals.pop_front() else {
+        return false;
+    };
+    match decision {
+        ApprovalDecision::Once => {
+            let _ = dispatch_command(state, tx, &request.plugin_id, &request.command);
+        }
+        ApprovalDecision::Session => {
+            state
+                .plugins
+                .session_grants
+                .entry(request.plugin_id.clone())
+                .or_default()
+                .insert(request.key.clone());
+            let _ = dispatch_command(state, tx, &request.plugin_id, &request.command);
+        }
+        ApprovalDecision::Always => {
+            if let Err(error) = write_always_grant(state, &request.plugin_id, &request.key) {
+                state.note_fault(
+                    format!("plugin {}: could not save permission grant: {error}", request.plugin_id),
+                    None,
+                );
+            }
+            state
+                .plugins
+                .session_grants
+                .entry(request.plugin_id.clone())
+                .or_default()
+                .insert(request.key.clone());
+            let _ = dispatch_command(state, tx, &request.plugin_id, &request.command);
+        }
+        ApprovalDecision::Deny => {
+            let mut reply = json!({"type": "error", "message": "permission denied by user"});
+            if let Some(id) = request.command.get("id") {
+                reply["id"] = id.clone();
+            }
+            send_to(state, &request.plugin_id, &reply);
+            state.note_fault(
+                format!(
+                    "plugin {}: {}: permission denied by user",
+                    request.plugin_id, request.capability
+                ),
+                None,
+            );
+        }
+    }
+    state.touch_chrome();
+    true
+}
+
 fn dialog_answer(state: &mut State, result: Value) -> bool {
     let Some(dialog) = state.plugins.dialog.take() else {
         return false;
@@ -1056,7 +1335,19 @@ fn dialog_answer(state: &mut State, result: Value) -> bool {
 }
 
 /// Keyboard handling for the plugin dialog layer (Escape cancels, Enter confirms, arrows move).
-pub fn keys(state: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+pub fn keys(state: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if !state.plugins.approvals.is_empty() {
+        match ev.key {
+            rune::Key::Escape => {
+                answer_approval(state, tx, ApprovalDecision::Deny);
+            }
+            rune::Key::Enter => {
+                answer_approval(state, tx, ApprovalDecision::Once);
+            }
+            _ => {}
+        }
+        return true;
+    }
     let Some(kind) = state.plugins.dialog.as_ref().map(|dialog| dialog.kind.clone()) else {
         return false;
     };
@@ -1115,6 +1406,104 @@ pub fn keys(state: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
         },
         _ => false,
     }
+}
+
+/// Draws the host's own capability-approval card (four choices, always on top of plugin dialogs).
+pub fn approval_layer(state: &State, cx: &mut rune::Cx<State>) -> Option<El> {
+    use opencode_ui::widgets::{BODY, DialogKind, Fit, button, dialog_card, sized_modal};
+    let request = state.plugins.approvals.front()?;
+    let pal = crate::view::palette();
+    let p: &Pal = &pal;
+    let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
+    let mut body = col()
+        .key("plugin-approval-body")
+        .w_full()
+        .padding(18.0)
+        .gap(10.0)
+        .child(
+            text(crate::i18n::t("Permission request"))
+                .font(opencode_ui::dialog::TITLE)
+                .color(p.text)
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            text(format!("{} · {}", request.plugin_name, request.plugin_id))
+                .font(opencode_ui::style::UI_MED)
+                .color(p.text)
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            text(format!("{}: {}", request.capability, request.resource))
+                .font(BODY)
+                .color(p.accent)
+                .wrap()
+                .wrap_anywhere()
+                .w_full(),
+        );
+    if !request.summary.is_empty() {
+        body = body.child(
+            text(request.summary.clone())
+                .font(BODY)
+                .color(p.muted)
+                .wrap()
+                .wrap_anywhere()
+                .w_full(),
+        );
+    }
+    let kit = opencode_ui::palette::kit(p);
+    let footer = row()
+        .key("plugin-approval-foot")
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(
+            button(crate::i18n::t("Deny"), rune_kit::ButtonVariant::Ghost)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    let _ = answer_approval(s, tx, ApprovalDecision::Deny);
+                })
+                .build(&kit),
+        )
+        .child(
+            button(crate::i18n::t("Allow once"), rune_kit::ButtonVariant::Neutral)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    let _ = answer_approval(s, tx, ApprovalDecision::Once);
+                })
+                .build(&kit),
+        )
+        .child(
+            button(crate::i18n::t("Allow for this session"), rune_kit::ButtonVariant::Neutral)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    let _ = answer_approval(s, tx, ApprovalDecision::Session);
+                })
+                .build(&kit),
+        )
+        .child(
+            button(crate::i18n::t("Always allow"), rune_kit::ButtonVariant::Contrast)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    let _ = answer_approval(s, tx, ApprovalDecision::Always);
+                })
+                .build(&kit),
+        );
+    body = body.child(footer);
+    let card = dialog_card(p, DialogKind::Form)
+        .key("plugin-approval-card")
+        .w(480.0)
+        .border(1.0, p.border)
+        .modal_tx(true, |s: &mut State, _tx: &mut Tx| {
+            let _ = answer_approval(s, _tx, ApprovalDecision::Deny);
+        })
+        .child(body);
+    let children = sized_modal("plugin-approval-modal", p, opencode_ui::dialog::DialogSize::Normal, Fit::Content, win, card);
+    Some(
+        col()
+            .key("plugin-approval-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .children(children),
+    )
 }
 
 /// Draws the plugin dialog (confirm / select / input / editor) over the window.
@@ -1491,6 +1880,15 @@ fn permission_error(state: &mut State, plugin_id: &str, method: &str, permission
 }
 
 fn handle_command(state: &mut State, tx: &mut Tx, plugin_id: &str, message: &Value) -> bool {
+    if let Some(pending) = approval_needed(state, plugin_id, message) {
+        state.plugins.approvals.push_back(pending);
+        state.touch_chrome();
+        return true;
+    }
+    dispatch_command(state, tx, plugin_id, message)
+}
+
+fn dispatch_command(state: &mut State, tx: &mut Tx, plugin_id: &str, message: &Value) -> bool {
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     match method {
         "notify" => {
@@ -2222,6 +2620,31 @@ mod tests {
         assert!(file_viewer_for(&state, "debug.log").is_some());
         assert!(file_viewer_for(&state, "notes.TXT").is_some(), "extension match is case-insensitive");
         assert!(file_viewer_for(&state, "lib.rs").is_none());
+    }
+
+    #[test]
+    fn capability_requests_queue_and_respect_session_grants() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-approval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = state_with_plugin(&["fs.read:<project>", "notify"]);
+        state.cwd = Some(dir.display().to_string());
+        let mut tx = Tx::default();
+        let read = json!({"type": "command", "method": "fs.list", "path": "<project>", "id": "r1"});
+        assert!(handle_command(&mut state, &mut tx, "demo.test", &read));
+        assert_eq!(state.plugins.approvals.len(), 1, "first read waits for approval");
+        let key = state.plugins.approvals.front().map(|approval| approval.key.clone()).unwrap();
+        assert!(key.starts_with("fs.read:"), "key names the capability: {key}");
+        assert!(answer_approval(&mut state, &mut tx, ApprovalDecision::Session));
+        assert!(state.plugins.approvals.is_empty());
+        assert!(is_granted(&state, "demo.test", &key));
+        let _ = handle_command(&mut state, &mut tx, "demo.test", &read);
+        assert!(state.plugins.approvals.is_empty(), "session grant skips asking again");
+        assert!(!is_granted(&state, "demo.test", "fs.read:/etc/passwd"));
+        let denied = json!({"type": "command", "method": "net.fetch", "url": "https://example.com/", "id": "n1"});
+        let _ = handle_command(&mut state, &mut tx, "demo.test", &denied);
+        assert!(state.plugins.approvals.is_empty(), "static denial is not queued for approval");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

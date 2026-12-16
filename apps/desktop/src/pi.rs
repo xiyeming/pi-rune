@@ -42,8 +42,23 @@ pub fn start(state: &mut State, waker: Waker, dir: Option<PathBuf>) {
     }
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
     args.extend(extra);
+    let guard = crate::guard::launch(&state.prefs);
+    if let Some(warning) = guard.warning {
+        state.note_fault(warning, None);
+    }
+    args.extend(guard.args);
+    let launch = crate::sandbox::wrap(
+        &state.prefs,
+        PathBuf::from("pi"),
+        args,
+        guard.env,
+        cwd.as_deref(),
+    );
+    if let Some(warning) = launch.warning {
+        state.note_fault(warning, None);
+    }
     let mut supervisor = Supervisor::spawn(
-        Config { program: PathBuf::from("pi"), args, cwd, env: Vec::new() },
+        Config { program: launch.program, args: launch.args, cwd, env: launch.env },
         wake,
     );
     supervisor.send("state", &Command::GetState);

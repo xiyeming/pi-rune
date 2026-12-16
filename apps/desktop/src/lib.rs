@@ -47,6 +47,8 @@ pub mod project_ui;
 pub mod projects;
 pub mod runtime;
 pub mod prompts;
+pub mod guard;
+pub mod sandbox;
 pub mod sessions;
 pub mod state;
 pub mod view;
@@ -300,6 +302,22 @@ pub fn run(dir: Option<PathBuf>) {
             projects_scene(s);
             s.settings_page = Some(crate::settings::Page::Appearance);
         }),
+        ("settings-security", |s| {
+            projects_scene(s);
+            s.settings_page = Some(crate::settings::Page::Security);
+        }),
+        ("plugin-approval", |s| {
+            projects_scene(s);
+            s.plugins.approvals.push_back(crate::plugins::PluginApproval {
+                plugin_id: "demo.notes".into(),
+                plugin_name: "Notes sync".into(),
+                capability: "net.fetch".into(),
+                resource: "api.github.com".into(),
+                summary: "POST https://api.github.com/gists".into(),
+                key: "net.fetch:api.github.com".into(),
+                command: serde_json::json!({"type": "command", "method": "net.fetch", "url": "https://api.github.com/gists", "id": "r1"}),
+            });
+        }),
         ("settings-shortcuts", |s| {
             projects_scene(s);
             s.settings_page = Some(crate::settings::Page::Shortcuts);
@@ -413,12 +431,15 @@ pub fn selftest(dir: Option<PathBuf>) -> Result<String, String> {
     use pi_supervisor::{Config, Supervisor};
 
     let cwd = dir.or_else(|| std::env::current_dir().ok());
+    let guard = crate::guard::launch(&crate::settings::load(&crate::projects::config_dir()));
+    let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
+    args.extend(guard.args);
     let mut supervisor = Supervisor::spawn(
         Config {
             program: "pi".into(),
-            args: vec!["--mode".into(), "rpc".into()],
+            args,
             cwd,
-            env: Vec::new(),
+            env: guard.env,
         },
         || {},
     );

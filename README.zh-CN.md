@@ -35,6 +35,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | **插件（M1/M2）** | 客户端插件放在 `~/.config/pi-rune/plugins/<id>/`：`plugin.json` 清单 + JSONL 子进程；支持声明式 JSON UI 树渲染的右侧栏页签、命令面板项、设置贡献行、可录制快捷键、文件查看器、主题与 WGSL 背景；宿主 API 包括 `notify`、`dialog.*`、`storage.*`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`open.*`、`prompt.send`；扩展页支持安装/替换/卸载与状态、权限、重启、日志；详见 [docs/plugins.zh-CN.md](docs/plugins.zh-CN.md) 与 `examples/plugins/example.todo/` |
 | **MCP / 扩展 / 技能** | 「扩展」页读取全局与项目配置（项目优先），支持搜索、来源筛选、带计数的可折叠分区、长描述展开，展示来源/已发现工具/使用次数/路径缺失/覆盖全局警告并遮罩敏感参数；可表单增删改 MCP 服务器（Fetch/Playwright/Filesystem 模板、全局/项目作用域、参数与环境变量），添加或移除扩展/技能路径，每行操作菜单（编辑、复制命令/名称/路径/工具、显示或打开配置、移除），带确认的全部启用/禁用，`/reload` 刷新，复制 MCP 配置到其他项目或全局，以及 JSON 快照导入/导出 |
 | **提示词文件** | 直接编辑全局 `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` 与项目 `.pi/` 同名文件，原子写入并热重载 |
+| **安全** | 内置 `pi-rune-guard` pi 扩展（编译进客户端，释放到 `~/.config/pi-rune/extensions/`，通过 `-e` 加载），智能/严格模式下在高风险 shell 命令、工作区外或敏感文件访问与高风险 MCP 工具前询问；可选 bubblewrap 沙箱运行 pi 子进程（根只读、仅工作区与 `~/.pi` 可写、私有 `/tmp`、屏蔽凭据目录、联网开关）；客户端插件在文件、网络、剪贴板和外部打开前运行时询问，并按版本记住总是允许的授权 —— 设置 → 安全 |
 | **更新检查** | 启动时以及之后每 24 小时检查 `xiyeming/pi-rune` GitHub Releases；发现新版本时弹出应用内通知并带「打开发布页」，设置 → 关于显示状态与「立即检查」 |
 
 ### 截图
@@ -53,6 +54,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | ![流体噪声](docs/screenshots/fluid.png) **流体噪声** WGSL 着色器 | ![波浪](docs/screenshots/waves.png) **波浪** WGSL 着色器 |
 | ![赛博网格](docs/screenshots/cybergrid.png) **赛博网格** WGSL 着色器 | ![提交历史](docs/screenshots/git-history.png) **Git 提交历史**查看器 |
 | ![扩展](docs/screenshots/extensions.png) **扩展页**（搜索、筛选、MCP 编辑、警告） | ![插件面板](docs/screenshots/plugins.png) **客户端插件**（JSON UI 树渲染的 Todo 面板） |
+| ![安全](docs/screenshots/settings-security.png) **安全设置**（审批模式、bubblewrap 沙箱） | ![权限请求](docs/screenshots/plugin-approval.png) **插件权限请求** |
 
 ## 环境要求
 
@@ -69,7 +71,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 - **Windows**：NSIS `.exe` 安装包、`.msi`（x64）、便携 `.zip`
 - **macOS**：`.dmg`、`.pkg`、压缩的 `.app`
 
-运行时需要本机已安装 `pi`。
+运行时需要本机已安装 `pi`。可选沙箱配置需要 `bubblewrap`（`bwrap`）；deb/rpm/PKGBUILD 已声明依赖，其他包缺少时会给出诊断。
 
 ## 构建与运行
 
@@ -96,7 +98,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 ## 测试
 
 ```sh
-cargo test                       # 315 个测试：协议分帧、进程监护、reducer、布局几何
+cargo test                       # 320 个测试：协议分帧、进程监护、reducer、布局几何
 cargo clippy --all-targets       # 0 warning
 ```
 

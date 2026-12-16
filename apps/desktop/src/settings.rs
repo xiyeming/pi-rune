@@ -17,6 +17,7 @@ use crate::state::State;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     General,
+    Security,
     Prompts,
     Appearance,
     Notifications,
@@ -26,8 +27,9 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::General,
+        Page::Security,
         Page::Prompts,
         Page::Appearance,
         Page::Extensions,
@@ -39,6 +41,7 @@ impl Page {
     pub fn label(self) -> &'static str {
         match self {
             Page::General => "General",
+            Page::Security => "Security",
             Page::Prompts => "Prompts",
             Page::Appearance => "Appearance",
             Page::Extensions => "Extensions",
@@ -51,12 +54,51 @@ impl Page {
     fn glyph(self) -> &'static rune::Icon {
         match self {
             Page::General => &rune_theme_opencode::icons::SLIDERS,
+            Page::Security => &rune_theme_opencode::icons::WARNING,
             Page::Prompts => &rune_theme_opencode::icons::BUBBLE_5,
             Page::Appearance => &rune_theme_opencode::icons::APPEARANCE,
             Page::Extensions => &rune_theme_opencode::icons::EXTENSIONS,
             Page::Notifications => &rune_theme_opencode::icons::BUBBLE_5,
             Page::Shortcuts => &rune_theme_opencode::icons::KEYBOARD,
             Page::About => &rune_theme_opencode::icons::OUTLINE_GLOBE_PLUS,
+        }
+    }
+}
+
+/// How the built-in pi-rune guard asks before tool calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ApprovalMode {
+    Off,
+    #[default]
+    Smart,
+    Strict,
+}
+
+impl ApprovalMode {
+    pub const ALL: [ApprovalMode; 3] = [ApprovalMode::Off, ApprovalMode::Smart, ApprovalMode::Strict];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ApprovalMode::Off => "off",
+            ApprovalMode::Smart => "smart",
+            ApprovalMode::Strict => "strict",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<ApprovalMode> {
+        Some(match id {
+            "off" => ApprovalMode::Off,
+            "smart" => ApprovalMode::Smart,
+            "strict" => ApprovalMode::Strict,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ApprovalMode::Off => "Off",
+            ApprovalMode::Smart => "Smart",
+            ApprovalMode::Strict => "Strict",
         }
     }
 }
@@ -215,6 +257,12 @@ pub struct Prefs {
     pub custom_theme: Option<String>,
     /// Selected plugin background key (`plugin_id:background_id`) from `contributes.backgrounds`.
     pub custom_background: Option<String>,
+    /// Built-in pi-rune guard policy: off, smart (risky calls), or strict (every tool).
+    pub approval_mode: ApprovalMode,
+    /// Run the pi child inside bubblewrap (`bwrap`): read-only root, project + ~/.pi writable.
+    pub sandbox: bool,
+    /// Keep network access inside the sandbox (needed for model API calls).
+    pub sandbox_allow_network: bool,
 }
 
 /// What the session column's own surface is: the theme's, or one colour.
@@ -768,6 +816,9 @@ impl Default for Prefs {
             plugins: std::collections::BTreeMap::new(),
             custom_theme: None,
             custom_background: None,
+            approval_mode: ApprovalMode::Smart,
+            sandbox: false,
+            sandbox_allow_network: true,
         }
     }
 }
@@ -970,6 +1021,9 @@ pub fn load(dir: &std::path::Path) -> Prefs {
             .unwrap_or_default(),
         custom_theme: value.get("custom_theme").and_then(serde_json::Value::as_str).map(str::to_owned),
         custom_background: value.get("custom_background").and_then(serde_json::Value::as_str).map(str::to_owned),
+        approval_mode: value.get("approval_mode").and_then(serde_json::Value::as_str).and_then(ApprovalMode::parse).unwrap_or_default(),
+        sandbox: value.get("sandbox").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        sandbox_allow_network: value.get("sandbox_allow_network").and_then(serde_json::Value::as_bool).unwrap_or(true),
         background_media: value
             .get("background_media")
             .and_then(serde_json::Value::as_str)
@@ -1028,6 +1082,9 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "plugins": prefs.plugins,
         "custom_theme": prefs.custom_theme,
         "custom_background": prefs.custom_background,
+        "approval_mode": prefs.approval_mode.id(),
+        "sandbox": prefs.sandbox,
+        "sandbox_allow_network": prefs.sandbox_allow_network,
     }))
     .map_err(|error| error.to_string())?;
     let target = path_in(dir);
@@ -1134,6 +1191,7 @@ pub fn view(state: &State, p: &Pal, win: [f32; 2], show_rail: bool) -> El {
         .gap(22.0)
         .children(match page {
             Page::General => Some(general(state, p)),
+            Page::Security => Some(security(state, p)),
             Page::Prompts => Some(crate::prompts::view(state, p)),
             Page::Appearance => Some(appearance(state, p)),
             Page::Extensions => Some(crate::ext_ui::view(state, p)),
@@ -1311,6 +1369,132 @@ fn chip(p: &Pal, key: &str, label: &str, chosen: bool, press: impl Fn(&mut State
         .hover(p.hover)
         .hit()
         .on_press(press)
+}
+
+fn security(state: &State, p: &Pal) -> El {
+    let mode = state.prefs.approval_mode;
+    let mut mode_chips = row().key("approval-mode-chips").gap(4.0).center_y();
+    for each in ApprovalMode::ALL {
+        mode_chips = mode_chips.child(chip(
+            p,
+            &format!("approval-mode-{}", each.id()),
+            &crate::i18n::t(each.label()),
+            mode == each,
+            move |s, _tx| {
+                s.prefs.approval_mode = each;
+                if let Err(error) = crate::guard::sync_mode(each) {
+                    s.note_fault(format!("Approval guard: {error}"), None);
+                }
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            },
+        ));
+    }
+    let permissions_rows = vec![
+        setting(
+            p,
+            "approval-mode",
+            &crate::i18n::t("Tool approval"),
+            &crate::i18n::t("The built-in pi-rune guard asks before risky tool calls: destructive shell commands, writes or reads outside the workspace and sensitive paths, and risky MCP or custom tools. Smart asks for risky calls; Strict asks for every tool call and ! command. Changes apply live. Approval is not a sandbox."),
+            mode_chips,
+        ),
+        setting(
+            p,
+            "approval-rules",
+            &crate::i18n::t("Allow rules"),
+            &format!(
+                "{} · {}",
+                crate::i18n::t("Always-allow rules are kept in"),
+                crate::guard::permissions_path().display()
+            ),
+            action(p, "open-permission-rules", &crate::i18n::t("Open rules file"), |s, tx| {
+                if let Err(error) = crate::guard::sync_mode(s.prefs.approval_mode) {
+                    s.note_fault(format!("Approval guard: {error}"), None);
+                }
+                let _ = tx.open_path(crate::guard::permissions_path());
+            }),
+        ),
+    ];
+
+    let bwrap_ok = crate::sandbox::bwrap_installed();
+    let sandbox_rows = vec![
+        setting(
+            p,
+            "sandbox-pi",
+            &crate::i18n::t("Sandbox pi process"),
+            &crate::i18n::t("Run pi inside bubblewrap: read-only root filesystem, only the workspace and ~/.pi writable, private /tmp, and credential folders masked. Applies the next time pi starts (reopen the project or restart the app)."),
+            switch(p, "sandbox-switch", state.prefs.sandbox, move |s| {
+                let next = !s.prefs.sandbox;
+                if next && !crate::sandbox::bwrap_installed() {
+                    s.note_fault(
+                        "Sandbox unavailable: install bubblewrap (bwrap) first".to_owned(),
+                        None,
+                    );
+                    return;
+                }
+                s.prefs.sandbox = next;
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            }),
+        ),
+        setting(
+            p,
+            "sandbox-network",
+            &crate::i18n::t("Allow network in sandbox"),
+            &crate::i18n::t("Required for model API calls; turn off only for offline tasks. With the sandbox on and network off, pi cannot reach model providers."),
+            switch(p, "sandbox-network-switch", state.prefs.sandbox_allow_network, |s| {
+                s.prefs.sandbox_allow_network = !s.prefs.sandbox_allow_network;
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            }),
+        ),
+        setting(
+            p,
+            "sandbox-status",
+            &crate::i18n::t("bubblewrap"),
+            &if bwrap_ok {
+                crate::i18n::t("bwrap is available. Without it the sandbox cannot be enabled.")
+            } else {
+                crate::i18n::t("bwrap was not found on PATH. Install the bubblewrap package to enable the sandbox.")
+            },
+            text(if bwrap_ok { crate::i18n::t("Available") } else { crate::i18n::t("Missing") })
+                .font(opencode_ui::style::UI)
+                .color(if bwrap_ok { p.success } else { p.warning }),
+        ),
+    ];
+
+    let plugin_rows = vec![setting(
+        p,
+        "plugin-permissions",
+        &crate::i18n::t("Plugin permissions"),
+        &crate::i18n::t("Client plugins declare filesystem and network permissions in plugin.json, and the host also asks before file, network, clipboard and external-open requests. Always-allow grants are stored per plugin version in plugins-data."),
+        action(p, "open-plugins-data", &crate::i18n::t("Open plugins data"), |s, tx| {
+            let dir = crate::projects::config_dir().join("plugins-data");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = tx.open_path(&dir);
+            s.touch_chrome();
+        }),
+    )];
+
+    col()
+        .key("security")
+        .w_full()
+        .gap(22.0)
+        .child(section(
+            p,
+            &crate::i18n::t("Permissions"),
+            list(p, "security-permissions", permissions_rows),
+        ))
+        .child(section(
+            p,
+            &crate::i18n::t("Sandbox"),
+            list(p, "security-sandbox", sandbox_rows),
+        ))
+        .child(section(
+            p,
+            &crate::i18n::t("Extensions"),
+            list(p, "security-plugins", plugin_rows),
+        ))
 }
 
 fn general(state: &State, p: &Pal) -> El {
@@ -2410,6 +2594,9 @@ mod tests {
             plugins: std::collections::BTreeMap::new(),
             custom_theme: None,
             custom_background: None,
+            approval_mode: ApprovalMode::Smart,
+            sandbox: false,
+            sandbox_allow_network: true,
             terminal_width: 420.0,
             sidebar_width: 240.0,
             side_panel_width: 300.0,

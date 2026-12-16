@@ -478,6 +478,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::tasks_ui::editor_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::ext_ui::editor_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::plugins::dialog_layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::plugins::approval_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::git_ops::prompt_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::term::rename_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::git_history::layer(state, cx).into_iter().fold(root, El::child);

@@ -41,6 +41,7 @@ URL: https://github.com/xiyeming/pi-rune
 Source0: pi-rune-${version}.tar.gz
 BuildArch: ${arch}
 Requires: fontconfig
+Requires: bubblewrap
 
 %define __os_install_post %{nil}
 %define debug_package %{nil}

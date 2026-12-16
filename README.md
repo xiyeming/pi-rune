@@ -35,6 +35,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | **Plugins (M1/M2)** | client plugins are folders under `~/.config/pi-rune/plugins/<id>/` with a `plugin.json` manifest and JSONL subprocess: declarative right-panel tabs, palette commands, settings rows, recordable shortcuts, file-viewer renderers, theme and WGSL background contributions; host APIs `notify`, `dialog.*`, `storage.*`, `state.get`, `fs.read/list/write`, `net.fetch`, `clipboard.read/write`, `open.*`, `prompt.send`; install/replace/uninstall and status/permissions/restart/logs in Settings › Extensions; see [docs/plugins.md](docs/plugins.md) and `examples/plugins/example.todo/` |
 | **MCP / extensions / skills** | Extensions page reads global and project config (project wins) with search, source filters, collapsible counted sections, long-description expand, origin/tool/usage/missing-path/override warnings and masked secrets; add/edit/remove MCP servers (form with Fetch/Playwright/Filesystem templates, Global/Project scope, args and env), add or remove skill/extension paths, per-row actions menu (edit, copy command/name/path/tools, reveal/open config, remove), enable/disable all with confirmation, refresh via `/reload`, copy MCP config to another project/global, and JSON snapshot import/export |
 | **Prompt files** | edits global `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` and the project's `.pi/` copies with atomic writes |
+| **Security** | bundled `pi-rune-guard` pi extension (compiled into the client, materialised under `~/.config/pi-rune/extensions/`, loaded with `-e`) asks before risky shell commands, out-of-workspace/sensitive file access and risky MCP tools in Smart or Strict mode; optional bubblewrap sandbox for the pi child (read-only root, workspace + `~/.pi` writable, private `/tmp`, credential dirs masked, network toggle); client plugins ask at runtime before filesystem/network/clipboard/external-open access and remember always-allow grants per version — Settings › Security |
 | **Update check** | checks `xiyeming/pi-rune` GitHub Releases at startup and every 24 h; a newer version shows an in-app notice with **Open release**, and Settings › About shows status with **Check now** |
 
 ### Screenshots
@@ -53,6 +54,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | ![Fluid noise](docs/screenshots/fluid.png) **Fluid noise** WGSL shader | ![Waves](docs/screenshots/waves.png) **Waves** WGSL shader |
 | ![Cyber grid](docs/screenshots/cybergrid.png) **Cyber grid** WGSL shader | ![Git history](docs/screenshots/git-history.png) **Git commit history** viewer |
 | ![Extensions](docs/screenshots/extensions.png) **Extensions page** (search, filters, MCP editor, warnings) | ![Plugin panel](docs/screenshots/plugins.png) **Client plugin** (Todo panel rendered from JSON UI tree) |
+| ![Security](docs/screenshots/settings-security.png) **Security settings** (approval mode, bubblewrap sandbox) | ![Permission request](docs/screenshots/plugin-approval.png) **Plugin permission request** |
 
 ## Requirements
 
@@ -69,7 +71,7 @@ Prebuilt packages on both **x86_64** and **arm64** are published on [GitHub Rele
 - **Windows**: NSIS `.exe` installer, `.msi` (x64), portable `.zip`
 - **macOS**: `.dmg`, `.pkg`, zipped `.app`
 
-A local `pi` installation is required at runtime.
+A local `pi` installation is required at runtime. The optional sandbox profile needs `bubblewrap` (`bwrap`); the .deb/.rpm/PKGBUILD declare it, other packages show a diagnostic when it is missing.
 
 ## Build & run
 
@@ -97,7 +99,7 @@ Screenshots are regenerated from the headless scenes with `scripts/screenshots.s
 ## Tests
 
 ```sh
-cargo test                       # 315 tests: protocol framing, supervisor, reducer, layout geometry
+cargo test                       # 320 tests: protocol framing, supervisor, reducer, layout geometry
 cargo clippy --all-targets       # clean
 ```
 

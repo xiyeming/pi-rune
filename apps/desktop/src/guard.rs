@@ -1,0 +1,115 @@
+//! The built-in permission guard shipped with pi-rune.
+//!
+//! The extension source is compiled into the client binary, materialised under
+//! `~/.config/pi-rune/extensions/pi-rune-guard/index.js`, and loaded by every spawned pi through
+//! `-e`. Its policy lives in `~/.config/pi-rune/permissions.json`; the extension reads that file
+//! on every check, so changing the mode in Settings applies without restarting pi.
+
+use std::path::PathBuf;
+
+use crate::settings::{ApprovalMode, Prefs};
+
+/// `contributes`-style plain JS extension; pi loads it via `-e` with no npm dependencies.
+const EXTENSION: &str = include_str!("../pi-extensions/pi-rune-guard.js");
+
+pub fn permissions_path() -> PathBuf {
+    crate::projects::config_dir().join("permissions.json")
+}
+
+pub fn extension_path() -> PathBuf {
+    crate::projects::config_dir()
+        .join("extensions")
+        .join("pi-rune-guard")
+        .join("index.js")
+}
+
+/// What a spawned pi needs to load the guard.
+#[derive(Debug, Default)]
+pub struct GuardLaunch {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub warning: Option<String>,
+}
+
+fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, text).map_err(|error| format!("{}: {error}", temporary.display()))?;
+    std::fs::rename(&temporary, path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Writes the bundled extension when missing or stale.
+pub fn ensure_installed() -> Result<(), String> {
+    let path = extension_path();
+    let current = std::fs::read_to_string(&path).ok();
+    if current.as_deref() != Some(EXTENSION) {
+        write_atomic(&path, EXTENSION)?;
+    }
+    Ok(())
+}
+
+/// Updates the policy mode while preserving user allow rules.
+pub fn sync_mode(mode: ApprovalMode) -> Result<(), String> {
+    ensure_installed()?;
+    let path = permissions_path();
+    let existing = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let mut allow = existing
+        .as_ref()
+        .and_then(|value| value.get("allow"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    allow.retain(|item| item.is_string());
+    let config = serde_json::json!({
+        "mode": mode.id(),
+        "allow": allow,
+    });
+    let text = serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?;
+    write_atomic(&path, &format!("{text}\n"))
+}
+
+/// Ensures the extension and policy exist, then returns the flags/env that load them.
+pub fn launch(prefs: &Prefs) -> GuardLaunch {
+    match sync_mode(prefs.approval_mode) {
+        Ok(()) => GuardLaunch {
+            args: vec![
+                "-e".to_owned(),
+                extension_path().to_string_lossy().into_owned(),
+            ],
+            env: vec![(
+                "PI_RUNE_GUARD_CONFIG".to_owned(),
+                permissions_path().to_string_lossy().into_owned(),
+            )],
+            warning: None,
+        },
+        Err(error) => GuardLaunch {
+            warning: Some(format!("Approval guard unavailable: {error}")),
+            ..GuardLaunch::default()
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_extension_is_plain_js_without_npm_imports() {
+        assert!(EXTENSION.contains("pi.on(\"tool_call\""));
+        assert!(EXTENSION.contains("pi.on(\"user_bash\""));
+        assert!(EXTENSION.contains("blockedKind: \"permission\""));
+        assert!(!EXTENSION.contains("@earendil-works/pi-coding-agent"));
+        assert!(!EXTENSION.contains("typebox"));
+    }
+
+    #[test]
+    fn mode_ids_round_trip() {
+        for mode in ApprovalMode::ALL {
+            assert_eq!(ApprovalMode::parse(mode.id()), Some(mode));
+        }
+    }
+}
