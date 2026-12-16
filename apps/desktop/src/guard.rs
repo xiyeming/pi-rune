@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use crate::i18n::Language;
 use crate::settings::{ApprovalMode, Prefs};
 
 /// `contributes`-style plain JS extension; pi loads it via `-e` with no npm dependencies.
@@ -63,31 +64,39 @@ pub fn ensure_installed() -> Result<(), String> {
     Ok(())
 }
 
-/// Updates the policy mode while preserving user allow rules.
-pub fn sync_mode(mode: ApprovalMode) -> Result<(), String> {
-    ensure_installed()?;
-    let path = permissions_path();
-    let existing = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+fn config_json(
+    mode: ApprovalMode,
+    language: Language,
+    existing: Option<&serde_json::Value>,
+) -> serde_json::Value {
     let mut allow = existing
-        .as_ref()
         .and_then(|value| value.get("allow"))
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default();
     allow.retain(|item| item.is_string());
-    let config = serde_json::json!({
+    serde_json::json!({
         "mode": mode.id(),
         "allow": allow,
-    });
+        "language": language.id(),
+    })
+}
+
+/// Updates the policy mode and UI language while preserving user allow rules.
+pub fn sync_mode(mode: ApprovalMode, language: Language) -> Result<(), String> {
+    ensure_installed()?;
+    let path = permissions_path();
+    let existing = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let config = config_json(mode, language, existing.as_ref());
     let text = serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?;
     write_atomic(&path, &format!("{text}\n"))
 }
 
 /// Ensures the extension and policy exist, then returns the flags/env that load them.
 pub fn launch(prefs: &Prefs) -> GuardLaunch {
-    match sync_mode(prefs.approval_mode) {
+    match sync_mode(prefs.approval_mode, prefs.language) {
         Ok(()) => GuardLaunch {
             args: vec![
                 "-e".to_owned(),
@@ -95,10 +104,13 @@ pub fn launch(prefs: &Prefs) -> GuardLaunch {
                 "-e".to_owned(),
                 todos_extension_path().to_string_lossy().into_owned(),
             ],
-            env: vec![(
-                "PI_RUNE_GUARD_CONFIG".to_owned(),
-                permissions_path().to_string_lossy().into_owned(),
-            )],
+            env: vec![
+                (
+                    "PI_RUNE_GUARD_CONFIG".to_owned(),
+                    permissions_path().to_string_lossy().into_owned(),
+                ),
+                ("PI_RUNE_LANG".to_owned(), prefs.language.id().to_owned()),
+            ],
             warning: None,
         },
         Err(error) => GuardLaunch {
@@ -117,6 +129,9 @@ mod tests {
         assert!(EXTENSION.contains("pi.on(\"tool_call\""));
         assert!(EXTENSION.contains("pi.on(\"user_bash\""));
         assert!(EXTENSION.contains("blockedKind: \"permission\""));
+        assert!(EXTENSION.contains("允许一次"));
+        assert!(EXTENSION.contains("允许执行 Shell 命令"));
+        assert!(EXTENSION.contains("language: config.language"));
         assert!(!EXTENSION.contains("@earendil-works/pi-coding-agent"));
         assert!(!EXTENSION.contains("typebox"));
         assert!(TODOS_EXTENSION.contains("pi.registerTool"));
@@ -130,5 +145,17 @@ mod tests {
         for mode in ApprovalMode::ALL {
             assert_eq!(ApprovalMode::parse(mode.id()), Some(mode));
         }
+    }
+
+    #[test]
+    fn config_carries_language_and_preserves_allow_rules() {
+        let existing = serde_json::json!({"allow": ["bash:git push", 3, "fs:/tmp"], "mode": "smart", "language": "en"});
+        let config = config_json(ApprovalMode::Strict, Language::SimplifiedChinese, Some(&existing));
+        assert_eq!(config["mode"], "strict");
+        assert_eq!(config["language"], "zh-CN");
+        assert_eq!(config["allow"], serde_json::json!(["bash:git push", "fs:/tmp"]));
+        let fresh = config_json(ApprovalMode::Smart, Language::English, None);
+        assert_eq!(fresh["language"], "en");
+        assert_eq!(fresh["allow"], serde_json::json!([]));
     }
 }

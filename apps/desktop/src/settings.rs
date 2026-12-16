@@ -1419,7 +1419,7 @@ fn security(state: &State, p: &Pal) -> El {
             mode == each,
             move |s, _tx| {
                 s.prefs.approval_mode = each;
-                if let Err(error) = crate::guard::sync_mode(each) {
+                if let Err(error) = crate::guard::sync_mode(each, s.prefs.language) {
                     s.note_fault(format!("Approval guard: {error}"), None);
                 }
                 crate::settings::save_prefs(s);
@@ -1445,7 +1445,7 @@ fn security(state: &State, p: &Pal) -> El {
                 crate::guard::permissions_path().display()
             ),
             action(p, "open-permission-rules", &crate::i18n::t("Open rules file"), |s, tx| {
-                if let Err(error) = crate::guard::sync_mode(s.prefs.approval_mode) {
+                if let Err(error) = crate::guard::sync_mode(s.prefs.approval_mode, s.prefs.language) {
                     s.note_fault(format!("Approval guard: {error}"), None);
                 }
                 let _ = tx.open_path(crate::guard::permissions_path());
@@ -1617,6 +1617,11 @@ fn general(state: &State, p: &Pal) -> El {
             prefs.language == language,
             move |s, _tx| {
                 s.prefs.language = language;
+                // The guard extension runs inside pi; persist the language in permissions.json so
+                // its permission dock switches immediately, without respawning pi.
+                if let Err(error) = crate::guard::sync_mode(s.prefs.approval_mode, language) {
+                    s.note_fault(format!("Approval guard: {error}"), None);
+                }
                 crate::settings::save_prefs(s);
                 s.touch_chrome();
             },

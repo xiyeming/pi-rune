@@ -1016,6 +1016,12 @@
 - **cargo-packager 命名分裂**：`Packager.toml` 的 `name` 只用于多应用过滤，deb/AppImage/pacman/NSIS/MSI 的实际文件名取自主二进制名 `pi-client`，而 DMG/`.app` 与自写 RPM/pacOS 脚本使用 `product-name = pi-rune`；发布前必须在 rename 步骤把 `pi-client*` 前缀统一改成 `pi-rune*`，并同步改写生成的 PKGBUILD 里的 `source=()` 文件名。
 - **cargo-packager 的 pacman 不是二进制包**：它只生成 `*.tar.gz` + `PKGBUILD` 源码配方，不能直接 `pacman -U`；用 `scripts/build-pacman.sh` 生成标准 `.pkg.tar.zst`（`.PKGINFO`、`.MTREE`、`/usr/bin/pi-client`、desktop 与 icon；依赖含 `bubblewrap`），CI 的 Linux job 需要 `bsdtar`/`zstd`/`fakeroot`。用 `pacman -Qip` / `pacman -Qlp` 验证元数据和文件列表。
 
+### 125. 内置 guard 权限弹窗的多语言
+- **症状**：中文界面下，内置 `pi-rune-guard` 弹出的权限 dock 仍是英文标题、说明和四个选项。
+- **原因**：guard 是运行在 pi 子进程里的 JS 扩展（`pi -e`），通过 `ctx.ui.select` 返回字符串；它读不到 Rust 端的 `i18n` 线程局部状态，而 `permissions.json` 只同步了 `mode`/`allow`。同时宿主自己的插件授权卡虽然标题与按钮已走 `t()`，但 capability/summary 仍是英文拼接串，dock 的 `Allow`/`Continue`/`Dismiss` 也缺少中文条目。
+- **修复**：把客户端 `Prefs.language` 写入 `permissions.json`（`guard::sync_mode(mode, language)`），并在 spawn 时额外传 `PI_RUNE_LANG`；设置里切换语言时立即重写配置，guard 每次 `tool_call`/`user_bash` 重新读取语言。guard 内建 en / zh-CN 文案表，选项按当前语言生成并按同一语言回传值；`saveAlways` 必须保留 `language` 字段，否则用户点一次「总是允许」会把语言重置成英文。宿主侧补齐 `Allow`/`Continue`/`Dismiss` 条目，并把插件审批卡的 capability/summary 翻译成可读文案（保留 URL/HTTP 方法/路径等载荷）。
+- **验证**：Rust 单测覆盖 guard 配置序列化保留 allow + language，以及插件授权卡中文/英文文案；`node --check` + Node 脚本模拟 `ctx.ui.select` 验证中文、英文两种 prompt 的标题/选项及 `Always allow` 写回保留语言。
+
 ---
 
 ## 复查入口

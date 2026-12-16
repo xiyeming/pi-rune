@@ -1179,7 +1179,7 @@ fn approval_needed(state: &State, plugin_id: &str, message: &Value) -> Option<Pl
             let path = resolved.display().to_string();
             let key = format!("{op}:{path}");
             let summary = format!("{method} {}", if method == "fs.list" { "directory" } else { "file" });
-            approval_need(state, plugin_id, op, &path, key, summary, message)
+            approval_need(state, plugin_id, method, &path, key, summary, message)
         }
         "net.fetch" => {
             let url = message.get("url").and_then(Value::as_str).unwrap_or("");
@@ -1408,6 +1408,42 @@ pub fn keys(state: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+/// Human-readable capability name for the plugin approval card (the raw id stays in the key and
+/// error text; the card shows the translated label).
+fn approval_capability_label(capability: &str) -> String {
+    let key = match capability {
+        "fs.read" => "Read file",
+        "fs.list" => "List directory",
+        "fs.write" => "Write file",
+        "net.fetch" => "Network request",
+        "open.path" => "Open path",
+        "open.reveal" => "Reveal in folder",
+        "open.url" => "Open URL",
+        "clipboard.read" => "Read clipboard",
+        "prompt.send" => "Send prompt",
+        _ => return capability.to_owned(),
+    };
+    crate::i18n::t(key)
+}
+
+/// Translates the host-generated sentences in an approval summary, keeping technical payloads
+/// (URLs, HTTP methods, paths) intact.
+fn approval_summary(request: &PluginApproval) -> String {
+    if let Some(rest) = request.summary.strip_prefix("Requested by plugin: ") {
+        return format!("{}: {}", crate::i18n::t("Requested by plugin"), rest);
+    }
+    if let Some(rest) = request.summary.strip_prefix("Send a prompt to pi: ") {
+        return format!("{}: {}", crate::i18n::t("Send a prompt to pi"), rest);
+    }
+    match request.summary.as_str() {
+        "Read the system clipboard" => crate::i18n::t("Read the system clipboard"),
+        "fs.read file" => crate::i18n::t("Read file"),
+        "fs.list directory" => crate::i18n::t("List directory"),
+        "fs.write file" => crate::i18n::t("Write file"),
+        _ => request.summary.clone(),
+    }
+}
+
 /// Draws the host's own capability-approval card (four choices, always on top of plugin dialogs).
 pub fn approval_layer(state: &State, cx: &mut rune::Cx<State>) -> Option<El> {
     use opencode_ui::widgets::{BODY, DialogKind, Fit, button, dialog_card, sized_modal};
@@ -1435,16 +1471,17 @@ pub fn approval_layer(state: &State, cx: &mut rune::Cx<State>) -> Option<El> {
                 .w_full(),
         )
         .child(
-            text(format!("{}: {}", request.capability, request.resource))
+            text(format!("{}: {}", approval_capability_label(&request.capability), request.resource))
                 .font(BODY)
                 .color(p.accent)
                 .wrap()
                 .wrap_anywhere()
                 .w_full(),
         );
-    if !request.summary.is_empty() {
+    let summary = approval_summary(request);
+    if !summary.is_empty() {
         body = body.child(
-            text(request.summary.clone())
+            text(summary)
                 .font(BODY)
                 .color(p.muted)
                 .wrap()
@@ -2645,6 +2682,37 @@ mod tests {
         let _ = handle_command(&mut state, &mut tx, "demo.test", &denied);
         assert!(state.plugins.approvals.is_empty(), "static denial is not queued for approval");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_card_text_is_localized() {
+        let approval = |summary: &str| PluginApproval {
+            plugin_id: "demo.test".into(),
+            plugin_name: "Demo".into(),
+            capability: "fs.read".into(),
+            resource: "/tmp/a".into(),
+            summary: summary.into(),
+            key: "fs.read:/tmp/a".into(),
+            command: json!({}),
+        };
+        crate::i18n::set(crate::i18n::Language::SimplifiedChinese);
+        assert_eq!(approval_capability_label("fs.read"), "读取文件");
+        assert_eq!(approval_capability_label("fs.list"), "列出目录");
+        assert_eq!(approval_capability_label("net.fetch"), "网络请求");
+        assert_eq!(approval_capability_label("prompt.send"), "向 pi 发送提示词");
+        assert_eq!(approval_summary(&approval("Read the system clipboard")), "读取系统剪贴板");
+        assert_eq!(approval_summary(&approval("FS_UNKNOWN")), "FS_UNKNOWN");
+        assert_eq!(
+            approval_summary(&approval("Send a prompt to pi: hello")),
+            "向 pi 发送提示词: hello"
+        );
+        assert_eq!(
+            approval_summary(&approval("Requested by plugin: open.path")),
+            "插件请求: open.path"
+        );
+        crate::i18n::set(crate::i18n::Language::English);
+        assert_eq!(approval_capability_label("fs.read"), "Read file");
+        assert_eq!(approval_summary(&approval("Read the system clipboard")), "Read the system clipboard");
     }
 
     #[test]
