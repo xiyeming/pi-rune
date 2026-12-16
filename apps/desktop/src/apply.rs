@@ -184,16 +184,22 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             true
         }
         Some("set_model") => {
-            // pi confirms the switch with the full model; keep the chip honest.
+            // pi confirms the switch with the full model; keep the chip honest and re-read the
+            // new model's thinking levels (they are per model, and pi clamps the current level).
             let Some(parsed) = response.into_parsed::<response::Model>() else {
                 return false;
             };
+            let level = state.identity.thinking.clone().unwrap_or_default();
             state.identity.model = Some(parsed.label().to_owned());
             state.current_model = Some(opencode_kit::model::ModelRef {
                 id: parsed.id,
                 provider: parsed.provider,
-                variant: String::new(),
+                variant: level,
             });
+            if let Some(supervisor) = state.supervisor.as_mut() {
+                supervisor.send("state", &pi_protocol::Command::GetState);
+                supervisor.send("levels", &pi_protocol::Command::GetAvailableThinkingLevels);
+            }
             state.touch_chrome();
             true
         }
@@ -1455,6 +1461,39 @@ mod tests {
         .unwrap();
         assert!(!apply(&mut state, Record::Response(response)));
         assert!(state.composer.text.is_empty());
+    }
+
+    #[test]
+    fn a_model_switch_preserves_the_level_and_refreshes_levels_from_state() {
+        let mut state = State::default();
+        state.identity.thinking = Some("high".into());
+        state.thinking_levels = ["off", "low", "high", "max"].iter().map(|s| s.to_string()).collect();
+        let switched = serde_json::from_value::<Response>(json!({
+            "type":"response","id":"set_model-1","command":"set_model","success":true,
+            "data":{"id":"b","provider":"p","name":"Model B","reasoning":true}
+        }))
+        .unwrap();
+        assert!(apply(&mut state, Record::Response(switched)));
+        let model = state.current_model.as_ref().expect("model");
+        assert_eq!(model.id, "b");
+        assert_eq!(model.variant, "high", "the current level is kept until pi reports the clamp");
+        assert_eq!(state.identity.model.as_deref(), Some("Model B"));
+
+        let state_response = serde_json::from_value::<Response>(json!({
+            "type":"response","id":"state-1","command":"get_state","success":true,
+            "data":{"model":{"id":"b","provider":"p","name":"Model B"},"thinkingLevel":"minimal",
+                    "isStreaming":false,"isCompacting":false}
+        }))
+        .unwrap();
+        assert!(apply(&mut state, Record::Response(state_response)));
+        assert_eq!(state.identity.thinking.as_deref(), Some("minimal"));
+        let levels = serde_json::from_value::<Response>(json!({
+            "type":"response","id":"levels-1","command":"get_available_thinking_levels",
+            "success":true,"data":{"levels":["off","minimal","high"]}
+        }))
+        .unwrap();
+        assert!(apply(&mut state, Record::Response(levels)));
+        assert_eq!(state.thinking_levels, vec!["off", "minimal", "high"]);
     }
 
     #[test]

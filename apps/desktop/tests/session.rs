@@ -1857,3 +1857,19 @@ fn batch_hide_and_delete_write_what_they_say() {
     assert!(!hidden.contains(&second), "deleted sessions leave hidden.json");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn the_thinking_level_chip_and_menu_are_localised() {
+    let mut state = project_state();
+    state.prefs.language = pi_client_desktop::i18n::Language::SimplifiedChinese;
+    state.thinking_levels = ["off", "low", "high", "max"].iter().map(|s| s.to_string()).collect();
+    state.identity.thinking = Some("high".into());
+    let rt = runtime(state);
+    let (_, _) = rt.presented("level-trigger").expect("the thinking-level chip");
+    let shown = texts(&rt);
+    assert!(shown.contains("高"), "the chip should use the Chinese label: {shown}");
+    assert!(!shown.lines().any(|line| line.trim() == "High"), "no raw English chip label: {shown}");
+    let labels = labels_by_role(&rt, "button");
+    assert!(labels.iter().any(|label| label == "思考等级: 高"), "{labels:?}");
+}

@@ -147,24 +147,31 @@ fn attach_button(p: &Pal) -> El {
 /// Desktop's effort chip is driven by `Model::variants`, whose type `opencode-kit` keeps private,
 /// so the same control is drawn here: a chip whose label is the level, opening the levels pi
 /// answered for this model. A pick sends `set_thinking_level`; `thinking_level_changed` settles it.
-fn level_chip(state: &State, p: &Pal) -> El {
-    let current = state.identity.thinking.clone().unwrap_or_default();
-    if state.thinking_levels.is_empty() {
-        return rune::el().size(0.0, 0.0);
-    }
-    let label = if current.is_empty() {
+/// A pi thinking-level id (`high`, `xhigh`, `off`) as the user-facing label, localised through
+/// the catalog (`High`/`Xhigh`/`Off` → 高/极高/关闭). Unknown levels fall back to capitalised text.
+pub(crate) fn thinking_level_label(level: &str) -> String {
+    let raw = if level.is_empty() {
         "Default".to_owned()
     } else {
-        let mut chars = current.chars();
+        let mut chars = level.chars();
         match chars.next() {
             Some(first) => first.to_uppercase().chain(chars).collect(),
             None => "Default".to_owned(),
         }
     };
+    crate::i18n::t(&raw)
+}
+
+fn level_chip(state: &State, p: &Pal) -> El {
+    let current = state.identity.thinking.clone().unwrap_or_default();
+    if state.thinking_levels.is_empty() {
+        return rune::el().size(0.0, 0.0);
+    }
+    let label = thinking_level_label(&current);
     rune::el()
         .key("level-trigger")
         .role("button")
-        .label(format!("Thinking level: {label}"))
+        .label(format!("{}: {label}", crate::i18n::t("Thinking level")))
         .px(6.0)
         .h(24.0)
         .radius(6.0)

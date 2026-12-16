@@ -536,6 +536,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Switch model…", "切换模型…"),
     ("Open the model picker", "打开模型选择器"),
     ("Thinking level…", "思考等级…"),
+    ("Thinking level", "思考等级"),
     ("Open the reasoning-effort picker", "打开推理强度选择器"),
     ("Attach file…", "附加文件…"),
     ("Add files to the next prompt", "将文件附加到下一条消息"),
