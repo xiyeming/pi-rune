@@ -18,13 +18,16 @@
 //! Cancel carries `autofocus()`, Escape and a press outside both cancel, and dismissing always
 //! writes a `cancelled` response: pi blocks the extension on that id.
 
+use std::ops::Range;
+
 use opencode_ui::dialog::{DialogSize, TITLE};
 use opencode_ui::palette::{kit, Pal};
-use opencode_ui::style::{CODE, UI, UI_MED, UI_SMALL};
-use opencode_ui::widgets::{button, dialog_card, sized_modal, DialogKind, Fit, BODY, LABEL};
+use opencode_ui::style::{CODE, UI, UI_SMALL};
+use opencode_ui::widgets::{button, dialog_card, modal, sized_modal, DialogKind, Fit, BODY, BODY_MED, LABEL};
 use pi_protocol::ui::{UiBody, UiRequest};
-use rune::{Color, Cx, El, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, Cx, El, Span, Tx, col, el, icon, row, spacer, text};
 use rune_kit::ButtonVariant;
+use rune_theme_opencode::icons as ic;
 
 use crate::state::State;
 
@@ -49,6 +52,9 @@ pub fn docked(request: &UiRequest) -> bool {
     if RichAsk::parse(request).is_some() {
         return true;
     }
+    if PermissionAsk::parse(request).is_some() {
+        return false;
+    }
     matches!(request.body, UiBody::Select { .. } | UiBody::Confirm { .. })
 }
 
@@ -63,10 +69,6 @@ pub fn face(state: &State, p: &Pal) -> Option<Vec<El>> {
     if let Some(rich) = &dialog.rich {
         return Some(vec![rich_face(state, p, dialog, rich)]);
     }
-    if let Some(permission) = PermissionAsk::parse(request) {
-        return Some(vec![permission_face(state, p, &permission)]);
-    }
-
     let mut body = col().key("pi-dock").w_full().padding(12.0).gap(10.0);
     body = body.child(
         col()
@@ -414,6 +416,9 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<Vec<El>> {
     // The first frame has no measurement yet: `sized_modal` clamps against whatever it gets.
     let win = cx.layout_size("window").unwrap_or([900.0, 720.0]);
     let win = [win[0].max(0.0), win[1].max(0.0)];
+    if let Some(permission) = PermissionAsk::parse(request) {
+        return Some(permission_modal(state, p, &permission, win));
+    }
     let (size, fit) = size(request);
 
     let card = dialog_card(p, kind(request))
@@ -725,7 +730,7 @@ impl RichAsk {
 }
 
 /// The wire marker the bundled permission guard puts on the second line of a `select` title,
-/// followed by a JSON payload. The dock turns that payload into a structured permission card
+/// followed by a JSON payload. The client turns that payload into a structured permission card
 /// instead of dumping the raw title (which used to be the whole command) into the header.
 pub const PERMISSION_TITLE: &str = "pi-rune:permission:v1";
 
@@ -764,6 +769,15 @@ pub struct PermissionAsk {
 }
 
 impl PermissionAsk {
+    /// Whether the open pi dialog is a structured permission request.
+    pub fn is_open(state: &State) -> bool {
+        state
+            .dialog
+            .as_ref()
+            .and_then(|dialog| Self::parse(&dialog.request))
+            .is_some()
+    }
+
     pub fn parse(request: &UiRequest) -> Option<Self> {
         let UiBody::Select { title, options } = &request.body else {
             return None;
@@ -799,17 +813,15 @@ impl PermissionAsk {
         })
     }
 
-    /// The footer shows the choices in reverse wire order (Deny first, Allow once last); slot 0
-    /// is therefore Deny, which is also the default keyboard selection.
+    /// The dialog footer matches the existing permission modal's order:
+    /// Deny, Allow once, Allow for this session, Always allow. Slot 0 is Deny (the safe default).
     pub fn option_for_slot(&self, slot: usize) -> usize {
-        self.options.len().saturating_sub(1).saturating_sub(slot)
-    }
-
-    fn detail_label(&self) -> &'static str {
-        match self.kind {
-            PermissionKind::Shell | PermissionKind::UserShell => "Command",
-            PermissionKind::File => "Path",
-            PermissionKind::Tool => "Input",
+        match slot {
+            0 => 3,
+            1 => 0,
+            2 => 1,
+            3 => 2,
+            _ => slot.min(3),
         }
     }
 }
@@ -821,17 +833,6 @@ fn permission_option_note(index: usize) -> &'static str {
         2 => "Save to allow rules",
         _ => "Block this call",
     }
-}
-
-fn permission_chip(key: &str, label: String, color: rune::Color) -> El {
-    row()
-        .key(key.to_owned())
-        .h(20.0)
-        .px(7.0)
-        .center_y()
-        .radius(5.0)
-        .fill(color.alpha(0.14))
-        .child(text(label).font(LABEL).color(color))
 }
 
 fn permission_action(
@@ -852,140 +853,406 @@ fn permission_action(
     row()
         .key(key)
         .padding(1.0)
-        .radius(10.0)
-        .border(1.0, if selected { p.accent } else { Color::TRANSPARENT })
+        .radius(9.0)
+        .border(1.0, if selected { p.v2.border_focus } else { Color::TRANSPARENT })
         .help(note)
         .child(button_el)
 }
 
-/// The permission dock's own card: warning header, the question, workspace + target/command,
-/// and the four decisions as a footer of buttons (`Deny` is the safe default).
-fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
-    let selected = state.menu_index.min(permission.options.len().saturating_sub(1));
-    let header = row()
-        .key("permission-header")
+fn shorten_home_path(path: &str) -> String {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| home.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let home = home.trim_end_matches(['/', '\\']);
+    if !home.is_empty() {
+        if path == home {
+            return "~".to_owned();
+        }
+        if let Some(rest) = path.strip_prefix(home)
+            && (rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            return format!("~{rest}");
+        }
+    }
+    path.to_owned()
+}
+
+fn relative_in_workspace(workspace: Option<&str>, path: &str) -> Option<String> {
+    let workspace = workspace?.trim_end_matches(['/', '\\']);
+    let rest = path.strip_prefix(workspace)?;
+    let rest = rest.trim_start_matches(['/', '\\']);
+    (!rest.is_empty()).then(|| rest.to_owned())
+}
+
+/// Path-like tokens in a command or JSON snippet. Deliberately small and dependency-free:
+/// URLs and flags are skipped, `--flag=path` keeps the value, and `:line[:col]` suffixes stay in
+/// the highlighted range.
+fn file_reference_ranges(source: &str) -> Vec<Range<usize>> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut a = start;
+        let mut b = i;
+        while a < b && matches!(bytes[a], b'"' | b'\'' | b'`' | b'(' | b'[' | b'{' | b'<' | b',' | b';') {
+            a += 1;
+        }
+        while b > a && matches!(bytes[b - 1], b'"' | b'\'' | b'`' | b')' | b']' | b'}' | b'>' | b',' | b';') {
+            b -= 1;
+        }
+        let mut cand = a;
+        if bytes.get(cand) == Some(&b'-')
+            && let Some(equal) = bytes[cand..b].iter().position(|&c| c == b'=')
+        {
+            cand += equal + 1;
+        }
+        while cand < b && matches!(bytes[cand], b'"' | b'\'') {
+            cand += 1;
+        }
+        if cand >= b {
+            continue;
+        }
+        let Ok(token) = std::str::from_utf8(&bytes[cand..b]) else {
+            continue;
+        };
+        if looks_like_file_ref(token) {
+            out.push(cand..b);
+        }
+    }
+    out
+}
+
+fn strip_line_suffix(token: &str) -> &str {
+    let mut path = token;
+    if let Some((head, tail)) = path.rsplit_once(':')
+        && !tail.is_empty()
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        path = head;
+        if let Some((head, col)) = path.rsplit_once(':')
+            && !col.is_empty()
+            && col.chars().all(|c| c.is_ascii_digit())
+        {
+            path = head;
+        }
+    }
+    path
+}
+
+fn looks_like_file_ref(token: &str) -> bool {
+    if token.is_empty()
+        || token.starts_with('-')
+        || token.contains("://")
+        || token.starts_with("mailto:")
+        || token.starts_with('$')
+        || token.contains("${")
+    {
+        return false;
+    }
+    let path = strip_line_suffix(token);
+    if path.len() <= 1 || path == "." || path == ".." || path.contains('*') {
+        return false;
+    }
+    if path.starts_with("./") || path.starts_with("../") || path.starts_with("~/") {
+        return true;
+    }
+    if path.contains('/') || path.contains('\\') {
+        return true;
+    }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 8
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+fn override_fg(
+    fg: Vec<(Range<usize>, Color)>,
+    target: Range<usize>,
+    color: Color,
+) -> Vec<(Range<usize>, Color)> {
+    let mut out = Vec::with_capacity(fg.len() + 2);
+    for (range, ink) in fg {
+        if range.end <= target.start || range.start >= target.end {
+            out.push((range, ink));
+            continue;
+        }
+        if range.start < target.start {
+            out.push((range.start..target.start, ink));
+        }
+        if range.end > target.end {
+            out.push((target.end..range.end, ink));
+        }
+    }
+    out.push((target, color));
+    out.sort_by_key(|(range, _)| range.start);
+    out
+}
+
+fn highlighted_code_spans(p: &Pal, lang: &str, source: &str, refs: &[Range<usize>]) -> Vec<Span> {
+    let k = kit(p);
+    let theme = p.syntax.syntax(
+        rune_kit::syntax::SyntaxTheme::from_kit(&k),
+        p.diff_add,
+        p.diff_del,
+    );
+    let tokens = rune_kit::syntax::Highlighter::builtin().highlight(Some(lang), source);
+    let mut fg: Vec<(Range<usize>, Color)> = tokens
+        .iter()
+        .map(|(range, paint)| (range.clone(), theme.paint(*paint)))
+        .collect();
+    if fg.is_empty() && !refs.is_empty() {
+        fg.push((0..source.len(), p.syntax.parameter));
+    }
+    for range in refs {
+        fg = override_fg(fg, range.clone(), p.v2.text_code_path);
+    }
+    let bgs: Vec<(Range<usize>, Color)> =
+        refs.iter().map(|range| (range.clone(), p.v2.bg_code_path)).collect();
+    opencode_code_view::layer_spans(source.len(), &fg, &bgs)
+}
+
+fn permission_code(permission: &PermissionAsk) -> (&'static str, String) {
+    match permission.kind {
+        PermissionKind::Shell | PermissionKind::UserShell => ("bash", permission.detail.clone()),
+        PermissionKind::Tool => match serde_json::from_str::<serde_json::Value>(&permission.detail) {
+            Ok(value) => (
+                "json",
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| permission.detail.clone()),
+            ),
+            Err(_) => ("text", permission.detail.clone()),
+        },
+        PermissionKind::File => ("text", permission.detail.clone()),
+    }
+}
+
+fn permission_code_block(p: &Pal, permission: &PermissionAsk) -> El {
+    let (lang, display) = permission_code(permission);
+    let refs = file_reference_ranges(&display);
+    let spans = highlighted_code_spans(p, lang, &display, &refs);
+    let copy_text = display.clone();
+    let mut code_el = text(display)
+        .key("permission-code-text")
+        .font(CODE)
+        .color(p.syntax.parameter)
+        .wrap()
+        .wrap_anywhere()
+        .selectable(true);
+    if !spans.is_empty() {
+        code_el = code_el.spans(spans).span_radius(2.0);
+    }
+    col()
+        .key("permission-code")
         .w_full()
+        .fill(p.code_bg)
+        .border(1.0, p.border)
+        .radius(6.0)
+        .child(
+            row()
+                .key("permission-code-head")
+                .w_full()
+                .h(28.0)
+                .pl(10.0)
+                .pr(4.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(lang)
+                        .key("permission-code-lang")
+                        .font(UI_SMALL)
+                        .color(p.muted),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key("permission-copy")
+                        .role("button")
+                        .label(crate::i18n::t("Copy"))
+                        .help(crate::i18n::t("Copy"))
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(6.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            tx.copy(copy_text.clone());
+                            s.note_said("Copied", "");
+                        })
+                        .child(icon(&ic::COPY, 16.0).color(p.icon_muted)),
+                ),
+        )
+        .child(
+            col()
+                .key("permission-code-body")
+                .w_full()
+                .max_h(180.0)
+                .px(10.0)
+                .pb(10.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(code_el),
+        )
+}
+
+fn permission_file_block(p: &Pal, permission: &PermissionAsk) -> El {
+    let full = permission.detail.clone();
+    let display = relative_in_workspace(permission.workspace.as_deref(), &full)
+        .unwrap_or_else(|| shorten_home_path(&full));
+    row()
+        .key("permission-file-ref")
+        .w_full()
+        .h(36.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
+        .radius(6.0)
+        .fill(p.v2.bg_code_path)
+        .help(full)
+        .child(icon(&ic::OPEN_FILE, 16.0).color(p.v2.text_code_path))
         .child(
-            el().key("permission-icon").size(20.0, 20.0).center().child(
-                icon(&rune_theme_opencode::icons::WARNING, 16.0).color(p.warning),
-            ),
+            text(display)
+                .key("permission-file-path")
+                .font(CODE)
+                .color(p.v2.text_code_path)
+                .truncate_fade()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
         )
-        .child(
-            text(crate::i18n::t("Permission request"))
-                .key("permission-title")
-                .font(UI_MED)
-                .color(p.text),
-        )
-        .child(el().grow(1.0))
-        .child(permission_chip(
-            "permission-kind",
-            crate::i18n::t(permission.kind.label()),
-            p.accent,
-        ));
+}
 
+fn permission_meta(p: &Pal, permission: &PermissionAsk) -> El {
+    let mut meta = row().key("permission-meta").w_full().gap(8.0).center_y();
+    if let Some(workspace) = &permission.workspace {
+        meta = meta
+            .child(icon(&ic::FOLDER, 14.0).color(p.faint))
+            .child(
+                text(shorten_home_path(workspace))
+                    .key("permission-workspace")
+                    .font(UI_SMALL)
+                    .color(p.muted)
+                    .truncate_fade()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .help(workspace.clone()),
+            );
+    } else {
+        meta = meta.child(el().grow(1.0));
+    }
+    if permission.outside {
+        meta = meta.child(
+            row()
+                .key("permission-outside")
+                .gap(4.0)
+                .center_y()
+                .shrink()
+                .child(icon(&ic::WARNING, 12.0).color(p.warning))
+                .child(
+                    text(crate::i18n::t("Outside workspace"))
+                        .font(UI_SMALL)
+                        .color(p.warning),
+                ),
+        );
+    }
+    if permission.sensitive {
+        meta = meta.child(
+            row()
+                .key("permission-sensitive")
+                .gap(4.0)
+                .center_y()
+                .shrink()
+                .child(icon(&ic::WARNING, 12.0).color(p.danger))
+                .child(
+                    text(crate::i18n::t("Sensitive location"))
+                        .font(UI_SMALL)
+                        .color(p.danger),
+                ),
+        );
+    }
+    meta
+}
+
+fn permission_modal(
+    state: &State,
+    p: &Pal,
+    permission: &PermissionAsk,
+    win: [f32; 2],
+) -> Vec<El> {
+    let width = (win[0] - 32.0).clamp(0.0, 560.0);
+    let selected = state.menu_index.min(permission.options.len().saturating_sub(1));
     let question = if permission.question.is_empty() {
         crate::i18n::t("Permission request")
     } else {
         permission.question.clone()
     };
-    let mut context = col().key("permission-context").w_full().gap(6.0);
-    if let Some(workspace) = &permission.workspace {
-        context = context.child(
+    let kind = crate::i18n::t(permission.kind.label());
+    let context = if permission.tool.is_empty() {
+        kind
+    } else {
+        format!("{kind} · {}", permission.tool)
+    };
+    let mut body = col()
+        .key("permission-body")
+        .w_full()
+        .padding(18.0)
+        .gap(12.0)
+        .child(
             row()
-                .key("permission-workspace")
+                .key("permission-header")
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(text(crate::i18n::t("Workspace")).font(UI_SMALL).color(p.faint).shrink())
                 .child(
-                    text(workspace.clone())
-                        .key("permission-workspace-value")
+                    el().key("permission-icon").size(20.0, 20.0).center().child(
+                        icon(&ic::WARNING, 16.0).color(p.warning),
+                    ),
+                )
+                .child(
+                    text(crate::i18n::t("Permission request"))
+                        .key("permission-title")
+                        .font(TITLE)
+                        .color(p.text),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(context)
+                        .key("permission-context")
                         .font(UI_SMALL)
-                        .color(p.muted)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate_fade(),
+                        .color(p.muted),
                 ),
-        );
-    }
-    if permission.outside || permission.sensitive {
-        let mut flags = row().key("permission-flags").w_full().gap(6.0).center_y();
-        if permission.outside {
-            flags = flags.child(permission_chip(
-                "permission-outside",
-                crate::i18n::t("Outside workspace"),
-                p.warning,
-            ));
-        }
-        if permission.sensitive {
-            flags = flags.child(permission_chip(
-                "permission-sensitive",
-                crate::i18n::t("Sensitive location"),
-                p.danger,
-            ));
-        }
-        context = context.child(flags);
-    }
-
-    let mut body = col()
-        .key("permission")
-        .w_full()
-        .pl(28.0)
-        .gap(8.0)
+        )
         .child(
-            text(question)
+            text(question.clone())
                 .key("permission-question")
-                .font(TITLE)
+                .font(BODY_MED)
                 .color(p.text)
                 .wrap()
                 .w_full(),
-        )
-        .child(context);
-    if !permission.detail.is_empty() {
-        let max_h = if permission.kind == PermissionKind::File { 96.0 } else { 160.0 };
-        body = body.child(
-            col()
-                .key("permission-detail")
-                .w_full()
-                .gap(4.0)
-                .child(
-                    text(crate::i18n::t(permission.detail_label()))
-                        .key("permission-detail-label")
-                        .font(LABEL)
-                        .color(p.muted),
-                )
-                .child(
-                    col()
-                        .key("permission-input")
-                        .w_full()
-                        .max_h(max_h)
-                        .fill(p.layer2.alpha(0.45))
-                        .border(1.0, p.border)
-                        .radius(8.0)
-                        .padding(10.0)
-                        .scroll(rune::ScrollSpec { stick_bottom: false })
-                        .child(
-                            text(permission.detail.clone())
-                                .key("permission-input-text")
-                                .font(CODE)
-                                .color(p.text)
-                                .wrap()
-                                .wrap_anywhere()
-                                .selectable(true),
-                        ),
-                ),
         );
+    if permission.kind == PermissionKind::File {
+        body = body.child(permission_file_block(p, permission));
+    } else if !permission.detail.is_empty() {
+        body = body.child(permission_code_block(p, permission));
     }
+    body = body.child(permission_meta(p, permission));
 
-    let mut actions = row().key("permission-actions").gap(4.0).center_y();
+    let mut actions = row().key("permission-actions").gap(8.0).center_y();
     for slot in 0..permission.options.len() {
         let index = permission.option_for_slot(slot);
         let label = permission.options.get(index).cloned().unwrap_or_default();
         let variant = match index {
-            0 => ButtonVariant::Contrast,
+            2 => ButtonVariant::Contrast,
             3 => ButtonVariant::Ghost,
             _ => ButtonVariant::Neutral,
         };
@@ -1006,23 +1273,26 @@ fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
             index,
         ));
     }
-    let footer = row()
-        .key("permission-footer")
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(ghost(p, "pi-dock-cancel", "Cancel", Answer::Cancelled, false))
-        .child(el().grow(1.0))
-        .child(actions);
+    body = body.child(
+        row()
+            .key("permission-footer")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(el().grow(1.0))
+            .child(actions),
+    );
 
-    col()
-        .key("pi-dock")
-        .w_full()
-        .padding(14.0)
-        .gap(12.0)
-        .child(header)
-        .child(body)
-        .child(footer)
+    let card = dialog_card(p, DialogKind::Form)
+        .key("permission-card")
+        .w(width)
+        .border(1.0, p.border)
+        .label(question)
+        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
+            answer(s, Answer::Cancelled, tx);
+        })
+        .child(body);
+    modal("permission", p, card, None)
 }
 
 /// An option the user may answer by typing instead (`Other…`, `其他`, `自定义`).
@@ -1246,12 +1516,48 @@ mod tests {
         assert_eq!(ask.detail, "/etc/passwd");
         assert!(ask.outside && ask.sensitive);
         assert_eq!(ask.option_for_slot(0), 3, "slot 0 is Deny, the safe default");
-        assert_eq!(ask.option_for_slot(3), 0, "slot 3 is Allow once");
+        assert_eq!(ask.option_for_slot(1), 0, "slot 1 is Allow once");
+        assert_eq!(ask.option_for_slot(3), 2, "slot 3 is Always allow");
         let plain = request(json!({
             "type":"extension_ui_request","id":"p2","method":"select",
             "title":"Pick one","options":["A","B"]
         }));
         assert!(PermissionAsk::parse(&plain).is_none());
+    }
+
+    #[test]
+    fn file_references_are_recognised_without_touching_urls_or_flags() {
+        let src = "cargo run --manifest-path apps/desktop/Cargo.toml; cat ./src/main.rs:12:4 /etc/passwd https://example.com/a.rs --out=/tmp/log.txt";
+        let ranges = file_reference_ranges(src);
+        let texts: Vec<&str> = ranges.iter().map(|r| &src[r.clone()]).collect();
+        assert!(texts.contains(&"apps/desktop/Cargo.toml"), "{texts:?}");
+        assert!(texts.contains(&"./src/main.rs:12:4"), "{texts:?}");
+        assert!(texts.contains(&"/etc/passwd"), "{texts:?}");
+        assert!(texts.contains(&"/tmp/log.txt"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text.contains("https://")));
+        assert!(!texts.contains(&"--manifest-path"));
+    }
+
+    #[test]
+    fn code_highlighting_uses_syntax_theme_and_marks_file_refs() {
+        let pal = crate::view::palette();
+        let src = "cargo test --workspace; cat apps/desktop/src/dialog.rs";
+        let refs = file_reference_ranges(src);
+        assert_eq!(refs.len(), 1);
+        let spans = highlighted_code_spans(&pal, "bash", src, &refs);
+        assert!(spans.len() > 2, "syntax tokens should be coloured: {spans:?}");
+        let path = &src[refs[0].clone()];
+        assert_eq!(path, "apps/desktop/src/dialog.rs");
+        let target = refs[0].clone();
+        let path_span = spans
+            .iter()
+            .find(|span| span.start as usize <= target.start && span.end as usize >= target.end)
+            .expect("file reference span");
+        assert_eq!(path_span.color, Some(pal.v2.text_code_path));
+        assert_eq!(path_span.bg, Some(pal.v2.bg_code_path));
+        let json_src = "{\n  \"path\": \"/etc/passwd\"\n}";
+        let json_spans = highlighted_code_spans(&pal, "json", json_src, &file_reference_ranges(json_src));
+        assert!(json_spans.len() > 2);
     }
 
     #[test]

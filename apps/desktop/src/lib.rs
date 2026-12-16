@@ -184,6 +184,7 @@ pub fn run(dir: Option<PathBuf>) {
         ("dock-confirm", dock_confirm_scene),
         ("dock-select", dock_select_scene),
         ("permission", permission_scene),
+        ("permission-file", permission_file_scene),
         ("dock-options", dock_options_scene),
         ("dock-typing", dock_typing_scene),
         ("ask-single", |s| rich_scene(s, "single", false)),
@@ -721,7 +722,7 @@ fn dock_select_scene(state: &mut State) {
     }));
 }
 
-/// The bundled guard's permission request, on the structured card dock.
+/// The bundled guard's permission request, on the structured permission modal.
 fn permission_scene(state: &mut State) {
     demo_scene(state);
     let title = format!(
@@ -730,11 +731,31 @@ fn permission_scene(state: &mut State) {
             "kind": "shell",
             "tool": "bash",
             "workspace": "/home/xiyeming/Projects/ToolsProjects/pi-rune",
-            "command": "cargo test --workspace\nrg -n \"fn main\" apps crates\nfind . -name '*.rs' | xargs wc -l"
+            "command": "cargo test --workspace\nrg -n \"fn main\" apps crates\ncat pi-client/apps/desktop/src/dialog.rs:42"
         })
     );
     ask(state, serde_json::json!({
         "type":"extension_ui_request","id":"permission-demo","method":"select","title":title,
+        "options":["允许一次","本次会话允许","总是允许","拒绝"]
+    }));
+}
+
+/// A file permission with outside/sensitive warnings.
+fn permission_file_scene(state: &mut State) {
+    demo_scene(state);
+    let title = format!(
+        "允许写入文件？\npi-rune:permission:v1\n{}",
+        serde_json::json!({
+            "kind": "file",
+            "tool": "write",
+            "workspace": "/home/xiyeming/Projects/ToolsProjects/pi-rune",
+            "path": "/etc/passwd",
+            "outside": true,
+            "sensitive": true
+        })
+    );
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"permission-file-demo","method":"select","title":title,
         "options":["允许一次","本次会话允许","总是允许","拒绝"]
     }));
 }

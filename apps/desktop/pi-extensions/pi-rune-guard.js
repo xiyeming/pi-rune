@@ -271,7 +271,7 @@ export default function (pi) {
           kind: "shell",
           tool: "bash",
           workspace: cwd,
-          command: summarize(command, 1600, t.empty),
+          command: summarize(command, 16000, t.empty),
         },
       });
       if (!ok) return { block: true, reason: t.deniedShell };
@@ -323,7 +323,7 @@ export default function (pi) {
         kind: "tool",
         tool: name,
         workspace: cwd,
-        input: summarize(input, 1200, t.empty),
+        input: summarize(input, 16000, t.empty),
       },
     });
     if (!ok) return { block: true, reason: t.deniedTool(name) };
@@ -346,7 +346,7 @@ export default function (pi) {
         kind: "user_shell",
         tool: "bash",
         workspace: event.cwd || workspace(),
-        command: summarize(command, 1600, t.empty),
+        command: summarize(command, 16000, t.empty),
       },
     });
     if (ok) return undefined;

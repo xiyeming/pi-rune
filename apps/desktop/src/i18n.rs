@@ -226,6 +226,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Remove from config?", "从配置中移除？"),
     ("The entry is removed from pi's settings.json; the file on disk stays.", "该条目将从 pi 的 settings.json 中移除，磁盘上的文件保留。"),
     ("Copied", "已复制"),
+    ("Copy", "复制"),
     ("Remove", "移除"),
     ("Search MCP, extensions, skills, codemode…", "搜索 MCP、扩展、技能、Codemode…"),
     ("Builtin", "内置"),

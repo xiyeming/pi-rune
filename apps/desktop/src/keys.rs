@@ -155,6 +155,9 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Returns whether the key was consumed.
 pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if crate::dialog::PermissionAsk::is_open(state) {
+        return permission_keys(state, ev, _tx);
+    }
     if crate::plugins::keys(state, ev, _tx) {
         return true;
     }
@@ -226,6 +229,39 @@ pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
+/// The permission modal's keys: Left/Right (and Up/Down) walk the footer actions, Enter answers
+/// the selected one, Escape cancels. Default focus is Deny.
+fn permission_keys(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(permission) = state
+        .dialog
+        .as_ref()
+        .and_then(|dialog| crate::dialog::PermissionAsk::parse(&dialog.request))
+    else {
+        return false;
+    };
+    let options = permission.options.len();
+    match ev.key {
+        Key::Right | Key::Down if options > 0 => {
+            state.menu_index = (state.menu_index + 1) % options;
+            state.touch_chrome();
+        }
+        Key::Left | Key::Up if options > 0 => {
+            state.menu_index = state.menu_index.checked_sub(1).unwrap_or(options - 1);
+            state.touch_chrome();
+        }
+        Key::Enter => {
+            let slot = state.menu_index.min(options.saturating_sub(1));
+            let at = permission.option_for_slot(slot);
+            crate::dialog::answer(state, crate::dialog::Answer::Option(at), tx);
+        }
+        Key::Escape => {
+            crate::dialog::answer(state, crate::dialog::Answer::Cancelled, tx);
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// The docked request's own keys: `↑↓` move, `Enter` answers the lit option (or allows), `Escape`
 /// cancels. `None` when no docked request is up, so the caller carries on.
 fn dock_keys(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
@@ -236,18 +272,15 @@ fn dock_keys(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         return rich_keys(state, ev, tx);
     }
 
-    let (options, select, typing, permission) = {
+    let (options, select, typing) = {
         let dialog = state.dialog.as_ref()?;
         if !crate::dialog::docked(&dialog.request) {
             return None;
         }
         let typing = dialog.typing;
-        let permission = crate::dialog::PermissionAsk::parse(&dialog.request).is_some();
         match &dialog.request.body {
-            pi_protocol::ui::UiBody::Select { options, .. } => {
-                (options.len(), true, typing, permission)
-            }
-            _ => (0, false, typing, permission),
+            pi_protocol::ui::UiBody::Select { options, .. } => (options.len(), true, typing),
+            _ => (0, false, typing),
         }
     };
 
@@ -272,26 +305,9 @@ fn dock_keys(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
             state.touch_chrome();
             Some(true)
         }
-        // The permission card lays its actions out horizontally; Left/Right mirror Up/Down.
-        Key::Right if select && permission && options > 0 => {
-            state.menu_index = (state.menu_index + 1) % options;
-            state.touch_chrome();
-            Some(true)
-        }
-        Key::Left if select && permission && options > 0 => {
-            state.menu_index = state.menu_index.checked_sub(1).unwrap_or(options - 1);
-            state.touch_chrome();
-            Some(true)
-        }
         Key::Enter => {
             let answer = if select {
-                let slot = state.menu_index.min(options.saturating_sub(1));
-                let at = if permission {
-                    options.saturating_sub(1).saturating_sub(slot)
-                } else {
-                    slot
-                };
-                crate::dialog::Answer::Option(at)
+                crate::dialog::Answer::Option(state.menu_index.min(options.saturating_sub(1)))
             } else {
                 crate::dialog::Answer::Confirmed(true)
             };

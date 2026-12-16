@@ -1028,11 +1028,12 @@
 - **修复**：启动与分支刷新不再请求全量 `get_entries`；`todos::from_session_file` 直接流式读取会话 JSONL，只保留所有 entry 的 `id`/`parentId`（从行首 512 字节提取，避开巨大的 message 载荷）以及 `pi-rune-todos` 自定义 entry / `todowrite` 工具结果的 details，再从最后一条 entry 沿父链回溯到活跃分支取最新 Todo。`apply` 在 `get_state` 发现 `sessionFile` 变化时重读；`reset_session` 清空上一会话 Todo。新增守卫测试覆盖废弃分支、超大工具结果行与 todowrite fallback。
 - **注意**：`get_tree` 在打开会话树时仍会由 pi 返回完整树；超大会话若打开树视图仍可能触发同一帧上限，后续可改为本地流式构建树。
 
-### 127. 权限请求 dock 的样式与安全默认值
-- **旧样式的问题**：guard 通过 `ctx.ui.select` 把整个 `标题 + 工具/工作区 + 完整命令` 塞进 `title`（换行拼接），客户端把它当普通 select 标题直接画出，长命令会撑高面板、把选项挤出屏幕；四个选项按普通编号列表显示，且 `menu_index` 默认 0 对应「允许一次」，按一次 Enter 就可能误批准。
-- **结构化协议**：guard 在 title 第二行写入约定标记 `pi-rune:permission:v1`，第三行放 JSON（`kind`/`tool`/`workspace`/`command`/`input`/`path`/`outside`/`sensitive`）；客户端 `PermissionAsk::parse` 只在 `select` 且恰好 4 个选项时识别，旧格式/普通 select 自动回退原列表。首行仍是本地化问题文本，终端 program status 也不受影响。
-- **卡片布局**：警告图标 +「权限请求」+ 类型 chip（Shell/终端/文件/工具）；问题、工作区、`工作区外`/`敏感位置` 徽标；命令/输入/路径放在最高 160pt（路径 96pt）的等宽滚动代码块里，不再无限撑高 dock；底部按钮按 `Deny / Always allow / Session / Allow once` 从左到右排，Deny 是默认焦点（slot 0 -> option 3），支持左侧 Cancel、方向键/左右键与 Enter/Esc；窄窗英文按钮也做溢出守卫测试。
-- **验证**：`--scene permission` 静帧（900x720 与 560x720）、session 布局测试（长命令高度上限、动作按钮顺序、英文窄窗不溢出、文件权限 flags）、dialog 解析测试与 keys 导航测试。
+### 127. 权限请求弹窗的样式、代码高亮与文件引用
+- **旧样式的问题**：guard 通过 `ctx.ui.select` 把整个 `标题 + 工具/工作区 + 完整命令` 塞进 `title`（换行拼接），客户端把它当普通 select 标题直接画出，长命令会撑高面板、把选项挤出屏幕；四个选项按普通编号列表显示，且 `menu_index` 默认 0 对应「允许一次」，按一次 Enter 就可能误批准。后续自定义 dock 仍有彩色 chip、双标题、左侧 Cancel 和自定义代码底框，与现有 Dialog/代码块风格不一致。
+- **结构化协议**：guard 在 title 第二行写入约定标记 `pi-rune:permission:v1`，第三行放 JSON（`kind`/`tool`/`workspace`/`command`/`input`/`path`/`outside`/`sensitive`）；客户端 `PermissionAsk::parse` 只在 `select` 且恰好 4 个选项时识别，旧格式/普通 select 自动回退原列表。命令/工具输入上限提高到 16 KiB，避免高亮前内容被截断。
+- **对话框样式**：权限请求改为应用现有 `dialog_card` / `modal` 风格的居中弹窗（宽 560 上限，窄窗自适应），不再占满 composer dock：`⚠ 权限请求` 标题 + 右侧 muted 的 `类型 · tool`、问题正文、代码块/文件引用块、底部工作区与 `工作区外`/`敏感位置` 语义状态行；移除重复 Cancel（Deny + Esc），按钮顺序与现有权限 modal 一致：`拒绝 / 允许一次 / 本次会话允许 / 总是允许`，默认焦点仍是拒绝，支持方向键/Enter/Esc。
+- **代码块**：使用 `rune_kit::syntax::Highlighter::builtin()` + `pal.syntax.syntax(...)` 做语法高亮（shell→`bash`，工具输入 pretty JSON→`json`，否则 `text`），沿用 `pal.code_bg`/`pal.border`/6pt 圆角/CODE 13 mono；顶部语言标签 + Copy 按钮，正文 max-h 180 可滚动折行；不再使用自定义半透明 layer2 文本框。
+- **文件引用高亮**：文件权限路径显示为 `pal.v2.bg_code_path` + `pal.v2.text_code_path` 的文件引用块（工作区内转相对路径）；命令/JSON 中的绝对/相对路径与 `:line:col` 通过轻量 tokenizer 识别，用 `layer_spans` 叠加 `text_code_path` 前景和 `bg_code_path` 背景，忽略 URL/flag。由 `--scene permission` / `--scene permission-file` 与布局/高亮单测覆盖。
 
 ---
 
