@@ -2351,37 +2351,71 @@ fn sidebar_toggle(state: &State, p: &Pal, narrow: bool) -> El {
 }
 
 fn context_meter(state: &State, p: &Pal) -> El {
-    // Always visible, even before the first turn or right after compaction (`None` usage).
+    // Always visible, even before the first turn or right after compaction (`None` usage). A
+    // compact pill keeps the 0% state readable instead of looking like a stray divider.
     let percent = state.identity.context_percent.unwrap_or(0.0);
     let filled = (percent as f32 / 100.0).clamp(0.0, 1.0);
-    let ink = if percent >= 80.0 { p.warning } else { p.muted };
-    let cost = state
-        .identity
-        .cost
-        .map(|cost| format!(" · ${cost:.2}"))
-        .unwrap_or_else(|| " · $0.00".to_owned());
-
-    row()
+    let bar_ink = if percent >= 95.0 {
+        p.danger
+    } else if percent >= 80.0 {
+        p.warning
+    } else {
+        p.accent
+    };
+    let text_ink = if percent >= 95.0 {
+        p.danger
+    } else if percent >= 80.0 {
+        p.warning
+    } else {
+        p.text
+    };
+    let cost = format!("${:.2}", state.identity.cost.unwrap_or(0.0));
+    let mut meter = row()
         .key("context-meter")
         .role("button")
-        .label(format!("Context {percent:.0}% — click for context & cost details"))
+        .label(format!("Context {percent:.0}% — {cost} — click for context & cost details"))
         .help(crate::i18n::t("Context & cost details"))
+        .h(26.0)
+        .px(8.0)
         .gap(6.0)
         .center_y()
-        .padding(4.0)
-        .radius(6.0)
+        .radius(7.0)
+        .fill(p.layer2.alpha(0.55))
         .hover(p.hover)
         .hit()
         .on_press(|s: &mut State| crate::usage::open(s))
         .child(
             el()
-                .w(40.0)
-                .h(3.0)
-                .radius(1.5)
-                .fill(p.border)
-                .child(el().w(40.0 * filled).h(3.0).radius(1.5).fill(ink)),
+                .key("context-meter-bar")
+                .w(38.0)
+                .h(4.0)
+                .radius(2.0)
+                .fill(p.layer2)
+                .child(
+                    el()
+                        .w((38.0 * filled).max(0.0))
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(bar_ink),
+                ),
         )
-        .child(text(format!("{percent:.0}%{cost}")).font(UI).color(ink))
+        .child(
+            text(format!("{percent:.0}%"))
+                .key("context-meter-percent")
+                .font(opencode_ui::style::UI_MED)
+                .color(text_ink),
+        )
+        .child(el().size(2.0, 2.0).radius(1.0).fill(p.faint.alpha(0.7)))
+        .child(
+            text(cost)
+                .key("context-meter-cost")
+                .font(LABEL)
+                .color(p.muted),
+        );
+    if percent >= 80.0 {
+        meter = meter.border(1.0, text_ink.alpha(0.55));
+    }
+    meter
 }
 
 /// Prompts pi has queued behind the running turn.
