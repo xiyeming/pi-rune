@@ -1044,7 +1044,7 @@
 ### 129. 停止任务时 UI 死锁与子进程树残留
 - **症状**：运行 Gradle/Java 等长期任务后点「停止任务」，权限确认框消失但整个客户端立即卡死（主线程 futex_wait，后台线程 wait4），窗口无法关闭。
 - **原因**：`tasks_ui::run` 的 waiter 先 `wait_handle.lock().take()` 再调用 `Child::wait()`；Rust 的临时 `MutexGuard` 在 `if let` 块内一直存活，于是 waiter 持锁等子进程退出；同时 `stop()` 在 UI 线程尝试 `cell.lock()` 去 kill 子进程，双方互相等待形成死锁。另外只 kill `sh` 会留下 Gradle/Java 孙进程。
-- **修复**：waiter 改为每 50ms 在短锁内 `try_wait()`，不持锁等待；`stop()` 取出 Child 后立即释放锁，把 kill/wait 放到后台线程；新增 `kill_tree` 收集并终止后代进程（Unix 用 `ps -eo pid=,ppid=` + `kill -TERM/-KILL`，Windows 用 `taskkill /T /F`），等 `done` 在后台落定。新增停止长任务不阻塞 UI 的回归测试。
+- **修复**：waiter 改为每 50ms 在短锁内 `try_wait()`，不持锁等待；`stop()` 取出 Child 后立即释放锁，把 kill/wait 放到后台线程；新增 `kill_tree` 收集并终止后代进程（Unix 用 `ps -eo pid=,ppid=` + `kill -TERM/-KILL`，Windows 用 `taskkill /T /F`（`kill_tree` 必须按 `#[cfg(windows)]` 拆分，否则非 Windows 的 `descendants_of` 在 Windows 编译时报 E0425）），等 `done` 在后台落定。新增停止长任务不阻塞 UI 的回归测试。
 - **注意**：老的 `/usr/bin/pi-client` 0.0.4 仍带这个死锁；升级到包含修复的版本，或手动结束旧进程。任务运行中关闭窗口也应走同一停止路径，避免留下子进程。
 
 ### 130. Run 面板多任务时「正在运行」条溢出
