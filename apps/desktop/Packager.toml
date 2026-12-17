@@ -1,7 +1,7 @@
 name = "pi-client"
 product-name = "pi-rune"
 identifier = "com.xiyeming.pi-rune"
-version = "0.0.5"
+version = "0.0.6"
 description = "A native desktop client for pi coding agent"
 homepage = "https://github.com/xiyeming/pi-rune"
 publisher = "xiyeming"
