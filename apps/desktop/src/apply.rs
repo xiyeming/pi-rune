@@ -331,46 +331,6 @@ fn with_last_assistant(state: &mut State, f: impl FnOnce(&mut Assistant)) -> boo
     false
 }
 
-/// The images a user message carries, as the timeline's attachment store wants them.
-///
-/// pi sends inline images as base64 blocks (`{type:"image", data, mimeType}`). The timeline draws
-/// a user message's pictures from `opencode_kit::model::user_files(message_id)`, decoding each
-/// `Attachment`'s bytes itself, so the message id is the only link needed.
-fn user_images(message: &serde_json::Value) -> Vec<opencode_kit::model::Attachment> {
-    use base64::Engine as _;
-    let engine = base64::engine::general_purpose::STANDARD;
-    let Some(blocks) = message.get("content").and_then(serde_json::Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (index, block) in blocks.iter().enumerate() {
-        if block.get("type").and_then(serde_json::Value::as_str) != Some("image") {
-            continue;
-        }
-        let Some(data) = block.get("data").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Ok(bytes) = engine.decode(data) else {
-            continue;
-        };
-        if bytes.is_empty() {
-            continue;
-        }
-        let mime = block
-            .get("mimeType")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("image/png");
-        let extension = mime.rsplit('/').next().unwrap_or("png");
-        out.push(opencode_kit::model::Attachment {
-            mime: mime.to_owned(),
-            name: format!("image-{index}.{extension}"),
-            bytes: std::sync::Arc::from(bytes),
-            media: None,
-        });
-    }
-    out
-}
-
 /// A message's `usage` as the timeline reads it: the step's tokens and what it cost.
 ///
 /// pi reports cumulative usage per assistant step (`message_update.usage`, and the final
@@ -408,8 +368,10 @@ pub fn history(state: &mut State, messages: &[Value]) -> bool {
         match role {
             "user" => {
                 let raw_text = content_text(message);
-                let (text, mut images) = pi_adapter::user_images_and_text(message, &raw_text);
-                images.extend(user_images(message));
+                // `user_images_and_text` already extracts inline image blocks and strips pi's
+                // generated `[Image: original ...]` coordinate hints; don't append the same
+                // image blocks a second time from `user_images`.
+                let (text, images) = pi_adapter::user_images_and_text(message, &raw_text);
                 if !text.is_empty() || !images.is_empty() {
                     if !images.is_empty() {
                         opencode_kit::model::set_user_files(&id, images);
@@ -1027,8 +989,8 @@ fn apply_message_end(state: &mut State, message: &Value) -> bool {
             true
         }
         "user" => {
-            let images = user_images(message);
-            let text = content_text(message);
+            let raw_text = content_text(message);
+            let (text, images) = pi_adapter::user_images_and_text(message, &raw_text);
             // An image-only prompt has no words at all.
             if text.is_empty() && images.is_empty() {
                 return false;
@@ -1328,6 +1290,23 @@ mod tests {
         assert_eq!(files.len(), 1, "the row's picture is stored under its own id");
         assert_eq!(files[0].mime, "image/png");
         assert!(!files[0].bytes.is_empty());
+    }
+
+    #[test]
+    fn history_keeps_one_copy_of_images_and_strips_pi_coordinate_hints() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGP4DwABAQEAGnGZlwAAAABJRU5ErkJggg==";
+        let mut state = State::default();
+        let messages = vec![json!({
+            "role":"user","timestamp":1,
+            "content":[
+                {"type":"text","text":"重启了，车间还是变了\n\n[Image: original 2324x526, displayed at 2000x453. Multiply coordinates by 1.16 to map to original image.]"},
+                {"type":"image","data":PNG,"mimeType":"image/png"}
+            ]
+        })];
+        history(&mut state, &messages);
+        let Message::User { id, text } = &state.transcript.messages[0] else { panic!() };
+        assert_eq!(text.to_string(), "重启了，车间还是变了");
+        assert_eq!(opencode_kit::model::user_files(id).len(), 1, "history must not add the image twice");
     }
 
     #[test]

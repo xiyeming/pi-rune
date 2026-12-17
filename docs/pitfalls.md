@@ -1167,12 +1167,18 @@
 - 截图里的「高」不是权限等级或风险等级，而是 `todowrite` 输入里每条 todo 自带的 `priority: "high"` 字段（同组还有 medium/low），此前被同时显示在权限待办摘要和右侧 Todo 面板中，缺少标签时容易被误解为权限强度。
 - 已从权限弹窗的待办摘要行和右侧 Todo 面板行移除 priority 文本展示，只保留状态与内容；原始 `priority` 仍保存在 JSONL/工具参数中，可在「查看原始 JSON」里看到，不影响扩展写入与持久化。
 
+### 149. 用户消息里多出 `[Image: original ... Multiply coordinates ...]` 文本
+- **现象**：带图片的用户消息在图片缩略图下方还出现每个图片一行 `[Image: original 2324x526, displayed at 2000x453. Multiply coordinates by 1.16 to map to original image.]`。
+- **原因**：这是 pi 在缩放图片后**主动写进用户消息 text block** 的坐标换算提示（给模型看图定位坐标用），图片本体则在同一个 content 数组的 image block 里；pi-rune 同时渲染了 image block 缩略图并把 text block 原样显示，于是看起来像多出两条 image 消息。另历史重建里 `user_images_and_text` 与 `user_images` 各解码一次 image block，重新打开会话时附件还会重复。
+- **修复**：`pi_adapter::user_images_and_text` 在消息确实带图片附件时过滤 pi 生成的坐标提示行（严格匹配该固定格式并校验尺寸/缩放数字，用户手写的相似文本且无图片时保留），并去掉尾部空行；`apply::history` 不再重复调用 `user_images`，实时 `message_end` 也统一走 `user_images_and_text`（同时修复历史图片附件重复）。删除不再使用的 `user_images`。
+- **验证**：新增 pi-adapter 单测（两条坐标提示被移除、保留正文、无图片时不误删），以及 apply history 单测（正文干净、附件数量为 1 不重复）；完整 409 个测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 407 个测试，上述守卫都在里面
+cargo test                      # 409 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

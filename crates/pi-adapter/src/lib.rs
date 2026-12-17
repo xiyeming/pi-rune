@@ -160,6 +160,26 @@ fn tool_call_id(message: &Value) -> Option<&str> {
 }
 
 
+/// pi's own coordinate hint, inserted into the user text for each image block. The timeline draws
+/// the pictures themselves, so showing both the picture and this generated text duplicates the
+/// image as a second pseudo-message.
+fn is_pi_image_placeholder(line: &str) -> bool {
+    let text = line.trim();
+    let Some(rest) = text.strip_prefix("[Image: original ") else { return false };
+    let Some((orig, rest)) = rest.split_once(", displayed at ") else { return false };
+    let Some((display, rest)) = rest.split_once(". Multiply coordinates by ") else { return false };
+    let Some(scale) = rest.strip_suffix(" to map to original image.]") else { return false };
+    let dims = |part: &str| {
+        part.split_once('x').is_some_and(|(w, h)| {
+            !w.is_empty()
+                && !h.is_empty()
+                && w.bytes().all(|b| b.is_ascii_digit())
+                && h.bytes().all(|b| b.is_ascii_digit())
+        })
+    };
+    dims(orig) && dims(display) && scale.parse::<f32>().is_ok()
+}
+
 /// Extracts image attachments from pi's `{ "type": "image", "data", "mimeType" }` blocks and from
 /// standalone image-path lines (`@/tmp/shot.png`), returning the cleaned text and attachments.
 pub fn user_images_and_text(message: &Value, raw_text: &str) -> (String, Vec<opencode_kit::model::Attachment>) {
@@ -213,11 +233,16 @@ pub fn user_images_and_text(message: &Value, raw_text: &str) -> (String, Vec<ope
             strip_paths.insert(line.to_owned());
         }
     }
-    let text = if strip_paths.is_empty() {
-        raw_text.to_owned()
-    } else {
-        raw_text.lines().filter(|l| !strip_paths.contains(*l)).collect::<Vec<_>>().join("\n")
-    };
+    let strip_image_hints = !files.is_empty();
+    let mut lines: Vec<&str> = raw_text
+        .lines()
+        .filter(|line| !strip_paths.contains(*line))
+        .filter(|line| !(strip_image_hints && is_pi_image_placeholder(line)))
+        .collect();
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let text = lines.join("\n");
     (text, files)
 }
 
@@ -422,6 +447,33 @@ mod tests {
 
 #[cfg(test)]
 mod user_image_tests {
+    #[test]
+    fn pi_image_coordinate_hints_are_not_shown_as_text() {
+        use base64::Engine as _;
+        let png = [137u8, 80, 78, 71, 13, 10, 26, 10];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+        let raw = "重启了, 车间还是变了, 车辆段没有问题\n\n[Image: original 2324x526, displayed at 2000x453. Multiply coordinates by 1.16 to map to original image.]\n[Image: original 2378x483, displayed at 2000x406. Multiply coordinates by 1.19 to map to original image.]";
+        let msg = serde_json::json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": raw },
+                { "type": "image", "data": b64, "mimeType": "image/jpeg" },
+                { "type": "image", "data": b64, "mimeType": "image/jpeg" }
+            ]
+        });
+        let (text, files) = super::user_images_and_text(&msg, raw);
+        assert_eq!(files.len(), 2);
+        assert_eq!(text, "重启了, 车间还是变了, 车辆段没有问题");
+        // A user-typed line that merely looks similar is still stripped only when images exist.
+        let quoted = "[Image: original 10x20, displayed at 5x10. Multiply coordinates by 2.00 to map to original image.]";
+        let (kept, no_files) = super::user_images_and_text(
+            &serde_json::json!({"role":"user","content":[{"type":"text","text":quoted}]}),
+            quoted,
+        );
+        assert!(no_files.is_empty());
+        assert_eq!(kept, quoted);
+    }
+
     #[test]
     fn decodes_inline_image_blocks_and_strips_missing_paths() {
         use base64::Engine as _;
