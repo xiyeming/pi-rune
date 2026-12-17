@@ -1088,12 +1088,17 @@
 - **原因**：`file-view-card` 先 `.border(1.0, p.border)` 再 `.clip_rounded(12.0)`，而 Rune 的 border 默认不占布局空间；Markdown/code body 是不透明的全尺寸子元素，绘制在父级 border 之上，把左/右/下三条边盖住，只有透明的标题栏区域露出边框。
 - **修复**：给 `file-view-card` 与同样结构的 `task-log-modal-card` 加 `.border_layout()`，让边框占据布局宽度、子元素内缩 1px，不再覆盖边框。新增 `file_view_modal_keeps_its_border_visible_around_the_body` 几何测试断言 body 四边均在 card 内缩 ≥1pt。
 
+### 138. Changes 树形视图里 `demo/` 等未跟踪目录只剩一个 `?`
+- **症状**：在 Changes 切到树形展示后，git status 输出的未跟踪目录 `?? demo/` 不显示名字，列表底部只剩一行空白的 `?` 行；文件列表/点开逻辑都找不到 `demo`。
+- **原因**：`build_change_rows` 用 `change.path.rsplit('/').next()` 取叶子名，路径以 `/` 结尾时得到空字符串；同时 `"demo/"` 被当作文件叶子插进了根节点，名称自然为空。
+- **修复**：目录条目取 `trim_end_matches('/')` 后的叶子名，并在显示名中保留末尾的 `/`（如 `demo/`）；父级目录仍正常分组（如 `packages/demo/` 显示为 `packages` 下的 `demo/`）。点击这类行仍走 `open_diff` → `reveal_directory` 切到 Files 树。新增树行单测与 session UI 断言（根目录与嵌套未跟踪目录都可见，且不产生空名称行）。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 378 个测试，上述守卫都在里面
+cargo test                      # 379 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

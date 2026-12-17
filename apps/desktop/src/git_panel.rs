@@ -97,7 +97,12 @@ pub fn build_change_rows(
             }
         }
         for change in &node.files {
-            let name = change.path.rsplit('/').next().unwrap_or(&change.path).to_owned();
+            // Git reports a wholly untracked directory as `demo/` (trailing slash). Its leaf is
+            // not a file listed under `demo`, so keep the slash as the visible name; otherwise
+            // `rsplit('/').next()` yields an empty label and the row renders as a bare `?`.
+            let base = change.path.trim_end_matches('/');
+            let leaf = base.rsplit('/').next().unwrap_or(base);
+            let name = if change.path.ends_with('/') { format!("{leaf}/") } else { leaf.to_owned() };
             out.push(ChangeTreeRow {
                 path: change.path.clone(),
                 name,
@@ -1420,6 +1425,22 @@ mod tests {
         super::open_source(&mut state, "demo/");
         assert!(state.faults.is_empty(), "open_source on a directory must not error");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_tree_shows_untracked_directories_with_their_name() {
+        let demo = super::Change { path: "demo/".into(), status: '?', staged: false, conflict: false, added: 0, deleted: 0 };
+        let nested = super::Change { path: "packages/demo/".into(), status: '?', staged: false, conflict: false, added: 0, deleted: 0 };
+        let rows = super::build_change_rows(3, &[&demo, &nested], &Default::default());
+        let demo_row = rows.iter().find(|r| r.path == "demo/").expect("demo directory row");
+        assert_eq!(demo_row.name, "demo/");
+        assert_eq!(demo_row.depth, 0);
+        let nested_dir = rows.iter().find(|r| r.is_dir && r.path == "packages").expect("packages directory");
+        assert_eq!(nested_dir.name, "packages");
+        let nested_row = rows.iter().find(|r| r.path == "packages/demo/").expect("nested demo directory row");
+        assert_eq!(nested_row.name, "demo/");
+        assert_eq!(nested_row.depth, 1);
+        assert!(rows.iter().all(|r| !r.name.is_empty()), "no blank change rows: {rows:?}");
     }
 
     #[test]

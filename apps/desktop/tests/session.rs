@@ -2535,6 +2535,14 @@ fn git_panel_switches_changes_tree_and_list_and_keeps_unicode_paths() {
             deleted: 0,
         });
     }
+    state.git_panel.changes.push(pi_client_desktop::git_panel::Change {
+        path: "demo/".into(),
+        status: '?',
+        staged: false,
+        conflict: false,
+        added: 0,
+        deleted: 0,
+    });
     let mut rt = runtime(state);
     let shown = texts(&rt);
     assert!(shown.contains("docs/dev/25-人员定位实时同步.md"), "{shown}");
@@ -2544,6 +2552,9 @@ fn git_panel_switches_changes_tree_and_list_and_keeps_unicode_paths() {
     rt.frame(0.0);
     assert!(rt.presented("git-change-dir-3-docs").is_some(), "tree view directory row missing");
     assert!(rt.presented("git-change-file-3-docs-dev-25-人员定位实时同步.md").is_some());
+    assert!(rt.presented("git-change-file-3-demo-").is_some(), "untracked directory row missing in tree");
+    let shown = texts(&rt);
+    assert!(shown.contains("demo/"), "untracked directory name missing: {shown}");
     rt.click("git-changes-view-mode");
     rt.frame(0.0);
     assert!(rt.presented("git-change-0").is_some(), "list view returns to flat rows");
