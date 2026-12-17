@@ -1064,6 +1064,10 @@
 - **视图切换**：`GitPanel` 增加 `changes_tree` + `changes_collapsed`（Changes 按冲突/已暂存/未暂存分组后构建可折叠目录树）与 `files_list`（Files 树/平铺路径切换）；branch 栏右侧提供图标按钮（`git-changes-view-mode` / `git-files-view-mode`，带 Tree/List view tooltip），默认保持原来的 Changes 列表 / Files 树。
 - **验证**：单测覆盖 git 八进制中文路径解码、numstat、目录树折叠；UI 测试覆盖 Changes 树/列表切换、中文路径显示、Files 树/平铺切换。
 
+### 133. Run 面板「正在运行」条支持折叠与样式整理
+- 多任务运行时任务条占用右栏过多空间，且行内贴边、停止按钮缺少 hover 反馈；在 `TasksState` 增加 `runs_collapsed`，标题行改成可点击的 `tasks-active-toggle`（▾/▸ + 计数 + tooltip 折叠/展开），折叠后只保留表头；展开时列表高度仍按整行数（最多 6 行）计算并在内部滚动。
+- 行样式统一：hover 行底色、任务名 `UI_MED`、状态右侧固定 22pt 停止/关闭按钮并加 danger/hover 反馈；新增几何/折叠测试与 `--scene tasks-running` 静帧检查。
+
 ---
 
 ## 复查入口

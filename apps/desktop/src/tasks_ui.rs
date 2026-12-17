@@ -30,6 +30,8 @@ pub struct TasksState {
     pub env_editor: bool,
     pub env_rows: Vec<EnvRow>,
     pub show_log: bool,
+    /// Whether the active-runs strip shows its rows (header can fold it to one line).
+    pub runs_collapsed: bool,
     pub source_filter: Option<tasks::TaskSource>,
     pub sort_by_source: bool,
 }
@@ -523,8 +525,9 @@ fn open_in_terminal(state: &mut State, label: &str) {
 /// Parallel runs strip: one row per active/recent run with status, latest line and stop/dismiss.
 fn active_runs_strip(state: &State, p: &Pal) -> El {
     let active_count = state.tasks.runs.iter().filter(|r| !r.done.load(Ordering::Relaxed)).count();
+    let collapsed = state.tasks.runs_collapsed;
     // Show whole rows only: up to six rows fit without clipping the last one; more scroll.
-    let shown_rows = state.tasks.runs.len().min(6);
+    let shown_rows = if collapsed { 0 } else { state.tasks.runs.len().min(6) };
     let list_h = if shown_rows == 0 {
         0.0
     } else {
@@ -535,14 +538,45 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
         .w_full()
         .shrink()
         .min_h(0.0)
-        .max_h(24.0 + list_h + 2.0)
+        .max_h(26.0 + list_h + 2.0)
         .radius(6.0)
         .clip_rounded(6.0)
         .fill(p.layer1.alpha(0.5))
         .border(1.0, p.border);
+    let toggle_label = crate::i18n::t(if collapsed { "Expand" } else { "Collapse" });
     col_el = col_el.child(
-        row().key("tasks-active-head").w_full().h(24.0).px(8.0).gap(6.0).center_y()
-            .child(text(format!("{} ({active_count})", crate::i18n::t("Running tasks"))).font(LABEL).color(p.muted).grow(1.0).shrink().min_w(0.0).truncate_fade())
+        row().key("tasks-active-head").w_full().h(26.0).px(6.0).gap(4.0).center_y()
+            .child(
+                row()
+                    .key("tasks-active-toggle")
+                    .role("button")
+                    .label(format!("{} ({active_count}) — {toggle_label}", crate::i18n::t("Running tasks")))
+                    .help(toggle_label)
+                    .h(22.0)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .px(2.0)
+                    .center_y()
+                    .gap(4.0)
+                    .radius(4.0)
+                    .hover(p.hover)
+                    .hit()
+                    .on_press(|s: &mut State| {
+                        s.tasks.runs_collapsed = !s.tasks.runs_collapsed;
+                        s.touch_chrome();
+                    })
+                    .child(text(if collapsed { "▸" } else { "▾" }).font(LABEL).color(p.faint).shrink())
+                    .child(
+                        text(format!("{} ({active_count})", crate::i18n::t("Running tasks")))
+                            .font(LABEL)
+                            .color(p.muted)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate_fade(),
+                    ),
+            )
             .child(
                 text(crate::i18n::t("Clear finished")).font(LABEL).color(p.muted).px(6.0).radius(4.0).hover(p.hover).hit().shrink()
                     .on_press(|s: &mut State| {
@@ -551,6 +585,9 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                     }),
             ),
     );
+    if collapsed {
+        return col_el;
+    }
     // The list carries its own bounded height so rows scroll inside the strip instead of
     // painting over the task list below when several tasks run at once.
     let mut list = col()
@@ -596,7 +633,7 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                 .center_y()
                 .shrink()
                 .radius(5.0)
-                .hover(p.hover)
+                .hover(p.danger.alpha(0.14))
                 .hit()
                 .on_press(move |s: &mut State| request_stop(s, run_id))
                 .child(text("■").font(LABEL).color(p.danger))
@@ -629,6 +666,8 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                 .py(3.0)
                 .gap(8.0)
                 .center_y()
+                .radius(5.0)
+                .hover(p.hover.alpha(0.25))
                 .help(tip)
                 .child(text(badge).font(LABEL).color(color).shrink())
                 .child(
@@ -641,7 +680,7 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                         .child(
                             text(label.clone())
                                 .key(format!("active-run-label-{run_id}"))
-                                .font(UI)
+                                .font(UI_MED)
                                 .color(p.text)
                                 .w_full()
                                 .truncate_fade(),

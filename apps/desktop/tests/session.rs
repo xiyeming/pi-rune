@@ -683,16 +683,28 @@ fn many_running_tasks_stay_inside_the_active_runs_strip() {
             ok: Arc::new(AtomicBool::new(false)),
         });
     }
-    let rt = runtime(state);
+    let mut rt = runtime(state);
     let (strip, _) = rt.presented("tasks-active-runs").expect("active runs strip");
     let (scroll, _) = rt.presented("tasks-scroll").expect("task list");
-    assert!(strip[3] <= 232.5, "active runs strip is {} tall", strip[3]);
+    assert!(strip[3] <= 244.5, "active runs strip is {} tall", strip[3]);
     assert!(
         strip[1] + strip[3] <= scroll[1] + 0.5,
         "active strip bottom {} overlaps task list top {}",
         strip[1] + strip[3],
         scroll[1]
     );
+    rt.click("tasks-active-toggle");
+    for f in 0..12 {
+        rt.frame(f as f64 * 0.05);
+    }
+    assert!(rt.presented("tasks-active-list").is_none(), "collapsed strip hides rows");
+    let (collapsed, _) = rt.presented("tasks-active-runs").expect("collapsed strip");
+    assert!(collapsed[3] <= 30.5, "collapsed strip is {} tall", collapsed[3]);
+    rt.click("tasks-active-toggle");
+    for f in 12..24 {
+        rt.frame(f as f64 * 0.05);
+    }
+    assert!(rt.presented("tasks-active-list").is_some(), "expanded strip shows rows again");
     for i in 1..=5u64 {
         for key in [
             format!("active-run-{i}"),
