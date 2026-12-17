@@ -401,6 +401,47 @@ fn markdown_preview_text_is_selectable_and_keeps_pointer_hits_inside_the_modal()
 }
 
 #[test]
+fn markdown_preview_keeps_code_fence_syntax_highlighting() {
+    let scratch = std::env::temp_dir().join(format!("pi-md-code-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let md = "# Build\n\n```bash\n# compile the binary\ncd tools/kbtool && cargo build --release\necho \"done\"\n```\n";
+    std::fs::write(scratch.join("README.md"), md).expect("md");
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.projects.active = Some(scratch.clone());
+    let cache = state.view.media.image_cache();
+    let view = FileView::load(&scratch, "README.md", &cache).expect("load markdown");
+    state.file_view = Some(view);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let code = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref().is_some_and(|text| text.contains("cargo build")))
+        .expect("code block rendered");
+    let [x, y, w, h] = code.rect;
+    let colors: std::collections::HashSet<[u32; 4]> = rt
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == rune::render::KIND_GLYPH)
+        .filter(|i| {
+            let cx = (i.rect[0] + i.rect[2] / 2.0) / 2.0;
+            let cy = (i.rect[1] + i.rect[3] / 2.0) / 2.0;
+            cx >= x - 2.0 && cx <= x + w + 2.0 && cy >= y - 2.0 && cy <= y + h + 2.0
+        })
+        .map(|i| i.fill.map(f32::to_bits))
+        .collect();
+    assert!(
+        colors.len() >= 2,
+        "expected syntax colours inside the bash fence, found {} colour(s) in rect {code:?}",
+        colors.len()
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
 fn an_empty_composer_draws_no_attachment_strip() {
     let state = state_with(Vec::new());
     let rt = runtime(state);

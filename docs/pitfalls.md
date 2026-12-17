@@ -1207,6 +1207,11 @@
 - **修复**：Markdown 阅读模式加 `.style(opencode_ui::style::markdown_style(p, p.text, width))`（跟随主题的选中色/排版）与 `.selectable(true)`；`file-view-card`、`file-view-overlay` 加 `.hit()`，弹窗范围整体拦住指针，避免点到后面的工作区。新增集成测试 `markdown_preview_text_is_selectable_and_keeps_pointer_hits_inside_the_modal`：读取 Markdown 文本矩形，悬停应为 I-beam 光标，拖拽应选中文本。
 - **验证**：完整 415 测试通过，clippy 0 告警；`file-view` 场景正常渲染。
 
+### 155. Markdown 阅读模式代码高亮丢失
+- **原因**：上一版为了让选中色对齐时间线，把阅读模式切到 `opencode_ui::style::markdown_style`。该样式包含 `.shell_code(...)`，而 rune-kit 对 `bash`/`sh`/`zsh` 等 shell fence 在 `shell_code` 存在时会走纯文本分支，不生成任何语法 span，于是所有 `bash` 代码块变成单色。README 里的大量命令块恰好都是 ```bash。
+- **修复**：阅读模式改用 `MarkdownStyle::from_kit(kit).selection(p.timeline_selection)`，保留 built-in syntax highlighter 与代码块着色，仅覆盖选中色；同时保留 `.selectable(true)` 与弹窗 `.hit()`。
+- **验证**：新增 `markdown_preview_keeps_code_fence_syntax_highlighting`：渲染 `bash` fence 后统计代码块矩形内 glyph 的颜色数，必须 ≥2（修复前只有 1 种纯色）；完整 416 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

@@ -185,25 +185,20 @@ pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -
                 None => canvas.child(text(crate::i18n::t("Could not decode image")).font(UI).color(p.muted)),
             }
         }
-        Kind::Markdown if view.preview => {
-            let md_width = cx
-                .layout_size("file-md-viewport")
-                .map_or(720.0, |size| (size[0] - 40.0).max(240.0));
-            code_surface(view, state,
-                opencode_ui::scroller::scroller("file-md-scroll")
-                    .bar(opencode_ui::scroller::Bar::ScrollView)
-                    .always_visible()
-                    .build::<State>(
-                        p,
-                        col().key("file-md-viewport").w_full().grow(1.0).shrink().min_h(0.0),
-                        col()
-                            .w_full()
-                            .px(20.0)
-                            .py(16.0)
-                            .child(markdown_body(view, state, p, &kit, md_width, src)),
-                    ),
-            )
-        }
+        Kind::Markdown if view.preview => code_surface(view, state,
+            opencode_ui::scroller::scroller("file-md-scroll")
+                .bar(opencode_ui::scroller::Bar::ScrollView)
+                .always_visible()
+                .build::<State>(
+                    p,
+                    col().key("file-md-viewport").w_full().grow(1.0).shrink().min_h(0.0),
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .py(16.0)
+                        .child(markdown_body(view, state, p, &kit, src)),
+                ),
+        ),
         Kind::Csv if view.preview => match Table::parse(&view.rel, src) {
             Some(table) => {
                 let widths = table.widths();
@@ -360,12 +355,17 @@ fn markdown_image(
     Some(image)
 }
 
-fn markdown_body(view: &FileView, state: &State, p: &Pal, kit: &rune_kit::Kit, width: f32, src: &str) -> El {
+fn markdown_body(view: &FileView, state: &State, p: &Pal, kit: &rune_kit::Kit, src: &str) -> El {
     let base = view.abs.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf();
     let cache = image_cache(state);
     let retained = std::sync::Arc::clone(&state.markdown_images);
+    // Do NOT use `opencode_ui::style::markdown_style` here: its `shell_code(..)` look renders
+    // every bash/sh fence as one plain ink and drops syntax highlighting, which is wrong for a
+    // README reader. The kit-derived style keeps the built-in highlighter; only the selection
+    // colour is overridden to match the timeline.
+    let style = rune_kit::MarkdownStyle::from_kit(kit).selection(p.timeline_selection);
     rune_kit::markdown::Markdown::borrowed()
-        .style(opencode_ui::style::markdown_style(p, p.text, width))
+        .style(style)
         // Reading mode is real selectable text, not a painted label: without this the Markdown
         // is not a hit target and presses/drags pass through the modal to the panel behind it.
         .selectable(true)
