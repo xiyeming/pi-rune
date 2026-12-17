@@ -691,51 +691,41 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         (todo_tab_label, Tab::Todo),
     ] {
         let active = gp.tab == tab && !has_plugin;
-        let is_search = tab == Tab::Search;
         // A row, not the text itself: `center_y` centres children, and a bare text leaf has
-        // none, so its glyphs sat at the top of the 26 pt pill instead of the middle. The Search
-        // tab is a compact icon so all five tabs still clear the history button at 240 pt.
-        let mut item = row()
-            .key(format!("git-tab-{}", match tab {
-                Tab::Changes => "changes",
-                Tab::Files => "files",
-                Tab::Search => "search",
-                Tab::Run => "run",
-                Tab::Todo => "todo",
-            }))
-            .h(24.0)
-            .px(if is_search { 5.0 } else { 4.0 })
-            .center_y()
-            .radius(5.0)
-            .shrink()
-            .fill(if active { p.row_active.alpha(0.4) } else { rune::Color::TRANSPARENT })
-            .hover(p.hover.alpha(0.5))
-            .hit()
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                tx.instant();
-                s.git_panel.tab = tab;
-                s.git_panel.plugin_tab = None;
-                if tab == Tab::Files { rebuild_tree(s); }
-                if tab == Tab::Run { s.tasks.ensure(s.cwd.as_deref()); }
-                if tab == Tab::Search { s.project_search.mark_changed(s.clock); }
-                s.touch_chrome();
-            });
-        item = if is_search {
-            item.role("button")
-                .label(crate::i18n::t("Search"))
-                .help(crate::i18n::t("Search"))
+        // none, so its glyphs sat at the top of the 26 pt pill instead of the middle. Tabs stay
+        // compact (2 pt sides, no gap) so all five labels clear the history button at 240 pt.
+        tabs = tabs.child(
+            row()
+                .key(format!("git-tab-{}", match tab {
+                    Tab::Changes => "changes",
+                    Tab::Files => "files",
+                    Tab::Search => "search",
+                    Tab::Run => "run",
+                    Tab::Todo => "todo",
+                }))
+                .h(24.0)
+                .px(2.0)
+                .center_y()
+                .radius(5.0)
+                .shrink()
+                .fill(if active { p.row_active.alpha(0.4) } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.5))
+                .hit()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.git_panel.tab = tab;
+                    s.git_panel.plugin_tab = None;
+                    if tab == Tab::Files { rebuild_tree(s); }
+                    if tab == Tab::Run { s.tasks.ensure(s.cwd.as_deref()); }
+                    if tab == Tab::Search { s.project_search.mark_changed(s.clock); }
+                    s.touch_chrome();
+                })
                 .child(
-                    rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0)
+                    text(label)
+                        .font(if active { UI_MED } else { UI_SMALL })
                         .color(if active { p.text } else { p.muted }),
-                )
-        } else {
-            item.child(
-                text(label)
-                    .font(if active { UI_MED } else { UI_SMALL })
-                    .color(if active { p.text } else { p.muted }),
-            )
-        };
-        tabs = tabs.child(item);
+                ),
+        );
     }
     for (key, title) in &plugin_tabs {
         let active = active_plugin.as_deref() == Some(key.as_str());

@@ -20,6 +20,9 @@ use crate::state::State;
 use crate::text_search::{Match, Matcher, Options};
 
 const DEBOUNCE_SECS: f64 = 0.15;
+/// How many match rows the panel mounts at once; the rest sit behind "Show more matches" so a
+/// broad query in a large workspace never freezes Rune's layout over thousands of text rows.
+pub const DEFAULT_VISIBLE_MATCHES: usize = 120;
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_FILES: usize = 5_000;
 pub const MAX_MATCHES: usize = 2_000;
@@ -33,7 +36,7 @@ pub struct LineMatch {
     pub end_in_line: usize,
     pub file_start: usize,
     pub file_end: usize,
-    pub matched_text: String,
+    pub matched_hash: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +71,7 @@ pub struct SearchState {
     pub scanning: bool,
     pub generation: u64,
     pub active: Option<(usize, usize)>,
+    pub visible_limit: usize,
     pub collapsed: HashSet<String>,
     rx: Option<Receiver<WorkerMsg>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -94,6 +98,7 @@ impl Default for SearchState {
             scanning: false,
             generation: 0,
             active: None,
+            visible_limit: DEFAULT_VISIBLE_MATCHES,
             collapsed: HashSet::new(),
             rx: None,
             cancel: None,
@@ -123,6 +128,10 @@ impl SearchState {
 
     pub fn is_busy(&self) -> bool {
         self.scanning || self.dirty
+    }
+
+    pub fn needs_timer(&self) -> bool {
+        self.dirty
     }
 
     fn cancel_current(&mut self) {
@@ -208,48 +217,93 @@ pub fn file_type_matches(rel: &str, tokens: &[String]) -> bool {
     })
 }
 
-fn line_matches(rel: &str, text: &str, matcher: &Matcher, truncated: &mut bool) -> Option<FileMatches> {
-    let mut matches = Vec::new();
-    for m in matcher.find_all(text, MAX_PER_FILE + 1) {
-        if matches.len() >= MAX_PER_FILE {
-            *truncated = true;
-            break;
-        }
-        matches.push(to_line_match(text, m));
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
     }
-    (!matches.is_empty()).then(|| FileMatches { rel: rel.to_owned(), matches })
-}
-
-fn to_line_match(text: &str, m: Match) -> LineMatch {
-    let line_start = text[..m.start].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let line_end = text[m.start..].find('\n').map(|i| m.start + i).unwrap_or(text.len());
-    let line_number = text[..m.start].bytes().filter(|&b| b == b'\n').count() + 1;
-    let raw = text[line_start..line_end].strip_suffix('\r').unwrap_or(&text[line_start..line_end]);
-    let lead = raw.len() - raw.trim_start().len();
-    let shown = &raw[lead..];
-    let s_in = m.start.saturating_sub(line_start).saturating_sub(lead).min(shown.len());
-    let e_in = if m.end > line_end {
-        shown.len()
-    } else {
-        m.end.saturating_sub(line_start).saturating_sub(lead).min(shown.len()).max(s_in)
-    };
-    let end_in_line = e_in.min(shown.len());
-    let start_in_line = s_in.min(end_in_line);
-    LineMatch {
-        line_number,
-        line: shown.to_owned(),
-        start_in_line,
-        end_in_line,
-        file_start: m.start,
-        file_end: m.end,
-        matched_text: text[m.start..m.end].to_owned(),
-    }
+    hash
 }
 
 fn mark_changed(state: &mut State) {
     let clock = state.clock;
     state.project_search.mark_changed(clock);
     state.touch_chrome();
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+    starts
+}
+
+const SNIPPET_BEFORE: usize = 60;
+const SNIPPET_LEN: usize = 200;
+
+fn snippet(raw: &str, start: usize, end: usize) -> (String, usize, usize) {
+    if raw.len() <= SNIPPET_LEN {
+        return (raw.to_owned(), start, end);
+    }
+    let mut from = start.saturating_sub(SNIPPET_BEFORE);
+    while from > 0 && !raw.is_char_boundary(from) {
+        from -= 1;
+    }
+    let mut to = (from + SNIPPET_LEN).min(raw.len());
+    while to < raw.len() && !raw.is_char_boundary(to) {
+        to += 1;
+    }
+    if to < end && end <= raw.len() {
+        to = end.min(from + SNIPPET_LEN);
+        while to < raw.len() && !raw.is_char_boundary(to) {
+            to += 1;
+        }
+    }
+    let prefix = if from > 0 { "…" } else { "" };
+    let suffix = if to < raw.len() { "…" } else { "" };
+    let shown = format!("{prefix}{}{suffix}", &raw[from..to]);
+    let s = prefix.len() + start.saturating_sub(from).min(to.saturating_sub(from));
+    let e = prefix.len() + end.saturating_sub(from).min(to.saturating_sub(from)).max(s.saturating_sub(prefix.len()));
+    (shown, s, e)
+}
+
+fn line_matches(rel: &str, text: &str, matcher: &Matcher, truncated: &mut bool) -> Option<FileMatches> {
+    let starts = line_starts(text);
+    let mut matches = Vec::new();
+    for m in matcher.find_all(text, MAX_PER_FILE + 1) {
+        if matches.len() >= MAX_PER_FILE {
+            *truncated = true;
+            break;
+        }
+        matches.push(to_line_match(text, m, &starts));
+    }
+    (!matches.is_empty()).then(|| FileMatches { rel: rel.to_owned(), matches })
+}
+
+fn to_line_match(text: &str, m: Match, starts: &[usize]) -> LineMatch {
+    let idx = starts.partition_point(|&start| start <= m.start).saturating_sub(1);
+    let line_start = starts.get(idx).copied().unwrap_or(0);
+    let line_end = starts.get(idx + 1).map_or(text.len(), |&next| next.saturating_sub(1));
+    let line_number = idx + 1;
+    let raw = text[line_start..line_end].strip_suffix('\r').unwrap_or(&text[line_start..line_end]);
+    let lead = raw.len() - raw.trim_start().len();
+    let trimmed = &raw[lead..];
+    let s_in_raw = m.start.saturating_sub(line_start).saturating_sub(lead).min(trimmed.len());
+    let e_in_raw = if m.end > line_end {
+        trimmed.len()
+    } else {
+        m.end.saturating_sub(line_start).saturating_sub(lead).min(trimmed.len()).max(s_in_raw)
+    };
+    let (line, start_in_line, end_in_line) = snippet(trimmed, s_in_raw, e_in_raw);
+    LineMatch {
+        line_number,
+        line,
+        start_in_line,
+        end_in_line,
+        file_start: m.start,
+        file_end: m.end,
+        matched_hash: hash_bytes(&text.as_bytes()[m.start..m.end]),
+    }
 }
 
 fn wake(waker: &Option<rune::Waker>) {
@@ -270,6 +324,7 @@ fn start_scan(state: &mut State) {
     state.project_search.truncated = false;
     state.project_search.error = None;
     state.project_search.active = None;
+    state.project_search.visible_limit = DEFAULT_VISIBLE_MATCHES;
     state.project_search.collapsed.clear();
     state.project_search.dirty = false;
     if query.is_empty() {
@@ -301,6 +356,8 @@ fn start_scan(state: &mut State) {
         let mut truncated = false;
         let mut files = 0usize;
         let mut total = 0usize;
+        let mut unsent = 0usize;
+        let mut last_wake = std::time::Instant::now();
         let mut builder = ignore::WalkBuilder::new(&cwd);
         builder
             .hidden(true)
@@ -350,7 +407,12 @@ fn start_scan(state: &mut State) {
             if tx.send(WorkerMsg::File { generation, file, truncated }).is_err() {
                 return;
             }
-            wake(&waker);
+            unsent += 1;
+            if unsent >= 16 || last_wake.elapsed() >= std::time::Duration::from_millis(50) {
+                wake(&waker);
+                unsent = 0;
+                last_wake = std::time::Instant::now();
+            }
             if stop {
                 break;
             }
@@ -372,6 +434,7 @@ pub fn scan_sync(state: &mut State) {
     state.project_search.truncated = false;
     state.project_search.error = None;
     state.project_search.active = None;
+    state.project_search.visible_limit = DEFAULT_VISIBLE_MATCHES;
     state.project_search.collapsed.clear();
     state.project_search.dirty = false;
     state.project_search.last_signature = state.project_search.signature();
@@ -583,7 +646,10 @@ pub fn replace_current(state: &mut State) {
         let cwd = state.cwd.as_deref().map(PathBuf::from).ok_or("no project open")?;
         let path = cwd.join(&file.rel);
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", file.rel))?;
-        if text.get(m.file_start..m.file_end) != Some(m.matched_text.as_str()) {
+        if text
+            .get(m.file_start..m.file_end)
+            .is_none_or(|current| hash_bytes(current.as_bytes()) != m.matched_hash)
+        {
             return Err(format!("{} changed since the search; refreshed", file.rel));
         }
         let Some((next, _)) = matcher.replace_at(
@@ -1133,7 +1199,12 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .padding(8.0),
         );
     }
-    for (fi, file) in ps.results.iter().enumerate() {
+    let total_matches: usize = ps.results.iter().map(|f| f.matches.len()).sum();
+    let mut rendered_matches = 0usize;
+    'files: for (fi, file) in ps.results.iter().enumerate() {
+        if rendered_matches >= ps.visible_limit && !file.matches.is_empty() {
+            break;
+        }
         let collapsed = ps.collapsed.contains(&file.rel);
         let rel = file.rel.clone();
         let count = file.matches.len();
@@ -1190,6 +1261,10 @@ pub fn panel(state: &State, p: &Pal) -> El {
             continue;
         }
         for (mi, m) in file.matches.iter().enumerate() {
+            if rendered_matches >= ps.visible_limit {
+                break 'files;
+            }
+            rendered_matches += 1;
             let active = ps.active == Some((fi, mi));
             let line = m.line.clone();
             let mut snippet = text(line.clone()).font(CODE).color(if active { p.text } else { p.muted });
@@ -1226,6 +1301,33 @@ pub fn panel(state: &State, p: &Pal) -> El {
         }
     }
 
+    let show_more = (total_matches > rendered_matches).then(|| {
+        let remaining = total_matches - rendered_matches;
+        row()
+            .key("project-search-show-more")
+            .role("button")
+            .label(crate::i18n::t("Show more matches"))
+            .help(crate::i18n::t("Show more matches"))
+            .w_full()
+            .h(28.0)
+            .center()
+            .radius(5.0)
+            .hover(p.hover)
+            .hit()
+            .on_press(|s: &mut State| {
+                s.project_search.visible_limit = s
+                    .project_search
+                    .visible_limit
+                    .saturating_add(crate::project_search::DEFAULT_VISIBLE_MATCHES);
+                s.touch_chrome();
+            })
+            .child(
+                text(format!("{} ({remaining})", crate::i18n::t("Show more matches")))
+                    .font(UI_SMALL)
+                    .color(p.muted),
+            )
+    });
+
     let scroller = session_view::scroller::scroller("project-search-scroll")
         .bar(session_view::scroller::Bar::ScrollView)
         .build::<State>(
@@ -1242,6 +1344,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .min_h(0.0)
         .child(head)
         .child(scroller)
+        .children(show_more)
 }
 
 /// Format a match's location for tooltips/tests.
@@ -1288,6 +1391,26 @@ mod tests {
         assert_eq!(file.matches[0].line, "let needle = 1;");
         assert_eq!(&file.matches[0].line[file.matches[0].start_in_line..file.matches[0].end_in_line], "needle");
         assert_eq!(file.matches[1].line_number, 3);
+    }
+
+    #[test]
+    fn long_single_line_files_store_only_bounded_snippets() {
+        let mut text = String::new();
+        for index in 0..80 {
+            text.push_str(&"a".repeat(20_000));
+            text.push_str(&format!("needle{index}"));
+        }
+        let matcher = Matcher::new("needle", Options::default()).unwrap();
+        let mut truncated = false;
+        let file = line_matches("bundle.js", &text, &matcher, &mut truncated).unwrap();
+        assert_eq!(file.matches.len(), 80);
+        for m in &file.matches {
+            assert!(m.line.len() <= 230, "snippet grew to {} bytes", m.line.len());
+            assert!(m.end_in_line <= m.line.len() && m.start_in_line <= m.end_in_line);
+            assert!(m.line.is_char_boundary(m.start_in_line) && m.line.is_char_boundary(m.end_in_line));
+            assert_eq!(&m.line[m.start_in_line..m.end_in_line], "needle");
+        }
+        assert_eq!(file.matches[1].line_number, 1);
     }
 
     #[test]

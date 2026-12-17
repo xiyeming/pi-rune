@@ -440,8 +440,8 @@ mod tests {
             .get(&assets.join("icon.png"))
             .cloned()
             .expect("the decoding image must stay alive in state");
-        held.wait().expect("decode icon.png");
-        assert!(held.is_ready() && held.error().is_none());
+        let size = held.wait().expect("decode icon.png");
+        assert!(size[0] > 0 && size[1] > 0 && held.error().is_none());
     }
 
     #[test]

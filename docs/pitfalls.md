@@ -1131,12 +1131,21 @@
 - **依赖**：新增 `regex = "1"`（正则与捕获组替换）与 `ignore = "0.4"`（跨平台 gitignore 遍历）。
 - **验证**：`text_search`/`project_search`/`file_find` 单测 + `apply`/session UI 测试（查找栏、匹配计数/高亮、导航选择、替换确认与不再提示、项目类型过滤、点击结果打开并选中、dirty 跳过、原子写盘）；`--scene file-find|file-replace|project-search|project-replace|project-replace-confirm` 静帧检查。
 
+### 143. 搜索面板卡死与搜索标签文案
+- **搜索程序卡死**：
+  - **原因 1（结果 DOM 爆炸）**：项目搜索面板把最多 2000 条匹配一次性全部挂进 Rune 布局；每条又缓存整行源码（压缩后的 JS 一行可达数百 KB），匹配行还带 `span` 高亮与 `truncate_fade`，一次布局要排上千个超长文本，UI 线程直接“应用程序未响应”。
+  - **原因 2（逐行 O(n×m) 与重复长串）**：`to_line_match` 对每条匹配都从文件头数出所在行，再向后 `find('\n')` 截取整行，并把整行复制进结果；大文件/压缩单行文件上匹配数 × 文件大小导致扫描内存暴涨。
+  - **原因 3（扫描期间每帧全量重绘）**：`pi::poll` 把 `project_search.is_busy()` 计入 `clock_driven`，扫描期间用 `tx.wake_after(0)` 每帧重绘仍在增长的完整结果树；worker 又每找到一个文件就 wake 一次。
+  - **修复**：`line_matches` 预计算行起点用二分定位，snippet 只保留匹配周围约 200 字节（UTF-8 安全 + 省略号，匹配范围同步截断），并存储匹配内容 hash 而非整段文本；面板默认只挂载 `DEFAULT_VISIBLE_MATCHES = 120` 条匹配行，剩余行放到底部固定的「显示更多匹配 (N)」按钮按批展开；移除 `project_search` 的 `clock_driven` 连续帧，输入防抖只按需定时唤醒，worker 每 16 个文件或 50ms 才 wake 一次；合法完成时由 worker wake 触发重绘。
+  - **验证**：单测覆盖 1.6MB 单行压缩 JS 中 80 个匹配的 snippet 上限（≤230B）与 UTF-8 边界；session UI 测试覆盖默认 120 行上限、Show more 展开剩余行；重新运行完整测试与 clippy。
+- **搜索标签文字**：右侧面板 Search 标签由放大镜图标改回文字「搜索 / Search」；同时将标签左右内边距收紧到 2pt、间距 0，五个标签在 240pt 窄面板下仍不压到历史按钮（保留原 `todo_tab_and_history_fit_in_the_right_panel_header` 断言）。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 401 个测试，上述守卫都在里面
+cargo test                      # 403 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

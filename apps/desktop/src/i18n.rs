@@ -1159,6 +1159,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Invalid regex", "无效正则"),
     ("Invalid regex:", "无效正则："),
     ("Results truncated", "结果已截断"),
+    ("Show more matches", "显示更多匹配"),
     ("No matches in project", "项目中没有匹配"),
     ("No matches", "无匹配"),
     ("Files", "文件"),

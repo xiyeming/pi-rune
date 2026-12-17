@@ -361,10 +361,14 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     // Without the second half the background froze until a pointer event dirtied something else.
     let clock_driven = state.streaming
         || state.subagents.is_busy()
-        || state.project_search.is_busy()
         || crate::settings::animates(state.prefs.background);
     if clock_driven {
         tx.wake_after(std::time::Duration::ZERO);
+    }
+    // Search input is debounced: wake once for the debounce deadline, then worker messages wake
+    // the view themselves; no continuous frame loop while a large scan runs.
+    if state.project_search.needs_timer() {
+        tx.wake_after(std::time::Duration::from_millis(50));
     }
     let mut changed = session_view::poll(state, seconds, tx);
     changed |= crate::project_search::poll(state, seconds);

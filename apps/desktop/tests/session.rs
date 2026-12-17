@@ -2693,6 +2693,8 @@ fn project_search_filters_opens_and_replaces_with_confirm_remember() {
     let mut rt = runtime_home_with_project(state);
     rt.frame(0.0);
     assert!(rt.presented("project-search-input").is_some());
+    assert!(rt.presented("git-tab-search").is_some());
+    assert!(texts(&rt).contains("Search"), "Search tab must use text, not an icon-only tab");
     assert!(rt.presented("project-search-types").is_some());
     assert!(rt.presented("project-replace-input").is_some());
     assert!(rt.presented("project-search-match-0-0").is_some());
@@ -2731,6 +2733,38 @@ fn project_search_filters_opens_and_replaces_with_confirm_remember() {
     assert_eq!(std::fs::read_to_string(dir.join("src/b.rs")).unwrap(), "new\n");
     assert_eq!(std::fs::read_to_string(dir.join("src/c.js")).unwrap(), "old\n");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_search_caps_visible_match_rows_and_has_show_more() {
+    let mut state = project_state();
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Search;
+    let matches: Vec<_> = (0..150)
+        .map(|index| pi_client_desktop::project_search::LineMatch {
+            line_number: index + 1,
+            line: format!("let sub{index} = 1;"),
+            start_in_line: 4,
+            end_in_line: 7,
+            file_start: index * 20,
+            file_end: index * 20 + 3,
+            matched_hash: 0,
+        })
+        .collect();
+    state.project_search.query = rune::TextEdit::new("sub");
+    state.project_search.results = vec![pi_client_desktop::project_search::FileMatches { rel: "big.js".into(), matches }];
+    state.project_search.match_count = 150;
+    let mut rt = runtime_home_with_project(state);
+    rt.frame(0.0);
+    assert!(rt.presented("project-search-match-0-0").is_some());
+    assert!(rt.presented("project-search-match-0-119").is_some(), "visible cap should mount 120 rows");
+    assert!(rt.presented("project-search-match-0-120").is_none(), "rows past the cap must stay unmounted");
+    assert!(rt.presented("project-search-show-more").is_some());
+    rt.click("project-search-show-more");
+    rt.frame(0.0);
+    assert!(rt.presented("project-search-match-0-149").is_some(), "show more reveals the rest");
+    for _ in 0..4 { rt.frame(0.2); }
+    assert!(rt.presented("project-search-show-more").is_none());
 }
 
 #[test]
