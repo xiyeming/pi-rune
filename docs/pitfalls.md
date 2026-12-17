@@ -1178,6 +1178,11 @@
 - **修复**：索引同时收集目录（相对路径保留末尾 `/`，如 `src/`、`executor_lib/`），仍跳过 `.git`/`node_modules`/`target` 等噪声目录与顶层隐藏目录；`@` 菜单接受目录后插入原子 `path:<dir>/` pill，线上展开为 `@<dir>/` 交给 pi 执行读取工具。同步修复 `walking_a_workspace_skips_the_noise` 单测并新增目录 mention 交互测试。
 - **验证**：`files::tests` 断言 `src/` 被索引且 `node_modules` 仍跳过；`menu::tests` 断言选择 `executor_lib/` 生成 `@executor_lib/` pill；完整 410 测试通过，clippy 0 告警。
 
+### 151. 大仓库里 `@` 仍找不到根目录 `scripts/`
+- **原因**：索引虽然已收集目录，但仍是深度优先 + 总条数 4000 上限。大仓库按字典序先钻进 `backend/…`，4000 条预算被深层目录和 `.settings` 文件吃光，根级 `scripts/` 根本没被遍历到；同时目录尾部 `/` 让 `rfind('/')` 找不到路径段，目录失去“末段命中”加权，而弱子序列匹配的文件又没有被连续子串加权压制，于是结果里只剩一堆 `.settings/org.eclipse.prefs`。
+- **修复**：`files::index` 改广度优先，目录与文件各自 4000 上限，同一层先收集所有兄弟目录；`rank` 增加连续子串 +120，并把末段命中判断改为基于 `trim_end_matches('/')`；Git 文件过滤排除目录条目。
+- **验证**：新增 `root_directories_survive_a_large_sibling_tree` 与 `a_directory_is_ranked_ahead_of_scattered_file_matches`；410→412 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

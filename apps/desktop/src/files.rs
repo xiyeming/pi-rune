@@ -5,66 +5,90 @@
 //! entry count, and the directories that are never worth listing — because it runs on the UI thread
 //! at start.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 /// How deep the walk goes.
 const MAX_DEPTH: usize = 6;
-/// How many paths the index keeps.
-pub const LIMIT: usize = 4_000;
+/// How many directories the index keeps.
+const DIR_LIMIT: usize = 4_000;
+/// How many files the index keeps.
+const FILE_LIMIT: usize = 4_000;
+/// How many paths the index keeps in total.
+pub const LIMIT: usize = DIR_LIMIT + FILE_LIMIT;
 /// Directories whose contents are noise in a code search.
 const SKIP: &[&str] = &[
     ".git", "node_modules", "target", "dist", "build", ".venv", "venv", "__pycache__", ".next",
     ".turbo", ".cache", "vendor",
 ];
 
-/// Every file under `root`, as paths relative to it, sorted.
+/// Every file and directory under `root`, as paths relative to it.
+///
+/// The walk is breadth-first with independent caps for directories and files. A depth-first
+/// walk capped at a few thousand entries would spend the whole budget inside the alphabetically
+/// first subtree (`backend/…`) and never reach sibling directories such as `scripts/` at the
+/// workspace root.
 pub fn index(root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    walk(root, root, 0, &mut out);
-    out.sort();
-    out
+    index_with_limits(root, DIR_LIMIT, FILE_LIMIT)
 }
 
-fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
-    if depth > MAX_DEPTH || out.len() >= LIMIT {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    children.sort();
-    for path in children {
-        if out.len() >= LIMIT {
-            return;
+fn index_with_limits(root: &Path, dir_limit: usize, file_limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut dirs = 0usize;
+    let mut files = 0usize;
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0));
+    while let Some((dir, depth)) = queue.pop_front() {
+        if dirs >= dir_limit && files >= file_limit {
+            break;
         }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        if name.starts_with('.') && depth == 0 {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
-        }
-        if let Ok(rest) = path.strip_prefix(root)
-            && rest
-                .to_string_lossy()
-                .split('/')
-                .any(|part| SKIP.contains(&part))
-        {
-            continue;
-        }
-        if path.is_dir() {
-            // Directories are mentionable context too: `@executor_lib/` lets the agent inspect
-            // the whole folder with its own tools. The trailing slash distinguishes them from
-            // files and makes the wire reference unambiguous.
-            if let Ok(rest) = path.strip_prefix(root) {
-                let rel = rest.to_string_lossy().replace('\\', "/");
-                if !rel.is_empty() {
-                    out.push(format!("{rel}/"));
-                }
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            if dirs >= dir_limit && files >= file_limit {
+                break;
             }
-            walk(root, &path, depth + 1, out);
-        } else if let Ok(rest) = path.strip_prefix(root) {
-            out.push(rest.to_string_lossy().replace('\\', "/"));
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name.starts_with('.') && depth == 0 {
+                continue;
+            }
+            if let Ok(rest) = path.strip_prefix(root)
+                && rest
+                    .to_string_lossy()
+                    .split('/')
+                    .any(|part| SKIP.contains(&part))
+            {
+                continue;
+            }
+            let Ok(rest) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rest.to_string_lossy().replace('\\', "/");
+            if rel.is_empty() {
+                continue;
+            }
+            if path.is_dir() {
+                // Directories are mentionable context too: `@executor_lib/` lets the agent inspect
+                // the whole folder with its own tools. The trailing slash distinguishes them from
+                // files and makes the wire reference unambiguous.
+                if dirs < dir_limit {
+                    out.push(format!("{rel}/"));
+                    dirs += 1;
+                }
+                if depth < MAX_DEPTH {
+                    queue.push_back((path, depth + 1));
+                }
+            } else if files < file_limit {
+                out.push(rel);
+                files += 1;
+            }
         }
     }
+    out.sort();
+    out
 }
 
 /// `paths` ranked for `query`: a subsequence match, prefix and word-boundary hits first, then
@@ -105,10 +129,17 @@ fn score(needle: &str, path: &str) -> Option<i64> {
         last = Some(found);
         at = found + ch.len_utf8();
     }
-    // A match in the file name beats one buried in directories.
-    if let Some(slash) = hay.rfind('/')
-        && at > slash
-    {
+    // A contiguous substring is worth far more than a scattered subsequence. Without this a
+    // query like `scripts` still lists `.settings/org.eclipse.prefs` paths, where the letters
+    // merely happen to appear in order.
+    if hay.contains(needle) {
+        score += 120;
+    }
+    // A match in the final path segment beats one buried in directories. Directories end in `/`,
+    // so compare against the trimmed path or `scripts/` loses the basename bonus.
+    let trimmed = hay.trim_end_matches('/');
+    let segment_start = trimmed.rfind('/').map_or(0, |slash| slash + 1);
+    if at > segment_start {
         score += 50;
     }
     Some(score - path.len() as i64 / 4)
@@ -148,6 +179,31 @@ mod tests {
     #[test]
     fn an_empty_query_keeps_index_order() {
         assert_eq!(rank("", &paths(), 2), vec!["src/main.rs", "src/lib.rs"]);
+    }
+
+    #[test]
+    fn a_directory_is_ranked_ahead_of_scattered_file_matches() {
+        let paths = vec![
+            "backend/depot-server/depot-common/.settings/org.eclipse.prefs".to_string(),
+            "scripts/".to_string(),
+            "scripts/deploy.sh".to_string(),
+        ];
+        let ranked = rank("scripts", &paths, 3);
+        assert_eq!(ranked.first().map(String::as_str), Some("scripts/"), "{ranked:?}");
+    }
+
+    #[test]
+    fn root_directories_survive_a_large_sibling_tree() {
+        let root = std::env::temp_dir().join(format!("pi-index-bfs-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("backend/many/nested")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        for i in 0..20 {
+            std::fs::write(root.join(format!("backend/many/nested/f{i}.java")), b"").unwrap();
+        }
+        let found = index_with_limits(&root, 8, 4);
+        assert!(found.contains(&"scripts/".to_string()), "{found:?}");
+        assert_eq!(found.iter().filter(|p| !p.ends_with('/')).count(), 4, "{found:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

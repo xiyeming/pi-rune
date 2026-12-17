@@ -906,7 +906,12 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
             }
         } else if !query.is_empty() {
             let mut hits = 0usize;
-            for path in state.files.iter().filter(|f| f.to_lowercase().contains(&query)).take(MAX_FILTER_ROWS) {
+            for path in state
+                .files
+                .iter()
+                .filter(|f| !f.ends_with('/') && f.to_lowercase().contains(&query))
+                .take(MAX_FILTER_ROWS)
+            {
                 hits += 1;
                 let target = path.clone();
                 let menu_target = target.clone();
