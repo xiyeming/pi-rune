@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use opencode_code_view::data::delimited::Table;
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI, UI_MED};
-use rune::{El, SurfaceFit, TextEdit, col, el, row, text};
+use rune::{El, SurfaceFit, TextEdit, Tx, col, el, row, text};
 
 use crate::state::State;
 
@@ -29,6 +29,8 @@ pub struct FileView {
     pub preview: bool,
     pub image: Option<rune::Image>,
     pub bytes: usize,
+    /// This file's Ctrl+F / Ctrl+H find-and-replace state.
+    pub find: crate::file_find::FileFindState,
 }
 
 impl FileView {
@@ -53,6 +55,7 @@ impl FileView {
             preview,
             image,
             bytes: bytes.len(),
+            find: crate::file_find::FileFindState::default(),
         })
     }
 }
@@ -244,36 +247,48 @@ pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -
             .gap(6.0)
             .child(text(crate::i18n::t("Binary file")).font(UI_MED).color(p.text))
             .child(text(format!("{} bytes", view.bytes)).font(UI).color(p.muted)),
-        _ => code_surface(view, state,
-            col()
-            .key("file-code-editor")
-            .w_full()
-            .h_full()
-            .shrink()
-            .min_h(0.0)
-            .padding(6.0)
-            .child(
-                {
-                    let mut editor = rune_kit::code_editor::CodeEditor::new(&view.edit)
-                        .height(editor_h)
-                        .wrap(true)
-                        .tab_width(4)
-                        .indent_with_tab(true)
-                        .highlight_active_line(true)
-                        .on_edit_opt(|s: &mut State| {
-                            if let Some(i) = s.active_file {
-                                s.open_files.get_mut(i).map(|v| &mut v.edit)
-                            } else {
-                                s.file_view.as_mut().map(|v| &mut v.edit)
-                            }
-                        });
-                    if let Some(lang) = rune_kit::syntax::lang_for_path(&view.rel) {
-                        editor = editor.language(lang);
-                    }
-                    editor.build(&kit)
-                },
-            ),
-        ),
+        _ => {
+            let highlights = crate::file_find::highlights(view, p);
+            let content = code_surface(view, state,
+                col()
+                .key("file-code-editor")
+                .w_full()
+                .h_full()
+                .shrink()
+                .min_h(0.0)
+                .padding(6.0)
+                .child(
+                    {
+                        let mut editor = rune_kit::code_editor::CodeEditor::new(&view.edit)
+                            .height(editor_h)
+                            .wrap(true)
+                            .tab_width(4)
+                            .indent_with_tab(true)
+                            .highlight_active_line(true)
+                            .reveal_caret_on_focus(true)
+                            .text_highlights(highlights)
+                            .on_edit_opt(|s: &mut State| {
+                                if let Some(i) = s.active_file {
+                                    s.open_files.get_mut(i).map(|v| &mut v.edit)
+                                } else {
+                                    s.file_view.as_mut().map(|v| &mut v.edit)
+                                }
+                            })
+                            .on_change(|s: &mut State, _tx: &mut Tx| {
+                                if let Some(v) = crate::file_find::active_view_mut(s) {
+                                    crate::file_find::refresh(v);
+                                }
+                                s.touch_chrome();
+                            });
+                        if let Some(lang) = rune_kit::syntax::lang_for_path(&view.rel) {
+                            editor = editor.language(lang);
+                        }
+                        editor.build(&kit)
+                    },
+                ),
+            );
+            crate::file_find::wrap(content, crate::file_find::bar(view, p))
+        }
     }
 }
 
@@ -351,6 +366,11 @@ fn markdown_body(view: &FileView, state: &State, kit: &rune_kit::Kit, src: &str)
 
 pub fn toggle_preview(view: &mut FileView) {
     view.preview = !view.preview;
+    if view.preview {
+        view.find.open = false;
+        view.find.replace_open = false;
+        view.find.matches.clear();
+    }
 }
 
 /// Preview/Source toggle + Save button for a given open view.

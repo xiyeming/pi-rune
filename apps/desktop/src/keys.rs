@@ -92,6 +92,45 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         crate::git_panel::toggle(state);
         return true;
     }
+    if crate::shortcuts::matches(&state.prefs, ev, "file_find") && crate::file_find::active_view(state).is_some() {
+        crate::file_find::open(state, false, tx);
+        return true;
+    }
+    if crate::shortcuts::matches(&state.prefs, ev, "file_replace") && crate::file_find::active_view(state).is_some() {
+        crate::file_find::open(state, true, tx);
+        return true;
+    }
+    if crate::shortcuts::matches(&state.prefs, ev, "project_search") {
+        crate::project_search::open(state, false, tx);
+        return true;
+    }
+    if crate::shortcuts::matches(&state.prefs, ev, "project_replace") {
+        crate::project_search::open(state, true, tx);
+        return true;
+    }
+    // F3 / Shift+F3 step matches in the active file find bar, else the project search panel.
+    if matches!(ev.key, Key::Function(3)) {
+        let forward = !ev.mods.shift;
+        let file_open = crate::file_find::active_view(state).is_some_and(|view| view.find.open);
+        if file_open {
+            crate::file_find::step_from_keys(state, forward, tx);
+            return true;
+        }
+        if state.git_panel.open && state.git_panel.tab == crate::git_panel::Tab::Search {
+            crate::project_search::step_match(state, forward, tx);
+            return true;
+        }
+    }
+    if ev.key == Key::Enter && ev.mods.ctrl && ev.mods.alt {
+        if crate::file_find::active_view(state).is_some_and(|view| view.find.open && view.find.replace_open) {
+            crate::file_find::request_replace_all(state);
+            return true;
+        }
+        if state.git_panel.open && state.git_panel.tab == crate::git_panel::Tab::Search {
+            crate::project_search::request_replace_all(state, None);
+            return true;
+        }
+    }
     if crate::usage::keys(state, ev, tx) {
         return true;
     }
@@ -213,7 +252,13 @@ pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return handled;
     }
 
+    if ev.key == Key::Escape && crate::file_find::escape(state, _tx) {
+        return true;
+    }
     if ev.key == Key::Escape && crate::subagents::escape(state) {
+        return true;
+    }
+    if ev.key == Key::Escape && crate::project_search::escape(state, _tx) {
         return true;
     }
 

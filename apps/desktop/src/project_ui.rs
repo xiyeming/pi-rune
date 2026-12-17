@@ -242,8 +242,15 @@ pub fn confirm_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
             s.confirm = None;
             s.touch_chrome();
         })
-        .child(
-            col()
+        .child({
+            let remembers = matches!(
+                confirm.action,
+                crate::state::ConfirmAction::ProjectReplaceAll
+                    | crate::state::ConfirmAction::ProjectReplaceFile(_)
+                    | crate::state::ConfirmAction::FileReplaceAll(_)
+            );
+            let checked = state.confirm_remember;
+            let mut head = col()
                 .key("confirm-head")
                 .w_full()
                 .padding(16.0)
@@ -270,8 +277,40 @@ pub fn confirm_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         .font(opencode_ui::style::UI_SMALL)
                         .color(p.muted)
                         .wrap(),
-                ),
-        )
+                );
+            if remembers {
+                head = head.child(
+                    row()
+                        .key("confirm-remember")
+                        .role("checkbox")
+                        .label(crate::i18n::t("Don't ask again this session"))
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .mt(6.0)
+                        .hit()
+                        .on_press(|s: &mut State| {
+                            s.confirm_remember = !s.confirm_remember;
+                            s.touch_chrome();
+                        })
+                        .child(
+                            row()
+                                .size(16.0, 16.0)
+                                .radius(4.0)
+                                .center()
+                                .border(1.0, if checked { p.accent.alpha(0.55) } else { p.border })
+                                .fill(if checked { p.accent.alpha(0.18) } else { rune::Color::TRANSPARENT })
+                                .children(checked.then(|| text("✓").font(opencode_ui::style::UI_SMALL).color(p.accent))),
+                        )
+                        .child(
+                            text(crate::i18n::t("Don't ask again this session"))
+                                .font(opencode_ui::style::UI_SMALL)
+                                .color(p.muted),
+                        ),
+                );
+            }
+            head
+        })
         .child(
             row()
                 .key("confirm-foot")
@@ -296,15 +335,27 @@ pub fn confirm_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
 
 /// The card's keys: Escape keeps everything, Enter does what the card says.
 pub fn confirm_keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> Option<bool> {
-    state.confirm.as_ref()?;
-    match ev.key {
+    let card = state.confirm.as_ref()?;
+    let remembers = matches!(
+        card.action,
+        crate::state::ConfirmAction::ProjectReplaceAll
+            | crate::state::ConfirmAction::ProjectReplaceFile(_)
+            | crate::state::ConfirmAction::FileReplaceAll(_)
+    );
+    match &ev.key {
         Key::Escape => {
             state.confirm = None;
+            state.confirm_remember = false;
             state.touch_chrome();
             Some(true)
         }
         Key::Enter => {
             confirm(state);
+            Some(true)
+        }
+        Key::Text(text) if remembers && text == " " => {
+            state.confirm_remember = !state.confirm_remember;
+            state.touch_chrome();
             Some(true)
         }
         _ => None,
@@ -316,6 +367,18 @@ pub fn confirm(state: &mut State) {
     let Some(confirm) = state.confirm.take() else {
         return;
     };
+    let remember = state.confirm_remember;
+    state.confirm_remember = false;
+    if remember
+        && matches!(
+            confirm.action,
+            crate::state::ConfirmAction::ProjectReplaceAll
+                | crate::state::ConfirmAction::ProjectReplaceFile(_)
+                | crate::state::ConfirmAction::FileReplaceAll(_)
+        )
+    {
+        state.skip_replace_all_confirm = true;
+    }
     match confirm.action {
         crate::state::ConfirmAction::ForgetProject(path) => crate::pi::forget_project(state, &path),
         crate::state::ConfirmAction::HideSession(path) => crate::pi::hide_session(state, &path),
@@ -375,6 +438,9 @@ pub fn confirm(state: &mut State) {
                 Err(err) => state.note_fault(format!("plugin: {err}"), None),
             }
         }
+        crate::state::ConfirmAction::ProjectReplaceFile(rel) => crate::project_search::replace_file(state, &rel),
+        crate::state::ConfirmAction::ProjectReplaceAll => crate::project_search::replace_all(state),
+        crate::state::ConfirmAction::FileReplaceAll(rel) => crate::file_find::replace_all_for(state, &rel),
         crate::state::ConfirmAction::CloseProject => crate::pi::go_home(state),
     }
 }

@@ -16,6 +16,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 base64 = "0.22"
+regex = "1"
+ignore = "0.4"
 # Feature shim: opencode-rune's own lockfile unifies `rustls/ring` through its app crate; a client
 # that depends on its crates directly must ask for it, or `net-trust` fails to build.
 # Pinned to the version opencode-rune locks (0.23.46): 0.23.48+ deprecates

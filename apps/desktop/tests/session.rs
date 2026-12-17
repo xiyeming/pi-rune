@@ -492,6 +492,7 @@ fn file_view_modal_keeps_its_border_visible_around_the_body() {
         preview: false,
         image: None,
         bytes: 0,
+        find: Default::default(),
     });
     let mut rt = runtime_at(state, (900.0, 720.0));
     rt.frame(0.0);
@@ -517,6 +518,7 @@ fn open_file_tabs_do_not_push_the_composer_past_the_panel() {
         preview: false,
         image: None,
         bytes: 0,
+        find: Default::default(),
     });
     let mut rt = runtime_at(state, (900.0, 720.0));
     rt.frame(0.0);
@@ -2560,6 +2562,175 @@ fn subagent_snapshot_renders_the_activity_capsule_panel_and_no_raw_widget() {
     for _ in 0..5 { rt.frame(0.2); }
     assert!(rt.presented("subagent-chip").is_none(), "cleared widget removes the activity capsule");
     assert!(!texts(&rt).contains("2 subagents"));
+}
+
+#[test]
+fn file_find_replace_navigation_and_confirm_remember_work() {
+    let dir = std::env::temp_dir().join(format!("pi-rune-find-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "foo bar foo\nbaz foo\n").unwrap();
+    let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+    let mut view = FileView::load(&dir, "a.txt", &cache).unwrap();
+    view.find.open = true;
+    view.find.replace_open = true;
+    view.find.query = rune::TextEdit::new("foo");
+    view.find.replacement = rune::TextEdit::new("FOO");
+    view.find.case_sensitive = true;
+    pi_client_desktop::file_find::refresh(&mut view);
+    let mut state = project_state();
+    state.cwd = Some(dir.display().to_string());
+    state.file_view = Some(view);
+    let mut rt = runtime_home_with_project(state);
+    rt.frame(0.0);
+    assert!(rt.presented("file-find-input").is_some());
+    assert!(rt.presented("file-replace-input").is_some());
+    assert!(rt.presented("file-find-prev").is_some());
+    assert!(rt.presented("file-find-next").is_some());
+    let shown = texts(&rt);
+    assert!(shown.contains("1/3"), "match count missing: {shown}");
+
+    // Next steps to the second match and selects it in the editor.
+    rt.click("file-find-next");
+    rt.frame(0.0);
+    let expected = rt.update_retained(|s, _| {
+        let v = s.file_view.as_ref().unwrap();
+        assert_eq!(v.find.active, 1);
+        let m = v.find.matches[1];
+        assert_eq!((v.edit.anchor, v.edit.focus), (m.start, m.end));
+    });
+    let _ = expected;
+
+    // Replace current replaces the active match and advances to the next one.
+    rt.click("file-replace-current");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        let v = s.file_view.as_ref().unwrap();
+        assert_eq!(v.edit.text, "foo bar FOO\nbaz foo\n");
+        assert!(v.is_dirty());
+    });
+
+    // Replace all asks for confirmation; checking remember applies to the rest of the session.
+    rt.click("file-replace-all");
+    rt.frame(0.0);
+    assert!(rt.presented("confirm").is_some(), "replace all must confirm");
+    assert!(rt.presented("confirm-remember").is_some(), "remember checkbox missing");
+    rt.click("confirm-remember");
+    rt.frame(0.0);
+    rt.update(|s, _| assert!(s.confirm_remember));
+    rt.click("confirm-ok");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert!(s.confirm.is_none());
+        assert!(s.skip_replace_all_confirm);
+        let v = s.file_view.as_ref().unwrap();
+        assert_eq!(v.edit.text, "FOO bar FOO\nbaz FOO\n");
+        assert_eq!(v.find.matches.len(), 0);
+    });
+
+    // The next Replace All skips the dialog because the session chose "don't ask again".
+    rt.update(|s, _| {
+        let v = s.file_view.as_mut().unwrap();
+        v.find.query = rune::TextEdit::new("FOO");
+        v.find.replacement = rune::TextEdit::new("BAR");
+        pi_client_desktop::file_find::refresh(v);
+    });
+    rt.frame(0.0);
+    rt.click("file-replace-all");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert!(s.confirm.is_none(), "remembered replace all must not ask again");
+        assert_eq!(s.file_view.as_ref().unwrap().edit.text, "BAR bar BAR\nbaz BAR\n");
+    });
+
+    // Ctrl+F reopens the find bar, Ctrl+H opens replace, Ctrl+Shift+F opens project Search.
+    rt.update(|s, tx| {
+        let esc = rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() };
+        assert!(pi_client_desktop::keys::on_key(s, &esc, tx));
+        assert!(!s.file_view.as_ref().unwrap().find.open);
+        let ctrl_f = rune::KeyEvent {
+            key: rune::Key::Command('f'),
+            mods: rune::Mods { ctrl: true, ..rune::Mods::default() },
+        };
+        assert!(pi_client_desktop::keys::on_capture(s, &ctrl_f, tx));
+        assert!(s.file_view.as_ref().unwrap().find.open);
+        assert!(!s.file_view.as_ref().unwrap().find.replace_open);
+        let ctrl_h = rune::KeyEvent {
+            key: rune::Key::Command('h'),
+            mods: rune::Mods { ctrl: true, ..rune::Mods::default() },
+        };
+        assert!(pi_client_desktop::keys::on_capture(s, &ctrl_h, tx));
+        assert!(s.file_view.as_ref().unwrap().find.replace_open);
+        let project = rune::KeyEvent {
+            key: rune::Key::Command('f'),
+            mods: rune::Mods { ctrl: true, shift: true, ..rune::Mods::default() },
+        };
+        assert!(pi_client_desktop::keys::on_capture(s, &project, tx));
+        assert!(s.git_panel.open);
+        assert_eq!(s.git_panel.tab, pi_client_desktop::git_panel::Tab::Search);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_search_filters_opens_and_replaces_with_confirm_remember() {
+    let dir = std::env::temp_dir().join(format!("pi-rune-project-search-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/a.rs"), "old one\nold two\n").unwrap();
+    std::fs::write(dir.join("src/b.rs"), "old\n").unwrap();
+    std::fs::write(dir.join("src/c.js"), "old\n").unwrap();
+    let mut state = project_state();
+    state.cwd = Some(dir.display().to_string());
+    state.git_panel.loaded_cwd = state.cwd.clone();
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Search;
+    state.project_search.query = rune::TextEdit::new("old");
+    state.project_search.replacement = rune::TextEdit::new("new");
+    state.project_search.types = rune::TextEdit::new("rs");
+    state.project_search.replace_open = true;
+    pi_client_desktop::project_search::scan_sync(&mut state);
+    let mut rt = runtime_home_with_project(state);
+    rt.frame(0.0);
+    assert!(rt.presented("project-search-input").is_some());
+    assert!(rt.presented("project-search-types").is_some());
+    assert!(rt.presented("project-replace-input").is_some());
+    assert!(rt.presented("project-search-match-0-0").is_some());
+    let shown = texts(&rt);
+    assert!(shown.contains("Files 2") && shown.contains("Matches 3"), "project counts missing: {shown}");
+    assert!(shown.contains("src/a.rs") && shown.contains("src/b.rs"));
+    assert!(!shown.contains("src/c.js"), "file type filter should hide .js");
+
+    // Clicking a match opens the file and selects the matched range.
+    rt.click("project-search-match-0-0");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        let v = s.file_view.as_ref().expect("match opens the file viewer");
+        assert_eq!(v.rel, "src/a.rs");
+        assert_eq!(v.edit.text, "old one\nold two\n");
+        let m = v.find.matches[v.find.active];
+        assert_eq!((v.edit.anchor, v.edit.focus), (m.start, m.end));
+    });
+    // Close the modal so the Search panel is visible again.
+    rt.click("file-view-close");
+    rt.frame(0.0);
+
+    rt.click("project-replace-all");
+    rt.frame(0.0);
+    assert!(rt.presented("confirm").is_some());
+    assert!(rt.presented("confirm-remember").is_some());
+    rt.click("confirm-remember");
+    rt.frame(0.0);
+    rt.click("confirm-ok");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert!(s.confirm.is_none());
+        assert!(s.skip_replace_all_confirm);
+    });
+    assert_eq!(std::fs::read_to_string(dir.join("src/a.rs")).unwrap(), "new one\nnew two\n");
+    assert_eq!(std::fs::read_to_string(dir.join("src/b.rs")).unwrap(), "new\n");
+    assert_eq!(std::fs::read_to_string(dir.join("src/c.js")).unwrap(), "old\n");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

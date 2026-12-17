@@ -42,6 +42,30 @@ pub const ACTIONS: &[Action] = &[
         description: "Show or hide the right-hand changes and files panel.",
         default: "ctrl+shift+g",
     },
+    Action {
+        id: "file_find",
+        label: "Find in file",
+        description: "Find text or a regular expression in the open file.",
+        default: "ctrl+f",
+    },
+    Action {
+        id: "file_replace",
+        label: "Replace in file",
+        description: "Find and replace text in the open file.",
+        default: "ctrl+h",
+    },
+    Action {
+        id: "project_search",
+        label: "Search project contents",
+        description: "Open the right-hand content search panel.",
+        default: "ctrl+shift+f",
+    },
+    Action {
+        id: "project_replace",
+        label: "Replace in project",
+        description: "Open project content search with the replace field.",
+        default: "ctrl+shift+h",
+    },
 ];
 
 pub fn action(id: &str) -> Option<&'static Action> {

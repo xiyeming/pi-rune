@@ -19,6 +19,7 @@ pub mod plugins;
 pub mod dialog;
 pub mod file_ops;
 pub mod file_viewer;
+pub mod file_find;
 pub mod files;
 pub mod font_picker;
 pub mod git_history;
@@ -33,6 +34,7 @@ pub mod notify;
 pub mod palette;
 pub mod session_menu;
 pub mod session_tree;
+pub mod text_search;
 pub mod subagents;
 pub mod shortcuts;
 pub mod settings;
@@ -48,6 +50,7 @@ pub mod toggle;
 pub mod todos;
 pub mod project_ui;
 pub mod projects;
+pub mod project_search;
 pub mod runtime;
 pub mod prompts;
 pub mod guard;
@@ -309,6 +312,14 @@ pub fn run(dir: Option<PathBuf>) {
         }),
         ("subagent", |s| subagent_scene(s, false)),
         ("subagent-panel", |s| subagent_scene(s, true)),
+        ("file-find", |s| file_find_scene(s, false)),
+        ("file-replace", |s| file_find_scene(s, true)),
+        ("project-search", |s| project_search_scene(s, false)),
+        ("project-replace", |s| project_search_scene(s, true)),
+        ("project-replace-confirm", |s| {
+            project_search_scene(s, true);
+            crate::project_search::request_replace_all(s, None);
+        }),
         ("file-view", |s| {
             projects_scene(s);
             s.cwd = Some(std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
@@ -918,6 +929,48 @@ fn compaction_scene(state: &mut State) {
     compaction.status = opencode_kit::model::CompactionStatus::Completed;
     state.transcript.messages.push(opencode_kit::model::Message::Compaction(compaction));
     state.touch_rows();
+}
+
+fn file_find_scene(state: &mut State, replace: bool) {
+    projects_scene(state);
+    state.cwd = Some(std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
+    state.git_panel.loaded_cwd = state.cwd.clone();
+    state.prefs.file_open_mode = crate::settings::FileOpenMode::Modal;
+    let _ = crate::file_viewer::open(state, "apps/desktop/src/view.rs");
+    let query = if replace { "subagent" } else { "file" };
+    if let Some(view) = state.file_view.as_mut() {
+        view.find.open = true;
+        view.find.replace_open = replace;
+        view.find.query = rune::TextEdit::new(query);
+        view.find.replacement = rune::TextEdit::new(if replace { "agent" } else { "" });
+        crate::file_find::refresh(view);
+        if !view.find.matches.is_empty() {
+            view.find.active = 1.min(view.find.matches.len() - 1);
+            let m = view.find.matches[view.find.active];
+            view.edit.set_selection(m.start, m.end);
+        }
+    }
+    state.touch_chrome();
+}
+
+fn project_search_scene(state: &mut State, replace: bool) {
+    projects_scene(state);
+    state.cwd = Some(std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
+    state.git_panel.loaded_cwd = state.cwd.clone();
+    state.git_panel.open = true;
+    state.git_panel.tab = crate::git_panel::Tab::Search;
+    state.project_search.query = rune::TextEdit::new("subagent");
+    state.project_search.replacement = rune::TextEdit::new("agent");
+    state.project_search.types = rune::TextEdit::new("rs");
+    state.project_search.replace_open = replace;
+    crate::project_search::scan_sync(state);
+    if !state.project_search.results.is_empty() {
+        let fi = 0;
+        state.project_search.results[fi].matches.truncate(4);
+        state.project_search.match_count = state.project_search.results.iter().map(|f| f.matches.len()).sum();
+        state.project_search.active = Some((fi, 0));
+    }
+    state.touch_chrome();
 }
 
 /// A running pi-subagents async workflow: a subagent tool call on the timeline, its live status

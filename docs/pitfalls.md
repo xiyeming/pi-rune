@@ -1118,12 +1118,25 @@
   - `SubagentsState` 进入 `State` / `SessionState` 的 capture/restore；切会话、切项目、重置会清理；subagent 运行期间 `pi::poll` 保持时钟唤醒以刷新 spinner/耗时。
 - **验证**：`subagents::tests`（快照解析、malformed/foreign widget、工具 input/metadata 映射、custom→Notice、run_for_call）、`apply::tests`（raw widget 不显示/清理、history/live 通知）、session UI 测试（无 raw JSON、2 subagents 胶囊、点击出列表、面板在胶囊上方、Esc 关闭、完成报告行、清除 widget 胶囊消失）；`--scene subagent` / `--scene subagent-panel` 静帧检查。
 
+### 142. 文件内容搜索 / 正则替换与指定文件类型
+- **功能**：文件内 `Ctrl+F` / `Ctrl+H` 浮层（普通/正则、`Aa`、`Ab`、匹配高亮、上一个/下一个、替换当前、全部替换）和右侧面板 **搜索** 标签（项目内容搜索、文件类型过滤、按文件分组结果、点击打开并定位、项目替换当前/单文件/全部替换）。
+- **方案要点**：
+  - 新增 `text_search.rs` 统一字面量/正则匹配与替换：普通模式 `regex::escape`，正则模式支持 `$1`/`${name}` 捕获组展开、零宽匹配安全推进；`multi_line(true)`。
+  - 新增 `file_find.rs`：每个 `FileView` 自带查找状态；复用 `opencode_ui::find_bar` 的按钮/图标样式，浮层 `pin` 在编辑器右上角，通过 CodeEditor `text_highlights` 绘制全部/当前匹配；导航设置 `set_selection` 并短暂聚焦编辑器以触发 reveal，再用 `refocus` 把焦点还给查找框。
+  - 新增 `project_search.rs`：`ignore::WalkBuilder` 后台线程扫描（尊重 `.gitignore`、跳过隐藏/二进制/超过 2MiB 文件），输入 150ms debounce、generation + AtomicBool 取消，结果经 mpsc + waker 唤醒 UI；文件类型过滤支持 `rs`、`.rs`、`*.rs`、`*.test.ts`、`Dockerfile` 等写法。
+  - 替换：文件内替换只改编辑器 buffer（仍由 `Ctrl+S` 保存）；项目替换从已执行的查询快照匹配，读取当前磁盘文本、临时文件 + rename 原子写入并保留权限，同步更新已打开且干净的 FileView，刷新 Git 面板；已打开且 dirty 的文件跳过并在汇总提示。
+  - 确认：`ConfirmAction::{ProjectReplaceAll, ProjectReplaceFile, FileReplaceAll}` 走现有确认卡，新增 `confirm-remember`（Space 或点击切换）勾选「本次会话不再提示」，`State.skip_replace_all_confirm` 在同一次 app 会话内跳过后续全部替换确认；Esc 取消会重置勾选。
+  - 右侧面板新增 `Tab::Search`：为在 240pt 面板中与四个已有标签及历史图标并排，Search 标签以放大镜图标显示（带 `Search` 无障碍名/tooltip），并缩小各标签左右内边距。
+  - 快捷键纳入 `shortcuts::ACTIONS`：`file_find` ctrl+f、`file_replace` ctrl+h、`project_search` ctrl+shift+f、`project_replace` ctrl+shift+h；全局 F3 / Shift+F3 跳转匹配，Ctrl+Alt+Enter 触发全部替换。
+- **依赖**：新增 `regex = "1"`（正则与捕获组替换）与 `ignore = "0.4"`（跨平台 gitignore 遍历）。
+- **验证**：`text_search`/`project_search`/`file_find` 单测 + `apply`/session UI 测试（查找栏、匹配计数/高亮、导航选择、替换确认与不再提示、项目类型过滤、点击结果打开并选中、dirty 跳过、原子写盘）；`--scene file-find|file-replace|project-search|project-replace|project-replace-confirm` 静帧检查。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 388 个测试，上述守卫都在里面
+cargo test                      # 401 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

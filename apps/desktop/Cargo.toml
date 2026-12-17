@@ -40,6 +40,8 @@ pi-supervisor = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
+regex = { workspace = true }
+ignore = { workspace = true }
 portable-pty = "0.9.0"
 # GitHub release check: shared rustls/net-trust agent stack with opencode-rune.
 ureq = { version = "3", default-features = false }

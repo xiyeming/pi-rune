@@ -359,11 +359,19 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     //    (`CommitWhy::POLL`); the clock is a plain field, so nothing else would dirty it.
     //
     // Without the second half the background froze until a pointer event dirtied something else.
-    let clock_driven = state.streaming || state.subagents.is_busy() || crate::settings::animates(state.prefs.background);
+    let clock_driven = state.streaming
+        || state.subagents.is_busy()
+        || state.project_search.is_busy()
+        || crate::settings::animates(state.prefs.background);
     if clock_driven {
         tx.wake_after(std::time::Duration::ZERO);
     }
     let mut changed = session_view::poll(state, seconds, tx);
+    changed |= crate::project_search::poll(state, seconds);
+    if crate::file_find::take_refocus(state) {
+        tx.focus("file-find-input", true);
+        changed = true;
+    }
     changed |= clock_driven;
     // The terminal's VT advances only when its shell produced bytes: feed them, and repaint.
     let active_tab = state.terminals.tabs.get(state.terminals.active).map(|tab| tab.id);

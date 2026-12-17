@@ -101,6 +101,12 @@ pub enum ConfirmAction {
     DeleteTask(String),
     /// Remove an environment-variable row (task editor or project env editor).
     DeleteEnvVar { in_task: bool, index: usize },
+    /// Replace all matches in one project-search result file.
+    ProjectReplaceFile(String),
+    /// Replace all matches in the project-search results.
+    ProjectReplaceAll,
+    /// Replace all matches in the active file viewer buffer.
+    FileReplaceAll(String),
     /// Remove an MCP server from the global or project config.
     McpRemove { project: bool, name: String },
     /// Remove a skill/extension path from pi's settings.json lists.
@@ -324,6 +330,12 @@ pub struct State {
     pub rename: Option<crate::session_menu::Rename>,
     /// The folders this client opens, and which one the pi child is running in.
     pub projects: crate::projects::Projects,
+    /// Project-content search / replace panel state (parked per workspace).
+    pub project_search: crate::project_search::SearchState,
+    /// The "don't ask again this session" checkbox on confirmation cards (only replace confirmations).
+    pub confirm_remember: bool,
+    /// Replace All confirmations are skipped for the rest of this app session.
+    pub skip_replace_all_confirm: bool,
     /// The active session key (a file, or a not-yet-saved draft).
     pub active_session: Option<crate::runtime::SessionKey>,
     /// Background/dormant sessions by key. The active session lives in the top-level fields.
@@ -476,6 +488,9 @@ impl Default for State {
             font_picker: None,
             palette: None,
             popup: opencode_ui::popup::Popup::new(),
+            project_search: crate::project_search::SearchState::default(),
+            confirm_remember: false,
+            skip_replace_all_confirm: false,
             active_session: None,
             runtimes: std::collections::BTreeMap::new(),
             project_sessions: std::collections::BTreeMap::new(),

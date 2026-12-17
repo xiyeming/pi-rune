@@ -239,6 +239,7 @@ pub struct WorkspaceState {
     pub history: crate::git_history::HistoryState,
     pub git_ops: crate::git_ops::GitOpsState,
     pub tasks: crate::tasks_ui::TasksState,
+    pub project_search: crate::project_search::SearchState,
 }
 
 impl Default for WorkspaceState {
@@ -267,6 +268,7 @@ impl Default for WorkspaceState {
             history: crate::git_history::HistoryState::default(),
             git_ops: crate::git_ops::GitOpsState::default(),
             tasks: crate::tasks_ui::TasksState::default(),
+            project_search: crate::project_search::SearchState::default(),
         }
     }
 }
@@ -298,6 +300,7 @@ impl WorkspaceState {
             history: std::mem::take(&mut state.history),
             git_ops: std::mem::replace(&mut state.git_ops, fresh.git_ops),
             tasks: std::mem::take(&mut state.tasks),
+            project_search: std::mem::take(&mut state.project_search),
         }
     }
 
@@ -325,6 +328,7 @@ impl WorkspaceState {
         state.history = self.history;
         state.git_ops = self.git_ops;
         state.tasks = self.tasks;
+        state.project_search = self.project_search;
     }
 }
 
