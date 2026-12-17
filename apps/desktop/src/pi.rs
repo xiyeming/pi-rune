@@ -923,6 +923,8 @@ pub fn command_for(state: &State) -> Option<(&'static str, Command)> {
 /// and an extension blocked on a `ctx.ui` answer *is* pending work — closing stdin without
 /// answering leaves a `pi` process waiting forever (`docs/pitfalls.md` #47).
 pub fn shutdown(state: &mut State, tx: &mut Tx) {
+    // Closing the window must not leave task-runner children (Gradle/Java/Node) orphaned.
+    crate::tasks_ui::shutdown(state);
     if state.dialog.is_some() {
         crate::dialog::answer(state, crate::dialog::Answer::Cancelled, tx);
     }

@@ -406,6 +406,31 @@ pub fn restart(state: &mut State, run_id: u64) {
     state.touch_chrome();
 }
 
+/// Terminates every running task tree when the window closes. Runs synchronously (in parallel
+/// threads joined here) so the process exit cannot orphan Gradle/Java/Node children.
+pub fn shutdown(state: &mut State) {
+    let mut workers = Vec::new();
+    for run in state.tasks.runs.iter() {
+        if run.done.load(Ordering::Relaxed) {
+            continue;
+        }
+        let child = run.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = child {
+            let pid = child.id();
+            workers.push(std::thread::spawn(move || {
+                kill_tree(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+            }));
+        }
+        run.ok.store(false, Ordering::Relaxed);
+        run.done.store(true, Ordering::Relaxed);
+    }
+    for worker in workers {
+        let _ = worker.join();
+    }
+}
+
 pub fn request_stop_all(state: &mut State) {
     let active = state.tasks.runs.iter().filter(|r| !r.done.load(Ordering::Relaxed)).count();
     if active == 0 {
@@ -1589,6 +1614,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(done.load(Ordering::Relaxed), "stopped task never reported done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_the_client_terminates_running_tasks() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-task-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = State::default();
+        state.cwd = Some(dir.display().to_string());
+        let task = Task {
+            id: "custom:sleep".into(),
+            label: "sleep".into(),
+            command: if cfg!(windows) { "ping" } else { "sleep" }.into(),
+            args: if cfg!(windows) { vec!["-n".into(), "30".into()] } else { vec!["30".into()] },
+            cwd: None,
+            env: Default::default(),
+            source: tasks::TaskSource::Custom,
+        };
+        run(&mut state, &task);
+        let done = state.tasks.runs[0].done.clone();
+        shutdown(&mut state);
+        assert!(done.load(Ordering::Relaxed), "shutdown must end running tasks");
+        assert!(state.tasks.runs[0].child.lock().unwrap().is_none(), "child handle was not taken");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

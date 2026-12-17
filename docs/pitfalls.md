@@ -1068,6 +1068,10 @@
 - 多任务运行时任务条占用右栏过多空间，且行内贴边、停止按钮缺少 hover 反馈；在 `TasksState` 增加 `runs_collapsed`，标题行改成可点击的 `tasks-active-toggle`（▾/▸ + 计数 + tooltip 折叠/展开），折叠后只保留表头；展开时列表高度仍按整行数（最多 6 行）计算并在内部滚动。
 - 行样式统一：hover 行底色、任务名 `UI_MED`、状态右侧固定 22pt 停止/关闭按钮并加 danger/hover 反馈。表头折叠按钮改为带边框/底色的 chevron + 「收起/展开」文字；展开时增加操作条：`全部停止`、`全部重启`（均经 Confirm 卡片确认，重启会终止旧进程树、移除旧运行项并重新启动对应任务定义）以及「清空」已完成项；每个运行中的任务行右侧也有单独的 `↻` 重启任务按钮（`restart(state, run_id)`：杀旧进程树、移除旧运行项、按定义重新启动）。新增 bulk stop/restart 测试、几何/折叠测试与 `--scene tasks-running` 静帧检查。
 
+### 134. 客户端关闭时自动结束运行中的任务
+- `pi::shutdown`（窗口关闭回调）只停了 pi supervisor，没有处理 Run 面板启动的任务子进程，关闭窗口会留下 Gradle/Java/Node 孤儿进程。
+- 新增 `tasks_ui::shutdown(state)`：取出所有未结束任务的 Child，并行线程执行 `kill_tree(pid)` + `kill` + `wait` 后 join，同时标记 done/ok；`pi::shutdown` 在退出 pi 前调用它，确保客户端关闭即终止全部任务进程树。新增关闭时结束 sleep 任务的回归测试。
+
 ---
 
 ## 复查入口
