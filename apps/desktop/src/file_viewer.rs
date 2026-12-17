@@ -193,7 +193,7 @@ pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -
                         .w_full()
                         .px(20.0)
                         .py(16.0)
-                        .child(rune_kit::markdown::Markdown::borrowed().build_str(&kit, src)),
+                        .child(markdown_body(view, state, &kit, src)),
                 ),
         ),
         Kind::Csv if view.preview => match Table::parse(&view.rel, src) {
@@ -277,6 +277,78 @@ pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -
     }
 }
 
+/// Resolves a Markdown image source (`![alt](src)`) against the open file's folder. Remote and
+/// data URLs are deliberately left to Rune's missing-image fallback: the file viewer has no web
+/// loader, and `ImageCache::file` only handles local paths.
+fn markdown_image_path(base: &Path, src: &str) -> Option<PathBuf> {
+    let src = src.trim();
+    if src.is_empty() || src.starts_with("//") || src.starts_with("data:") || src.contains("://") {
+        return None;
+    }
+    let src = src.split(['#', '?']).next().unwrap_or(src);
+    let src = percent_decode(src)?;
+    let path = Path::new(&src);
+    let abs = if path.is_absolute() { path.to_path_buf() } else { base.join(path) };
+    abs.is_file().then_some(abs)
+}
+
+fn percent_decode(src: &str) -> Option<String> {
+    if !src.contains('%') {
+        return Some(src.to_owned());
+    }
+    let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Markdown preview with local relative images resolved from the Markdown file's directory
+/// (README screenshots etc.). The cache wakes the Rune view when a picture finishes decoding.
+fn markdown_image(
+    base: &Path,
+    src: &str,
+    cache: &rune::ImageCache,
+    retained: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, rune::Image>>>,
+) -> Option<rune::Image> {
+    let path = markdown_image_path(base, src)?;
+    if let Ok(images) = retained.lock()
+        && let Some(image) = images.get(&path)
+    {
+        return Some(image.clone());
+    }
+    // `ImageCache` keeps only weak handles: an `Image` dropped while it is still decoding is
+    // cancelled, and the next frame asks for it again forever. Holding it in state until the
+    // decode lands lets the cache waker redraw the Markdown preview with the picture.
+    let image = cache.file(&path, 1024.0, 1.0);
+    if let Ok(mut images) = retained.lock() {
+        if images.len() >= 64 {
+            images.clear();
+        }
+        images.insert(path, image.clone());
+    }
+    Some(image)
+}
+
+fn markdown_body(view: &FileView, state: &State, kit: &rune_kit::Kit, src: &str) -> El {
+    let base = view.abs.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let cache = image_cache(state);
+    let retained = std::sync::Arc::clone(&state.markdown_images);
+    rune_kit::markdown::Markdown::borrowed()
+        .images(move |src| markdown_image(&base, src, &cache, &retained))
+        .build_str(kit, src)
+}
+
 pub fn toggle_preview(view: &mut FileView) {
     view.preview = !view.preview;
 }
@@ -334,6 +406,39 @@ pub fn header_actions(view: &FileView, p: &Pal) -> Vec<El> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn markdown_images_are_retained_until_they_decode() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let retained = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let first = super::markdown_image(&assets, "icon.png", &cache, &retained).expect("local image");
+        drop(first);
+        let held = retained
+            .lock()
+            .unwrap()
+            .get(&assets.join("icon.png"))
+            .cloned()
+            .expect("the decoding image must stay alive in state");
+        held.wait().expect("decode icon.png");
+        assert!(held.is_ready() && held.error().is_none());
+    }
+
+    #[test]
+    fn markdown_images_resolve_local_paths_and_skip_remote_sources() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-md-img-{}", std::process::id()));
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let png = assets.join("shot one.png");
+        std::fs::write(&png, b"not-decoded-here").unwrap();
+        assert_eq!(super::markdown_image_path(&dir, "assets/shot%20one.png"), Some(png.clone()));
+        assert_eq!(super::markdown_image_path(&dir, "assets/shot one.png#top"), Some(png.clone()));
+        assert_eq!(super::markdown_image_path(&dir, "assets/shot one.png?raw=1"), Some(png));
+        assert_eq!(super::markdown_image_path(&dir, "missing.png"), None);
+        assert_eq!(super::markdown_image_path(&dir, "https://example.com/a.png"), None);
+        assert_eq!(super::markdown_image_path(&dir, "data:image/png;base64,AAAA"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn classifies_markdown_csv_images_and_binary() {

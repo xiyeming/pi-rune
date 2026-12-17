@@ -1435,6 +1435,7 @@ fn log_modal_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         .w(w)
         .h(h)
         .border(1.0, p.border)
+        .border_layout()
         .clip_rounded(12.0)
         .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.log_modal = None; s.touch_chrome(); })
         .child(

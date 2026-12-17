@@ -1077,12 +1077,23 @@
 - **原因**：`open_diff` / `open_source` 把 Git 的目录条目当普通文件交给 `file_viewer::open`，`fs::read` 对目录返回 EISDIR。目录本身不应加入 git，也不需要生成 diff。
 - **修复**：`open_diff` / `open_source` 先判断路径是否以 `/` 结尾或 `cwd.join(path).is_dir()`；若是目录则切到 Files 标签、清空过滤并展开该目录的各级父目录（`reveal_directory`），不再尝试读文件/记录 fault。新增目录打开回归测试。
 
+### 136. Markdown 图片不显示（只显示裂图标或 alt 文本）
+- **症状**：文件查看器预览含图片的 Markdown（如 README 的 `![...](docs/screenshots/main.png)`）只显示浏览器裂图图标和 alt 文本，图片永远不解码。
+- **原因**：Rune 的 `ImageCache` 只持有 `Weak` 引用；`Markdown::images` 回调每次渲染调用 `cache.file(...)` 返回临时 `Image`，图片未解码完成时 Markdown 立即丢弃该句柄，解码任务被取消，下一帧又重新发起，永远停留在 `is_ready() == false`。另外远程 `http(s)://`/`data:` URL 没有加载器，必须跳过；相对路径需相对 Markdown 文件所在目录解析并处理 `%20`、`#anchor`、`?query`。
+- **修复**：`file_viewer::markdown_image_path` 解析本地相对图片并跳过远程来源；`State.markdown_images`（`Arc<Mutex<HashMap<PathBuf, Image>>>`，上限 64 条）持有强 `Image` 句柄直到解码完成；`file_viewer::body` 的 Markdown 预览改用 `markdown_body` 接入 `.images(...)`。另外 `setup()` 之前从未调用 `state.setup_view(waker)`，导致 `MediaStore::image_cache` 用空 waker 创建、图片解码完成也不触发重绘——现已在 setup 最开始连接 `state.setup_view(waker.clone())`（先于 background 加载和任何 `image_cache()` 请求），解码完成后由 waker 重绘预览。
+- **验证**：`file_viewer::tests` 覆盖路径解析/跳过远程与“丢弃回调返回值后图片仍被 State 持有并成功解码”；`--scene file-view` 多帧渲染（`--frames 10 --realtime`）可看到截图加载完成；新增 `file_view` 场景用于静帧检查（注意单帧 `--snap` 在异步解码完成前仍显示占位）。
+
+### 137. 文件弹窗边框丢失左/下/右三边
+- **症状**：文件查看器 modal 只看到顶部和标题栏两侧的细边框，正文区域左侧、右侧、底部边框消失。
+- **原因**：`file-view-card` 先 `.border(1.0, p.border)` 再 `.clip_rounded(12.0)`，而 Rune 的 border 默认不占布局空间；Markdown/code body 是不透明的全尺寸子元素，绘制在父级 border 之上，把左/右/下三条边盖住，只有透明的标题栏区域露出边框。
+- **修复**：给 `file-view-card` 与同样结构的 `task-log-modal-card` 加 `.border_layout()`，让边框占据布局宽度、子元素内缩 1px，不再覆盖边框。新增 `file_view_modal_keeps_its_border_visible_around_the_body` 几何测试断言 body 四边均在 card 内缩 ≥1pt。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 323 个测试，上述守卫都在里面
+cargo test                      # 378 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

@@ -84,6 +84,10 @@ thread_local! {
 }
 
 fn setup(state: &mut State, waker: Waker) {
+    // Wire the reused session view's background wakers (attachment and Markdown image decode,
+    // display math) before any image is requested; without this `MediaStore::image_cache` is
+    // created with a no-op waker and decoded images never trigger a redraw.
+    state.setup_view(waker.clone());
     // A headless `--scene` may have authored the project list before setup runs; keep it so the
     // still can show the multi-project tree instead of the machine's real config.
     let scene_projects = if tooling() && !state.projects.list.is_empty() {
@@ -301,6 +305,13 @@ pub fn run(dir: Option<PathBuf>) {
         ("file-code", |s| {
             projects_scene(s);
             let _ = crate::file_viewer::open(s, "Cargo.lock");
+        }),
+        ("file-view", |s| {
+            projects_scene(s);
+            s.cwd = Some(std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
+            s.git_panel.loaded_cwd = s.cwd.clone();
+            s.prefs.file_open_mode = crate::settings::FileOpenMode::Modal;
+            let _ = crate::file_viewer::open(s, "README.zh-CN.md");
         }),
         ("file-tabs", |s| {
             projects_scene(s);

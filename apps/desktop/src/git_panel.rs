@@ -1295,6 +1295,9 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
             .shrink()
             .min_h(0.0)
             .border(1.0, p.border)
+            // Keep the 1 px border outside the layout box: the opaque Markdown/code body would
+            // otherwise paint over the left, right and bottom sides, leaving only the top edge.
+            .border_layout()
             .clip_rounded(12.0)
             .child(
                 row()

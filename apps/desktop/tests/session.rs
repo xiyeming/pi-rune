@@ -479,6 +479,31 @@ fn about_shows_available_update_with_a_release_button() {
 }
 
 #[test]
+fn file_view_modal_keeps_its_border_visible_around_the_body() {
+    // Regression: the opaque Markdown/code body paints after the card, so without
+    // `border_layout()` it covers the left, right and bottom border strokes.
+    let mut state = state_with(Vec::new());
+    state.file_view = Some(FileView {
+        rel: "README.md".into(),
+        abs: std::path::PathBuf::from("/ws/README.md"),
+        kind: Kind::Markdown,
+        edit: Default::default(),
+        saved_text: String::new(),
+        preview: false,
+        image: None,
+        bytes: 0,
+    });
+    let mut rt = runtime_at(state, (900.0, 720.0));
+    rt.frame(0.0);
+    let (card, _) = rt.presented("file-view-card").expect("file view card");
+    let (body, _) = rt.presented("file-view-body").expect("file view body");
+    assert!(body[0] >= card[0] + 1.0, "body covers left border: card={card:?} body={body:?}");
+    assert!(body[1] >= card[1] + 1.0, "body covers top border: card={card:?} body={body:?}");
+    assert!(body[0] + body[2] <= card[0] + card[2] - 1.0, "body covers right border: card={card:?} body={body:?}");
+    assert!(body[1] + body[3] <= card[1] + card[3] - 1.0, "body covers bottom border: card={card:?} body={body:?}");
+}
+
+#[test]
 fn open_file_tabs_do_not_push_the_composer_past_the_panel() {
     // The tab strip sits above the session column: if that column keeps a full 100% height it
     // overflows by the strip's 34.5 pt and clips the composer at the panel's bottom edge.

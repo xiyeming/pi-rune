@@ -295,6 +295,9 @@ pub struct State {
     pub file_view: Option<crate::file_viewer::FileView>,
     pub file_prompt: Option<crate::file_ops::NamePrompt>,
     pub open_files: Vec<crate::file_viewer::FileView>,
+    /// Strong `Image` handles for Markdown preview images (Rune's image cache only holds weak
+    /// references, so without this a decoding image would be dropped before it lands).
+    pub markdown_images: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, rune::Image>>>,
     pub active_file: Option<usize>,
     pub viewer_size: Option<[f32; 2]>,
     pub viewer_drag_start: Option<[f32; 2]>,
@@ -450,6 +453,7 @@ impl Default for State {
             file_view: None,
             file_prompt: None,
             open_files: Vec::new(),
+            markdown_images: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             active_file: None,
             viewer_size: None,
             viewer_drag_start: None,
