@@ -64,7 +64,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 
 - **Rust 1.99** (`rust-toolchain.toml` pins it; older toolchains resolve `image` to a version `rune-image` cannot build)
 - **pi** on `PATH` (`pi --mode rpc` speaks the protocol this client consumes)
-- A sibling checkout of [opencode-rune](https://github.com/anomalyco/opencode-rune) at `../opencode-rune` — the desktop crate takes its UI crates by path
+- A sibling checkout of [opencode-rune](https://github.com/anomalyco/opencode-rune) at `../opencode-rune` — the desktop crate takes its UI crates by path. CI and Release pin it to `015fd9139798e77a7f8a1de9cf5e7d4be256acb8`; keep the local checkout and workflow refs in sync.
 - Linux (Wayland/X11) tested; macOS/Windows follow Rune itself
 
 ## Download

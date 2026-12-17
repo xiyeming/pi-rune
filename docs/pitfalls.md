@@ -1188,6 +1188,20 @@
 - **修复**：新增 `Prefs.background_ground_follow_theme` 与 `background_ground_hex`（默认跟随主题，可在设置中切换为自定义底色），`shader_bg::shader_ground` 解析并供所有 WGSL 背景统一使用；Fluid/Waves/CyberGrid（以及插件着色器背景）在设置页同时显示「主色」「辅色」两个颜色选择器与渐变色板，并显示「着色器底色」跟随主题/自定义开关及颜色选择器；同步 i18n 与读写/迁移。
 - **验证**：`shader_ground_follows_the_theme_until_a_custom_colour_is_picked`、`fluid_background_shows_both_shader_colours_and_a_ground_override`；完整 414 测试通过，clippy 0 告警。
 
+### 153. GitHub Actions 构建慢（最长近 1 小时）且 CI 偶发失败
+- **原因（慢）**：
+  1. `actions/cache` 的缓存按 ref 隔离；`vX.Y.Z` 标签之间不能互相恢复缓存。Release 只在 tag 上跑，所以每个新 tag 都是冷构建（macOS/Windows 冷编译 Rune 需 15–40 分钟），且旧 tag 缓存还占着 10 GB 仓库缓存额度；10.46 GB 的实际缓存把部分平台 cache 直接挤掉，连 `cargo-packager` 都要每次重装。
+  2. `opencode-rune` checkout 没钉 commit，每次构建可能拉取新的上游 HEAD，导致 Rune/opencode 依赖整体重编。
+  3. 连续强推同一 tag 会产生多个并发 Release run 争抢 runner 和缓存；CI 的 PR/test cache 也会写入 1.9 GB 并挤占 release cache。
+  4. 历史 Release 失败是 Windows 编译错误（`descendants_of` 未按 cfg 导出），已在后续修复；标签构建失败还会让 publish 跳过。
+- **修复**：
+  - CI/Release 钉 `opencode-rune` 到 `015fd9139798e77a7f8a1de9cf5e7d4be256acb8`（与本地 sibling checkout 一致）。
+  - Release 增加 `warm` 任务：只有 Cargo 清单/lock/工具链/workflow 变化时在 `main` 上预热 6 平台 release target 与工具缓存；tag 构建用 `shared-key: release` 命中 main 缓存并设 `save-if` 只在 main 保存，避免 tag 缓存互相不可用又占预算。
+  - CI 的 test cache 也只在 main 保存（PR 只读复用）；`cache-cleanup` 改为保留 main 每个 key family 最新一份、清理所有 tag/PR 的过期缓存。
+  - 增加 concurrency：同 ref 的 CI/Release 自动取消旧 run；Release 可直接 `workflow_dispatch` 在 main 上按 Cargo.toml 版本发版（缓存必命中），tag 触发仍保留兼容。
+  - 修复 CI 偶发失败：`attachment_chips_show_the_name_size_and_a_remove_button` 之前用异步解码的图片附件，首帧处于 Loading 无名占位，跟解码线程竞速；改为同步渲染的文本附件卡片。
+- **验证**：本地 414 测试通过，clippy 0 告警；推送后 Release warm 任务在 main 生成缓存，后续发布恢复命中。
+
 ---
 
 ## 复查入口

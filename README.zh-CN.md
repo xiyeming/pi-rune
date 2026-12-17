@@ -64,7 +64,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 
 - **Rust 1.99**（`rust-toolchain.toml` 已钉住；更老的工具链会把 `image` 解析到 `rune-image` 编译不过的版本）
 - `PATH` 上有 **pi**（`pi --mode rpc` 说的就是这个客户端消费的协议）
-- 在 `../opencode-rune` 有一份 [opencode-rune](https://github.com/anomalyco/opencode-rune) 的同级 checkout —— 桌面 crate 以 path 依赖它的 UI crate
+- 在 `../opencode-rune` 有一份 [opencode-rune](https://github.com/anomalyco/opencode-rune) 的同级 checkout —— 桌面 crate 以 path 依赖它的 UI crate；CI 与 Release 固定到 `015fd9139798e77a7f8a1de9cf5e7d4be256acb8`，升级时同步修改本地 checkout 与 workflow
 - 在 Linux（Wayland/X11）测过；macOS/Windows 跟随 Rune 本身
 
 ## 下载

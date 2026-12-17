@@ -338,19 +338,22 @@ fn an_idle_session_has_no_queue_strip() {
 fn attachment_chips_show_the_name_size_and_a_remove_button() {
     let mut state = State::default();
     state.identity_loaded = true;
+    // A non-image attachment renders its name card synchronously. An image attachment starts in
+    // the media store's async `Loading` state, whose placeholder has no filename on frame 0, so
+    // asserting the name on an image chip was a race against the decoder thread (CI flake).
     pi_client_desktop::attach::push(
         &mut state,
         opencode_kit::model::Attachment {
-            name: "shot.png".into(),
-            mime: "image/png".into(),
-            bytes: std::sync::Arc::from(vec![0u8; 240 * 1024]),
+            name: "shot.txt".into(),
+            mime: "text/plain".into(),
+            bytes: std::sync::Arc::from(vec![b'x'; 240]),
             media: None,
         },
     );
 
     let rt = runtime(state);
     let shown = texts(&rt);
-    assert!(shown.contains("shot.png"), "the chip's name is missing:\n{shown}");
+    assert!(shown.contains("shot.txt"), "the chip's name is missing:\n{shown}");
 
     // The chip's remove button carries the composer's localized label.
     let remove = labels_by_role(&rt, "button");
