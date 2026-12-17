@@ -1441,6 +1441,12 @@ pub fn take_answer(state: &mut State, answer: Answer) -> Option<(String, Reply)>
         Answer::Value => Reply::Value(dialog.answer.text.clone()),
         Answer::Cancelled => Reply::Cancelled,
     };
+    if state.dialog.is_none()
+        && let Some(next) = state.pending_dialogs.pop_front()
+    {
+        state.dialog = Some(next);
+        state.menu_index = 0;
+    }
     Some((dialog.request.id.clone(), reply))
 }
 

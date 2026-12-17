@@ -582,6 +582,7 @@ fn poll_agent(state: &mut State) -> bool {
         // A dialog from the dead process can never be answered: its id means nothing to the new
         // one, and keeping it on screen would block the composer behind a stale card forever.
         state.dialog = None;
+        state.pending_dialogs.clear();
         state.pending_cancels.clear();
         state.evicted = 0;
         if let Some(supervisor) = state.supervisor.as_mut() {
@@ -925,9 +926,10 @@ pub fn command_for(state: &State) -> Option<(&'static str, Command)> {
 pub fn shutdown(state: &mut State, tx: &mut Tx) {
     // Closing the window must not leave task-runner children (Gradle/Java/Node) orphaned.
     crate::tasks_ui::shutdown(state);
-    if state.dialog.is_some() {
+    while state.dialog.is_some() {
         crate::dialog::answer(state, crate::dialog::Answer::Cancelled, tx);
     }
+    state.pending_dialogs.clear();
     state.pending_cancels.clear();
     if let Some(supervisor) = state.supervisor.as_mut() {
         supervisor.shutdown();
@@ -1310,6 +1312,7 @@ pub fn reset_session(state: &mut State) {
     state.identity = Default::default();
     state.identity_loaded = false;
     state.dialog = None;
+    state.pending_dialogs.clear();
     state.pending_cancels.clear();
     state.evicted = 0;
     state.todos = Default::default();

@@ -1110,20 +1110,28 @@ fn apply_ui(state: &mut State, request: UiRequest) -> bool {
         }
         return true;
     }
-    if state.dialog.is_some() {
-        // Only one dialog is shown at a time. The extension is already blocked on this id, so it
-        // must still be answered: queue `cancelled` rather than letting it wait out its timeout.
-        state.note_fault(format!("dismissed a second dialog: {}", request.heading()), None);
-        state.defer_cancel(request.id);
-        return true;
-    }
     let rich = crate::dialog::RichAsk::parse(&request);
-    state.dialog = Some(Dialog {
+    let dialog = Dialog {
         request,
         answer: rune::TextEdit::default(),
         typing: false,
         rich,
-    });
+    };
+    if state.dialog.is_some() {
+        // One dialog is shown at a time. If another is on screen (parallel tool calls can ask for
+        // permission together), hold this request in the queue and show it as soon as the current
+        // one is answered; cancelling it would make the second tool fail for no reason.
+        const MAX_PENDING_DIALOGS: usize = 8;
+        if state.pending_dialogs.len() >= MAX_PENDING_DIALOGS {
+            let id = dialog.request.id.clone();
+            state.defer_cancel(id);
+        } else {
+            state.pending_dialogs.push_back(dialog);
+        }
+        state.touch_chrome();
+        return true;
+    }
+    state.dialog = Some(dialog);
     state.menu_index = 0;
     state.touch_chrome();
     true
@@ -1514,7 +1522,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_second_dialog_is_queued_for_cancellation() {
+    fn a_second_dialog_is_queued_and_shown_after_the_first_is_answered() {
         let mut state = State::default();
         let first = json!({"type":"extension_ui_request","id":"u1","method":"confirm","title":"A","message":""});
         apply(&mut state, Record::ExtensionUi(UiRequest::from_value(&first).unwrap()));
@@ -1522,7 +1530,28 @@ mod tests {
         apply(&mut state, Record::ExtensionUi(UiRequest::from_value(&second).unwrap()));
 
         assert_eq!(state.dialog.as_ref().map(|d| d.request.id.as_str()), Some("u1"));
-        assert_eq!(state.pending_cancels, vec!["u2".to_owned()]);
+        assert!(state.pending_cancels.is_empty(), "the second request must not be cancelled");
+        assert!(state.faults.is_empty(), "queueing is not an error");
+        assert_eq!(state.pending_dialogs.len(), 1);
+        let (id, reply) = crate::dialog::take_answer(&mut state, crate::dialog::Answer::Cancelled).unwrap();
+        assert_eq!(id, "u1");
+        assert_eq!(reply, crate::dialog::Reply::Cancelled);
+        assert_eq!(state.dialog.as_ref().map(|d| d.request.id.as_str()), Some("u2"));
+        assert!(state.pending_dialogs.is_empty());
+    }
+
+    #[test]
+    fn tearing_down_a_session_cancels_queued_dialogs_too() {
+        let mut state = State::default();
+        for (id, title) in [("u1", "A"), ("u2", "B"), ("u3", "C")] {
+            let req = json!({"type":"extension_ui_request","id":id,"method":"confirm","title":title,"message":""});
+            apply(&mut state, Record::ExtensionUi(UiRequest::from_value(&req).unwrap()));
+        }
+        assert_eq!(state.pending_dialogs.len(), 2);
+        state.defer_cancel_quietly();
+        assert!(state.dialog.is_none());
+        assert!(state.pending_dialogs.is_empty());
+        assert_eq!(state.pending_cancels, vec!["u1".to_owned(), "u2".to_owned(), "u3".to_owned()]);
     }
 
     #[test]

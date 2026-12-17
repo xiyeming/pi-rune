@@ -444,33 +444,40 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
     let todos = &state.todos;
     let total = todos.items.len();
     let done = todos.done();
+    let open = total.saturating_sub(done);
     let ratio = if total == 0 { 0.0 } else { done as f32 / total as f32 };
     let filter = state.git_panel.todo_filter;
+
     let head = row()
         .key("todo-head")
         .w_full()
+        .h(24.0)
         .gap(8.0)
         .center_y()
-        .child(text(crate::i18n::t("Todo")).font(UI_MED).color(p.text))
         .child(
-            text(format!("{done}/{total}"))
+            text(format!("{} {done}/{total}", crate::i18n::t("Completed")))
                 .font(LABEL)
                 .color(if total > 0 && done == total { p.success } else { p.muted }),
         )
         .child(el().grow(1.0))
         .children((done > 0).then(|| {
-            text(crate::i18n::t("Clear completed"))
+            row()
                 .key("todo-clear-done")
                 .role("button")
                 .label(crate::i18n::t("Clear completed"))
-                .font(UI_SMALL)
-                .color(p.muted)
+                .help(crate::i18n::t("Clear completed"))
                 .px(6.0)
-                .py(2.0)
-                .radius(4.0)
+                .h(22.0)
+                .center_y()
+                .radius(5.0)
                 .hover(p.hover)
                 .hit()
                 .on_press(|s: &mut State, _tx: &mut Tx| commit(s, json!({"op": "clear_completed"})))
+                .child(
+                    text(crate::i18n::t("Clear completed"))
+                        .font(UI_SMALL)
+                        .color(p.muted),
+                )
         }));
 
     let progress = el()
@@ -478,7 +485,7 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
         .w_full()
         .h(4.0)
         .radius(2.0)
-        .fill(p.layer2)
+        .fill(p.layer2.alpha(0.75))
         .child(
             el()
                 .w_frac(ratio.clamp(0.0, 1.0))
@@ -498,11 +505,11 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .h(30.0)
-                .px(8.0)
-                .radius(6.0)
-                .fill(p.layer2.alpha(0.5))
-                .border(1.0, p.border)
+                .h(32.0)
+                .px(10.0)
+                .radius(7.0)
+                .fill(p.layer1.alpha(0.45))
+                .border(1.0, p.border.alpha(0.75))
                 .center_y()
                 .child(
                     opencode_ui::style::field(&state.git_panel.todo_input, UI)
@@ -522,33 +529,61 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
             button(crate::i18n::t("Add"), ButtonVariant::Contrast)
                 .on_press(|s: &mut State, _tx: &mut Tx| submit_add(s))
                 .build(&opencode_ui::palette::kit(p))
-                .key("todo-add-button"),
+                .key("todo-add-button")
+                .h(32.0),
         );
 
-    let mut filters = row().key("todo-filters").w_full().gap(4.0).center_y();
-    for option in [TodoFilter::All, TodoFilter::Open, TodoFilter::Done] {
+    // Segmented filter control, with counts so an empty bucket reads before switching tabs.
+    let mut filters = row()
+        .key("todo-filters")
+        .w_full()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(7.0)
+        .fill(p.layer2.alpha(0.35))
+        .center_y();
+    for (option, count) in [
+        (TodoFilter::All, total),
+        (TodoFilter::Open, open),
+        (TodoFilter::Done, done),
+    ] {
         let active = filter == option;
         filters = filters.child(
-            text(crate::i18n::t(option.label()))
+            row()
                 .key(format!("todo-filter-{}", option.label().to_lowercase()))
                 .role("button")
                 .label(crate::i18n::t(option.label()))
-                .font(UI_SMALL)
-                .color(if active { p.text } else { p.muted })
-                .px(7.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(if active { p.hover } else { rune::Color::TRANSPARENT })
-                .hover(p.hover)
+                .h(26.0)
+                .px(6.0)
+                .grow(1.0)
+                .justify_center()
+                .center_y()
+                .gap(4.0)
+                .radius(5.0)
+                .fill(if active { p.layer3.alpha(0.85) } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.6))
                 .hit()
                 .on_press(move |s: &mut State, _tx: &mut Tx| {
                     s.git_panel.todo_filter = option;
                     s.touch_chrome();
-                }),
+                })
+                .child(
+                    text(crate::i18n::t(option.label()))
+                        .font(UI_SMALL)
+                        .color(if active { p.text } else { p.muted }),
+                )
+                .child(
+                    text(count.to_string())
+                        .font(LABEL)
+                        .color(if active { p.muted } else { p.faint }),
+                ),
         );
     }
 
-    let mut body = col().key("todo-panel").w_full().gap(8.0)
+    let body = col()
+        .key("todo-panel")
+        .w_full()
+        .gap(10.0)
         .child(head)
         .child(progress)
         .child(add_row)
@@ -564,51 +599,94 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
         })
         .collect();
     if visible.is_empty() {
-        body = body.child(
-            text(crate::i18n::t("No todos yet. Ask the agent to plan tasks or add one above."))
-                .font(UI)
-                .color(p.faint)
-                .wrap()
+        return body.child(
+            col()
+                .key("todo-empty")
                 .w_full()
-                .padding(8.0),
+                .gap(8.0)
+                .padding(18.0)
+                .items_center()
+                .child(rune::icon(&rune_theme_opencode::icons::CHECKLIST, 24.0).color(p.faint))
+                .child(
+                    text(crate::i18n::t("No todos yet. Ask the agent to plan tasks or add one above."))
+                        .font(UI)
+                        .color(p.faint)
+                        .wrap(),
+                ),
         );
-        return body;
     }
-    let mut list = col().key("todo-items").w_full().gap(2.0);
+    let mut list = col().key("todo-items").w_full().gap(6.0);
     for item in visible {
         let id = item.id.clone();
         let completed = item.status == TodoStatus::Completed;
         let in_progress = item.status == TodoStatus::InProgress;
+        let status_color = match item.status {
+            TodoStatus::Completed => p.success,
+            TodoStatus::InProgress => p.accent,
+            TodoStatus::Pending => p.muted,
+        };
         let mut row_el = row()
             .key(format!("todo-item-{}", id))
             .w_full()
-            .gap(6.0)
-            .py(4.0)
-            .px(4.0)
-            .center_y()
-            .radius(6.0)
-            .fill(if in_progress { p.accent.alpha(0.10) } else { rune::Color::TRANSPARENT });
-        // Checkbox: completed / open.
+            .gap(8.0)
+            .items_start()
+            .pt(8.0)
+            .pb(8.0)
+            .pl(8.0)
+            .pr(5.0)
+            .radius(8.0)
+            .fill(if in_progress { p.accent.alpha(0.10) } else { p.layer1.alpha(0.34) })
+            .border(1.0, if in_progress { p.accent.alpha(0.28) } else { p.border.alpha(0.45) });
+
+        // Checkbox: ring + check/dot, all states share a 22 pt hit target.
         let id_check = id.clone();
-        row_el = row_el.child(
-            text(if completed { "✓" } else { "○" })
-                .key(format!("todo-check-{}", id))
-                .role("button")
-                .label(if completed { crate::i18n::t("Uncomplete") } else { crate::i18n::t("Complete") })
-                .font(UI_MED)
-                .color(if completed { p.success } else { p.muted })
-                .size(20.0, 20.0)
-                .center()
-                .radius(4.0)
-                .hover(p.hover)
-                .hit()
-                .on_press(move |s: &mut State, _tx: &mut Tx| {
-                    commit(s, json!({
+        let check_label = if completed { crate::i18n::t("Uncomplete") } else { crate::i18n::t("Complete") };
+        let mut check = row()
+            .key(format!("todo-check-{}", id))
+            .role("button")
+            .label(check_label.clone())
+            .help(check_label)
+            .w(22.0)
+            .h(22.0)
+            .shrink()
+            .mt(1.0)
+            .radius(6.0)
+            .center()
+            .border(
+                1.0,
+                if completed {
+                    p.success.alpha(0.45)
+                } else if in_progress {
+                    p.accent.alpha(0.55)
+                } else {
+                    p.border
+                },
+            )
+            .fill(if completed {
+                p.success.alpha(0.14)
+            } else if in_progress {
+                p.accent.alpha(0.15)
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(p.hover)
+            .hit()
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                commit(
+                    s,
+                    json!({
                         "op": if completed { "uncomplete" } else { "complete" },
                         "id": id_check,
-                    }));
-                }),
-        );
+                    }),
+                );
+            });
+        if completed {
+            check = check.child(rune::icon(&rune_theme_opencode::icons::CHECK, 13.0).color(p.success));
+        } else if in_progress {
+            check = check.child(el().size(7.0, 7.0).radius(4.0).fill(p.accent));
+        }
+        row_el = row_el.child(check);
+
         if let Some((_, edit)) = state.git_panel.todo_editing.as_ref().filter(|(editing_id, _)| editing_id == &id) {
             let field = opencode_ui::style::field(
                 state.git_panel.todo_editing.as_ref().map(|(_, e)| e).unwrap_or(edit),
@@ -623,39 +701,44 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
             .caret(p.text, p.selection)
             .on_edit_opt(|s: &mut State| s.git_panel.todo_editing.as_mut().map(|(_, e)| e))
             .on_submit(|s: &mut State, _tx: &mut Tx| submit_edit(s));
-            row_el = row_el.child(field).child(
-                button(crate::i18n::t("Save"), ButtonVariant::Contrast)
-                    .on_press(|s: &mut State, _tx: &mut Tx| submit_edit(s))
-                    .build(&opencode_ui::palette::kit(p))
-                    .key(format!("todo-save-{}", id))
-                    .h(24.0),
+            row_el = row_el.child(
+                row()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .h(28.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(field)
+                    .child(
+                        button(crate::i18n::t("Save"), ButtonVariant::Contrast)
+                            .on_press(|s: &mut State, _tx: &mut Tx| submit_edit(s))
+                            .build(&opencode_ui::palette::kit(p))
+                            .key(format!("todo-save-{}", id))
+                            .h(26.0),
+                    ),
             );
         } else {
             let id_status = id.clone();
-            row_el = row_el
+            let id_edit = id.clone();
+            let status_tip = format!("{}: {}", crate::i18n::t("Status"), crate::i18n::t(item.status.label()));
+            let meta = row()
+                .key(format!("todo-meta-{}", id))
+                .w_full()
+                .gap(6.0)
+                .center_y()
                 .child(
-                    text(item.content.clone())
-                        .font(if in_progress { UI_MED } else { UI })
-                        .color(if completed { p.faint } else if in_progress { p.text } else { p.muted })
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(
-                    text(crate::i18n::t(item.status.label()))
+                    row()
                         .key(format!("todo-status-{}", id))
                         .role("button")
-                        .label(format!("{}: {}", crate::i18n::t("Status"), crate::i18n::t(item.status.label())))
-                        .font(opencode_ui::style::UI_SMALL)
-                        .color(match item.status {
-                            TodoStatus::Completed => p.success,
-                            TodoStatus::InProgress => p.accent,
-                            TodoStatus::Pending => p.faint,
-                        })
-                        .px(5.0)
-                        .py(1.0)
+                        .label(status_tip.clone())
+                        .help(status_tip)
+                        .h(20.0)
+                        .px(6.0)
+                        .gap(4.0)
+                        .center_y()
                         .radius(4.0)
+                        .fill(status_color.alpha(if item.status == TodoStatus::Pending { 0.10 } else { 0.14 }))
                         .hover(p.hover)
                         .hit()
                         .on_press(move |s: &mut State, _tx: &mut Tx| {
@@ -667,41 +750,97 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
                                 .map(|it| it.status.next())
                                 .unwrap_or(TodoStatus::Pending);
                             set_status(s, &id_status, next);
-                        }),
+                        })
+                        .child(el().size(5.0, 5.0).radius(3.0).fill(status_color))
+                        .child(
+                            text(crate::i18n::t(item.status.label()))
+                                .font(UI_SMALL)
+                                .color(status_color),
+                        ),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key(format!("todo-edit-{}", id))
+                        .role("button")
+                        .label(crate::i18n::t("Edit"))
+                        .help(crate::i18n::t("Edit"))
+                        .w(22.0)
+                        .h(22.0)
+                        .justify_center()
+                        .center_y()
+                        .radius(4.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(move |s: &mut State, _tx: &mut Tx| {
+                            let current = s.todos.items.iter().find(|it| it.id == id_edit).map(|it| it.content.clone()).unwrap_or_default();
+                            s.git_panel.todo_editing = Some((id_edit.clone(), TextEdit::new(current)));
+                            s.touch_chrome();
+                        })
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::PENCIL_LINE, 13.0)
+                                .color(p.faint),
+                        ),
                 );
-            let id_edit = id.clone();
-            row_el = row_el.child(
-                text("✎")
-                    .key(format!("todo-edit-{}", id))
+            let id_delete = id.clone();
+            let meta = meta.child(
+                row()
+                    .key(format!("todo-delete-{}", id))
                     .role("button")
-                    .label(crate::i18n::t("Edit"))
-                    .font(UI_SMALL)
-                    .color(p.faint)
-                    .px(4.0)
-                    .hover(p.text)
+                    .label(crate::i18n::t("Delete"))
+                    .help(crate::i18n::t("Delete"))
+                    .w(22.0)
+                    .h(22.0)
+                    .justify_center()
+                    .center_y()
+                    .radius(4.0)
+                    .hover(p.danger.alpha(0.14))
                     .hit()
                     .on_press(move |s: &mut State, _tx: &mut Tx| {
-                        let current = s.todos.items.iter().find(|it| it.id == id_edit).map(|it| it.content.clone()).unwrap_or_default();
-                        s.git_panel.todo_editing = Some((id_edit.clone(), TextEdit::new(current)));
-                        s.touch_chrome();
-                    }),
+                        commit(s, json!({"op": "remove", "id": id_delete}));
+                    })
+                    .child(
+                        rune::icon(&rune_theme_opencode::icons::CLOSE, 12.0)
+                            .color(p.faint),
+                    ),
+            );
+            row_el = row_el.child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(
+                        text(item.content.clone())
+                            .font(if in_progress { UI_MED } else { UI })
+                            .color(if completed { p.faint } else if in_progress { p.text } else { p.muted })
+                            .w_full()
+                            .wrap(),
+                    )
+                    .child(meta),
             );
         }
-        let id_delete = id.clone();
-        row_el = row_el.child(
-            text("×")
-                .key(format!("todo-delete-{}", id))
-                .role("button")
-                .label(crate::i18n::t("Delete"))
-                .font(UI_SMALL)
-                .color(p.faint)
-                .px(4.0)
-                .hover(p.danger)
-                .hit()
-                .on_press(move |s: &mut State, _tx: &mut Tx| {
-                    commit(s, json!({"op": "remove", "id": id_delete}));
-                }),
-        );
+        if state.git_panel.todo_editing.as_ref().is_some_and(|(editing_id, _)| editing_id == &id) {
+            let id_delete = id.clone();
+            row_el = row_el.child(
+                row()
+                    .key(format!("todo-delete-{}", id))
+                    .role("button")
+                    .label(crate::i18n::t("Delete"))
+                    .help(crate::i18n::t("Delete"))
+                    .w(22.0)
+                    .h(22.0)
+                    .justify_center()
+                    .center_y()
+                    .radius(4.0)
+                    .hover(p.danger.alpha(0.14))
+                    .hit()
+                    .on_press(move |s: &mut State, _tx: &mut Tx| {
+                        commit(s, json!({"op": "remove", "id": id_delete}));
+                    })
+                    .child(rune::icon(&rune_theme_opencode::icons::CLOSE, 12.0).color(p.faint)),
+            );
+        }
         list = list.child(row_el);
     }
     body.child(list)

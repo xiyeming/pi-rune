@@ -187,8 +187,12 @@ pub struct State {
     pub streaming: bool,
     pub queue: pi_protocol::event::QueueUpdate,
     pub dialog: Option<Dialog>,
-    /// Requests the reducer refused (a second dialog while one is open). They still need an
-    /// answer, or pi's extension stays blocked until its own timeout.
+    /// Dialog requests that arrived while another was open. They are shown one at a time after
+    /// the current one is answered, instead of being auto-cancelled (parallel tool calls can ask
+    /// for permission at the same time).
+    pub pending_dialogs: std::collections::VecDeque<Dialog>,
+    /// Requests the reducer could not show at all. They still need an answer, or pi's extension
+    /// stays blocked until its own timeout.
     pub pending_cancels: Vec<String>,
     pub faults: Vec<Fault>,
     pub composer: TextEdit,
@@ -390,6 +394,7 @@ impl Default for State {
             streaming: false,
             queue: pi_protocol::event::QueueUpdate::default(),
             dialog: None,
+            pending_dialogs: std::collections::VecDeque::new(),
             pending_cancels: Vec::new(),
             faults: Vec::with_capacity(2),
             composer: TextEdit::default(),
@@ -765,6 +770,9 @@ impl State {
     /// state, for the paths that tear a session down (a project switch).
     pub fn defer_cancel_quietly(&mut self) {
         if let Some(dialog) = self.dialog.take() {
+            self.defer_cancel(dialog.request.id);
+        }
+        while let Some(dialog) = self.pending_dialogs.pop_front() {
             self.defer_cancel(dialog.request.id);
         }
     }

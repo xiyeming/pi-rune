@@ -1093,12 +1093,23 @@
 - **原因**：`build_change_rows` 用 `change.path.rsplit('/').next()` 取叶子名，路径以 `/` 结尾时得到空字符串；同时 `"demo/"` 被当作文件叶子插进了根节点，名称自然为空。
 - **修复**：目录条目取 `trim_end_matches('/')` 后的叶子名，并在显示名中保留末尾的 `/`（如 `demo/`）；父级目录仍正常分组（如 `packages/demo/` 显示为 `packages` 下的 `demo/`）。点击这类行仍走 `open_diff` → `reveal_directory` 切到 Files 树。新增树行单测与 session UI 断言（根目录与嵌套未跟踪目录都可见，且不产生空名称行）。
 
+### 139. 并行工具调用时第二个权限弹窗被丢弃并报错
+- **症状**：诊断面板的 client faults 出现 `dismissed a second dialog: 允许调用工具 subagent_launch？...`，并带上完整的 `pi-rune:permission:v1` JSON；并行触发的第二个权限请求（如多个 subagent_launch）被自动取消，对应工具失败。
+- **原因**：`apply_ui` 同时只允许一个 `state.dialog`，第二个 extension UI 请求直接 `defer_cancel` 并记一条 fault，导致 pi 侧扩展拿到 cancelled。
+- **修复**：`State` 与 `SessionState`/`SessionRuntime` 增加 `pending_dialogs: VecDeque<Dialog>`；第二个及后续请求入队（上限 8，超出才取消），当前弹窗回答后 `dialog::take_answer` 自动弹出下一个并继续等待；`shutdown` 循环取消当前与队列中的全部请求，项目切换/会话重置/重启清空队列，`defer_cancel_quietly` 同时取消队列。这样并行权限会依次弹出，不再出现 `dismissed a second dialog` 报错。
+- **验证**：单测覆盖第二个弹窗入队且不产生 fault、回答第一个后自动显示第二个、会话销毁时当前与队列全部取消。
+
+### 140. Todo 右侧面板布局美化
+- **问题**：面板标题「待办 0/4」与 tab 重复；进度条过细且 0% 时几乎不可见；输入框/筛选与任务行挤在一起；任务行把正文、状态、编辑、删除全部放同一行，窄面板下正文被挤成多行（中文两行、状态列宽不一）；编辑图标 `✎` 在字体回退下显示成异常符号。
+- **修复**：头部改为「已完成 done/total + 清除已完成」摘要；增加更清晰的 4pt 进度条；输入行统一 32pt 高并加边框；筛选改成带计数的分段控件（全部/未完成/已完成）；任务改为 8pt 圆角卡片，正文占满整行，状态胶囊（带圆点）+ 编辑/删除图标移到第二行右侧，编辑/删除改用 opencode 图标（PENCIL_LINE/CLOSE），完成态用 CHECK 图标，进行中行带 accent 底色/边框；空状态用 CHECKLIST 图标居中提示。
+- **验证**：保留全部既有 `todo-*` key 与交互单测；`--scene todo` 900x720 静帧检查中文窄面板下正文不再被状态列挤压。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 379 个测试，上述守卫都在里面
+cargo test                      # 380 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

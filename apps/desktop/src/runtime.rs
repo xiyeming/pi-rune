@@ -56,6 +56,7 @@ pub struct SessionState {
     pub streaming: bool,
     pub queue: QueueUpdate,
     pub dialog: Option<Dialog>,
+    pub pending_dialogs: std::collections::VecDeque<Dialog>,
     pub pending_cancels: Vec<String>,
     pub faults: Vec<Fault>,
     pub composer: rune::TextEdit,
@@ -95,6 +96,7 @@ impl Default for SessionState {
             streaming: false,
             queue: QueueUpdate::default(),
             dialog: None,
+            pending_dialogs: std::collections::VecDeque::new(),
             pending_cancels: Vec::new(),
             faults: Vec::with_capacity(2),
             composer: rune::TextEdit::default(),
@@ -138,6 +140,7 @@ impl SessionState {
             streaming: std::mem::replace(&mut state.streaming, false),
             queue: std::mem::take(&mut state.queue),
             dialog: state.dialog.take(),
+            pending_dialogs: std::mem::take(&mut state.pending_dialogs),
             pending_cancels: std::mem::take(&mut state.pending_cancels),
             faults: std::mem::take(&mut state.faults),
             composer: std::mem::take(&mut state.composer),
@@ -177,6 +180,7 @@ impl SessionState {
         state.streaming = self.streaming;
         state.queue = self.queue;
         state.dialog = self.dialog;
+        state.pending_dialogs = self.pending_dialogs;
         state.pending_cancels = self.pending_cancels;
         state.faults = self.faults;
         state.composer = self.composer;
