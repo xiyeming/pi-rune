@@ -1149,12 +1149,21 @@
 - **原因**：`git-tabs-scroll` 高度 34pt 放在 40pt 居中 header 中，但 `scroll_xy()` 的子项从视口顶部对齐（y=11），而 24pt 的标签行中心在 y=23，历史按钮中心在 y=28。
 - **修复**：把 `git-tabs-scroll` 视口高度改为 24pt（由 40pt header 的 `center_y()` 居中到 y=16..40），标签行与历史按钮中心对齐；`todo_tab_and_history_fit_in_the_right_panel_header` 增加垂直中心差 ≤1pt 的断言。
 
+### 146. 权限弹窗按工具类型结构化渲染
+- **问题**：`PermissionKind::Tool` 一律把 `input` pretty-print 成原始 JSON；`todowrite` 把整份 todos JSON 铺满弹窗、`subagent_launch` 把整段 task prompt 直接展示；代码块用普通 `.scroll()` 无可见滚动条，首行还被裁切。
+- **修复**：
+  - `permission_face` 的正文改为按工具分派：`todowrite` → 待办摘要卡片（标题「更新待办 · N」、进行中/待处理/已完成计数、状态点/勾选图标、内容、优先级、状态标签、限高 180 滚动）；`subagent` / `subagent_launch` → 工作流标题 + agent 徽标 + label 行（完整 prompt 仅放 tooltip），限高 180 滚动；其他工具 → 顶层参数 key/value 摘要（数组/对象显示 N 项/N 个字段，字符串折叠换行并截断），最多 8 行后显示 `+N 个字段`。
+  - 摘要下方统一提供 `▸ 查看原始 JSON` 折叠开关 + 复制按钮；展开后才调用 `permission_code_block` 显示带语法高亮的完整原始 JSON（`State.permission_raw_open`，每次新弹窗/切换队列重置）。`subagent` 和通用权限不再默认展示原始 JSON。
+  - 原始代码块改用 `session_view::scroller`（`Bar::ScrollView` + `always_visible`）并补顶部 padding，修复首行裁切与滚动条不可见；shell 权限沿用该代码块。
+  - 头部在存在排队权限时显示 `1 / N` 队列计数。
+- **验证**：新增 `--scene permission-todo|permission-subagent|permission-json` 静帧；session 测试覆盖 todowrite 摘要/计数/原始 JSON 折叠展开、subagent 长 prompt 折叠、通用参数摘要与展开，以及既有 shell/file/队列/键盘测试；完整 407 个测试与 clippy 通过。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 404 个测试，上述守卫都在里面
+cargo test                      # 407 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

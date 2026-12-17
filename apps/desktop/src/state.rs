@@ -195,6 +195,8 @@ pub struct State {
     pub streaming: bool,
     pub queue: pi_protocol::event::QueueUpdate,
     pub dialog: Option<Dialog>,
+    /// Whether a structured permission card's raw JSON disclosure is open.
+    pub permission_raw_open: bool,
     /// Dialog requests that arrived while another was open. They are shown one at a time after
     /// the current one is answered, instead of being auto-cancelled (parallel tool calls can ask
     /// for permission at the same time).
@@ -409,6 +411,7 @@ impl Default for State {
             streaming: false,
             queue: pi_protocol::event::QueueUpdate::default(),
             dialog: None,
+            permission_raw_open: false,
             pending_dialogs: std::collections::VecDeque::new(),
             pending_cancels: Vec::new(),
             faults: Vec::with_capacity(2),

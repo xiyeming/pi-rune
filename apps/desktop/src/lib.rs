@@ -193,6 +193,9 @@ pub fn run(dir: Option<PathBuf>) {
         ("dock-select", dock_select_scene),
         ("permission", permission_scene),
         ("permission-file", permission_file_scene),
+        ("permission-todo", permission_todo_scene),
+        ("permission-subagent", permission_subagent_scene),
+        ("permission-json", permission_json_scene),
         ("dock-options", dock_options_scene),
         ("dock-typing", dock_typing_scene),
         ("ask-single", |s| rich_scene(s, "single", false)),
@@ -782,6 +785,66 @@ fn permission_file_scene(state: &mut State) {
     );
     ask(state, serde_json::json!({
         "type":"extension_ui_request","id":"permission-file-demo","method":"select","title":title,
+        "options":["允许一次","本次会话允许","总是允许","拒绝"]
+    }));
+}
+
+/// todowrite permission with a structured todo summary and raw JSON folded away.
+fn permission_todo_scene(state: &mut State) {
+    demo_scene(state);
+    let input = serde_json::to_string_pretty(&serde_json::json!({
+        "todos": [
+            {"id":"1","content":"分析首屏 init/db-init 接口与 WS 推送的数据合并逻辑（前端）","status":"in_progress","priority":"high"},
+            {"id":"2","content":"分析后端 CaffeineCache 缓存重建、股道状态机与列车显示/作业中判定","status":"pending","priority":"high"},
+            {"id":"3","content":"分析脱轨器设备列表来源（配置/临时脱轨器）与试风状态联动","status":"pending","priority":"high"},
+            {"id":"4","content":"汇总冲突点、刷新丢车/丢脱轨器根因与修复方案","status":"pending","priority":"high"}
+        ]
+    })).unwrap_or_default();
+    let title = format!(
+        "允许调用工具 todowrite？\npi-rune:permission:v1\n{}",
+        serde_json::json!({"kind":"tool","tool":"todowrite","workspace":"/home/xiyeming/Projects/JavaProjects/railway","input":input})
+    );
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"permission-todo-demo","method":"select","title":title,
+        "options":["允许一次","本次会话允许","总是允许","拒绝"]
+    }));
+}
+
+/// subagent permission with long task prompts folded into compact summary rows.
+fn permission_subagent_scene(state: &mut State) {
+    demo_scene(state);
+    let input = serde_json::to_string_pretty(&serde_json::json!({
+        "workflow": "parallel",
+        "args": {"tasks": [
+            {"agent":"delegate","label":"前端首屏与WS合并排查","task":"在仓库中只读分析前端首屏加载链路、WS 增量合并逻辑以及刷新后字段丢失原因，并给出精确文件路径与行号，不要修改任何文件。"},
+            {"agent":"delegate","label":"后端状态机与缓存重建排查","task":"在仓库中只读分析后端 CaffeineCache 缓存重建、股道状态机、脱轨器与试风逻辑，并给出精确文件路径与行号，不要修改任何文件。"}
+        ]}
+    })).unwrap_or_default();
+    let title = format!(
+        "允许调用工具 subagent_launch？\npi-rune:permission:v1\n{}",
+        serde_json::json!({"kind":"tool","tool":"subagent_launch","workspace":"/home/xiyeming/Projects/JavaProjects/railway","input":input})
+    );
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"permission-subagent-demo","method":"select","title":title,
+        "options":["允许一次","本次会话允许","总是允许","拒绝"]
+    }));
+}
+
+/// Generic MCP/custom tool permission with key-value parameter summary.
+fn permission_json_scene(state: &mut State) {
+    demo_scene(state);
+    let input = serde_json::to_string_pretty(&serde_json::json!({
+        "url": "https://api.github.com/repos/xiyeming/pi-rune/pulls",
+        "method": "GET",
+        "headers": {"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"},
+        "timeout_ms": 30000
+    })).unwrap_or_default();
+    let title = format!(
+        "允许调用工具 mcp__github__list_pull_requests？\npi-rune:permission:v1\n{}",
+        serde_json::json!({"kind":"tool","tool":"mcp__github__list_pull_requests","workspace":"/home/xiyeming/Projects/ToolsProjects/pi-rune","input":input})
+    );
+    ask(state, serde_json::json!({
+        "type":"extension_ui_request","id":"permission-json-demo","method":"select","title":title,
         "options":["允许一次","本次会话允许","总是允许","拒绝"]
     }));
 }

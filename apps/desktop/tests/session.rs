@@ -847,6 +847,97 @@ fn a_file_permission_shows_path_and_outside_sensitive_flags() {
 }
 
 #[test]
+fn todowrite_permission_shows_a_structured_todo_summary_and_collapsible_raw_json() {
+    let input = serde_json::to_string_pretty(&json!({"todos":[
+        {"id":"1","content":"分析首屏接口与 WS 合并","status":"in_progress","priority":"high"},
+        {"id":"2","content":"分析缓存重建与股道状态机","status":"pending","priority":"high"},
+        {"id":"3","content":"汇总修复方案","status":"completed","priority":"medium"}
+    ]})).unwrap();
+    let title = format!(
+        "允许调用工具 todowrite？\npi-rune:permission:v1\n{}",
+        json!({"kind":"tool","tool":"todowrite","workspace":"/ws","input":input})
+    );
+    let mut state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"perm-todo","method":"select","title":title,
+        "options":["允许一次","本次会话允许","总是允许","拒绝"]
+    }));
+    state.prefs.language = pi_client_desktop::i18n::Language::SimplifiedChinese;
+    let mut rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("更新待办 · 3"), "todo summary header missing: {shown}");
+    assert!(shown.contains("1 进行中") && shown.contains("1 待处理") && shown.contains("1 已完成"), "{shown}");
+    assert!(shown.contains("分析首屏接口与 WS 合并"), "{shown}");
+    assert!(rt.presented("permission-todos").is_some());
+    assert!(rt.presented("permission-raw-toggle").is_some());
+    assert!(rt.presented("permission-code").is_none(), "raw JSON must start folded");
+    assert!(!shown.contains("\"status\": \"in_progress\""), "raw JSON leaked into the body: {shown}");
+    rt.click("permission-raw-toggle");
+    rt.frame(0.0);
+    assert!(rt.presented("permission-code").is_some(), "raw JSON toggle must reveal the code block");
+    assert!(texts(&rt).contains("\"status\": \"in_progress\""), "raw JSON should be available");
+    rt.click("permission-raw-toggle");
+    for _ in 0..4 { rt.frame(0.2); }
+    assert!(rt.presented("permission-code").is_none(), "raw JSON folds back");
+}
+
+#[test]
+fn subagent_permission_folds_long_prompts_into_task_rows() {
+    let long_prompt = "只读分析完整链路并给出精确文件路径和行号，不要修改任何文件。".repeat(12);
+    let input = serde_json::to_string_pretty(&json!({"workflow":"parallel","args":{"tasks":[
+        {"agent":"delegate","label":"前端首屏排查","task":long_prompt},
+        {"agent":"delegate","label":"后端缓存排查","task":"另一项很长的任务描述".repeat(10)}
+    ]}})).unwrap();
+    let title = format!(
+        "允许调用工具 subagent_launch？\npi-rune:permission:v1\n{}",
+        json!({"kind":"tool","tool":"subagent_launch","workspace":"/ws","input":input})
+    );
+    let mut state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"perm-sub","method":"select","title":title,
+        "options":["允许一次","本次会话允许","总是允许","拒绝"]
+    }));
+    state.prefs.language = pi_client_desktop::i18n::Language::SimplifiedChinese;
+    let mut rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("运行工作流 · parallel") && shown.contains("2 子任务"), "{shown}");
+    assert!(shown.contains("前端首屏排查") && shown.contains("后端缓存排查"), "{shown}");
+    assert!(!shown.contains(&long_prompt), "long prompt must be folded into a tooltip");
+    assert!(rt.presented("permission-subagents").is_some());
+    assert!(rt.presented("permission-code").is_none());
+    rt.click("permission-raw-toggle");
+    rt.frame(0.0);
+    assert!(rt.presented("permission-code").is_some());
+}
+
+#[test]
+fn generic_tool_permission_renders_parameter_summary_and_raw_toggle() {
+    let input = serde_json::to_string_pretty(&json!({
+        "url": "https://api.github.com/repos/xiyeming/pi-rune/pulls",
+        "method": "GET",
+        "headers": {"Accept": "application/vnd.github+json"},
+        "timeout_ms": 30000
+    })).unwrap();
+    let title = format!(
+        "允许调用工具 mcp__github__list_pull_requests？\npi-rune:permission:v1\n{}",
+        json!({"kind":"tool","tool":"mcp__github__list_pull_requests","workspace":"/ws","input":input})
+    );
+    let mut state = state_with_dialog(json!({
+        "type":"extension_ui_request","id":"perm-json","method":"select","title":title,
+        "options":["允许一次","本次会话允许","总是允许","拒绝"]
+    }));
+    state.prefs.language = pi_client_desktop::i18n::Language::SimplifiedChinese;
+    let mut rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("https://api.github.com/repos/xiyeming/pi-rune/pulls"), "{shown}");
+    assert!(shown.contains("GET") && shown.contains("30000"), "{shown}");
+    assert!(shown.contains("1 个字段"), "nested object summary missing: {shown}");
+    assert!(rt.presented("permission-params").is_some());
+    assert!(rt.presented("permission-code").is_none());
+    rt.click("permission-raw-toggle");
+    rt.frame(0.0);
+    assert!(rt.presented("permission-code").is_some());
+}
+
+#[test]
 fn an_input_request_still_opens_a_modal() {
     let state = state_with_dialog(json!({
         "type":"extension_ui_request","id":"m-1","method":"input","title":"Name this worktree"

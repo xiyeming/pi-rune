@@ -1084,14 +1084,14 @@ fn permission_code_block(p: &Pal, permission: &PermissionAsk) -> El {
                 ),
         )
         .child(
-            col()
-                .key("permission-code-body")
-                .w_full()
-                .max_h(160.0)
-                .px(10.0)
-                .pb(10.0)
-                .scroll(rune::ScrollSpec { stick_bottom: false })
-                .child(code_el),
+            session_view::scroller::scroller("permission-code-body")
+                .bar(session_view::scroller::Bar::ScrollView)
+                .always_visible()
+                .build::<State>(
+                    p,
+                    col().w_full().max_h(160.0).shrink().min_h(0.0).px(10.0).pt(4.0).pb(10.0),
+                    code_el,
+                ),
         )
 }
 
@@ -1175,6 +1175,474 @@ fn permission_meta(p: &Pal, permission: &PermissionAsk) -> El {
     meta
 }
 
+fn permission_raw_toggle(p: &Pal, state: &State, display: &str) -> El {
+    let open = state.permission_raw_open;
+    let label = crate::i18n::t(if open { "Hide raw JSON" } else { "View raw JSON" });
+    let copy_text = display.to_owned();
+    row()
+        .key("permission-raw-row")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            row()
+                .key("permission-raw-toggle")
+                .role("button")
+                .label(label.clone())
+                .help(label.clone())
+                .h(24.0)
+                .px(4.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .hover(p.hover)
+                .hit()
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    s.permission_raw_open = !s.permission_raw_open;
+                    s.touch_chrome();
+                })
+                .child(text(if open { "▾" } else { "▸" }).font(UI_SMALL).color(p.faint))
+                .child(text(label).font(UI_SMALL).color(p.muted)),
+        )
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("permission-raw-copy")
+                .role("button")
+                .label(crate::i18n::t("Copy"))
+                .help(crate::i18n::t("Copy"))
+                .size(24.0, 24.0)
+                .center()
+                .radius(5.0)
+                .hover(p.hover)
+                .hit()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.copy(copy_text.clone());
+                    s.note_said("Copied", "");
+                })
+                .child(icon(&ic::COPY, 14.0).color(p.icon_muted)),
+        )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermTodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl PermTodoStatus {
+    fn parse(text: &str) -> Self {
+        match text.to_ascii_lowercase().as_str() {
+            "completed" | "complete" | "done" => Self::Completed,
+            "in_progress" | "in-progress" | "active" | "doing" => Self::InProgress,
+            _ => Self::Pending,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::InProgress => "In progress",
+            Self::Completed => "Completed",
+        }
+    }
+}
+
+struct PermTodo {
+    content: String,
+    status: PermTodoStatus,
+    priority: String,
+}
+
+fn parse_permission_todos(detail: &str) -> Option<Vec<PermTodo>> {
+    let value: serde_json::Value = serde_json::from_str(detail).ok()?;
+    let items = value
+        .get("todos")
+        .or_else(|| value.get("items"))
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| value.as_array())?;
+    let mut out = Vec::new();
+    for item in items.iter().take(200) {
+        let content = item
+            .get("content")
+            .or_else(|| item.get("text"))
+            .or_else(|| item.get("title"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if content.is_empty() {
+            continue;
+        }
+        out.push(PermTodo {
+            content,
+            status: PermTodoStatus::parse(item.get("status").and_then(serde_json::Value::as_str).unwrap_or("")),
+            priority: item.get("priority").and_then(serde_json::Value::as_str).unwrap_or("").to_ascii_lowercase(),
+        });
+    }
+    Some(out)
+}
+
+fn permission_todo_block(state: &State, p: &Pal, permission: &PermissionAsk) -> Option<El> {
+    let items = parse_permission_todos(&permission.detail)?;
+    let (_, display) = permission_code(permission);
+    let total = items.len();
+    let inflight = items.iter().filter(|t| t.status == PermTodoStatus::InProgress).count();
+    let done = items.iter().filter(|t| t.status == PermTodoStatus::Completed).count();
+    let pending = total.saturating_sub(inflight + done);
+    let mut counts = Vec::new();
+    if inflight > 0 {
+        counts.push(format!("{inflight} {}", crate::i18n::t("In progress")));
+    }
+    if pending > 0 {
+        counts.push(format!("{pending} {}", crate::i18n::t("Pending")));
+    }
+    if done > 0 {
+        counts.push(format!("{done} {}", crate::i18n::t("Completed")));
+    }
+    let summary = counts.join(" · ");
+    let mut list = col().key("permission-todo-list").w_full().gap(1.0).padding(4.0);
+    if items.is_empty() {
+        list = list.child(
+            text(crate::i18n::t("No todos yet. Ask the agent to plan tasks or add one above."))
+                .font(UI_SMALL)
+                .color(p.faint)
+                .padding(8.0),
+        );
+    }
+    for (index, item) in items.iter().enumerate() {
+        let (color, mark): (Color, El) = match item.status {
+            PermTodoStatus::Completed => (p.success, icon(&ic::CHECK, 12.0).color(p.success)),
+            PermTodoStatus::InProgress => (p.accent, el().size(7.0, 7.0).radius(4.0).fill(p.accent)),
+            PermTodoStatus::Pending => (p.faint, el().size(9.0, 9.0).radius(5.0).border(1.0, p.faint)),
+        };
+        let priority = match item.priority.as_str() {
+            "" => None,
+            "high" => Some(crate::i18n::t("High")),
+            "medium" => Some(crate::i18n::t("Medium")),
+            "low" => Some(crate::i18n::t("Low")),
+            other => Some(other.to_ascii_uppercase()),
+        };
+        let mut row_el = row()
+            .key(format!("permission-todo-{index}"))
+            .w_full()
+            .min_h(28.0)
+            .px(6.0)
+            .py(3.0)
+            .gap(7.0)
+            .center_y()
+            .child(el().size(14.0, 14.0).center().child(mark))
+            .child(
+                text(item.content.clone())
+                    .font(UI)
+                    .color(if item.status == PermTodoStatus::Completed { p.faint } else { p.text })
+                    .wrap()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
+        if let Some(priority) = priority {
+            row_el = row_el.child(
+                text(priority)
+                    .font(LABEL)
+                    .color(if item.priority == "high" { p.warning } else { p.faint }),
+            );
+        }
+        row_el = row_el.child(text(crate::i18n::t(item.status.label())).font(UI_SMALL).color(color).shrink());
+        list = list.child(row_el);
+    }
+    let list_h = (items.len().max(1) as f32 * 32.0).min(180.0);
+    let rows = session_view::scroller::scroller("permission-todo-scroll")
+        .bar(session_view::scroller::Bar::ScrollView)
+        .always_visible()
+        .build::<State>(
+            p,
+            col().w_full().max_h(list_h).shrink().min_h(0.0),
+            list,
+        );
+    let mut out = col()
+        .key("permission-todos")
+        .w_full()
+        .gap(6.0)
+        .child(
+            col()
+                .key("permission-todos-card")
+                .w_full()
+                .radius(6.0)
+                .fill(p.code_bg)
+                .border(1.0, p.border)
+                .child(
+                    row()
+                        .key("permission-todos-head")
+                        .w_full()
+                        .h(28.0)
+                        .pl(10.0)
+                        .pr(10.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!("{} · {total}", crate::i18n::t("Update todos")))
+                                .font(UI_SMALL)
+                                .color(p.muted)
+                                .shrink(),
+                        )
+                        .child(el().grow(1.0))
+                        .children((!summary.is_empty()).then(|| {
+                            text(summary)
+                                .font(UI_SMALL)
+                                .color(p.faint)
+                                .truncate_fade()
+                                .shrink()
+                                .min_w(0.0)
+                        })),
+                )
+                .child(rows),
+        )
+        .child(permission_raw_toggle(p, state, &display));
+    if state.permission_raw_open {
+        out = out.child(permission_code_block(p, permission));
+    }
+    Some(out)
+}
+
+struct PermSubagent {
+    agent: Option<String>,
+    label: String,
+    task: String,
+}
+
+fn first_line_of(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    line.chars().take(160).collect()
+}
+
+fn parse_permission_subagents(detail: &str) -> Option<(Option<String>, Vec<PermSubagent>)> {
+    let value: serde_json::Value = serde_json::from_str(detail).ok()?;
+    let obj = value.as_object()?;
+    let workflow = obj
+        .get("workflow")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let tasks = obj
+        .get("args")
+        .and_then(|args| args.get("tasks"))
+        .or_else(|| obj.get("tasks"))
+        .and_then(serde_json::Value::as_array);
+    let mut out = Vec::new();
+    if let Some(tasks) = tasks {
+        for task in tasks.iter().take(100) {
+            let agent = task
+                .get("agent")
+                .or_else(|| task.get("subagent_type"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let prompt = task.get("task").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+            let label = task
+                .get("label")
+                .or_else(|| task.get("description"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let first = first_line_of(&prompt);
+                    (!first.is_empty()).then_some(first)
+                });
+            if let Some(label) = label {
+                out.push(PermSubagent { agent, label, task: prompt });
+            }
+        }
+    } else {
+        let agent = obj.get("agent").and_then(serde_json::Value::as_str).map(str::to_owned);
+        let prompt = obj.get("task").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+        let label = obj
+            .get("label")
+            .or_else(|| obj.get("description"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let first = first_line_of(&prompt);
+                (!first.is_empty()).then_some(first)
+            });
+        if let Some(label) = label {
+            out.push(PermSubagent { agent, label, task: prompt });
+        }
+    }
+    (!out.is_empty()).then_some((workflow, out))
+}
+
+fn permission_subagent_block(state: &State, p: &Pal, permission: &PermissionAsk) -> Option<El> {
+    let (workflow, tasks) = parse_permission_subagents(&permission.detail)?;
+    let (_, display) = permission_code(permission);
+    let title = match workflow.as_deref() {
+        Some(name) => format!("{} · {name}", crate::i18n::t("Run workflow")),
+        None => crate::i18n::t("Start subagent"),
+    };
+    let mut list = col().key("permission-subagent-list").w_full().gap(1.0).padding(4.0);
+    for (index, task) in tasks.iter().enumerate() {
+        let mut row_el = row()
+            .key(format!("permission-subagent-{index}"))
+            .w_full()
+            .min_h(30.0)
+            .px(6.0)
+            .py(3.0)
+            .gap(6.0)
+            .center_y();
+        if let Some(agent) = task.agent.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            let name = opencode_kit::model::capitalize(agent);
+            row_el = row_el.child(session_view::popover::badge(p, &name).key("agent"));
+        }
+        let tip = if task.task.trim().is_empty() { task.label.clone() } else { task.task.clone() };
+        row_el = row_el.child(
+            text(task.label.clone())
+                .font(UI)
+                .color(p.text)
+                .truncate_fade()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .help(tip),
+        );
+        list = list.child(row_el);
+    }
+    let list_h = (tasks.len().max(1) as f32 * 34.0).min(180.0);
+    let rows = session_view::scroller::scroller("permission-subagent-scroll")
+        .bar(session_view::scroller::Bar::ScrollView)
+        .always_visible()
+        .build::<State>(
+            p,
+            col().w_full().max_h(list_h).shrink().min_h(0.0),
+            list,
+        );
+    let count_label = format!("{} {}", tasks.len(), crate::i18n::t("Subtasks"));
+    let mut out = col()
+        .key("permission-subagents")
+        .w_full()
+        .gap(6.0)
+        .child(
+            col()
+                .key("permission-subagents-card")
+                .w_full()
+                .radius(6.0)
+                .fill(p.code_bg)
+                .border(1.0, p.border)
+                .child(
+                    row()
+                        .key("permission-subagents-head")
+                        .w_full()
+                        .h(28.0)
+                        .pl(10.0)
+                        .pr(10.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(title).font(UI_SMALL).color(p.muted).shrink())
+                        .child(el().grow(1.0))
+                        .child(text(count_label).font(UI_SMALL).color(p.faint).shrink()),
+                )
+                .child(rows),
+        )
+        .child(permission_raw_toggle(p, state, &display));
+    if state.permission_raw_open {
+        out = out.child(permission_code_block(p, permission));
+    }
+    Some(out)
+}
+
+fn compact_value_summary(value: &serde_json::Value) -> (String, String, Color) {
+    // (shown, help/full, color)
+    match value {
+        serde_json::Value::Null => ("null".into(), "null".into(), crate::view::palette().faint),
+        serde_json::Value::Bool(b) => (b.to_string(), b.to_string(), crate::view::palette().text),
+        serde_json::Value::Number(n) => (n.to_string(), n.to_string(), crate::view::palette().text),
+        serde_json::Value::String(s) => {
+            let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let shown: String = collapsed.chars().take(160).collect();
+            let help: String = s.chars().take(2000).collect();
+            (shown, help, crate::view::palette().text)
+        }
+        serde_json::Value::Array(items) => {
+            let summary = format!("[{} {}]", items.len(), crate::i18n::t("items"));
+            let help = serde_json::to_string(items).unwrap_or_default();
+            (summary, help, crate::view::palette().muted)
+        }
+        serde_json::Value::Object(obj) => {
+            let summary = format!("{} {}", obj.len(), crate::i18n::t("fields"));
+            let help = serde_json::to_string(obj).unwrap_or_default();
+            (summary, help, crate::view::palette().muted)
+        }
+    }
+}
+
+fn permission_json_summary(state: &State, p: &Pal, permission: &PermissionAsk) -> Option<El> {
+    let value: serde_json::Value = serde_json::from_str(&permission.detail).ok()?;
+    let obj = value.as_object()?;
+    let (_, display) = permission_code(permission);
+    let total = obj.len();
+    let mut card = col()
+        .key("permission-params")
+        .w_full()
+        .radius(6.0)
+        .fill(p.code_bg)
+        .border(1.0, p.border)
+        .padding(8.0)
+        .gap(5.0);
+    if total == 0 {
+        card = card.child(text(crate::i18n::t("Parameters")).font(UI_SMALL).color(p.faint));
+    }
+    for (index, (key, value)) in obj.iter().take(8).enumerate() {
+        let (shown, help, color) = compact_value_summary(value);
+        card = card.child(
+            row()
+                .key(format!("permission-param-{index}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(key.clone())
+                        .font(CODE)
+                        .color(p.muted)
+                        .max_w(120.0)
+                        .truncate_fade()
+                        .shrink(),
+                )
+                .child(
+                    text(shown)
+                        .font(CODE)
+                        .color(color)
+                        .truncate_fade()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .help(help),
+                ),
+        );
+    }
+    if total > 8 {
+        card = card.child(
+            text(format!("+{} {}", total - 8, crate::i18n::t("fields")))
+                .font(UI_SMALL)
+                .color(p.faint),
+        );
+    }
+    let mut out = col().key("permission-json-summary").w_full().gap(6.0).child(card).child(permission_raw_toggle(p, state, &display));
+    if state.permission_raw_open {
+        out = out.child(permission_code_block(p, permission));
+    }
+    Some(out)
+}
+
+fn permission_tool_detail(state: &State, p: &Pal, permission: &PermissionAsk) -> Option<El> {
+    match permission.tool.as_str() {
+        "todowrite" => permission_todo_block(state, p, permission),
+        "subagent" | "subagent_launch" => permission_subagent_block(state, p, permission),
+        _ => permission_json_summary(state, p, permission),
+    }
+}
+
 fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
     let title_font = rune::TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04);
     let hint_font = rune::TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
@@ -1207,6 +1675,19 @@ fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
                 .color(p.text)
                 .shrink(),
         );
+    let queued = state.pending_dialogs.len();
+    let header = if queued > 0 {
+        header
+            .child(spacer())
+            .child(
+                text(format!("1 / {}", queued + 1))
+                    .key("permission-queue-count")
+                    .font(LABEL)
+                    .color(p.muted),
+            )
+    } else {
+        header
+    };
     let mut body = col()
         .key("permission-body")
         .w_full()
@@ -1229,7 +1710,12 @@ fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
     if permission.kind == PermissionKind::File {
         body = body.child(col().w_full().pt(4.0).child(permission_file_block(p, permission)));
     } else if !permission.detail.is_empty() {
-        body = body.child(col().w_full().pt(4.0).child(permission_code_block(p, permission)));
+        let detail = if permission.kind == PermissionKind::Tool {
+            permission_tool_detail(state, p, permission).unwrap_or_else(|| permission_code_block(p, permission))
+        } else {
+            permission_code_block(p, permission)
+        };
+        body = body.child(col().w_full().pt(4.0).child(detail));
     }
     body = body.child(permission_meta(p, permission));
 
@@ -1445,6 +1931,7 @@ pub fn take_answer(state: &mut State, answer: Answer) -> Option<(String, Reply)>
         && let Some(next) = state.pending_dialogs.pop_front()
     {
         state.dialog = Some(next);
+        state.permission_raw_open = false;
         state.menu_index = 0;
     }
     Some((dialog.request.id.clone(), reply))

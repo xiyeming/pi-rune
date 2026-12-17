@@ -1168,6 +1168,7 @@ fn apply_ui(state: &mut State, request: UiRequest) -> bool {
         return true;
     }
     state.dialog = Some(dialog);
+    state.permission_raw_open = false;
     state.menu_index = 0;
     state.touch_chrome();
     true
