@@ -370,6 +370,42 @@ pub fn stop(state: &mut State, run_id: u64) {
     state.touch_chrome();
 }
 
+pub fn restart(state: &mut State, run_id: u64) {
+    let Some((task_id, label)) = state
+        .tasks
+        .runs
+        .iter()
+        .find(|r| r.run_id == run_id && !r.done.load(Ordering::Relaxed))
+        .map(|r| (r.id.clone(), r.label.clone()))
+    else {
+        return;
+    };
+    let Some(task) = state
+        .tasks
+        .all
+        .iter()
+        .find(|t| t.id == task_id || t.label == label)
+        .cloned()
+    else {
+        state.note_fault(format!("No definition found for: {label}"), None);
+        return;
+    };
+    if let Some(run) = state.tasks.runs.iter().find(|r| r.run_id == run_id)
+        && let Some(mut child) = run.child.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        let pid = child.id();
+        std::thread::spawn(move || {
+            kill_tree(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    }
+    state.tasks.runs.retain(|r| r.run_id != run_id);
+    spawn_task(state, &task, false);
+    state.note_said("Task restarted", label);
+    state.touch_chrome();
+}
+
 pub fn request_stop_all(state: &mut State) {
     let active = state.tasks.runs.iter().filter(|r| !r.done.load(Ordering::Relaxed)).count();
     if active == 0 {
@@ -783,6 +819,30 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
         let run_id = run.run_id;
         let label = run.label.clone();
         let tip = format!("{label}\n{last}");
+        let mut actions = row()
+            .key(format!("active-run-actions-{run_id}"))
+            .gap(2.0)
+            .center_y()
+            .shrink();
+        if !done {
+            actions = actions.child(
+                row()
+                    .key(format!("active-run-restart-{run_id}"))
+                    .role("button")
+                    .label(crate::i18n::t("Restart task"))
+                    .help(crate::i18n::t("Restart task"))
+                    .w(22.0)
+                    .h(22.0)
+                    .justify_center()
+                    .center_y()
+                    .shrink()
+                    .radius(5.0)
+                    .hover(p.accent.alpha(0.14))
+                    .hit()
+                    .on_press(move |s: &mut State| restart(s, run_id))
+                    .child(text("↻").font(LABEL).color(p.accent)),
+            );
+        }
         let action = if !done {
             row()
                 .key(format!("active-run-stop-{run_id}"))
@@ -819,6 +879,7 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                 })
                 .child(text("×").font(UI).color(p.faint))
         };
+        actions = actions.child(action);
         list = list.child(
             row()
                 .key(format!("active-run-{run_id}"))
@@ -856,7 +917,7 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                                 .truncate_fade(),
                         ),
                 )
-                .child(action),
+                .child(actions),
         );
     }
     col_el.child(list)
@@ -1550,9 +1611,14 @@ mod tests {
         state.tasks.all.push(task.clone());
         run(&mut state, &task);
         let first_id = state.tasks.runs[0].run_id;
+        restart(&mut state, first_id);
+        assert_eq!(state.tasks.runs.len(), 1, "single restart replaces its run");
+        assert_ne!(state.tasks.runs[0].run_id, first_id);
+        let single_restarted = state.tasks.runs[0].run_id;
         restart_all(&mut state);
         assert_eq!(state.tasks.runs.len(), 1, "restart replaces the running task");
         assert_ne!(state.tasks.runs[0].run_id, first_id);
+        assert_ne!(state.tasks.runs[0].run_id, single_restarted);
         let done = state.tasks.runs[0].done.clone();
         stop_all(&mut state);
         let deadline = Instant::now() + Duration::from_secs(5);

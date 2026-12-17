@@ -712,6 +712,7 @@ fn many_running_tasks_stay_inside_the_active_runs_strip() {
             format!("active-run-{i}"),
             format!("active-run-label-{i}"),
             format!("active-run-last-{i}"),
+            format!("active-run-restart-{i}"),
             format!("active-run-stop-{i}"),
         ] {
             let (rect, _) = rt.presented(&key).unwrap_or_else(|| panic!("missing {key}"));

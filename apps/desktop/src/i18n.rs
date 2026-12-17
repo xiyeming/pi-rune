@@ -346,6 +346,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Expand running tasks", "展开"),
     ("Stop all", "全部停止"),
     ("Restart all", "全部重启"),
+    ("Restart task", "重启任务"),
+    ("Task restarted", "任务已重启"),
     ("Stop all running tasks?", "停止全部正在运行的任务？"),
     ("Restart all running tasks?", "重启全部正在运行的任务？"),
     ("All running tasks and their child processes will be terminated.", "所有正在运行的任务及其子进程都将被终止。"),
