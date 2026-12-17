@@ -1251,7 +1251,6 @@ impl PermTodoStatus {
 struct PermTodo {
     content: String,
     status: PermTodoStatus,
-    priority: String,
 }
 
 fn parse_permission_todos(detail: &str) -> Option<Vec<PermTodo>> {
@@ -1277,7 +1276,6 @@ fn parse_permission_todos(detail: &str) -> Option<Vec<PermTodo>> {
         out.push(PermTodo {
             content,
             status: PermTodoStatus::parse(item.get("status").and_then(serde_json::Value::as_str).unwrap_or("")),
-            priority: item.get("priority").and_then(serde_json::Value::as_str).unwrap_or("").to_ascii_lowercase(),
         });
     }
     Some(out)
@@ -1316,13 +1314,6 @@ fn permission_todo_block(state: &State, p: &Pal, permission: &PermissionAsk) -> 
             PermTodoStatus::InProgress => (p.accent, el().size(7.0, 7.0).radius(4.0).fill(p.accent)),
             PermTodoStatus::Pending => (p.faint, el().size(9.0, 9.0).radius(5.0).border(1.0, p.faint)),
         };
-        let priority = match item.priority.as_str() {
-            "" => None,
-            "high" => Some(crate::i18n::t("High")),
-            "medium" => Some(crate::i18n::t("Medium")),
-            "low" => Some(crate::i18n::t("Low")),
-            other => Some(other.to_ascii_uppercase()),
-        };
         let mut row_el = row()
             .key(format!("permission-todo-{index}"))
             .w_full()
@@ -1341,13 +1332,6 @@ fn permission_todo_block(state: &State, p: &Pal, permission: &PermissionAsk) -> 
                     .shrink()
                     .min_w(0.0),
             );
-        if let Some(priority) = priority {
-            row_el = row_el.child(
-                text(priority)
-                    .font(LABEL)
-                    .color(if item.priority == "high" { p.warning } else { p.faint }),
-            );
-        }
         row_el = row_el.child(text(crate::i18n::t(item.status.label())).font(UI_SMALL).color(color).shrink());
         list = list.child(row_el);
     }

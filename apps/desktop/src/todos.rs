@@ -707,13 +707,6 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
             let id_status = id.clone();
             let id_edit = id.clone();
             let status_tip = format!("{}: {}", crate::i18n::t("Status"), crate::i18n::t(item.status.label()));
-            let priority = match item.priority.as_str() {
-                "high" => Some((crate::i18n::t("High"), p.warning)),
-                "medium" => Some((crate::i18n::t("Medium"), p.faint)),
-                "low" => Some((crate::i18n::t("Low"), p.faint)),
-                "" => None,
-                other => Some((other.to_ascii_uppercase(), p.faint)),
-            };
             let mut meta = row()
                 .key(format!("todo-meta-{}", id))
                 .w_full()
@@ -749,9 +742,6 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
                                 .color(status_color),
                         ),
                 );
-            if let Some((label, color)) = priority {
-                meta = meta.child(text(label).font(LABEL).color(color));
-            }
             meta = meta
                 .child(el().grow(1.0))
                 .child(
