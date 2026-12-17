@@ -1688,10 +1688,11 @@ fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
     } else {
         header
     };
+    // Body starts on the same left edge as the warning icon (the card's 16 pt inset); the title
+    // sits beside the icon, but the content column is flush left with it.
     let mut body = col()
         .key("permission-body")
         .w_full()
-        .pl(28.0)
         .gap(4.0)
         .child(
             text(context)

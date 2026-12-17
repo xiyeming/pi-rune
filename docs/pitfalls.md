@@ -1158,6 +1158,11 @@
   - 头部在存在排队权限时显示 `1 / N` 队列计数。
 - **验证**：新增 `--scene permission-todo|permission-subagent|permission-json` 静帧；session 测试覆盖 todowrite 摘要/计数/原始 JSON 折叠展开、subagent 长 prompt 折叠、通用参数摘要与展开，以及既有 shell/file/队列/键盘测试；完整 407 个测试与 clippy 通过。
 
+### 147. 权限弹窗内容与图标左对齐、Todo 面板扁平化统一风格
+- **权限弹窗**：`permission-body` 原先 `.pl(28.0)` 为对齐标题而缩进，导致正文整体比左侧警告图标右移一列；现移除缩进，`permission-body` 与 header 图标左缘都落在卡片 `px(16)` 的同一条左对齐线上（标题仍在图标右侧）。
+- **Todo 面板**：此前每个待办使用 8pt 圆角卡片 + 亮色 border + 方形 checkbox + 填充状态胶囊，在右侧扁平列表中显得过重且与整体风格不协调。改为与权限弹窗待办列表一致的扁平行：去掉每行边框和卡片底色，默认透明、hover 轻底色、仅「进行中」行有低透明度 accent 底；状态标记改为勾选图标（已完成）/ accent 圆点（进行中）/ 细环（待处理），状态改为无填充小圆点+文字，优先级（高/中/低）以 muted/warning 文本显示；正文与元信息分两行，编辑/删除图标保持轻量，列表间距 1pt。
+- **验证**：`--scene todo` 与 `--scene permission-todo` 静帧复查；既有 Todo 交互、权限键盘/布局测试全部通过，完整 407 测试与 clippy 通过。
+
 ---
 
 ## 复查入口

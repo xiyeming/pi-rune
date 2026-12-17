@@ -615,7 +615,7 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
                 ),
         );
     }
-    let mut list = col().key("todo-items").w_full().gap(6.0);
+    let mut list = col().key("todo-items").w_full().gap(1.0);
     for item in visible {
         let id = item.id.clone();
         let completed = item.status == TodoStatus::Completed;
@@ -625,20 +625,26 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
             TodoStatus::InProgress => p.accent,
             TodoStatus::Pending => p.muted,
         };
+        let editing = state
+            .git_panel
+            .todo_editing
+            .as_ref()
+            .is_some_and(|(editing_id, _)| editing_id == &id);
         let mut row_el = row()
             .key(format!("todo-item-{}", id))
             .w_full()
             .gap(8.0)
             .items_start()
-            .pt(8.0)
-            .pb(8.0)
-            .pl(8.0)
-            .pr(5.0)
-            .radius(8.0)
-            .fill(if in_progress { p.accent.alpha(0.10) } else { p.layer1.alpha(0.34) })
-            .border(1.0, if in_progress { p.accent.alpha(0.28) } else { p.border.alpha(0.45) });
+            .pt(7.0)
+            .pb(7.0)
+            .pl(6.0)
+            .pr(3.0)
+            .radius(6.0)
+            .fill(if in_progress { p.accent.alpha(0.08) } else { rune::Color::TRANSPARENT })
+            .hover(p.hover.alpha(0.35));
 
-        // Checkbox: ring + check/dot, all states share a 22 pt hit target.
+        // Checkbox: the same flat mark language as the permission todo list — check for done,
+        // accent dot for active, faint ring for pending — inside a 22 pt hit target.
         let id_check = id.clone();
         let check_label = if completed { crate::i18n::t("Uncomplete") } else { crate::i18n::t("Complete") };
         let mut check = row()
@@ -649,26 +655,8 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
             .w(22.0)
             .h(22.0)
             .shrink()
-            .mt(1.0)
-            .radius(6.0)
             .center()
-            .border(
-                1.0,
-                if completed {
-                    p.success.alpha(0.45)
-                } else if in_progress {
-                    p.accent.alpha(0.55)
-                } else {
-                    p.border
-                },
-            )
-            .fill(if completed {
-                p.success.alpha(0.14)
-            } else if in_progress {
-                p.accent.alpha(0.15)
-            } else {
-                rune::Color::TRANSPARENT
-            })
+            .radius(5.0)
             .hover(p.hover)
             .hit()
             .on_press(move |s: &mut State, _tx: &mut Tx| {
@@ -680,18 +668,15 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
                     }),
                 );
             });
-        if completed {
-            check = check.child(rune::icon(&rune_theme_opencode::icons::CHECK, 13.0).color(p.success));
-        } else if in_progress {
-            check = check.child(el().size(7.0, 7.0).radius(4.0).fill(p.accent));
-        }
+        check = match item.status {
+            TodoStatus::Completed => check.child(rune::icon(&rune_theme_opencode::icons::CHECK, 13.0).color(p.success)),
+            TodoStatus::InProgress => check.child(el().size(7.0, 7.0).radius(4.0).fill(p.accent)),
+            TodoStatus::Pending => check.child(el().size(10.0, 10.0).radius(5.0).border(1.25, p.faint)),
+        };
         row_el = row_el.child(check);
 
         if let Some((_, edit)) = state.git_panel.todo_editing.as_ref().filter(|(editing_id, _)| editing_id == &id) {
-            let field = opencode_ui::style::field(
-                state.git_panel.todo_editing.as_ref().map(|(_, e)| e).unwrap_or(edit),
-                UI,
-            )
+            let field = opencode_ui::style::field(edit, UI)
             .key(format!("todo-edit-input-{}", id))
             .label(crate::i18n::t("Todo text"))
             .grow(1.0)
@@ -722,7 +707,14 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
             let id_status = id.clone();
             let id_edit = id.clone();
             let status_tip = format!("{}: {}", crate::i18n::t("Status"), crate::i18n::t(item.status.label()));
-            let meta = row()
+            let priority = match item.priority.as_str() {
+                "high" => Some((crate::i18n::t("High"), p.warning)),
+                "medium" => Some((crate::i18n::t("Medium"), p.faint)),
+                "low" => Some((crate::i18n::t("Low"), p.faint)),
+                "" => None,
+                other => Some((other.to_ascii_uppercase(), p.faint)),
+            };
+            let mut meta = row()
                 .key(format!("todo-meta-{}", id))
                 .w_full()
                 .gap(6.0)
@@ -734,11 +726,10 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
                         .label(status_tip.clone())
                         .help(status_tip)
                         .h(20.0)
-                        .px(6.0)
+                        .px(3.0)
                         .gap(4.0)
                         .center_y()
                         .radius(4.0)
-                        .fill(status_color.alpha(if item.status == TodoStatus::Pending { 0.10 } else { 0.14 }))
                         .hover(p.hover)
                         .hit()
                         .on_press(move |s: &mut State, _tx: &mut Tx| {
@@ -757,7 +748,11 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
                                 .font(UI_SMALL)
                                 .color(status_color),
                         ),
-                )
+                );
+            if let Some((label, color)) = priority {
+                meta = meta.child(text(label).font(LABEL).color(color));
+            }
+            meta = meta
                 .child(el().grow(1.0))
                 .child(
                     row()
@@ -809,18 +804,18 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
-                    .gap(6.0)
+                    .gap(3.0)
                     .child(
                         text(item.content.clone())
                             .font(if in_progress { UI_MED } else { UI })
-                            .color(if completed { p.faint } else if in_progress { p.text } else { p.muted })
+                            .color(if completed { p.faint } else { p.text })
                             .w_full()
                             .wrap(),
                     )
                     .child(meta),
             );
         }
-        if state.git_panel.todo_editing.as_ref().is_some_and(|(editing_id, _)| editing_id == &id) {
+        if editing {
             let id_delete = id.clone();
             row_el = row_el.child(
                 row()
