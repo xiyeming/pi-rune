@@ -686,7 +686,9 @@ fn many_running_tasks_stay_inside_the_active_runs_strip() {
     let mut rt = runtime(state);
     let (strip, _) = rt.presented("tasks-active-runs").expect("active runs strip");
     let (scroll, _) = rt.presented("tasks-scroll").expect("task list");
-    assert!(strip[3] <= 244.5, "active runs strip is {} tall", strip[3]);
+    assert!(strip[3] <= 264.5, "active runs strip is {} tall", strip[3]);
+    assert!(rt.presented("tasks-stop-all").is_some(), "stop all action missing");
+    assert!(rt.presented("tasks-restart-all").is_some(), "restart all action missing");
     assert!(
         strip[1] + strip[3] <= scroll[1] + 0.5,
         "active strip bottom {} overlaps task list top {}",
@@ -699,7 +701,7 @@ fn many_running_tasks_stay_inside_the_active_runs_strip() {
     }
     assert!(rt.presented("tasks-active-list").is_none(), "collapsed strip hides rows");
     let (collapsed, _) = rt.presented("tasks-active-runs").expect("collapsed strip");
-    assert!(collapsed[3] <= 30.5, "collapsed strip is {} tall", collapsed[3]);
+    assert!(collapsed[3] <= 34.5, "collapsed strip is {} tall", collapsed[3]);
     rt.click("tasks-active-toggle");
     for f in 12..24 {
         rt.frame(f as f64 * 0.05);

@@ -113,6 +113,10 @@ pub enum ConfirmAction {
     PluginUninstall { id: String, dir: std::path::PathBuf },
     /// Terminate the running task's child process.
     StopTask(u64),
+    /// Terminate every running task and its children.
+    StopAllTasks,
+    /// Stop and re-run every running task.
+    RestartAllTasks,
     GitDeleteBranch(String),
     GitForceDeleteBranch(String),
     GitDeleteTag(String),

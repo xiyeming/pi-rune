@@ -166,6 +166,10 @@ fn quote(arg: &str) -> String {
 }
 
 pub fn run(state: &mut State, task: &Task) {
+    spawn_task(state, task, true);
+}
+
+fn spawn_task(state: &mut State, task: &Task, announce: bool) {
     let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) else { return };
     let workdir = tasks::resolve_cwd(&root, task.cwd.as_deref());
     if !workdir.is_dir() {
@@ -263,7 +267,9 @@ pub fn run(state: &mut State, task: &Task) {
                 done,
                 ok,
             });
-            state.note_said("Task started", task.label.clone());
+            if announce {
+                state.note_said("Task started", task.label.clone());
+            }
         }
         Err(err) => state.note_fault(format!("spawn: {err}"), None),
     }
@@ -360,6 +366,124 @@ pub fn stop(state: &mut State, run_id: u64) {
             done.store(true, Ordering::Relaxed);
         }
         state.note_said("Task stopped", label);
+    }
+    state.touch_chrome();
+}
+
+pub fn request_stop_all(state: &mut State) {
+    let active = state.tasks.runs.iter().filter(|r| !r.done.load(Ordering::Relaxed)).count();
+    if active == 0 {
+        return;
+    }
+    state.confirm = Some(crate::state::Confirm {
+        title: "Stop all running tasks?".to_owned(),
+        subject: format!("{active} {}", crate::i18n::t("running tasks")),
+        detail: String::new(),
+        note: "All running tasks and their child processes will be terminated.".to_owned(),
+        ok: "Stop all".to_owned(),
+        danger: true,
+        action: crate::state::ConfirmAction::StopAllTasks,
+    });
+    state.touch_chrome();
+}
+
+pub fn stop_all(state: &mut State) {
+    let mut stopped = 0usize;
+    for run in state.tasks.runs.iter() {
+        if run.done.load(Ordering::Relaxed) {
+            continue;
+        }
+        let child = run.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = child {
+            let pid = child.id();
+            let (ok, done) = (run.ok.clone(), run.done.clone());
+            std::thread::spawn(move || {
+                kill_tree(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                ok.store(false, Ordering::Relaxed);
+                done.store(true, Ordering::Relaxed);
+            });
+        } else {
+            run.ok.store(false, Ordering::Relaxed);
+            run.done.store(true, Ordering::Relaxed);
+        }
+        stopped += 1;
+    }
+    if stopped > 0 {
+        state.note_said("Stopped all tasks", format!("{stopped}"));
+    }
+    state.touch_chrome();
+}
+
+pub fn request_restart_all(state: &mut State) {
+    let active = state.tasks.runs.iter().filter(|r| !r.done.load(Ordering::Relaxed)).count();
+    if active == 0 {
+        return;
+    }
+    state.confirm = Some(crate::state::Confirm {
+        title: "Restart all running tasks?".to_owned(),
+        subject: format!("{active} {}", crate::i18n::t("running tasks")),
+        detail: String::new(),
+        note: "All running tasks will be stopped and started again.".to_owned(),
+        ok: "Restart all".to_owned(),
+        danger: true,
+        action: crate::state::ConfirmAction::RestartAllTasks,
+    });
+    state.touch_chrome();
+}
+
+pub fn restart_all(state: &mut State) {
+    let active: Vec<(String, String)> = state
+        .tasks
+        .runs
+        .iter()
+        .filter(|r| !r.done.load(Ordering::Relaxed))
+        .map(|r| (r.id.clone(), r.label.clone()))
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let mut defs: Vec<Task> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut missing = Vec::new();
+    for (id, label) in &active {
+        match state.tasks.all.iter().find(|t| &t.id == id || &t.label == label) {
+            Some(task) if seen.insert(task.id.clone()) => defs.push(task.clone()),
+            Some(_) => {}
+            None => missing.push(label.clone()),
+        }
+    }
+    for run in state.tasks.runs.iter() {
+        if run.done.load(Ordering::Relaxed) {
+            continue;
+        }
+        if let Some(mut child) = run.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let pid = child.id();
+            std::thread::spawn(move || {
+                kill_tree(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+    }
+    let active_ids: std::collections::HashSet<u64> = state
+        .tasks
+        .runs
+        .iter()
+        .filter(|r| !r.done.load(Ordering::Relaxed))
+        .map(|r| r.run_id)
+        .collect();
+    state.tasks.runs.retain(|r| !active_ids.contains(&r.run_id));
+    let restarted = defs.len();
+    for task in &defs {
+        spawn_task(state, task, false);
+    }
+    if restarted > 0 {
+        state.note_said("Restarted all tasks", format!("{restarted}"));
+    }
+    if !missing.is_empty() {
+        state.note_fault(format!("No definition found for: {}", missing.join(", ")), None);
     }
     state.touch_chrome();
 }
@@ -533,60 +657,98 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
     } else {
         shown_rows as f32 * 38.0 + shown_rows.saturating_sub(1) as f32 * 2.0 + 8.0
     };
+    let actions_h = if !collapsed && !state.tasks.runs.is_empty() { 26.0 } else { 0.0 };
     let mut col_el = col()
         .key("tasks-active-runs")
         .w_full()
         .shrink()
         .min_h(0.0)
-        .max_h(26.0 + list_h + 2.0)
+        .max_h(30.0 + actions_h + list_h + 2.0)
         .radius(6.0)
         .clip_rounded(6.0)
         .fill(p.layer1.alpha(0.5))
         .border(1.0, p.border);
-    let toggle_label = crate::i18n::t(if collapsed { "Expand" } else { "Collapse" });
+    let toggle_key = if collapsed { "Expand running tasks" } else { "Collapse running tasks" };
     col_el = col_el.child(
-        row().key("tasks-active-head").w_full().h(26.0).px(6.0).gap(4.0).center_y()
+        row().key("tasks-active-head").w_full().h(30.0).px(6.0).gap(4.0).center_y()
             .child(
                 row()
                     .key("tasks-active-toggle")
                     .role("button")
-                    .label(format!("{} ({active_count}) — {toggle_label}", crate::i18n::t("Running tasks")))
-                    .help(toggle_label)
-                    .h(22.0)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .px(2.0)
-                    .center_y()
+                    .label(crate::i18n::t(toggle_key))
+                    .help(crate::i18n::t(toggle_key))
+                    .h(24.0)
+                    .px(6.0)
                     .gap(4.0)
-                    .radius(4.0)
+                    .center_y()
+                    .radius(5.0)
+                    .fill(p.layer2.alpha(0.55))
+                    .border(1.0, p.border)
                     .hover(p.hover)
                     .hit()
                     .on_press(|s: &mut State| {
                         s.tasks.runs_collapsed = !s.tasks.runs_collapsed;
                         s.touch_chrome();
                     })
-                    .child(text(if collapsed { "▸" } else { "▾" }).font(LABEL).color(p.faint).shrink())
-                    .child(
-                        text(format!("{} ({active_count})", crate::i18n::t("Running tasks")))
-                            .font(LABEL)
-                            .color(p.muted)
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate_fade(),
-                    ),
+                    .child(rune::icon(
+                        if collapsed {
+                            &rune_theme_opencode::icons::CHEVRON_RIGHT
+                        } else {
+                            &rune_theme_opencode::icons::CHEVRON_DOWN
+                        },
+                        14.0,
+                    ).color(p.text))
+                    .child(text(crate::i18n::t(toggle_key)).font(LABEL).color(p.text)),
             )
             .child(
-                text(crate::i18n::t("Clear finished")).font(LABEL).color(p.muted).px(6.0).radius(4.0).hover(p.hover).hit().shrink()
+                text(format!("{} ({active_count})", crate::i18n::t("Running tasks")))
+                    .font(LABEL)
+                    .color(p.muted)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate_fade(),
+            )
+    );
+    if collapsed {
+        return col_el;
+    }
+    {
+        let action = |key: &'static str, label: &'static str, glyph: &'static str, color: rune::Color, press: fn(&mut State)| {
+            row()
+                .key(key)
+                .role("button")
+                .label(crate::i18n::t(label))
+                .help(crate::i18n::t(label))
+                .h(22.0)
+                .px(6.0)
+                .gap(3.0)
+                .center_y()
+                .radius(5.0)
+                .fill(p.layer2.alpha(0.45))
+                .border(1.0, p.border)
+                .hover(p.hover)
+                .hit()
+                .on_press(move |s: &mut State| press(s))
+                .child(text(glyph).font(LABEL).color(color))
+                .child(text(crate::i18n::t(label)).font(LABEL).color(color))
+        };
+        let mut actions_row = row().key("tasks-active-actions").w_full().h(26.0).px(4.0).gap(4.0).center_y();
+        if active_count > 0 {
+            actions_row = actions_row
+                .child(action("tasks-stop-all", "Stop all", "■", p.danger, request_stop_all))
+                .child(action("tasks-restart-all", "Restart all", "↻", p.accent, request_restart_all));
+        }
+        actions_row = actions_row
+            .child(el().grow(1.0))
+            .child(
+                text(crate::i18n::t("Clear")).role("button").label(crate::i18n::t("Clear finished")).help(crate::i18n::t("Clear finished")).font(LABEL).color(p.muted).px(5.0).h(22.0).center_y().radius(5.0).hover(p.hover).hit().shrink()
                     .on_press(|s: &mut State| {
                         s.tasks.runs.retain(|r| !r.done.load(Ordering::Relaxed));
                         s.touch_chrome();
                     }),
-            ),
-    );
-    if collapsed {
-        return col_el;
+            );
+        col_el = col_el.child(actions_row);
     }
     // The list carries its own bounded height so rows scroll inside the strip instead of
     // painting over the task list below when several tasks run at once.
@@ -1366,6 +1528,38 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(done.load(Ordering::Relaxed), "stopped task never reported done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_all_and_restart_all_manage_the_running_set() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-task-bulk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = State::default();
+        state.cwd = Some(dir.display().to_string());
+        let task = Task {
+            id: "custom:sleep".into(),
+            label: "sleep".into(),
+            command: if cfg!(windows) { "ping" } else { "sleep" }.into(),
+            args: if cfg!(windows) { vec!["-n".into(), "30".into()] } else { vec!["30".into()] },
+            cwd: None,
+            env: Default::default(),
+            source: tasks::TaskSource::Custom,
+        };
+        state.tasks.all.push(task.clone());
+        run(&mut state, &task);
+        let first_id = state.tasks.runs[0].run_id;
+        restart_all(&mut state);
+        assert_eq!(state.tasks.runs.len(), 1, "restart replaces the running task");
+        assert_ne!(state.tasks.runs[0].run_id, first_id);
+        let done = state.tasks.runs[0].done.clone();
+        stop_all(&mut state);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(done.load(Ordering::Relaxed), "stop_all did not finish the task");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
