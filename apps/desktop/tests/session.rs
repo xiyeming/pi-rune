@@ -2476,6 +2476,59 @@ fn todo_tab_and_history_fit_in_the_right_panel_header() {
 }
 
 #[test]
+fn git_panel_switches_changes_tree_and_list_and_keeps_unicode_paths() {
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("model".into());
+    state.cwd = Some("/home/u/src/pi-rune".into());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Changes;
+    state.git_panel.is_repo = true;
+    state.git_panel.branch = "main".into();
+    for path in ["docs/dev/25-人员定位实时同步.md", "src/main.rs"] {
+        state.git_panel.changes.push(pi_client_desktop::git_panel::Change {
+            path: path.into(),
+            status: 'M',
+            staged: false,
+            conflict: false,
+            added: 1,
+            deleted: 0,
+        });
+    }
+    let mut rt = runtime(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("docs/dev/25-人员定位实时同步.md"), "{shown}");
+    assert!(!shown.contains("\\344"), "escaped git path must not show: {shown}");
+    assert!(rt.presented("git-changes-view-mode").is_some());
+    rt.click("git-changes-view-mode");
+    rt.frame(0.0);
+    assert!(rt.presented("git-change-dir-3-docs").is_some(), "tree view directory row missing");
+    assert!(rt.presented("git-change-file-3-docs-dev-25-人员定位实时同步.md").is_some());
+    rt.click("git-changes-view-mode");
+    rt.frame(0.0);
+    assert!(rt.presented("git-change-0").is_some(), "list view returns to flat rows");
+}
+
+#[test]
+fn git_panel_files_tab_switches_between_tree_and_flat_list() {
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("model".into());
+    state.cwd = Some("/home/u/src/pi-rune".into());
+    state.files = vec!["docs/dev/中文.md".into(), "src/main.rs".into()];
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Files;
+    state.git_panel.is_repo = true;
+    let mut rt = runtime(state);
+    assert!(rt.presented("git-files-view-mode").is_some());
+    rt.click("git-files-view-mode");
+    rt.frame(0.0);
+    assert!(rt.presented("git-file-0").is_some(), "flat file list missing");
+    let shown = texts(&rt);
+    assert!(shown.contains("docs/dev/中文.md"), "{shown}");
+}
+
+#[test]
 fn tests_use_an_isolated_config_dir() {
     isolate_config();
     let dir = pi_client_desktop::projects::config_dir();

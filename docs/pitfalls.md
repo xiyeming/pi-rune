@@ -1059,6 +1059,11 @@
 - **修复**：`projects::config_dir()` 增加线程局部测试覆盖 `set_config_dir_override`；`tests/session.rs` 每个测试线程初始化独立临时配置目录；`settings::save` 改为带 panic-safe 进程号的临时文件（`settings.json.<pid>.tmp`）再原子 rename。新增测试断言测试配置目录不指向真实配置。
 - **验证**：跑完整 `cargo test` 前后真实 `~/.config/pi-rune/settings.json` 的 mtime 不变；切换语言测试确认 `settings.json` 写入 `zh-CN`。
 
+### 132. Git 中文文件名乱码、点击报 No such file，以及 Changes/Files 树形·列表切换
+- **乱码/报错**：`git status --porcelain` / `diff --numstat` / commit 文件列表默认受 `core.quotepath=true` 影响，非 ASCII 路径输出成 `docs/dev/25-\344\272\272...md` 八进制转义；客户端把显示文字当真实路径打开，于是 `file_viewer` 报 `...md: No such file or directory (os error 2)`。修复：所有 git 调用加 `-c core.quotepath=false`（`git_panel::git` / `git_ops::run_git`），并加 `decode_git_path` 解码仍被 C 风格引号转义的路径，`parse_status`、`parse_numstat`、`parse_commit_files` 统一解码。
+- **视图切换**：`GitPanel` 增加 `changes_tree` + `changes_collapsed`（Changes 按冲突/已暂存/未暂存分组后构建可折叠目录树）与 `files_list`（Files 树/平铺路径切换）；branch 栏右侧提供图标按钮（`git-changes-view-mode` / `git-files-view-mode`，带 Tree/List view tooltip），默认保持原来的 Changes 列表 / Files 树。
+- **验证**：单测覆盖 git 八进制中文路径解码、numstat、目录树折叠；UI 测试覆盖 Changes 树/列表切换、中文路径显示、Files 树/平铺切换。
+
 ---
 
 ## 复查入口

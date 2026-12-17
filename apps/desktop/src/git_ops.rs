@@ -44,7 +44,13 @@ pub struct GitOpsState {
 }
 
 pub fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git").arg("-C").arg(root).args(args).output().map_err(|e| e.to_string())?;
+    let out = Command::new("git")
+        .args(["-c", "core.quotepath=false"])
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {

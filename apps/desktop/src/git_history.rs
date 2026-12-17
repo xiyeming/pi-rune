@@ -79,7 +79,7 @@ pub fn parse_commit_files(name_status: &str, numstat: &str) -> Vec<CommitFile> {
             let mut cols = line.splitn(2, '\t');
             let status = cols.next()?.chars().next()?;
             let rest = cols.next()?;
-            let path = rest.rsplit_once('\t').map(|(_, p)| p).unwrap_or(rest).to_owned();
+            let path = crate::git_panel::decode_git_path(rest.rsplit_once('\t').map(|(_, p)| p).unwrap_or(rest));
             let (added, deleted) = stats.get(&path).copied().unwrap_or((0, 0));
             Some(CommitFile { path, status, added, deleted })
         })

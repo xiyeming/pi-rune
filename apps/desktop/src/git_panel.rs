@@ -45,6 +45,74 @@ pub struct Change {
 }
 
 #[derive(Clone, Debug)]
+pub struct ChangeTreeRow {
+    pub path: String,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub change: Option<Change>,
+}
+
+/// Groups a change group's paths into a collapsible directory tree.
+pub fn build_change_rows(
+    group: u8,
+    changes: &[&Change],
+    collapsed: &HashSet<String>,
+) -> Vec<ChangeTreeRow> {
+    #[derive(Default)]
+    struct Node {
+        dirs: std::collections::BTreeMap<String, Node>,
+        files: Vec<Change>,
+    }
+    let mut root = Node::default();
+    for change in changes {
+        let parts: Vec<&str> = change.path.split('/').filter(|part| !part.is_empty()).collect();
+        let Some((file, dirs)) = parts.split_last() else { continue };
+        let mut node = &mut root;
+        for dir in dirs {
+            node = node.dirs.entry((*dir).to_owned()).or_default();
+        }
+        let _ = file;
+        node.files.push((*change).clone());
+    }
+    fn walk(
+        node: &Node,
+        prefix: &str,
+        depth: usize,
+        group: u8,
+        collapsed: &HashSet<String>,
+        out: &mut Vec<ChangeTreeRow>,
+    ) {
+        for (dir, child) in &node.dirs {
+            let path = if prefix.is_empty() { dir.clone() } else { format!("{prefix}/{dir}") };
+            out.push(ChangeTreeRow {
+                path: path.clone(),
+                name: dir.clone(),
+                depth,
+                is_dir: true,
+                change: None,
+            });
+            if !collapsed.contains(&format!("{group}:{path}")) {
+                walk(child, &path, depth + 1, group, collapsed, out);
+            }
+        }
+        for change in &node.files {
+            let name = change.path.rsplit('/').next().unwrap_or(&change.path).to_owned();
+            out.push(ChangeTreeRow {
+                path: change.path.clone(),
+                name,
+                depth,
+                is_dir: false,
+                change: Some(change.clone()),
+            });
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root, "", 0, group, collapsed, &mut out);
+    out
+}
+
+#[derive(Clone, Debug)]
 pub struct TreeRow {
     pub path: PathBuf,
     pub name: String,
@@ -59,6 +127,12 @@ pub struct GitPanel {
     pub ahead: u32,
     pub behind: u32,
     pub changes: Vec<Change>,
+    /// Changes tab display: flat list (default) or directory tree.
+    pub changes_tree: bool,
+    /// Folded directory paths in the Changes tree, keyed "{group}:{path}".
+    pub changes_collapsed: HashSet<String>,
+    /// Files tab display: tree (default) or flat list.
+    pub files_list: bool,
     pub is_repo: bool,
     pub filter: TextEdit,
     pub expanded: HashSet<String>,
@@ -92,6 +166,9 @@ impl Default for GitPanel {
             ahead: 0,
             behind: 0,
             changes: Vec::new(),
+            changes_tree: false,
+            changes_collapsed: HashSet::new(),
+            files_list: false,
             is_repo: true,
             filter: TextEdit::default(),
             expanded: HashSet::new(),
@@ -117,11 +194,64 @@ impl Default for GitPanel {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().ok()?;
+    // core.quotepath=false keeps Unicode paths as UTF-8 instead of C-style octal escapes
+    // (otherwise clicking a Chinese file name looks for `25-\344\272\272...md` on disk).
+    let out = std::process::Command::new("git")
+        .args(["-c", "core.quotepath=false"])
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Git's C-style quoted path (used with `-z` or unusual names) → the real UTF-8 path.
+pub fn decode_git_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return trimmed.to_owned();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'0'..=b'7' => {
+                let mut value = 0u16;
+                let mut digits = 0;
+                while digits < 3 && i < bytes.len() && (b'0'..=b'7').contains(&bytes[i]) {
+                    value = value * 8 + u16::from(bytes[i] - b'0');
+                    i += 1;
+                    digits += 1;
+                }
+                out.push((value & 0xff) as u8);
+            }
+            b'n' => { out.push(b'\n'); i += 1; }
+            b'r' => { out.push(b'\r'); i += 1; }
+            b't' => { out.push(b'\t'); i += 1; }
+            b'a' => { out.push(7); i += 1; }
+            b'b' => { out.push(8); i += 1; }
+            b'f' => { out.push(12); i += 1; }
+            b'v' => { out.push(11); i += 1; }
+            b'\\' => { out.push(b'\\'); i += 1; }
+            b'"' => { out.push(b'"'); i += 1; }
+            other => { out.push(other); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn parse_status(raw: &str) -> (String, u32, u32, bool, Vec<Change>) {
@@ -156,7 +286,8 @@ pub fn parse_status(raw: &str) -> (String, u32, u32, bool, Vec<Change>) {
         let mut chars = line.chars();
         let x = chars.next().unwrap_or(' ');
         let y = chars.next().unwrap_or(' ');
-        let path = line[3..].rsplit_once(" -> ").map(|(_, new)| new).unwrap_or(&line[3..]).trim_matches('"').to_owned();
+        let raw_path = line[3..].rsplit_once(" -> ").map(|(_, new)| new).unwrap_or(&line[3..]);
+        let path = decode_git_path(raw_path);
         let pair = [x, y];
         if matches!(pair, ['D', 'D'] | ['A', 'U'] | ['U', 'D'] | ['U', 'A'] | ['D', 'U'] | ['A', 'A'] | ['U', 'U']) {
             changes.push(Change { path, status: '!', staged: false, conflict: true, added: 0, deleted: 0 });
@@ -184,7 +315,8 @@ pub fn parse_numstat(raw: &str) -> HashMap<String, (usize, usize)> {
         let (Some(a), Some(d), Some(path)) = (cols.next(), cols.next(), cols.next()) else { continue };
         let added = a.parse().unwrap_or(0);
         let deleted = d.parse().unwrap_or(0);
-        let path = path.rsplit_once(" => ").map(|(_, p)| p).unwrap_or(path).to_owned();
+        let path = path.rsplit_once(" => ").map(|(_, p)| p).unwrap_or(path);
+        let path = decode_git_path(path);
         map.insert(path, (added, deleted));
     }
     map
@@ -594,50 +726,137 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         }
         let staged_n = gp.changes.iter().filter(|c| c.staged && !c.conflict).count();
         let unstaged_n = gp.changes.iter().filter(|c| !c.staged && !c.conflict).count();
-        let ordered: Vec<&Change> = gp.changes.iter().filter(|c| c.conflict)
-            .chain(gp.changes.iter().filter(|c| c.staged && !c.conflict))
-            .chain(gp.changes.iter().filter(|c| !c.staged && !c.conflict))
-            .collect();
-        let mut last_group = 0u8;
-        for (at, change) in ordered.into_iter().enumerate() {
-            let group = if change.conflict { 1 } else if change.staged { 2 } else { 3 };
-            if group != last_group {
-                last_group = group;
-                let title = match group {
-                    1 => crate::i18n::t("Conflicts — resolve then git add"),
-                    2 => format!("{} ({staged_n})", crate::i18n::t("Staged")),
-                    _ => format!("{} ({unstaged_n})", crate::i18n::t("Unstaged")),
-                };
-                list = list.child(row().w_full().h(24.0).pl(8.0).center_y().child(text(title).font(LABEL).color(if group == 1 { p.danger } else { p.muted })));
+        let conflicts: Vec<&Change> = gp.changes.iter().filter(|c| c.conflict).collect();
+        let staged: Vec<&Change> = gp.changes.iter().filter(|c| c.staged && !c.conflict).collect();
+        let unstaged: Vec<&Change> = gp.changes.iter().filter(|c| !c.staged && !c.conflict).collect();
+        let mut at = 0usize;
+        for (group, items) in [(1u8, conflicts), (2u8, staged), (3u8, unstaged)] {
+            if items.is_empty() {
+                continue;
             }
-            let path = change.path.clone();
-            let menu_path = path.clone();
-            let status = change.status;
-            list = list.child(
-                row()
-                    .key(format!("git-change-{at}"))
-                    .w_full()
-                    .h(30.0)
-                    .pl(8.0)
-                    .pr(8.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(6.0)
-                    .hover(p.hover.alpha(0.4))
-                    .hit()
-                    .on_press(move |s: &mut State| open_diff(s, &path))
-                    .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
-                        crate::git_ops::open_change_menu(s, menu_path.clone(), status, [press.x, press.y], tx);
-                    })
-                    .child(text(if change.staged { format!("{}s", change.status) } else { change.status.to_string() }).font(LABEL).color(if change.conflict { p.danger } else { status_color(p, change.status) }).w(16.0))
-                    .child(text(change.path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
-                    .children((change.added > 0).then(|| text(format!("+{}", change.added)).font(LABEL).color(p.accent)))
-                    .children((change.deleted > 0).then(|| text(format!("−{}", change.deleted)).font(LABEL).color(p.danger))),
-            );
+            let title = match group {
+                1 => crate::i18n::t("Conflicts — resolve then git add"),
+                2 => format!("{} ({staged_n})", crate::i18n::t("Staged")),
+                _ => format!("{} ({unstaged_n})", crate::i18n::t("Unstaged")),
+            };
+            list = list.child(row().w_full().h(24.0).pl(8.0).center_y().child(text(title).font(LABEL).color(if group == 1 { p.danger } else { p.muted })));
+            if gp.changes_tree {
+                for row_entry in build_change_rows(group, &items, &gp.changes_collapsed) {
+                    let key_id = row_entry.path.replace('/', "-");
+                    if row_entry.is_dir {
+                        let fold_key = format!("{group}:{}", row_entry.path);
+                        let arrow = if gp.changes_collapsed.contains(&fold_key) { "▸" } else { "▾" };
+                        list = list.child(
+                            row()
+                                .key(format!("git-change-dir-{group}-{key_id}"))
+                                .w_full()
+                                .h(28.0)
+                                .pl((8 + row_entry.depth * 14) as f32)
+                                .pr(8.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(6.0)
+                                .hover(p.hover.alpha(0.4))
+                                .hit()
+                                .on_press(move |s: &mut State| {
+                                    if !s.git_panel.changes_collapsed.remove(&fold_key) {
+                                        s.git_panel.changes_collapsed.insert(fold_key.clone());
+                                    }
+                                    s.touch_chrome();
+                                })
+                                .child(text(arrow).font(UI).color(p.faint))
+                                .child(text(row_entry.name.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade()),
+                        );
+                    } else if let Some(change) = row_entry.change {
+                        let path = change.path.clone();
+                        let menu_path = path.clone();
+                        let status = change.status;
+                        list = list.child(
+                            row()
+                                .key(format!("git-change-file-{group}-{key_id}"))
+                                .w_full()
+                                .h(30.0)
+                                .pl((8 + row_entry.depth * 14) as f32)
+                                .pr(8.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(6.0)
+                                .hover(p.hover.alpha(0.4))
+                                .hit()
+                                .help(path.clone())
+                                .on_press(move |s: &mut State| open_diff(s, &path))
+                                .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
+                                    crate::git_ops::open_change_menu(s, menu_path.clone(), status, [press.x, press.y], tx);
+                                })
+                                .child(text(if change.staged { format!("{}s", change.status) } else { change.status.to_string() }).font(LABEL).color(if change.conflict { p.danger } else { status_color(p, change.status) }).w(16.0))
+                                .child(text(row_entry.name.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                                .children((change.added > 0).then(|| text(format!("+{}", change.added)).font(LABEL).color(p.accent)))
+                                .children((change.deleted > 0).then(|| text(format!("−{}", change.deleted)).font(LABEL).color(p.danger))),
+                        );
+                    }
+                }
+            } else {
+                for change in items {
+                    let path = change.path.clone();
+                    let menu_path = path.clone();
+                    let status = change.status;
+                    list = list.child(
+                        row()
+                            .key(format!("git-change-{at}"))
+                            .w_full()
+                            .h(30.0)
+                            .pl(8.0)
+                            .pr(8.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(6.0)
+                            .hover(p.hover.alpha(0.4))
+                            .hit()
+                            .on_press(move |s: &mut State| open_diff(s, &path))
+                            .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
+                                crate::git_ops::open_change_menu(s, menu_path.clone(), status, [press.x, press.y], tx);
+                            })
+                            .child(text(if change.staged { format!("{}s", change.status) } else { change.status.to_string() }).font(LABEL).color(if change.conflict { p.danger } else { status_color(p, change.status) }).w(16.0))
+                            .child(text(change.path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                            .children((change.added > 0).then(|| text(format!("+{}", change.added)).font(LABEL).color(p.accent)))
+                            .children((change.deleted > 0).then(|| text(format!("−{}", change.deleted)).font(LABEL).color(p.danger))),
+                    );
+                    at += 1;
+                }
+            }
         }
     } else {
         let query = gp.filter.text.trim().to_lowercase();
-        if !query.is_empty() {
+        if gp.files_list {
+            for (idx, path) in state
+                .files
+                .iter()
+                .filter(|f| query.is_empty() || f.to_lowercase().contains(&query))
+                .take(MAX_TREE_ROWS)
+                .enumerate()
+            {
+                let target = path.clone();
+                let menu_target = target.clone();
+                list = list.child(
+                    row()
+                        .key(format!("git-file-{idx}"))
+                        .w_full()
+                        .h(28.0)
+                        .pl(8.0)
+                        .pr(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover(p.hover.alpha(0.4))
+                        .hit()
+                        .on_press(move |s: &mut State| open_source(s, &target))
+                        .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
+                            let full = s.cwd.as_deref().map(PathBuf::from).map(|c| c.join(&menu_target)).unwrap_or_else(|| PathBuf::from(&menu_target));
+                            crate::file_ops::open_menu(s, full, false, [press.x, press.y], tx);
+                        })
+                        .child(text(path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade()),
+                );
+            }
+        } else if !query.is_empty() {
             let mut hits = 0usize;
             for path in state.files.iter().filter(|f| f.to_lowercase().contains(&query)).take(MAX_FILTER_ROWS) {
                 hits += 1;
@@ -828,6 +1047,61 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                         .child(text(branch_label).font(LABEL).color(if gp.is_repo { p.text } else { p.faint }))
                         .children(gp.is_repo.then(|| text("▾").font(LABEL).color(p.faint))),
                 )
+                .child(el().grow(1.0))
+                .children((gp.tab == Tab::Changes).then(|| {
+                    let tree = gp.changes_tree;
+                    row()
+                        .key("git-changes-view-mode")
+                        .role("button")
+                        .label(crate::i18n::t(if tree { "Tree view" } else { "List view" }))
+                        .help(crate::i18n::t(if tree { "Tree view" } else { "List view" }))
+                        .w(26.0)
+                        .h(24.0)
+                        .justify_center()
+                        .center_y()
+                        .radius(5.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(|s: &mut State| {
+                            s.git_panel.changes_tree = !s.git_panel.changes_tree;
+                            s.touch_chrome();
+                        })
+                        .child(rune::icon(
+                            if tree {
+                                &rune_theme_opencode::icons::FILE_TREE
+                            } else {
+                                &rune_theme_opencode::icons::MENU
+                            },
+                            15.0,
+                        ).color(p.icon_muted))
+                }))
+                .children((gp.tab == Tab::Files).then(|| {
+                    let list_mode = gp.files_list;
+                    row()
+                        .key("git-files-view-mode")
+                        .role("button")
+                        .label(crate::i18n::t(if list_mode { "List view" } else { "Tree view" }))
+                        .help(crate::i18n::t(if list_mode { "List view" } else { "Tree view" }))
+                        .w(26.0)
+                        .h(24.0)
+                        .justify_center()
+                        .center_y()
+                        .radius(5.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(|s: &mut State| {
+                            s.git_panel.files_list = !s.git_panel.files_list;
+                            s.touch_chrome();
+                        })
+                        .child(rune::icon(
+                            if list_mode {
+                                &rune_theme_opencode::icons::MENU
+                            } else {
+                                &rune_theme_opencode::icons::FILE_TREE
+                            },
+                            15.0,
+                        ).color(p.icon_muted))
+                }))
         }))
         .children((!has_plugin && gp.tab == Tab::Files).then(|| {
             row().key("git-filter-bar").w_full().px(12.0).pb(6.0).child(
@@ -1083,6 +1357,34 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn git_quoted_unicode_paths_are_decoded() {
+        let raw = "## main\n M \"docs/dev/25-\\344\\272\\272\\345\\221\\230\\345\\256\\232\\344\\275\\215\\345\\256\\236\\346\\227\\266\\345\\220\\214\\346\\255\\245.md\"\n?? plain.md\n";
+        let (_, _, _, _, changes) = super::parse_status(raw);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].path, "docs/dev/25-人员定位实时同步.md");
+        assert_eq!(changes[1].path, "plain.md");
+        assert_eq!(super::decode_git_path("\"a\\\"b\\n.md\""), "a\"b\n.md");
+        let stats = super::parse_numstat("1\t2\t\"docs/dev/25-\\344\\272\\272.md\"\n");
+        assert_eq!(stats["docs/dev/25-人.md"], (1, 2));
+    }
+
+    #[test]
+    fn change_tree_groups_directories_and_hides_collapsed_children() {
+        let a = super::Change { path: "docs/dev/readme.md".into(), status: 'M', staged: false, conflict: false, added: 1, deleted: 0 };
+        let b = super::Change { path: "docs/dev/api.md".into(), status: 'M', staged: false, conflict: false, added: 0, deleted: 1 };
+        let c = super::Change { path: "src/main.rs".into(), status: 'M', staged: false, conflict: false, added: 1, deleted: 0 };
+        let rows = super::build_change_rows(3, &[&a, &b, &c], &Default::default());
+        let dirs: Vec<&str> = rows.iter().filter(|r| r.is_dir).map(|r| r.path.as_str()).collect();
+        assert_eq!(dirs, vec!["docs", "docs/dev", "src"]);
+        assert!(rows.iter().any(|r| !r.is_dir && r.name == "readme.md" && r.depth == 2));
+        let mut collapsed = std::collections::HashSet::new();
+        collapsed.insert("3:docs".into());
+        let rows = super::build_change_rows(3, &[&a, &b, &c], &collapsed);
+        assert!(!rows.iter().any(|r| r.path == "docs/dev"));
+        assert!(rows.iter().any(|r| !r.is_dir && r.name == "main.rs"));
+    }
+
     #[test]
     fn porcelain_parses_branch_sync_and_numstat() {
         let raw = "## main...origin/main [ahead 2, behind 1]\n M src/view.rs\n?? new.rs\nR  old.rs -> new_name.rs\n";

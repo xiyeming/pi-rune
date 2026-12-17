@@ -286,6 +286,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Switched branch", "已切换分支"),
     ("Filter files…", "筛选文件…"),
     ("No matching files", "没有匹配的文件"),
+    ("Tree view", "树形视图"),
+    ("List view", "列表视图"),
     ("Open file", "打开文件"),
     ("Preview", "预览"),
     ("Source", "源码"),
