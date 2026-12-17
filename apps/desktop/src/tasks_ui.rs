@@ -284,15 +284,17 @@ pub fn request_stop(state: &mut State, run_id: u64) {
 }
 
 /// Terminates `pid`'s process tree (build wrappers often leave Java/Node grandchildren behind).
+#[cfg(windows)]
 fn kill_tree(pid: u32) {
-    if cfg!(windows) {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        return;
-    }
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(windows))]
+fn kill_tree(pid: u32) {
     let descendants = descendants_of(pid);
     for child in descendants.iter().rev() {
         let _ = Command::new("kill").arg("-TERM").arg(child.to_string()).status();
