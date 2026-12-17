@@ -627,6 +627,20 @@ mod tests {
     }
 
     #[test]
+    fn accepting_a_directory_mention_inserts_a_folder_pill() {
+        let mut state = state_with_text("inspect @exec");
+        state.files = vec!["executor_lib/".into(), "executor_lib/mod.rs".into()];
+        let rows = items(&state, &open(&state).expect("mention menu"));
+        assert!(rows.iter().any(|r| r.label == "executor_lib/"), "{rows:?}");
+        accept_text(&mut state, 0);
+        assert_eq!(state.composer.text, "inspect executor_lib/ ");
+        let pills: Vec<(std::ops::Range<usize>, &str)> = state.composer.pills().collect();
+        assert_eq!(pills.len(), 1);
+        assert_eq!(pills[0].1, "path:executor_lib/");
+        assert_eq!(state.pill_values.get("path:executor_lib/").map(String::as_str), Some("@executor_lib/"));
+    }
+
+    #[test]
     fn accepting_a_command_makes_it_a_pill_of_the_whole_line() {
         let mut state = state_with_text("/sub");
         state.commands = vec![pi_protocol::response::CommandInfo {

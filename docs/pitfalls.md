@@ -1173,6 +1173,11 @@
 - **修复**：`pi_adapter::user_images_and_text` 在消息确实带图片附件时过滤 pi 生成的坐标提示行（严格匹配该固定格式并校验尺寸/缩放数字，用户手写的相似文本且无图片时保留），并去掉尾部空行；`apply::history` 不再重复调用 `user_images`，实时 `message_end` 也统一走 `user_images_and_text`（同时修复历史图片附件重复）。删除不再使用的 `user_images`。
 - **验证**：新增 pi-adapter 单测（两条坐标提示被移除、保留正文、无图片时不误删），以及 apply history 单测（正文干净、附件数量为 1 不重复）；完整 409 个测试通过，clippy 0 告警。
 
+### 150. 会话输入框 `@` 无法引用目录
+- **原因**：`files::index` 遍历工作区时只在 `path.is_dir()` 分支递归，目录本身不加入 `state.files`；`@` 菜单清单一律来自由它构建的路径索引，因此只能搜到文件，看不到目录。`+` 的「附加文件夹」走 `attach::push_path` 所以能选目录，但 `@` 菜单没有目录项。
+- **修复**：索引同时收集目录（相对路径保留末尾 `/`，如 `src/`、`executor_lib/`），仍跳过 `.git`/`node_modules`/`target` 等噪声目录与顶层隐藏目录；`@` 菜单接受目录后插入原子 `path:<dir>/` pill，线上展开为 `@<dir>/` 交给 pi 执行读取工具。同步修复 `walking_a_workspace_skips_the_noise` 单测并新增目录 mention 交互测试。
+- **验证**：`files::tests` 断言 `src/` 被索引且 `node_modules` 仍跳过；`menu::tests` 断言选择 `executor_lib/` 生成 `@executor_lib/` pill；完整 410 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

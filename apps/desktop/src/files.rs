@@ -51,6 +51,15 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
             continue;
         }
         if path.is_dir() {
+            // Directories are mentionable context too: `@executor_lib/` lets the agent inspect
+            // the whole folder with its own tools. The trailing slash distinguishes them from
+            // files and makes the wire reference unambiguous.
+            if let Ok(rest) = path.strip_prefix(root) {
+                let rel = rest.to_string_lossy().replace('\\', "/");
+                if !rel.is_empty() {
+                    out.push(format!("{rel}/"));
+                }
+            }
             walk(root, &path, depth + 1, out);
         } else if let Ok(rest) = path.strip_prefix(root) {
             out.push(rest.to_string_lossy().replace('\\', "/"));
@@ -151,6 +160,7 @@ mod tests {
 
         let found = index(&root);
         assert!(found.contains(&"src/main.rs".to_string()), "{found:?}");
+        assert!(found.contains(&"src/".to_string()), "directories are mentionable: {found:?}");
         assert!(!found.iter().any(|p| p.starts_with("node_modules")), "{found:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
