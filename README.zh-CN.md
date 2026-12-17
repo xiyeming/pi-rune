@@ -31,7 +31,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | **终端** | 真实 PTY + Ghostty VT 表面，侧边或底部放置：多标签智能标题（目录名或 shell 名，重名自动编号，支持重命名弹窗）、后台输出未读圆点、下划线标签 + hover 关闭按钮 + 右键菜单（重命名、关闭当前/其他/左边/右边/全部）、标签下拉、滚轮回滚与滚动条、拖选/双击选词/三击选行、复制粘贴、逐格颜色与光标、带调整光标的拖拽边框 |
 | **会话树与分叉** | 表头「会话树」按钮查看 `get_tree` 分支结构与活跃路径；可从任意用户消息 `fork`（原文回到输入框）或 `clone` 克隆分支 |
 | **上下文与费用弹窗** | 表头上下文条打开弹窗：上下文 Treemap、缓存命中行、「Added over time」柱状图，以及 Session / Setup & rules 账本（移植自 `opencode-rune/plugins/context`） |
-| **自动压缩** | 开关 + 50%–95% 阈值滑块；空闲会话上下文达到阈值时自动触发一次 `pi compact`，回落后解锁 |
+| **自动压缩** | 开关 + 50%–95% 阈值滑块；空闲会话上下文达到阈值时自动触发一次 `pi compact`，回落后解锁；`/` 菜单与命令面板也提供手动 `/compact [说明]`，直接发送 pi RPC 的 `compact` 命令，可附带自定义压缩说明 |
 | **诊断** | 面板列出 pi stderr 尾部与客户端故障（含坏协议记录），支持一键复制全部 |
 | **插件（M1/M2）** | 客户端插件放在 `~/.config/pi-rune/plugins/<id>/`：`plugin.json` 清单 + JSONL 子进程；支持声明式 JSON UI 树渲染的右侧栏页签、命令面板项、设置贡献行、可录制快捷键、文件查看器、主题与 WGSL 背景；宿主 API 包括 `notify`、`dialog.*`、`storage.*`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`open.*`、`prompt.send`；扩展页支持安装/替换/卸载与状态、权限、重启、日志；详见 [docs/plugins.zh-CN.md](docs/plugins.zh-CN.md) 与 `examples/plugins/example.todo/` |
 | **MCP / 扩展 / 技能** | 「扩展」页读取全局与项目配置（项目优先），含 **Codemode** 分区（开关 / defaultTools、on/only 模式、内联工具声明预算），支持搜索、来源筛选、带计数的可折叠分区、长描述展开，展示来源/已发现工具/使用次数/路径缺失/覆盖全局警告并遮罩敏感参数；可表单增删改 MCP 服务器（Fetch/Playwright/Filesystem 模板、全局/项目作用域、参数与环境变量），添加或移除扩展/技能路径，每行操作菜单（编辑、复制命令/名称/路径/工具、显示或打开配置、移除），带确认的全部启用/禁用，`/reload` 刷新，复制 MCP 配置到其他项目或全局，以及 JSON 快照导入/导出 |
@@ -102,7 +102,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 ## 测试
 
 ```sh
-cargo test                       # 421 个测试：协议分帧、进程监护、reducer、布局几何
+cargo test                       # 424 个测试：协议分帧、进程监护、reducer、布局几何
 cargo clippy --all-targets       # 0 warning
 ```
 

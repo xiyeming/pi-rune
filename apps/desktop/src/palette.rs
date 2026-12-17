@@ -131,6 +131,17 @@ pub fn items(state: &State) -> Vec<Item> {
         ),
     ];
 
+    // pi's built-in TUI commands (`/compact`, etc.) are not part of `get_commands`, so the
+    // client offers the ones it can execute over RPC itself.
+    if !state.commands.iter().any(|command| command.name == "compact") {
+        out.push(Item {
+            title: "/compact".into(),
+            note: crate::i18n::t("Compact the current context"),
+            keywords: "compact compress context summary 压缩 摘要".into(),
+            action: Action::Command("compact".into()),
+        });
+    }
+
     // pi's commands, in the order pi reports them (its own ordering: built-ins, then prompts,
     // skills, extensions).
     for command in &state.commands {
@@ -666,5 +677,12 @@ mod tests {
         });
         assert!(!on_key_capture(&mut state, &command_p, &mut tx));
         assert!(state.palette.is_none());
+    }
+
+    #[test]
+    fn builtin_compact_is_available_when_pi_returns_no_compact_command() {
+        let state = state_with("compact", &[]);
+        let rows = filtered(&state);
+        assert!(rows.iter().any(|item| item.title == "/compact"), "{rows:?}");
     }
 }

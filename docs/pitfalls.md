@@ -1227,6 +1227,11 @@
   - 补齐 i18n 缺失条目（未删除、先关闭提示、关闭会话、已从列表移除、撤销等）；后台/移除 toast 统一走 `i18n::t`；把待办筛选的 `Open` 改名为 `Open tasks`（键仍为 `todo-filter-open`）消除目录冲突，恢复会话菜单/通知按钮的 `Open` 翻译为“打开”。
 - **验证**：新增 `parked_idle_session_is_closed_before_deleting_and_busy_session_can_be_closed`、`a_parked_background_session_offers_close_session`、`session_delete_and_open_strings_are_translated`；421 测试通过，clippy 0 告警。
 
+### 158. 为什么没有手动压缩会话的命令
+- **原因**：pi 的 `get_commands` 只返回扩展/提示词/技能命令，文档明确不包含 `/settings`、`/compact` 等内置 TUI 命令；客户端此前只有自动压缩阈值 watcher 会发送 RPC `Command::Compact`，客户端自身没有合成 `/compact` 行，`command_for` 也会把 `/compact` 当成普通 prompt 发给模型。
+- **修复**：`/` 菜单与命令面板合成内置 `/compact`（去重：pi 若返回同名命令优先用 pi 的），分组显示本地化「内置命令」；`pi::command_for` 识别 `/compact` 与 `/compact <说明>` 并转为 `Command::Compact { custom_instructions }`；`submit` 发送时设置 `compact_requested`，响应/失败/压缩事件照常复位。同步本地化 `/` 菜单分组标题与压缩描述。
+- **验证**：新增 `compact_is_offered_as_a_builtin_even_when_pi_omits_it`、`builtin_compact_is_available_when_pi_returns_no_compact_command`、`a_compact_command_uses_the_rpc_command_and_optional_instructions`；424 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

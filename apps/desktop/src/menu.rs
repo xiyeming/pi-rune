@@ -147,7 +147,22 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
         ],
         Open::Slash { query } => {
             let needle = query.to_ascii_lowercase();
-            let mut out: Vec<Item> = state
+            let builtin_note = crate::i18n::t("Compact the current context");
+            let builtin_matches = needle.is_empty()
+                || "compact".contains(&needle)
+                || builtin_note.to_ascii_lowercase().contains(&needle);
+            let has_pi_compact = state.commands.iter().any(|command| command.name == "compact");
+            let mut out: Vec<Item> = if builtin_matches && !has_pi_compact {
+                vec![Item {
+                    value: "/compact".into(),
+                    label: "/compact".into(),
+                    note: builtin_note,
+                    group: "builtin".into(),
+                }]
+            } else {
+                Vec::new()
+            };
+            out.extend(state
                 .commands
                 .iter()
                 .filter(|command| {
@@ -163,8 +178,7 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
                     label: one_line(&format!("/{}", command.name)),
                     note: one_line(command.description.as_deref().unwrap_or_default()),
                     group: command.source.clone().unwrap_or_else(|| "command".into()),
-                })
-                .collect();
+                }));
             out.truncate(SLASH_LIMIT);
             out
         }
@@ -431,10 +445,11 @@ pub fn view(state: &State, p: &Pal) -> Option<El> {
 /// `faint` (`dialog::COMPACT_SECTION_H` and `COMPACT_SECTION_STYLE`).
 fn section_heading(p: &Pal, source: &str) -> El {
     let label = match source {
-        "extension" => "Extension commands",
-        "prompt" => "Prompt templates",
-        "skill" => "Skills",
-        other => other,
+        "builtin" => crate::i18n::t("Built-in commands"),
+        "extension" => crate::i18n::t("Extension commands"),
+        "prompt" => crate::i18n::t("Prompt templates"),
+        "skill" => crate::i18n::t("Skills"),
+        other => other.to_owned(),
     };
     row()
         .key(format!("menu-section-{source}"))
@@ -563,7 +578,7 @@ mod tests {
         ];
         let menu = open(&state).unwrap();
         let groups: Vec<String> = items(&state, &menu).into_iter().map(|i| i.group).collect();
-        assert_eq!(groups, vec!["extension", "prompt", "skill"]);
+        assert_eq!(groups, vec!["builtin", "extension", "prompt", "skill"]);
     }
 
     #[test]
@@ -580,7 +595,8 @@ mod tests {
             source_info: None,
         }];
         let menu = open(&state).unwrap();
-        let note = &items(&state, &menu)[0].note;
+        let rows = items(&state, &menu);
+        let note = &rows.iter().find(|row| row.group == "skill").expect("skill row").note;
         assert!(!note.contains('\n'), "a row's note must be one line: {note:?}");
         assert!(note.starts_with("Delegate work to Pi subagents"), "{note:?}");
         assert!(note.contains(" one child, parallel or scripted workflows"), "{note:?}");
@@ -654,5 +670,15 @@ mod tests {
         let pills: Vec<&str> = state.composer.pills().map(|(_, id)| id).collect();
         assert_eq!(pills, vec!["command:subagents"]);
         assert_eq!(open(&state), None, "a trailing space closes the command menu");
+    }
+
+    #[test]
+    fn compact_is_offered_as_a_builtin_even_when_pi_omits_it() {
+        let mut state = State::default();
+        state.composer = rune::TextEdit::new("/comp");
+        let rows = items(&state, &open(&state).expect("slash menu"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "/compact");
+        assert_eq!(rows[0].group, "builtin");
     }
 }

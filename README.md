@@ -31,7 +31,7 @@ The UI is built on the reference implementation of OpenCode Desktop for Rune: `s
 | **Terminal** | real PTY + Ghostty VT surface placed side or bottom: multi-tab with smart titles (directory or shell name, numeric suffixes, rename dialog), unread-output dots, underline tabs with hover close buttons and right-click menu (rename, close current/others/left/right/all), tab dropdown, scrollback + scrollbar, drag/word/line selection, copy/paste, per-cell colours and cursor, drag-to-resize with resize-cursor splitters |
 | **Session tree & fork** | header tree button showing `get_tree` branches and the active path; `fork` from any user message (prompt restored to the composer) and `clone` |
 | **Context & cost popup** | header context meter opens a popup with the context treemap, cache-hit row, “Added over time” bars, and Session / Setup & rules ledgers (ported from `opencode-rune/plugins/context`) |
-| **Auto-compaction** | toggle plus a 50–95% threshold slider; an idle session at or above the threshold triggers `pi compact` once per crossing |
+| **Auto-compaction** | toggle plus a 50–95% threshold slider; an idle session at or above the threshold triggers `pi compact` once per crossing; manual `/compact [instructions]` is offered in the slash menu and command palette and sends pi's RPC `compact` command with optional custom instructions |
 | **Diagnostics** | panel listing pi's stderr tail and client faults (including bad protocol records), with copy-all |
 | **Plugins (M1/M2)** | client plugins are folders under `~/.config/pi-rune/plugins/<id>/` with a `plugin.json` manifest and JSONL subprocess: declarative right-panel tabs, palette commands, settings rows, recordable shortcuts, file-viewer renderers, theme and WGSL background contributions; host APIs `notify`, `dialog.*`, `storage.*`, `state.get`, `fs.read/list/write`, `net.fetch`, `clipboard.read/write`, `open.*`, `prompt.send`; install/replace/uninstall and status/permissions/restart/logs in Settings › Extensions; see [docs/plugins.md](docs/plugins.md) and `examples/plugins/example.todo/` |
 | **MCP / extensions / skills** | Extensions page reads global and project config (project wins), includes a **Codemode** section (enable/defaultTools, on/only mode, inline tool-declaration budget) with search, source filters, collapsible counted sections, long-description expand, origin/tool/usage/missing-path/override warnings and masked secrets; add/edit/remove MCP servers (form with Fetch/Playwright/Filesystem templates, Global/Project scope, args and env), add or remove skill/extension paths, per-row actions menu (edit, copy command/name/path/tools, reveal/open config, remove), enable/disable all with confirmation, refresh via `/reload`, copy MCP config to another project/global, and JSON snapshot import/export |
@@ -103,7 +103,7 @@ Screenshots are regenerated from the headless scenes with `scripts/screenshots.s
 ## Tests
 
 ```sh
-cargo test                       # 421 tests: protocol framing, supervisor, reducer, layout geometry
+cargo test                       # 424 tests: protocol framing, supervisor, reducer, layout geometry
 cargo clippy --all-targets       # clean
 ```
 

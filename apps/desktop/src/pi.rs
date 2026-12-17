@@ -829,6 +829,9 @@ pub fn submit(state: &mut State) {
         _ => None,
     };
     let sent = state.supervisor.as_mut().and_then(|supervisor| supervisor.send(tag, &command));
+    if tag == "compact" {
+        state.compact_requested = sent.is_some();
+    }
     if let Some(id) = sent.as_deref()
         && let Some(command) = bash_command.as_deref()
     {
@@ -898,6 +901,20 @@ pub fn command_for(state: &State) -> Option<(&'static str, Command)> {
                 Command::Bash { command: command.to_owned(), exclude_from_context: None },
             )
         });
+    }
+    // pi's built-in `/compact` is not in `get_commands` (RPC mode only documents it as a
+    // command), so the client maps it to the RPC `compact` command itself. Optional trailing
+    // words become `customInstructions`.
+    if let Some(rest) = raw.strip_prefix("/compact")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let custom = rest.trim();
+        return Some((
+            "compact",
+            Command::Compact {
+                custom_instructions: (!custom.is_empty()).then(|| custom.to_owned()),
+            },
+        ));
     }
 
     let images = crate::attach::images(state);
@@ -1508,6 +1525,25 @@ mod tests {
     #[test]
     fn a_bare_bang_is_not_a_command() {
         assert!(command_for(&with_text("!  ")).is_none());
+    }
+
+    #[test]
+    fn a_compact_command_uses_the_rpc_command_and_optional_instructions() {
+        let (tag, command) = command_for(&with_text("/compact")).expect("a compact command");
+        assert_eq!(tag, "compact");
+        assert!(matches!(command, Command::Compact { custom_instructions: None }));
+        let (tag, command) =
+            command_for(&with_text("/compact focus on code changes")).expect("instructions");
+        assert_eq!(tag, "compact");
+        match command {
+            Command::Compact { custom_instructions } => {
+                assert_eq!(custom_instructions.as_deref(), Some("focus on code changes"));
+            }
+            other => panic!("expected compact, got {other:?}"),
+        }
+        // A longer command name that merely starts the same way is still a prompt.
+        let (tag, _) = command_for(&with_text("/compactor run")).expect("a prompt");
+        assert_eq!(tag, "prompt");
     }
 
     #[test]
