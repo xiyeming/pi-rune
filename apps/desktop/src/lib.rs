@@ -365,6 +365,15 @@ pub fn run(dir: Option<PathBuf>) {
             projects_scene(s);
             s.settings_page = Some(crate::settings::Page::Appearance);
         }),
+        ("settings-fluid", |s| {
+            projects_scene(s);
+            s.prefs.background = crate::settings::Background::Fluid;
+            s.prefs.background_hex = "#2563eb".into();
+            s.prefs.background_to_hex = "#db2777".into();
+            s.prefs.background_ground_follow_theme = false;
+            s.prefs.background_ground_hex = "#0b1026".into();
+            s.settings_page = Some(crate::settings::Page::Appearance);
+        }),
         ("settings-security", |s| {
             projects_scene(s);
             s.settings_page = Some(crate::settings::Page::Security);

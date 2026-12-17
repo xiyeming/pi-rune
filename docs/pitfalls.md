@@ -1183,6 +1183,11 @@
 - **修复**：`files::index` 改广度优先，目录与文件各自 4000 上限，同一层先收集所有兄弟目录；`rank` 增加连续子串 +120，并把末段命中判断改为基于 `trim_end_matches('/')`；Git 文件过滤排除目录条目。
 - **验证**：新增 `root_directories_survive_a_large_sibling_tree` 与 `a_directory_is_ranked_ahead_of_scattered_file_matches`；410→412 测试通过，clippy 0 告警。
 
+### 152. 流体噪声背景只随配色变黑 / 变白
+- **原因**：`FLUID_WGSL` 的 `ground` uniform 取自 `p.bg_base`（暗色主题）或 `p.bg_deep`（亮色主题），云团再由 `background_hex` / `background_to_hex` 按 fbm 混合。两个颜色默认是近黑的 `#202024`、`#0b0b0d`，且设置页此前只在 Gradient/Pulse 显示第二个颜色选择器；Fluid/Waves/CyberGrid 只能改主色、底色又强制跟主题，所以亮色主题呈白底黑噪声、暗色主题呈黑底黑噪声，看起来只有黑白且随配色翻转。
+- **修复**：新增 `Prefs.background_ground_follow_theme` 与 `background_ground_hex`（默认跟随主题，可在设置中切换为自定义底色），`shader_bg::shader_ground` 解析并供所有 WGSL 背景统一使用；Fluid/Waves/CyberGrid（以及插件着色器背景）在设置页同时显示「主色」「辅色」两个颜色选择器与渐变色板，并显示「着色器底色」跟随主题/自定义开关及颜色选择器；同步 i18n 与读写/迁移。
+- **验证**：`shader_ground_follows_the_theme_until_a_custom_colour_is_picked`、`fluid_background_shows_both_shader_colours_and_a_ground_override`；完整 414 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

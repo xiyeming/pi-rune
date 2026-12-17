@@ -117,8 +117,15 @@ pub fn layer(mode: Background, prefs: &Prefs, p: &Pal) -> El {
 }
 
 /// A plugin-supplied shader ground (`contributes.backgrounds`), sharing the built-in uniforms.
+pub fn shader_ground(prefs: &Prefs, theme_base: rune::Color) -> rune::Color {
+    if prefs.background_ground_follow_theme {
+        return theme_base;
+    }
+    parse_hex(&prefs.background_ground_hex).unwrap_or(theme_base)
+}
+
 pub fn layer_custom(key: &str, wgsl: &str, scale: f32, prefs: &Prefs, p: &Pal) -> El {
-    let base = if p.dark { p.bg_base } else { p.bg_deep };
+    let base = shader_ground(prefs, if p.dark { p.bg_base } else { p.bg_deep });
     let ca = parse_hex(&prefs.background_hex).unwrap_or(p.accent);
     let cb = parse_hex(&prefs.background_to_hex).unwrap_or(p.accent);
     rune::el()
@@ -134,4 +141,29 @@ pub fn layer_custom(key: &str, wgsl: &str, scale: f32, prefs: &Prefs, p: &Pal) -
                 .uniform_color(base)
                 .with_clock(),
         )
+}
+
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::settings::Background;
+
+    #[test]
+    fn shader_ground_follows_the_theme_until_a_custom_colour_is_picked() {
+        let theme = rune::Color::srgb_u8(12, 14, 16);
+        let default = Prefs { background: Background::Fluid, ..Prefs::default() };
+        assert_eq!(shader_ground(&default, theme), theme);
+
+        let custom = Prefs {
+            background: Background::Fluid,
+            background_ground_follow_theme: false,
+            background_ground_hex: "#301a40".to_owned(),
+            ..Prefs::default()
+        };
+        assert_eq!(shader_ground(&custom, theme), parse_hex("#301a40").unwrap());
+        assert!(Background::Fluid.is_shader());
+        assert!(!Background::Gradient.is_shader());
+    }
 }

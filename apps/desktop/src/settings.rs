@@ -186,6 +186,10 @@ pub struct Prefs {
     pub background_hex: String,
     /// The gradient's other colour (bottom stop), `#rrggbb`.
     pub background_to_hex: String,
+    /// Whether shader backgrounds use the theme's ground colour.
+    pub background_ground_follow_theme: bool,
+    /// Custom ground behind shader backgrounds, `#rrggbb`, when not following the theme.
+    pub background_ground_hex: String,
     /// One breath of an animated ground, in seconds.
     pub background_seconds: f32,
     /// The gradient's direction, in degrees (0 is top to bottom).
@@ -358,6 +362,11 @@ impl Background {
             self,
             Background::Aurora | Background::Spotlight | Background::Starfield | Background::Warp | Background::Fluid | Background::Waves | Background::CyberGrid
         )
+    }
+
+    /// Whether this preset is drawn by a GPU shader (WGSL).
+    pub fn is_shader(self) -> bool {
+        matches!(self, Background::Fluid | Background::Waves | Background::CyberGrid)
     }
 
     pub fn id(self) -> &'static str {
@@ -810,6 +819,8 @@ impl Default for Prefs {
             background: Background::Theme,
             background_hex: "#202024".to_owned(),
             background_to_hex: "#0b0b0d".to_owned(),
+            background_ground_follow_theme: true,
+            background_ground_hex: "#101014".to_owned(),
             background_seconds: 8.0,
             background_angle: 180.0,
             star_hue: 217.0,
@@ -885,6 +896,16 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         .filter(|hex| parse_hex(hex).is_some())
         .map(str::to_owned)
         .unwrap_or_else(|| "#0b0b0d".to_owned());
+    let background_ground_follow_theme = value
+        .get("background_ground_follow_theme")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let background_ground_hex = value
+        .get("background_ground_hex")
+        .and_then(serde_json::Value::as_str)
+        .filter(|hex| parse_hex(hex).is_some())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "#101014".to_owned());
     let background_angle = value
         .get("background_angle")
         .and_then(serde_json::Value::as_f64)
@@ -948,6 +969,8 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         background,
         background_hex,
         background_to_hex,
+        background_ground_follow_theme,
+        background_ground_hex,
         background_seconds,
         background_angle,
         star_hue,
@@ -1077,6 +1100,8 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "background": prefs.background.id(),
         "background_hex": prefs.background_hex,
         "background_to_hex": prefs.background_to_hex,
+        "background_ground_follow_theme": prefs.background_ground_follow_theme,
+        "background_ground_hex": prefs.background_ground_hex,
         "background_seconds": prefs.background_seconds,
         "background_angle": prefs.background_angle,
         "star_hue": prefs.star_hue,
@@ -1966,7 +1991,8 @@ fn appearance(state: &State, p: &Pal) -> El {
     };
     code_rows.push(setting(p, "code-alpha", &crate::i18n::t("Code opacity"), &crate::i18n::t("Opacity of the file and code viewer surface."), code_slider("code-alpha", state.prefs.code_alpha, 0.3..=1.0, "%", |s, v| s.prefs.code_alpha = v)));
     code_rows.push(setting(p, "code-blur", &crate::i18n::t("Code backdrop blur"), &crate::i18n::t("Backdrop blur behind the file and code viewer."), code_slider("code-blur", state.prefs.code_blur, 0.0..=40.0, "", |s, v| s.prefs.code_blur = v)));
-    if state.prefs.background.is_effect() {
+    let shader_bg = state.prefs.custom_background.is_some() || state.prefs.background.is_shader();
+    if state.prefs.background.is_effect() || state.prefs.custom_background.is_some() {
         let kit = opencode_ui::palette::kit(p);
         let fx_slider = |key: &'static str, v: f32, range: std::ops::RangeInclusive<f32>, set: fn(&mut State, f32)| {
             rune_kit::Slider::new(key, v)
@@ -2026,35 +2052,104 @@ fn appearance(state: &State, p: &Pal) -> El {
             ));
         }
     }
-    if state.prefs.background != Background::Theme {
+    const BRIGHT_SWATCHES: &[&str] = &["#0b1026", "#2563eb", "#7c3aed", "#db2777", "#ea580c", "#059669"];
+    const DARK_SWATCHES: &[&str] = &["#101014", "#202024", "#2b1f2e", "#16232b", "#1d2a1f", "#2b2118"];
+    let two_stop = state.prefs.background == Background::Gradient
+        || state.prefs.background == Background::Pulse;
+    if state.prefs.background != Background::Theme || shader_bg {
+        let label = if shader_bg {
+            "Primary colour"
+        } else if two_stop {
+            "Top colour"
+        } else {
+            "Background colour"
+        };
+        let description = if shader_bg {
+            "The first colour mixed into the shader background."
+        } else {
+            "Pick the colour behind everything. The panels keep the theme's."
+        };
         theme_rows.push(setting(
             p,
             "background-colour",
-            &crate::i18n::t(if state.prefs.background == Background::Gradient
-                || state.prefs.background == Background::Pulse
-            {
-                "Top colour"
-            } else {
-                "Background colour"
-            }),
-            &crate::i18n::t("Pick the colour behind everything. The panels keep the theme's."),
-            colour_picker(p, "background-picker", &state.prefs.background_hex, |s, hex| {
-                s.prefs.background_hex = hex;
-            }),
+            &crate::i18n::t(label),
+            &crate::i18n::t(description),
+            colour_picker_named(
+                p,
+                "background-picker",
+                &state.prefs.background_hex,
+                label,
+                if shader_bg { BRIGHT_SWATCHES } else { DARK_SWATCHES },
+                |s, hex| {
+                    s.prefs.background_hex = hex;
+                },
+            ),
         ));
     }
-    if state.prefs.background == Background::Gradient
-        || state.prefs.background == Background::Pulse
-    {
+    if two_stop || shader_bg {
+        let label = if shader_bg { "Secondary colour" } else { "Bottom colour" };
+        let description = if shader_bg {
+            "The second colour mixed into the shader background."
+        } else {
+            "The gradient's other end."
+        };
         theme_rows.push(setting(
             p,
             "background-to",
-            &crate::i18n::t("Bottom colour"),
-            &crate::i18n::t("The gradient's other end."),
-            colour_picker(p, "background-to-picker", &state.prefs.background_to_hex, |s, hex| {
-                s.prefs.background_to_hex = hex;
-            }),
+            &crate::i18n::t(label),
+            &crate::i18n::t(description),
+            colour_picker_named(
+                p,
+                "background-to-picker",
+                &state.prefs.background_to_hex,
+                label,
+                if shader_bg { BRIGHT_SWATCHES } else { DARK_SWATCHES },
+                |s, hex| {
+                    s.prefs.background_to_hex = hex;
+                },
+            ),
         ));
+    }
+    if shader_bg {
+        let mut ground_chips = row().key("shader-ground-follow").gap(4.0).center_y();
+        for on in [true, false] {
+            ground_chips = ground_chips.child(chip(
+                p,
+                &format!("shader-ground-follow-{on}"),
+                &crate::i18n::t(if on { "Follow theme" } else { "Custom colour" }),
+                state.prefs.background_ground_follow_theme == on,
+                move |s, _tx| {
+                    s.prefs.background_ground_follow_theme = on;
+                    crate::settings::save_prefs(s);
+                    s.touch_chrome();
+                },
+            ));
+        }
+        theme_rows.push(setting(
+            p,
+            "shader-ground",
+            &crate::i18n::t("Shader ground"),
+            &crate::i18n::t("The colour behind the shader pattern. Follow the theme, or pick your own."),
+            ground_chips,
+        ));
+        if !state.prefs.background_ground_follow_theme {
+            theme_rows.push(setting(
+                p,
+                "shader-ground-colour",
+                &crate::i18n::t("Shader ground colour"),
+                &crate::i18n::t("The base colour behind the shader pattern."),
+                colour_picker_named(
+                    p,
+                    "shader-ground-picker",
+                    &state.prefs.background_ground_hex,
+                    "Shader ground colour",
+                    DARK_SWATCHES,
+                    |s, hex| {
+                        s.prefs.background_ground_hex = hex;
+                    },
+                ),
+            ));
+        }
     }
     if matches!(
         state.prefs.background,
@@ -2272,18 +2367,33 @@ fn appearance(state: &State, p: &Pal) -> El {
 /// The reference's `ColorPicker` (`rune_kit::ColorPicker`), inline in the row: dragging it sets the
 /// ground, and the swatches underneath are the colours most grounds want.
 fn colour_picker(p: &Pal, key: &'static str, hex: &str, set: fn(&mut State, String)) -> El {
+    colour_picker_named(
+        p,
+        key,
+        hex,
+        "Background colour",
+        &["#101014", "#202024", "#2b1f2e", "#16232b", "#1d2a1f", "#2b2118"],
+        set,
+    )
+}
+
+fn colour_picker_named(
+    p: &Pal,
+    key: &'static str,
+    hex: &str,
+    label: &str,
+    swatch_hexes: &[&str],
+    set: fn(&mut State, String),
+) -> El {
     // The default is written as the same literal the prefs default uses, and `from_hex` on it is
     // total — a wrong literal would be a compile-time-visible test failure, not a panic here.
     let fallback = Hsv::from_hex("#202024").unwrap_or_default();
     let current = Hsv::from_hex(hex).unwrap_or(fallback);
-    let swatches: Vec<Hsv> = ["#101014", "#202024", "#2b1f2e", "#16232b", "#1d2a1f", "#2b2118"]
-        .iter()
-        .filter_map(|hex| Hsv::from_hex(hex))
-        .collect();
+    let swatches: Vec<Hsv> = swatch_hexes.iter().filter_map(|hex| Hsv::from_hex(hex)).collect();
     rune_kit::ColorPicker::new(current)
         .size(240.0, 150.0)
         .swatches(swatches)
-        .label(crate::i18n::t("Background colour"))
+        .label(crate::i18n::t(label))
         .on_change(move |s: &mut State, hsv, _tx| {
             set(s, hsv.hex());
             crate::settings::save_prefs(s);
@@ -2731,6 +2841,8 @@ mod tests {
             background: Background::Pulse,
             background_hex: "#123456".to_owned(),
             background_to_hex: "#654321".to_owned(),
+            background_ground_follow_theme: false,
+            background_ground_hex: "#0a0f14".to_owned(),
             background_seconds: 12.0,
             background_angle: 135.0,
             star_hue: 270.0,

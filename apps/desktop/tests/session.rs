@@ -1975,6 +1975,34 @@ fn the_appearance_page_picks_a_background_and_shows_the_colour_only_when_it_matt
 }
 
 #[test]
+fn fluid_background_shows_both_shader_colours_and_a_ground_override() {
+    let mut state = project_state();
+    state.prefs.background = pi_client_desktop::settings::Background::Fluid;
+    state.prefs.background_hex = "#2563eb".into();
+    state.prefs.background_to_hex = "#db2777".into();
+    state.prefs.background_ground_follow_theme = true;
+    state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
+    let rt = runtime_home(state);
+    assert!(rt.presented("background-picker").is_some(), "primary shader colour");
+    assert!(rt.presented("background-to-picker").is_some(), "secondary shader colour");
+    assert!(rt.presented("shader-ground-follow").is_some(), "ground choice");
+    assert!(
+        rt.presented("shader-ground-picker").is_none(),
+        "following the theme hides the custom ground picker"
+    );
+
+    let mut state = project_state();
+    state.prefs.background = pi_client_desktop::settings::Background::Fluid;
+    state.prefs.background_ground_follow_theme = false;
+    state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
+    let rt = runtime_home(state);
+    assert!(
+        rt.presented("shader-ground-picker").is_some(),
+        "a custom shader ground gets its own picker"
+    );
+}
+
+#[test]
 fn the_appearance_page_adjusts_panel_opacity_and_glass() {
     let mut state = project_state();
     state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
