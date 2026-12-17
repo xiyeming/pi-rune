@@ -81,6 +81,12 @@ pub(crate) fn one_line(text: &str) -> String {
     out
 }
 
+/// Characters that end a non-mention token (an email or an identifier), so `@` right after them
+/// is not a mention; whitespace, punctuation, and non-ASCII text (CJK has no spaces) are.
+fn can_precede_mention(c: char) -> bool {
+    !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-' | '@'))
+}
+
 /// Whether a menu should be open, and what it is filtering on.
 pub fn open(state: &State) -> Option<Open> {
     if state.add_menu_open {
@@ -95,25 +101,32 @@ pub fn open(state: &State) -> Option<Open> {
         return None;
     }
     let text = state.composer.text.as_str();
-    if text.contains('\n') {
-        return None;
-    }
+    // A `/` command is a whole first line; `@` mentions work in a multi-line draft too (the token
+    // at the caret can be on any line, so a pasted or multi-line prompt must not disable them).
     let trimmed = text.trim_start();
-    if let Some(rest) = trimmed.strip_prefix('/') {
+    if !text.contains('\n')
+        && let Some(rest) = trimmed.strip_prefix('/')
+    {
         // A space means the command was accepted and arguments began.
         if rest.contains(' ') {
             return None;
         }
         return Some(Open::Slash { query: rest.to_owned() });
     }
-    // The token being typed: from the last whitespace to the end.
-    let at = text.rfind('@')?;
+    // The token being typed at the caret (not necessarily at the end of a multi-line draft):
+    // from the last `@` before the caret to the caret.
+    let (_, caret) = state.composer.range();
+    let at = text[..caret].rfind('@')?;
     let before = text[..at].chars().next_back();
-    let after = &text[at + 1..];
+    let after = &text[at + 1..caret];
     if after.contains(char::is_whitespace) {
         return None;
     }
-    if before.is_some_and(|c| !c.is_whitespace()) {
+    // An email-like word (`me@example`) is not a mention. A pill ending exactly at `@` is a
+    // boundary even without a space, and natural-language text (including CJK, where there is no
+    // word space) may precede a mention directly; only ASCII identifier characters suppress it.
+    let after_pill = state.composer.pills().any(|(range, _)| range.end == at);
+    if !after_pill && before.is_some_and(|c| !can_precede_mention(c)) {
         return None;
     }
     Some(Open::Mention { query: after.to_owned(), at })
@@ -284,7 +297,7 @@ pub fn accept_text(state: &mut State, index: usize) {
             // editor, and only `+` attachments get a card in the chip row. The path still reaches
             // pi, because the pill expands to `@<path>` on the wire.
             let path = item.value.trim_start_matches('@').to_owned();
-            let end = state.composer.text.len();
+            let (_, end) = state.composer.range();
             // Image files go in as real image attachments (thumbnail in the composer + an image
             // block on the wire), not a text pill that pi only sees as a path string.
             let abs = state.cwd.as_deref().map(std::path::Path::new).map(|root| root.join(&path)).unwrap_or_else(|| path.clone().into());
@@ -305,7 +318,12 @@ pub fn accept_text(state: &mut State, index: usize) {
             }
             state.composer.replace_with_pill(*at..end, format!("path:{path}"), &path);
             state.pill_values.insert(format!("path:{path}"), item.value.clone());
-            state.composer.insert(" ");
+            // Keep one separating space without doubling it when the mention was inserted before
+            // existing whitespace in the middle of a draft.
+            let (_, caret) = state.composer.range();
+            if !state.composer.text[caret..].chars().next().is_some_and(char::is_whitespace) {
+                state.composer.insert(" ");
+            }
         }
         Open::Add | Open::Levels => return,
     }
@@ -502,6 +520,48 @@ mod tests {
     fn an_email_like_word_is_not_a_mention() {
         let state = state_with_text("mail me@example");
         assert_eq!(open(&state), None);
+        let state = state_with_text("check foo_bar@host");
+        assert_eq!(open(&state), None);
+    }
+
+    #[test]
+    fn a_mention_opens_on_a_later_line_and_after_natural_text() {
+        let state = state_with_text("first line\nlook at @src/ma");
+        let at = "first line\nlook at ".len();
+        assert_eq!(open(&state), Some(Open::Mention { query: "src/ma".into(), at }));
+        let state = state_with_text("请看@src");
+        assert!(matches!(open(&state), Some(Open::Mention { query, .. }) if query == "src"));
+        let state = state_with_text("看看（@src");
+        assert!(matches!(open(&state), Some(Open::Mention { query, .. }) if query == "src"));
+        let state = state_with_text("line one\n@");
+        assert!(matches!(open(&state), Some(Open::Mention { query, .. }) if query.is_empty()));
+    }
+
+    #[test]
+    fn a_mention_opens_at_the_caret_in_the_middle_of_a_draft() {
+        let mut state = State::default();
+        state.composer = rune::TextEdit::new("look at @sr and more");
+        state.composer.set_caret("look at @sr".len());
+        let open_menu = open(&state).expect("mention at the caret");
+        assert_eq!(open_menu, Open::Mention { query: "sr".into(), at: "look at ".len() });
+        state.files = vec!["src/main.rs".into()];
+        accept_text(&mut state, 0);
+        assert_eq!(state.composer.text, "look at src/main.rs and more");
+    }
+
+    #[test]
+    fn a_mention_after_a_pill_opens_without_a_space() {
+        let mut state = State::default();
+        state.composer = rune::TextEdit::new("");
+        state.composer.replace_with_pill(0..0, "path:src/lib.rs", "src/lib.rs");
+        state.composer.insert("@sr");
+        assert!(
+            matches!(open(&state), Some(Open::Mention { query, .. }) if query == "sr"),
+            "text={:?} pills={:?} open={:?}",
+            state.composer.text,
+            state.composer.pills().collect::<Vec<_>>(),
+            open(&state)
+        );
     }
 
     #[test]

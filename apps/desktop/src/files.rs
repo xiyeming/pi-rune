@@ -7,6 +7,9 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::state::State;
 
 /// How deep the walk goes.
 const MAX_DEPTH: usize = 6;
@@ -89,6 +92,74 @@ fn index_with_limits(root: &Path, dir_limit: usize, file_limit: usize) -> Vec<St
     }
     out.sort();
     out
+}
+
+/// How often an open `@` menu re-indexes the workspace while it stays open, so files copied into
+/// the folder appear without closing/reopening the menu.
+const REFRESH_MS: u64 = 750;
+
+/// Clears any refresh bookkeeping when `State::files` is replaced synchronously (project switch).
+pub fn invalidate(state: &mut State) {
+    state.files_refresh = None;
+    state.files_refreshed_at = None;
+    state.mention_was_open = false;
+}
+
+/// Refreshes the mention index on a background thread when `@` opens and periodically while it
+/// remains open. Returns whether the index changed and the view should redraw.
+pub fn poll(state: &mut State) -> bool {
+    let mut changed = false;
+    if let Some((cwd, rx)) = state.files_refresh.as_ref() {
+        match rx.try_recv() {
+            Ok(paths) => {
+                let still_current = state.cwd.as_deref().map(Path::new) == Some(cwd.as_path());
+                state.files_refresh = None;
+                if still_current {
+                    state.files = paths;
+                    state.files_refreshed_at = Some(Instant::now());
+                    changed = true;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.files_refresh = None;
+            }
+        }
+    }
+    let open = matches!(crate::menu::open(state), Some(crate::menu::Open::Mention { .. }));
+    let just_opened = open && !state.mention_was_open;
+    state.mention_was_open = open;
+    if open
+        && state.files_refresh.is_none()
+        && let Some(cwd) = state.cwd.as_deref().map(PathBuf::from)
+        && cwd.is_dir()
+    {
+        let stale = state
+            .files_refreshed_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(REFRESH_MS));
+        if just_opened || stale {
+            start_refresh(state, cwd);
+        }
+    }
+    changed
+}
+
+fn start_refresh(state: &mut State, cwd: PathBuf) {
+    let root = cwd.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let waker = state.pi_waker.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pi-files-index".into())
+        .spawn(move || {
+            let paths = index(&root);
+            let _ = sender.send(paths);
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+    if spawned.is_ok() {
+        state.files_refresh = Some((cwd, receiver));
+    }
 }
 
 /// `paths` ranked for `query`: a subsequence match, prefix and word-boundary hits first, then
@@ -218,6 +289,37 @@ mod tests {
         assert!(found.contains(&"src/main.rs".to_string()), "{found:?}");
         assert!(found.contains(&"src/".to_string()), "directories are mentionable: {found:?}");
         assert!(!found.iter().any(|p| p.starts_with("node_modules")), "{found:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_workspace_file_appears_in_the_mention_index_while_the_menu_is_open() {
+        let root = std::env::temp_dir().join(format!("pi-files-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        let mut state = State::default();
+        state.cwd = Some(root.to_string_lossy().into_owned());
+        state.files = index(&root);
+        state.composer = rune::TextEdit::new("@");
+        // Opening the menu starts a background refresh; wait until it lands.
+        let _ = crate::files::poll(&mut state);
+        std::fs::write(root.join("src/fresh_file.rs"), "// new").unwrap();
+        // Force the next poll to see the new file either from the in-flight refresh (if it raced)
+        // or from the periodic refresh; loop long enough for either.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let _ = crate::files::poll(&mut state);
+            if state.files.iter().any(|path| path == "src/fresh_file.rs") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            state.files.iter().any(|path| path == "src/fresh_file.rs"),
+            "new file missing from {:?}",
+            state.files
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

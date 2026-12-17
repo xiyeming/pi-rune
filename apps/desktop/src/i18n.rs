@@ -62,7 +62,13 @@ pub fn active() -> Language {
 
 /// `t("Settings")` — the string in the active language, or the English one when untranslated.
 pub fn t(english: &str) -> String {
-    translate(active(), english).unwrap_or_else(|| english.to_owned())
+    t_in(active(), english)
+}
+
+/// Like [`t`], for a specific language (background callers such as the tray menu, which may run
+/// outside the frame that applied `Prefs.language` to the thread-local active language).
+pub fn t_in(language: Language, english: &str) -> String {
+    translate(language, english).unwrap_or_else(|| english.to_owned())
 }
 
 /// `t` for a `String` that is already built (a row title that interpolates a name): the lookup is
@@ -1212,6 +1218,19 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Rust + Rune, one process, pi over its RPC protocol.", "Rust + Rune，单进程，通过 RPC 协议驱动 pi。"),
     ("Settings and lists", "设置与列表"),
     ("Sessions", "会话"),
+    // --- tray and close dialog -------------------------------------------------------------
+    ("Minimize", "最小化"),
+    ("Minimize to tray", "最小化到托盘"),
+    ("Ask every time", "每次询问"),
+    ("When closing the window", "关闭窗口时"),
+    ("Ask every time, minimize to the tray, or quit immediately. The close dialog can remember your choice.", "每次询问、最小化到托盘或立即退出；关闭弹窗中可勾选不再提示。"),
+    ("Close pi-rune?", "关闭 pi-rune？"),
+    ("Minimize keeps pi running in the background. Close stops all sessions and tasks.", "最小化后 pi 将在后台继续运行；关闭会停止所有会话和任务。"),
+    ("Don't ask again", "不再提示"),
+    ("Quit pi-rune", "退出 pi-rune"),
+    ("Show window", "显示窗口"),
+    ("System tray unavailable", "系统托盘不可用"),
+    ("the window was minimized to the taskbar instead", "窗口已改为最小化到任务栏"),
 ];
 
 /// Applies `Prefs.language` for this frame; the view calls it once, before building anything.

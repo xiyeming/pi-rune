@@ -33,6 +33,10 @@ fn terminal_bytes(ev: &KeyEvent) -> Option<Vec<u8>> {
 }
 
 pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // The close dialog is modal: it answers before any global shortcut or field.
+    if state.close_prompt.is_some() {
+        return crate::tray::close_prompt_keys(state, ev, tx);
+    }
     // Recording a shortcut in Settings swallows every key: Esc cancels, a usable chord is saved.
     if state.shortcut_recording.is_some() {
         if ev.key == Key::Escape {
@@ -194,6 +198,9 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Returns whether the key was consumed.
 pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if state.close_prompt.is_some() {
+        return crate::tray::close_prompt_keys(state, ev, _tx);
+    }
     if crate::dialog::PermissionAsk::is_open(state) {
         return permission_keys(state, ev, _tx);
     }

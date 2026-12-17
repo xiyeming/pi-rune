@@ -299,6 +299,12 @@ pub struct State {
     pub commands: Vec<pi_protocol::response::CommandInfo>,
     /// The workspace's paths (`files::index`), for the composer's `@` menu.
     pub files: Vec<String>,
+    /// In-flight background mention-index refresh (project directory, receiver).
+    pub files_refresh: Option<(std::path::PathBuf, std::sync::mpsc::Receiver<Vec<String>>)>,
+    /// When the mention index was last (re)built, for throttled periodic refreshes.
+    pub files_refreshed_at: Option<std::time::Instant>,
+    /// Whether the `@` menu was open on the last poll, for edge-triggered refreshes.
+    pub mention_was_open: bool,
     /// The highlighted row in whichever composer menu is open.
     pub menu_index: usize,
     /// ⌘K's box (client actions and pi's commands), when it is open.
@@ -360,6 +366,20 @@ pub struct State {
     pub session_selection: std::collections::BTreeSet<std::path::PathBuf>,
     /// A client-side decision the window is waiting on ("Remove from list?", "Delete for good?").
     pub confirm: Option<Confirm>,
+    /// The Minimize / Close dialog for the window's close button.
+    pub close_prompt: Option<crate::tray::ClosePrompt>,
+    /// The native window, kept so the tray and close dialog can hide, restore and focus it.
+    pub window_handle: Option<rune::WindowHandle>,
+    /// System tray icon/event state (absent in headless tooling scenes).
+    pub tray: Option<crate::tray::TrayState>,
+    /// Whether a StatusNotifierItem / notification-area host currently shows the tray icon.
+    pub tray_host: Option<bool>,
+    /// Language the tray menu was last built in, so a language change rebuilds it.
+    pub tray_menu_language: Option<crate::i18n::Language>,
+    /// Tooltip last pushed to the tray icon.
+    pub tray_tooltip: Option<String>,
+    /// One-shot notice when Minimize had to fall back to a taskbar minimize.
+    pub tray_warned: bool,
     /// Extension status entries (`ctx.ui.setStatus`), by key: shown as quiet chips in the header.
     pub statuses: std::collections::BTreeMap<String, String>,
     /// Extension widgets (`ctx.ui.setWidget`), by key: text blocks above or below the composer.
@@ -468,6 +488,9 @@ impl Default for State {
             thinking_levels: Vec::new(),
             commands: Vec::new(),
             files: Vec::new(),
+            files_refresh: None,
+            files_refreshed_at: None,
+            mention_was_open: false,
             menu_index: 0,
             add_menu_open: false,
             disabled_skills: std::collections::HashSet::new(),
@@ -506,6 +529,13 @@ impl Default for State {
             session_selecting: false,
             session_selection: std::collections::BTreeSet::new(),
             confirm: None,
+            close_prompt: None,
+            window_handle: None,
+            tray: None,
+            tray_host: None,
+            tray_menu_language: None,
+            tray_tooltip: None,
+            tray_warned: false,
             statuses: std::collections::BTreeMap::new(),
             widgets: std::collections::BTreeMap::new(),
             window_title: None,

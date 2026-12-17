@@ -1232,12 +1232,27 @@
 - **修复**：`/` 菜单与命令面板合成内置 `/compact`（去重：pi 若返回同名命令优先用 pi 的），分组显示本地化「内置命令」；`pi::command_for` 识别 `/compact` 与 `/compact <说明>` 并转为 `Command::Compact { custom_instructions }`；`submit` 发送时设置 `compact_requested`，响应/失败/压缩事件照常复位。同步本地化 `/` 菜单分组标题与压缩描述。
 - **验证**：新增 `compact_is_offered_as_a_builtin_even_when_pi_omits_it`、`builtin_compact_is_available_when_pi_returns_no_compact_command`、`a_compact_command_uses_the_rpc_command_and_optional_instructions`；424 测试通过，clippy 0 告警。
 
+### 159. 系统托盘、关闭弹窗与 Linux 无托盘桌面回退
+- **需求**：托盘功能、关闭弹窗的最小化/关闭选择、勾选不再提示，并适配 Linux 各桌面环境、Windows、macOS。
+- **实现**：
+  - 直接复用 Rune 内置 `Tray` / `TraySpec` / `TrayItem`（Linux StatusNotifierItem + dbusmenu over D-Bus，macOS NSStatusBar，Windows Shell_NotifyIcon），不新增第三方托盘库；`rune` 默认 feature 已含 Linux `dbus`。菜单为「显示窗口 / 退出 pi-rune」、左键 `Activate` 恢复窗口（带 Wayland activation token）；macOS 使用模板单色 `tray-icon.png` 以适配深浅菜单栏与 HiDPI。
+  - `App::keep_running()` + `App::on_close_request`：拦截原生关闭请求，`Prefs.close_behavior`（ask/minimize/close）决定弹出对话框、隐藏到托盘或退出；对话框勾选「不再提示」后保存该行为（设置 → 通用也可随时修改）。退出通过 `pi::shutdown` + `tx.quit()`，并注册 `on_quit` 覆盖系统退出路径，确保 pi 子进程和任务子进程被清理。
+  - Linux 托盘宿主是可选组件：用 `Tray::host_shown()` 和 `TrayEvent::HostChanged` 判断；无宿主（如未装 AppIndicator 扩展的 GNOME）时最小化回退到普通 `tx.minimize()`（窗口留在任务栏/程序坞），绝不隐藏到没有图标可恢复的位置；托盘创建失败也走同一回退并提示一次。
+  - 托盘事件经 `std::sync::mpsc` 队列 + `Waker` 唤醒，在 `pi::poll` 中在 UI 线程处理，避免在 D-Bus/macOS 回调里直接改状态。
+- **验证**：单元测试覆盖 ask/remember/escape、设置持久化、托盘可用性回退；集成测试验证中英文弹窗、设置页开关；原生 Hyprland/XWayland 实测关闭弹窗、勾选后最小化隐藏（进程/pi 子进程仍存活）、D-Bus `Activate` 恢复窗口、托盘菜单 Quit 干净退出并清理子进程；v0.0.9 的 macOS arm64 runner 一度排队容量不足，与功能无关。
+
+### 160. 托盘菜单语言不跟随 / `@` 菜单偶尔失效且看不到新复制文件
+- **托盘菜单**：此前 `menu_items` 依赖线程局部 `i18n::active()`，在 `on_ready` 初始化或语言切换时可能落后一帧。改为 `i18n::t_in(language, …)` 直接按 `state.prefs.language` 构建，记录 `tray_menu_language`，`tray::poll` 检测到语言变化就 `set_menu` 重建（首次启动与切换语言都生效）。
+- **`@` 偶尔失效**：`menu::open` 原先要求整段草稿**不含换行**、且 `@` 前必须是空白、`@` 必须在文本末尾。多行提示词、中文/标点后直接输入（`请看@src`、`（@src`）、以及 pill 后删掉空格再输入都会失效。现在：换行只限制 `/` 命令（首行整行）；`@` 从**光标前**最近一个 `@` 到光标取 query，支持草稿中间；`@` 前只拒绝 ASCII 标识符/邮箱字符（`a-zA-Z0-9_.+-@`），空格、标点、中文以及紧贴 pill 结束边界都允许；接受时按当前光标范围替换并避免在已有空白前多插空格。
+- **文件列表不实时**：`state.files` 此前只在启动和切换项目时构建一次，新复制文件永远看不到。新增 `files::poll`（在 `pi::poll` 中调用）：`@` 菜单刚打开时立即启动后台线程重新 `files::index`，菜单保持打开时每 750ms 节流刷新，结果通过 channel + `Waker` 回主线程更新 `state.files`；项目切换时丢弃旧目录的在途结果并重置计时。大仓库只在 `@` 打开时后台遍历，不阻塞 UI。
+- **验证**：新增 `a_mention_opens_on_a_later_line_and_after_natural_text`、`a_mention_after_a_pill_opens_without_a_space`、`a_mention_opens_at_the_caret_in_the_middle_of_a_draft`、`a_new_workspace_file_appears_in_the_mention_index_while_the_menu_is_open`、托盘菜单中英文标签与 `tray_availability_tracks_the_host_state`；438 测试通过，clippy 0 告警；原生中文配置下 dbusmenu `GetLayout` 实测返回「显示窗口 / 退出 pi-rune」。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 409 个测试，上述守卫都在里面
+cargo test                      # 438 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

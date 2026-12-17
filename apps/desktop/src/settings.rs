@@ -150,6 +150,46 @@ impl Theme {
     }
 }
 
+/// What the window's close button does: ask with the Minimize/Close dialog, minimize straight
+/// to the tray (or the taskbar when no tray host is available), or quit straight away.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloseBehavior {
+    #[default]
+    Ask,
+    Minimize,
+    Close,
+}
+
+impl CloseBehavior {
+    pub const ALL: [CloseBehavior; 3] =
+        [CloseBehavior::Ask, CloseBehavior::Minimize, CloseBehavior::Close];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            CloseBehavior::Ask => "ask",
+            CloseBehavior::Minimize => "minimize",
+            CloseBehavior::Close => "close",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Self> {
+        Some(match id {
+            "ask" => CloseBehavior::Ask,
+            "minimize" => CloseBehavior::Minimize,
+            "close" => CloseBehavior::Close,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CloseBehavior::Ask => "Ask every time",
+            CloseBehavior::Minimize => "Minimize to tray",
+            CloseBehavior::Close => "Quit pi-rune",
+        }
+    }
+}
+
 /// Everything in `~/.config/pi-client/settings.json`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FileOpenMode {
@@ -172,6 +212,8 @@ pub struct Prefs {
     pub theme: Theme,
     /// Reopen the project that was open last, or start on the home page.
     pub open_last_project: bool,
+    /// What closing the window does (ask, minimize to tray, or quit).
+    pub close_behavior: CloseBehavior,
     /// Show notices (the bottom-right cards). Off keeps the client quiet but still records faults.
     pub notices: bool,
     /// How long a notice stays up, in seconds.
@@ -791,6 +833,7 @@ impl Default for Prefs {
         Prefs {
             theme: Theme::System,
             open_last_project: true,
+            close_behavior: CloseBehavior::Ask,
             notices: true,
             notice_seconds: 3.0,
             language: crate::i18n::Language::English,
@@ -959,9 +1002,15 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         .filter(|blur| (0.0..=PANEL_BLUR_MAX as f64).contains(blur))
         .map(|blur| blur as f32)
         .unwrap_or(0.0);
+    let close_behavior = value
+        .get("close_behavior")
+        .and_then(serde_json::Value::as_str)
+        .and_then(CloseBehavior::parse)
+        .unwrap_or_default();
     Prefs {
         theme,
         open_last_project,
+        close_behavior,
         notices,
         notice_seconds,
         language,
@@ -1093,6 +1142,7 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "version": 1,
         "theme": prefs.theme.id(),
         "open_last_project": prefs.open_last_project,
+        "close_behavior": prefs.close_behavior.id(),
         "notices": prefs.notices,
         "notice_seconds": prefs.notice_seconds,
         "language": prefs.language.id(),
@@ -1721,6 +1771,27 @@ fn general(state: &State, p: &Pal) -> El {
         &crate::i18n::t("Open files in"),
         &crate::i18n::t("Choose whether workspace files open in a resizable dialog or as tabs in the main window."),
         file_modes,
+    ));
+    let mut close_modes = row().key("close-behavior").gap(4.0).center_y();
+    for mode in CloseBehavior::ALL {
+        close_modes = close_modes.child(chip(
+            p,
+            &format!("close-behavior-{}", mode.id()),
+            &crate::i18n::t(mode.label()),
+            state.prefs.close_behavior == mode,
+            move |s, _tx| {
+                s.prefs.close_behavior = mode;
+                crate::settings::save_prefs(s);
+                s.touch_chrome();
+            },
+        ));
+    }
+    interface_rows.push(setting(
+        p,
+        "close-behavior",
+        &crate::i18n::t("When closing the window"),
+        &crate::i18n::t("Ask every time, minimize to the tray, or quit immediately. The close dialog can remember your choice."),
+        close_modes,
     ));
     let mut placements = row().key("terminal-chips").gap(4.0).center_y();
     for placement in TerminalPlacement::ALL {
@@ -2834,6 +2905,7 @@ mod tests {
         let saved = Prefs {
             theme: Theme::Light,
             open_last_project: false,
+            close_behavior: CloseBehavior::Minimize,
             notices: false,
             notice_seconds: 7.0,
             language: crate::i18n::Language::SimplifiedChinese,

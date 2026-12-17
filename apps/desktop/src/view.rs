@@ -512,7 +512,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // Context menus are popup surfaces, drawn above the window by the reference's own system.
     let root = opencode_ui::popup::view(state, p).into_iter().fold(root, El::child);
     let root = crate::session_menu::rename_layer(state, cx).into_iter().fold(root, El::child);
-    match crate::dialog::layer(state, cx) {
+    let root = match crate::dialog::layer(state, cx) {
         Some(children) => root.child(
             col()
                 .key("pi-dialog-overlay")
@@ -522,7 +522,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .children(children),
         ),
         None => root,
-    }
+    };
+    // The close confirmation is the topmost layer: a native close must be answered even when a
+    // pi request or the palette is up.
+    crate::tray::close_layer(state, cx).into_iter().fold(root, El::child)
 }
 
 /// The session list (`SIDEBAR_W` 240), newest first.

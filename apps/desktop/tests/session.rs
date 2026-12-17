@@ -3097,6 +3097,88 @@ fn git_panel_files_tab_switches_between_tree_and_flat_list() {
 }
 
 #[test]
+fn close_prompt_offers_minimize_close_and_remember() {
+    let mut state = State::default();
+    state.close_prompt = Some(pi_client_desktop::tray::ClosePrompt::default());
+    let mut rt = runtime_home_with_project(state);
+    for key in ["close-prompt", "close-prompt-remember", "close-prompt-minimize", "close-prompt-close"] {
+        assert!(rt.presented(key).is_some(), "{key} missing");
+    }
+    let shown = texts(&rt);
+    assert!(shown.contains("Close pi-rune?"), "{shown}");
+    assert!(shown.contains("Minimize keeps pi running in the background"), "{shown}");
+    assert!(shown.contains("Don't ask again"), "{shown}");
+    assert!(shown.contains("Minimize"), "{shown}");
+
+    // The checkbox toggles, and choosing Minimize with it ticked persists the choice and closes
+    // the card without asking again next time.
+    rt.click("close-prompt-remember");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert_eq!(s.close_prompt, Some(pi_client_desktop::tray::ClosePrompt { remember: true }));
+    });
+    rt.click("close-prompt-minimize");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert!(s.close_prompt.is_none());
+        assert_eq!(s.prefs.close_behavior, pi_client_desktop::settings::CloseBehavior::Minimize);
+    });
+    let dir = pi_client_desktop::projects::config_dir();
+    assert_eq!(
+        pi_client_desktop::settings::load(&dir).close_behavior,
+        pi_client_desktop::settings::CloseBehavior::Minimize
+    );
+}
+
+#[test]
+fn close_prompt_escape_cancels_and_is_modal() {
+    let mut state = State::default();
+    state.close_prompt = Some(pi_client_desktop::tray::ClosePrompt::default());
+    let mut rt = runtime_home_with_project(state);
+    rt.update(|s, tx| {
+        let escape = rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() };
+        assert!(pi_client_desktop::keys::on_capture(s, &escape, tx), "close card owns Escape");
+        assert!(s.close_prompt.is_none());
+        assert_eq!(s.prefs.close_behavior, pi_client_desktop::settings::CloseBehavior::Ask);
+    });
+}
+
+#[test]
+fn close_prompt_is_localised() {
+    let mut state = State::default();
+    state.prefs.language = pi_client_desktop::i18n::Language::SimplifiedChinese;
+    state.close_prompt = Some(pi_client_desktop::tray::ClosePrompt::default());
+    let rt = runtime_home_with_project(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("关闭 pi-rune？"), "{shown}");
+    assert!(shown.contains("不再提示"), "{shown}");
+    assert!(shown.contains("最小化"), "{shown}");
+    assert!(shown.contains("最小化后 pi 将在后台继续运行"), "{shown}");
+}
+
+#[test]
+fn settings_general_has_the_close_behavior_control() {
+    let mut state = project_state();
+    state.settings_page = Some(pi_client_desktop::settings::Page::General);
+    let mut rt = runtime_home(state);
+    let shown = texts(&rt);
+    assert!(shown.contains("When closing the window"), "{shown}");
+    for key in ["close-behavior-ask", "close-behavior-minimize", "close-behavior-close"] {
+        assert!(rt.presented(key).is_some(), "{key} missing");
+    }
+    rt.click("close-behavior-minimize");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert_eq!(s.prefs.close_behavior, pi_client_desktop::settings::CloseBehavior::Minimize);
+    });
+    let dir = pi_client_desktop::projects::config_dir();
+    assert_eq!(
+        pi_client_desktop::settings::load(&dir).close_behavior,
+        pi_client_desktop::settings::CloseBehavior::Minimize
+    );
+}
+
+#[test]
 fn tests_use_an_isolated_config_dir() {
     isolate_config();
     let dir = pi_client_desktop::projects::config_dir();

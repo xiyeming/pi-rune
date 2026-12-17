@@ -27,6 +27,7 @@ pub fn start(state: &mut State, waker: Waker, dir: Option<PathBuf>) {
     state.cwd = Some(canonical.to_string_lossy().into_owned());
     state.prompts.ensure(state.cwd.as_deref());
     state.files = crate::files::index(&canonical);
+    crate::files::invalidate(state);
     adopt_project(state, &canonical);
     refresh_all_sessions(state);
     let id = state.next_draft_id;
@@ -147,6 +148,7 @@ fn ensure_workspace(state: &mut State, project: &std::path::Path) {
     state.cwd = Some(project.to_string_lossy().into_owned());
     state.prompts.ensure(state.cwd.as_deref());
     state.files = crate::files::index(project);
+    crate::files::invalidate(state);
     state.sessions = state.project_sessions.get(project).cloned().unwrap_or_default();
     state.projects.active = Some(project.to_path_buf());
 }
@@ -370,7 +372,9 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if state.project_search.needs_timer() {
         tx.wake_after(std::time::Duration::from_millis(50));
     }
-    let mut changed = session_view::poll(state, seconds, tx);
+    let mut changed = crate::tray::poll(state, tx);
+    changed |= crate::files::poll(state);
+    changed |= session_view::poll(state, seconds, tx);
     changed |= crate::project_search::poll(state, seconds);
     if crate::file_find::take_refocus(state) {
         tx.focus("file-find-input", true);

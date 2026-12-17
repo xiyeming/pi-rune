@@ -48,6 +48,7 @@ pub mod updates;
 pub mod term;
 pub mod toggle;
 pub mod todos;
+pub mod tray;
 pub mod project_ui;
 pub mod projects;
 pub mod project_search;
@@ -486,16 +487,37 @@ pub fn run(dir: Option<PathBuf>) {
         ("session-batch-delete", session_batch_delete_scene),
         ("session-menu", session_menu_scene),
         ("rename", rename_scene),
+        ("close-prompt", |s| {
+            demo_scene(s);
+            s.close_prompt = Some(crate::tray::ClosePrompt::default());
+        }),
     ];
     spec.setup = Some(setup);
     spec.poll = Some(pi::poll);
     spec.on_key = Some(keys::on_key);
-    App::new(spec)
+    let app = App::new(spec)
         .init(State::default)
         // ⌘K has to beat the composer to the key: the input box holds focus almost all the time.
         .on_key_capture(keys::on_capture)
+        .on_close_request(crate::tray::on_close_request)
         .on_close(pi::shutdown)
-        .run();
+        .on_quit(pi::shutdown);
+    // `keep_running` lets the window hide to the tray without ending the event loop; headless
+    // snapshots have no tray and should still exit on their own. The tray itself is created once
+    // the first frame is up, on the UI thread (required by AppKit).
+    let app = if tooling() { app } else { app.keep_running() };
+    let handle = app.handle();
+    let ready = handle.clone();
+    let app = app.on_ready(move |window: &rune::WindowHandle| {
+        let window = window.clone();
+        let handle = ready.clone();
+        handle.update_if(move |s: &mut State, _tx: &mut rune::Tx| {
+            s.window_handle = Some(window.clone());
+            crate::tray::init(s);
+            true
+        });
+    });
+    app.run();
 }
 
 /// Checks the whole non-visual path against the installed `pi`: spawn, `get_state`, `get_messages`,
