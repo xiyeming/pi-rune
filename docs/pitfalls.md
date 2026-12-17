@@ -1072,6 +1072,11 @@
 - `pi::shutdown`（窗口关闭回调）只停了 pi supervisor，没有处理 Run 面板启动的任务子进程，关闭窗口会留下 Gradle/Java/Node 孤儿进程。
 - 新增 `tasks_ui::shutdown(state)`：取出所有未结束任务的 Child，并行线程执行 `kill_tree(pid)` + `kill` + `wait` 后 join，同时标记 done/ok；`pi::shutdown` 在退出 pi 前调用它，确保客户端关闭即终止全部任务进程树。新增关闭时结束 sleep 任务的回归测试。
 
+### 135. 未跟踪目录 `demo/` 打开报 `Is a directory`
+- **症状**：Changes 里未添加的目录（git status 输出 `?? demo/`）点开后在诊断里出现 `demo/: Is a directory (os error 21)`；点 diff 弹窗里的「Open file」也会触发。
+- **原因**：`open_diff` / `open_source` 把 Git 的目录条目当普通文件交给 `file_viewer::open`，`fs::read` 对目录返回 EISDIR。目录本身不应加入 git，也不需要生成 diff。
+- **修复**：`open_diff` / `open_source` 先判断路径是否以 `/` 结尾或 `cwd.join(path).is_dir()`；若是目录则切到 Files 标签、清空过滤并展开该目录的各级父目录（`reveal_directory`），不再尝试读文件/记录 fault。新增目录打开回归测试。
+
 ---
 
 ## 复查入口

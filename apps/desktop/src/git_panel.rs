@@ -407,7 +407,35 @@ pub fn toggle(state: &mut State) {
     state.touch_chrome();
 }
 
+/// Reveals an untracked directory in the Files tree instead of trying to open it as a file
+/// (file_viewer would fail with EISDIR).
+fn reveal_directory(state: &mut State, rel: &str) {
+    let path = rel.trim_end_matches('/').trim_start_matches("./").to_owned();
+    state.git_panel.tab = Tab::Files;
+    state.git_panel.filter = TextEdit::default();
+    let mut prefix = String::new();
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        state.git_panel.expanded.insert(prefix.clone());
+    }
+    rebuild_tree(state);
+    state.touch_chrome();
+}
+
 fn open_source(state: &mut State, rel: &str) {
+    if rel.ends_with('/')
+        || state
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .is_some_and(|cwd| cwd.join(rel).is_dir())
+    {
+        reveal_directory(state, rel);
+        return;
+    }
     if let Err(err) = crate::file_viewer::open(state, rel) {
         state.note_fault(err, None);
     }
@@ -415,6 +443,10 @@ fn open_source(state: &mut State, rel: &str) {
 
 pub fn open_diff(state: &mut State, path: &str) {
     let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
+    if path.ends_with('/') || cwd.join(path).is_dir() {
+        reveal_directory(state, path);
+        return;
+    }
     let before = git(&cwd, &["show", &format!("HEAD:{path}")]).unwrap_or_default();
     let after = std::fs::read_to_string(cwd.join(path)).unwrap_or_default();
     let diff = FileDiff::between(Some(path.to_owned()), Some(path.to_owned()), &before, &after);
@@ -1367,6 +1399,24 @@ mod tests {
         assert_eq!(super::decode_git_path("\"a\\\"b\\n.md\""), "a\"b\n.md");
         let stats = super::parse_numstat("1\t2\t\"docs/dev/25-\\344\\272\\272.md\"\n");
         assert_eq!(stats["docs/dev/25-人.md"], (1, 2));
+    }
+
+    #[test]
+    fn opening_an_untracked_directory_reveals_it_in_files_tree() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-git-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("demo/sub")).unwrap();
+        std::fs::write(dir.join("demo/a.txt"), "a").unwrap();
+        let mut state = crate::state::State::default();
+        state.cwd = Some(dir.display().to_string());
+        state.git_panel.tab = super::Tab::Changes;
+        super::open_diff(&mut state, "demo/");
+        assert!(state.faults.is_empty(), "directory open must not record a fault");
+        assert_eq!(state.git_panel.tab, super::Tab::Files);
+        assert!(state.git_panel.expanded.contains("demo"));
+        super::open_source(&mut state, "demo/");
+        assert!(state.faults.is_empty(), "open_source on a directory must not error");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
