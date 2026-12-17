@@ -823,12 +823,12 @@ impl State {
     /// difference between a safe action and a scary one.
     pub fn note_hidden(&mut self, path: &std::path::Path) {
         let mut entry = opencode_ui::toast::Entry::new(
-            "Removed from the list",
-            Some("the file is still there".to_owned()),
+            crate::i18n::t("Removed from the list"),
+            Some(crate::i18n::t("the file is still there")),
             false,
         );
         entry.buttons = vec![opencode_ui::toast::ToastButton::primary(
-            "Undo",
+            crate::i18n::t("Undo"),
             Notice::Unhide(path.to_path_buf()),
         )];
         if self.prefs.notices {
@@ -840,7 +840,7 @@ impl State {
     /// Background session finished: toast + optional desktop notification + sound.
     pub fn note_background_finished(&mut self, key: &crate::runtime::SessionKey, title: &str) {
         let mut entry = opencode_ui::toast::Entry::new(
-            "Session finished",
+            crate::i18n::t("Session finished"),
             Some(title.to_owned()),
             false,
         );
@@ -863,7 +863,7 @@ impl State {
     /// Background session is blocked on an extension dialog / permission prompt.
     pub fn note_background_input(&mut self, key: &crate::runtime::SessionKey, title: &str) {
         let mut entry = opencode_ui::toast::Entry::new(
-            "Session needs input",
+            crate::i18n::t("Session needs input"),
             Some(title.to_owned()),
             false,
         );

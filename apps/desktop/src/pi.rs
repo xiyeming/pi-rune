@@ -3,7 +3,7 @@
 //! `setup` starts the child once and hands it the frame waker; `poll` drains whatever arrived and
 //! applies it. Nothing blocks: the reader thread only pushes records and calls the waker.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pi_protocol::Command;
@@ -1115,33 +1115,133 @@ pub fn hide_sessions_in(state: &mut State, paths: &[std::path::PathBuf], config:
     state.touch_chrome();
 }
 
-/// Permanently deletes several session files, skipping the session pi has open.
+/// Whether `path` is the session loaded in the active window.
+pub(crate) fn is_active_path(state: &State, path: &Path) -> bool {
+    state.identity.session_file.as_deref() == Some(path.to_string_lossy().as_ref())
+        || state.active_session.as_ref().and_then(|key| key.path()) == Some(path)
+}
+
+/// The parked runtime key whose session file is `path`, if any.
+fn runtime_key_for_path(state: &State, path: &Path) -> Option<crate::runtime::SessionKey> {
+    let target = path.to_string_lossy();
+    state
+        .runtimes
+        .iter()
+        .find(|(key, runtime)| {
+            key.path() == Some(path)
+                || runtime.state.identity.session_file.as_deref() == Some(target.as_ref())
+        })
+        .map(|(key, _)| key.clone())
+}
+
+/// A parked session that is still producing output or waiting on the user.
+fn runtime_is_busy(runtime: &crate::runtime::SessionRuntime) -> bool {
+    runtime.state.streaming
+        || runtime.state.dialog.is_some()
+        || !runtime.state.pending_dialogs.is_empty()
+}
+
+/// Whether a session file has a background runtime in this window (even when not active).
+pub(crate) fn parked_session_open(state: &State, path: &Path) -> bool {
+    runtime_key_for_path(state, path).is_some()
+}
+
+/// Stops a parked runtime and forgets its cached session state. Its session file is untouched.
+fn close_runtime(state: &mut State, key: &crate::runtime::SessionKey) {
+    if let Some(mut runtime) = state.runtimes.remove(key)
+        && let Some(mut supervisor) = runtime.state.supervisor.take()
+    {
+        supervisor.shutdown();
+    }
+}
+
+/// Closes a session in this window: unloads an active one into a fresh draft, or stops and drops
+/// a parked background runtime. The session file stays on disk for reopening.
+pub fn close_session(state: &mut State, path: &Path) -> bool {
+    if is_active_path(state, path) {
+        if state.streaming {
+            state.note_said("Not closed", "Esc the running turn first");
+            return false;
+        }
+        if state.dialog.is_some() || !state.pending_dialogs.is_empty() {
+            state.defer_cancel_quietly();
+        }
+        if let Some(mut supervisor) = state.supervisor.take() {
+            supervisor.shutdown();
+        }
+        let project = crate::runtime::active_project(state);
+        let old_model = state.current_model.clone();
+        let old_commands = state.commands.clone();
+        let old_levels = state.thinking_levels.clone();
+        let fresh = crate::runtime::SessionState {
+            session_id: "new".into(),
+            current_model: old_model,
+            commands: old_commands,
+            thinking_levels: old_levels,
+            ..crate::runtime::SessionState::default()
+        };
+        fresh.restore(state);
+        if let Some(project) = project {
+            let id = state.next_draft_id;
+            state.next_draft_id += 1;
+            let key = crate::runtime::SessionKey::Draft { project: project.clone(), id };
+            state.active_session = Some(key.clone());
+            state.last_sessions.insert(project.clone(), key);
+            state.projects.active = Some(project);
+        } else {
+            state.active_session = None;
+        }
+        state.touch_rows();
+        state.touch_chrome();
+        state.note_said("Session closed", "it is unloaded from this window; the file stays");
+        return true;
+    }
+    if let Some(key) = runtime_key_for_path(state, path) {
+        close_runtime(state, &key);
+        state.touch_rows();
+        state.touch_chrome();
+        state.note_said("Session closed", "it is unloaded from this window; the file stays");
+        return true;
+    }
+    false
+}
+
+/// Forgets deleted session paths from the per-project resume memory.
+fn forget_deleted_path(state: &mut State, path: &Path) {
+    state.last_sessions.retain(|_, key| key.path() != Some(path));
+}
+
+/// Permanently deletes several session files. An active session is skipped; a parked idle
+/// session is closed first, while a parked working one is skipped.
 pub fn delete_sessions(state: &mut State, paths: &[std::path::PathBuf]) {
     delete_sessions_in(state, paths, &crate::projects::config_dir());
 }
 
 /// [`delete_sessions`] against an explicit config directory, for tests.
 pub fn delete_sessions_in(state: &mut State, paths: &[std::path::PathBuf], config: &std::path::Path) {
-    let open = state.identity.session_file.clone();
     let mut hidden = crate::sessions::load_hidden(config);
     let mut deleted = 0usize;
     let mut skipped_open = 0usize;
+    let mut skipped_busy = 0usize;
     let mut errors = 0usize;
     let hidden_changed = !hidden.is_empty();
     for path in paths {
-        let in_runtime = state.active_session.as_ref().and_then(|key| key.path()) == Some(path.as_path())
-            || state
-                .runtimes
-                .values()
-                .any(|runtime| runtime.key.path() == Some(path.as_path()));
-        if open.as_deref() == Some(path.to_string_lossy().as_ref()) || in_runtime {
+        if is_active_path(state, path) {
             skipped_open += 1;
             continue;
+        }
+        if let Some(key) = runtime_key_for_path(state, path) {
+            if state.runtimes.get(&key).is_some_and(runtime_is_busy) {
+                skipped_busy += 1;
+                continue;
+            }
+            close_runtime(state, &key);
         }
         match crate::sessions::delete_file(path) {
             Ok(()) => {
                 deleted += 1;
                 hidden.retain(|item| item != path);
+                forget_deleted_path(state, path);
             }
             Err(error) => {
                 errors += 1;
@@ -1161,37 +1261,43 @@ pub fn delete_sessions_in(state: &mut State, paths: &[std::path::PathBuf], confi
             format!("{deleted} {} · files removed", crate::i18n::t("sessions")),
         );
     }
-    if skipped_open > 0 {
-        state.note_said(
-            "Open session skipped".to_owned(),
-            "it is still open — switch away before deleting",
-        );
+    if skipped_open + skipped_busy > 0 {
+        let detail = match (skipped_open > 0, skipped_busy > 0) {
+            (true, true) => "an open or busy session is skipped — close it first",
+            (false, true) => "a busy session is skipped — close it first",
+            (true, false) => "it is open in a session — close it first",
+            _ => "",
+        };
+        state.note_said("Open session skipped".to_owned(), detail);
     }
-    if deleted == 0 && skipped_open == 0 && errors == 0 && !paths.is_empty() {
+    if deleted == 0 && skipped_open == 0 && skipped_busy == 0 && errors == 0 && !paths.is_empty() {
         state.note_said("No sessions deleted", "select at least one session");
     }
     state.touch_chrome();
 }
 
 /// Deletes a session's file for good. The card that asked for it said so; this does not ask again.
-pub fn delete_session(state: &mut State, path: &std::path::Path) {
-    // pi holds the open session's file open and appends to it: deleting that one would either fail
-    // or leave pi writing to a deleted inode.
-    let live = state.identity.session_file.as_deref() == Some(path.to_string_lossy().as_ref())
-        || state.active_session.as_ref().and_then(|key| key.path()) == Some(path)
-        || state
-            .runtimes
-            .values()
-            .any(|runtime| runtime.key.path() == Some(path));
-    if live {
+pub fn delete_session(state: &mut State, path: &Path) {
+    // pi holds the open session's file open and appends to it: deleting that one would either
+    // fail or leave pi writing to a deleted inode. A parked idle session can be closed first; a
+    // parked session still streaming or waiting for input must be closed explicitly.
+    if is_active_path(state, path) {
         state.note_said("Not deleted", "it is open in a session — close it first");
         return;
+    }
+    if let Some(key) = runtime_key_for_path(state, path) {
+        if state.runtimes.get(&key).is_some_and(runtime_is_busy) {
+            state.note_said("Not deleted", "it is still working — close it first");
+            return;
+        }
+        close_runtime(state, &key);
     }
     match crate::sessions::delete_file(path) {
         Ok(()) => {
             let dir = crate::projects::config_dir();
             let hidden = crate::sessions::unhide(&dir, path);
             let _ = crate::sessions::save_hidden(&dir, &hidden);
+            forget_deleted_path(state, path);
             refresh_sessions(state);
             state.note_said("Session deleted", "the file is gone");
         }
@@ -1480,6 +1586,50 @@ mod session_refresh_tests {
         assert_eq!(state.sessions.len(), 1, "the new session is listed");
         assert_eq!(state.sessions[0].title, "first prompt", "named by its first prompt");
         assert_eq!(state.sessions[0].id, "new");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn parked_idle_session_is_closed_before_deleting_and_busy_session_can_be_closed() {
+        let scratch = std::env::temp_dir().join(format!("pi-delete-parked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let config = scratch.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        crate::projects::set_config_dir_override(Some(config.clone()));
+        let scratch_cwd = scratch.join("project");
+        std::fs::create_dir_all(&scratch_cwd).unwrap();
+
+        let idle = scratch.join("idle.jsonl");
+        std::fs::write(&idle, "{}\n").unwrap();
+        let busy = scratch.join("busy.jsonl");
+        std::fs::write(&busy, "{}\n").unwrap();
+        let mut state = State::default();
+        state.cwd = Some(scratch_cwd.to_string_lossy().into_owned());
+        state.identity.session_file = Some(scratch.join("active.jsonl").to_string_lossy().into_owned());
+        let idle_key = crate::runtime::SessionKey::File(idle.clone());
+        state.runtimes.insert(
+            idle_key.clone(),
+            crate::runtime::SessionRuntime::new(idle_key.clone(), scratch_cwd.clone(), crate::runtime::SessionState::default()),
+        );
+        let busy_key = crate::runtime::SessionKey::File(busy.clone());
+        let busy_state = crate::runtime::SessionState { streaming: true, ..crate::runtime::SessionState::default() };
+        state.runtimes.insert(
+            busy_key.clone(),
+            crate::runtime::SessionRuntime::new(busy_key.clone(), scratch_cwd.clone(), busy_state),
+        );
+
+        delete_session(&mut state, &idle);
+        assert!(!idle.exists(), "an idle parked session is closed and deleted");
+        assert!(!state.runtimes.contains_key(&idle_key));
+
+        delete_session(&mut state, &busy);
+        assert!(busy.exists(), "a busy parked session is not deleted");
+        assert!(state.runtimes.contains_key(&busy_key));
+        assert!(close_session(&mut state, &busy), "it can be closed explicitly");
+        assert!(!state.runtimes.contains_key(&busy_key));
+        delete_session(&mut state, &busy);
+        assert!(!busy.exists(), "after closing, deletion succeeds");
+        crate::projects::set_config_dir_override(None);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

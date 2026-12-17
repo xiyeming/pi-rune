@@ -37,6 +37,8 @@ pub enum Action {
     CopyPath,
     /// Enter multi-select mode with this row already ticked.
     BatchSelect,
+    /// Stop/unload this session from the current window (the file stays).
+    Close,
     /// Client-side: take the row out of the list, leaving the file.
     Hide,
     /// Permanent: delete the `.jsonl`.
@@ -56,12 +58,22 @@ pub struct Row {
 /// action runs, never whether it is offered.
 pub fn rows(state: &State, path: &Path) -> Vec<Row> {
     let mut out = Vec::new();
-    if !is_open(state, path) {
+    let active = is_open(state, path);
+    let parked = crate::pi::parked_session_open(state, path);
+    if !active {
         out.push(Row {
             action: Action::Open,
             id: "open",
             label: "Open",
             note: "switch to this session",
+        });
+    }
+    if active || parked {
+        out.push(Row {
+            action: Action::Close,
+            id: "close",
+            label: "Close session",
+            note: "stop it and unload it from this window",
         });
     }
     out.push(Row {
@@ -194,6 +206,9 @@ pub fn run(
 ) {
     match action {
         Action::Open => crate::pi::switch_session(state, path),
+        Action::Close => {
+            let _ = crate::pi::close_session(state, path);
+        }
         // The card carries the current name, so Enter without typing keeps it. A closed session's
         // card opens at once: naming it is a single appended entry, not a session to load.
         Action::Rename => {
@@ -499,7 +514,7 @@ mod tests {
         let open = state_with(Some("b"));
         assert_eq!(
             labels(&open, "/s/b.jsonl"),
-            ["Rename…", "Export HTML…", "Copy path", "Select sessions…", "Remove from list"],
+            ["Close session", "Rename…", "Export HTML…", "Copy path", "Select sessions…", "Remove from list"],
             "the open session cannot be deleted: pi is appending to its file"
         );
     }
@@ -598,5 +613,20 @@ mod tests {
         assert_eq!(slug("仔细分析 @opencode-rune 的会话渲染"), "仔细分析-opencode-rune-的会话渲染");
         assert_eq!(slug("   "), "session", "a name that is only punctuation still names a file");
         assert_eq!(slug("a/b:c*d"), "a-b-c-d", "no separator survives into a file name");
+    }
+
+    #[test]
+    fn a_parked_background_session_offers_close_session() {
+        let mut state = state_with(Some("a"));
+        let path = PathBuf::from("/s/b.jsonl");
+        let key = crate::runtime::SessionKey::File(path.clone());
+        state.runtimes.insert(
+            key.clone(),
+            crate::runtime::SessionRuntime::new(key, PathBuf::from("/s"), crate::runtime::SessionState::default()),
+        );
+        assert_eq!(
+            labels(&state, "/s/b.jsonl"),
+            ["Open", "Close session", "Rename…", "Export HTML…", "Copy path", "Select sessions…", "Remove from list", "Delete for good…"]
+        );
     }
 }

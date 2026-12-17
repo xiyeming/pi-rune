@@ -317,7 +317,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Save", "保存"),
     ("Edit", "编辑"),
     ("All", "全部"),
-    ("Open", "未完成"),
+    ("Open tasks", "未完成"),
     ("Done", "已完成"),
     ("Add", "添加"),
     ("Open files in", "文件打开方式"),
@@ -959,6 +959,19 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("The .jsonl file is deleted. This cannot be undone.", ".jsonl 文件将被删除，此操作无法撤销。"),
     ("Session deleted", "会话已删除"),
     ("the file is gone", "文件已删除"),
+    ("Not deleted", "未删除"),
+    ("it is open in a session — close it first", "该会话仍在打开状态，请先关闭它"),
+    ("it is still working — close it first", "该会话仍在后台运行，请先关闭它"),
+    ("Not closed", "未关闭"),
+    ("Close session", "关闭会话"),
+    ("stop it and unload it from this window", "停止该会话并从此窗口卸载"),
+    ("Session closed", "会话已关闭"),
+    ("it is unloaded from this window; the file stays", "已从此窗口卸载，磁盘文件保持不变"),
+    ("an open or busy session is skipped — close it first", "已跳过处于打开或运行状态的会话，请先关闭后再删除"),
+    ("a busy session is skipped — close it first", "已跳过仍在运行的会话，请先关闭后再删除"),
+    ("Removed from the list", "已从列表移除"),
+    ("the file is still there", "会话文件仍保留在磁盘上"),
+    ("Undo", "撤销"),
     ("Exported session", "会话已导出"),
     ("Sort sessions", "会话排序"),
     ("Updated", "按更新时间"),
@@ -1221,6 +1234,18 @@ mod tests {
         assert_eq!(t("Back"), "返回");
         // An untranslated string falls back to English rather than to a key.
         assert_eq!(t("Some string nobody translated"), "Some string nobody translated");
+        set(Language::English);
+    }
+
+    #[test]
+    fn session_delete_and_open_strings_are_translated() {
+        set(Language::SimplifiedChinese);
+        assert_eq!(t("Not deleted"), "未删除");
+        assert_eq!(t("it is open in a session — close it first"), "该会话仍在打开状态，请先关闭它");
+        assert_eq!(t("Open"), "打开", "session menu and toast Open, not the todo filter");
+        assert_eq!(t("Open tasks"), "未完成");
+        assert_eq!(t("Close session"), "关闭会话");
+        assert_eq!(t("Removed from the list"), "已从列表移除");
         set(Language::English);
     }
 

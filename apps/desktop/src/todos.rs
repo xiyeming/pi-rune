@@ -401,7 +401,7 @@ impl TodoFilter {
     pub fn label(self) -> &'static str {
         match self {
             TodoFilter::All => "All",
-            TodoFilter::Open => "Open",
+            TodoFilter::Open => "Open tasks",
             TodoFilter::Done => "Done",
         }
     }
@@ -550,7 +550,14 @@ pub fn panel(state: &crate::state::State, p: &Pal) -> El {
         let active = filter == option;
         filters = filters.child(
             row()
-                .key(format!("todo-filter-{}", option.label().to_lowercase()))
+                .key(format!(
+                    "todo-filter-{}",
+                    match option {
+                        TodoFilter::All => "all",
+                        TodoFilter::Open => "open",
+                        TodoFilter::Done => "done",
+                    }
+                ))
                 .role("button")
                 .label(crate::i18n::t(option.label()))
                 .h(26.0)

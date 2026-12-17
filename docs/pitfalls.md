@@ -1220,6 +1220,13 @@
   - `word_bounds`/`line_bounds` 辅助函数处理 UTF-8 词/行边界。
 - **验证**：新增 `code_editor_click_after_scroll_lands_on_the_clicked_line_and_focuses`（点击第 40 行落点正确、聚焦、拖拽选到下一行）；原生窗口 xdotool 测试滚动后点击第 48 行，active line 落在第 48 行；双击/拖拽选区验证通过。418 测试通过，clippy 0 告警。
 
+### 157. 切换会话后右键删除仍提示会话打开，且无关闭入口 / 提示未本地化
+- **原因**：`switch_session` 切走的会话会被 `park_active_session` 放进 `state.runtimes` 当后台缓存；`delete_session`/`delete_sessions_in` 把“在 `runtimes` 里”一律当“正在打开”，即使该会话已空闲（无 supervisor/streaming/dialog）也拒绝删除，而会话菜单没有“关闭会话”项。提示 `"Not deleted"` / `"it is open in a session — close it first"` 没进 i18n 目录；另外目录里 `"Open"` 重复（先出现待办的“未完成”），导致菜单/通知按钮的 `打开` 被错误翻译成 `未完成`，`note_hidden`/后台完成 toast 也未过 `i18n::t`。
+- **修复**：
+  - `delete_session` / `delete_sessions_in`：对**非活动且空闲**的 parked runtime 先关闭（shutdown supervisor、移除 runtime）再删除文件；正在 streaming/等待输入的活动或后台会话仍拒绝并提示先关闭；会话菜单为活动或 parked 会话增加 `Close session` 操作，`close_session` 可卸载后台会话（活动会话无运行任务时关闭并切到新 draft，文件保留可重开）。
+  - 补齐 i18n 缺失条目（未删除、先关闭提示、关闭会话、已从列表移除、撤销等）；后台/移除 toast 统一走 `i18n::t`；把待办筛选的 `Open` 改名为 `Open tasks`（键仍为 `todo-filter-open`）消除目录冲突，恢复会话菜单/通知按钮的 `Open` 翻译为“打开”。
+- **验证**：新增 `parked_idle_session_is_closed_before_deleting_and_busy_session_can_be_closed`、`a_parked_background_session_offers_close_session`、`session_delete_and_open_strings_are_translated`；421 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
