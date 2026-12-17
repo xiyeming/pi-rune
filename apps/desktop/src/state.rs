@@ -180,6 +180,8 @@ pub struct State {
     pub transcript: Transcript,
     /// Current session's todo list, mirrored from `pi-rune-todos` custom entries.
     pub todos: crate::todos::TodoState,
+    /// Live pi-subagents async status and activity-popover state for this session.
+    pub subagents: crate::subagents::SubagentsState,
     /// Todo ops queued while the action's session has no live pi child (lazy draft).
     pub pending_todo_ops: Vec<serde_json::Value>,
     /// Index into `transcript.messages` of the assistant turn still streaming.
@@ -389,6 +391,7 @@ impl Default for State {
             session_id: "pi-session".into(),
             transcript: Transcript::default(),
             todos: crate::todos::TodoState::default(),
+            subagents: crate::subagents::SubagentsState::default(),
             pending_todo_ops: Vec::new(),
             open_reply: None,
             streaming: false,
@@ -1017,7 +1020,21 @@ impl session_view::TimelineHost for State {
     }
 
     fn is_session_live(&self, _session: &str) -> bool {
-        self.streaming
+        self.streaming || self.subagents.is_busy()
+    }
+
+    fn subagents_awaited(&self, _session: &str) -> usize {
+        self.subagents.active_count(&self.transcript)
+    }
+
+    fn subagent_run(
+        &self,
+        _parent: &str,
+        call: &str,
+        _child: Option<&str>,
+        status: &opencode_kit::model::ToolStatus,
+    ) -> session_view::subagent_card::Run {
+        crate::subagents::run_for_call(&self.transcript, &self.subagents, call, status, State::now_ms(self))
     }
 
     session_view::delegate_view_state!(view);

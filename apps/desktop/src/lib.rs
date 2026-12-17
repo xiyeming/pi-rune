@@ -33,6 +33,7 @@ pub mod notify;
 pub mod palette;
 pub mod session_menu;
 pub mod session_tree;
+pub mod subagents;
 pub mod shortcuts;
 pub mod settings;
 pub mod shader_bg;
@@ -306,6 +307,8 @@ pub fn run(dir: Option<PathBuf>) {
             projects_scene(s);
             let _ = crate::file_viewer::open(s, "Cargo.lock");
         }),
+        ("subagent", |s| subagent_scene(s, false)),
+        ("subagent-panel", |s| subagent_scene(s, true)),
         ("file-view", |s| {
             projects_scene(s);
             s.cwd = Some(std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
@@ -915,6 +918,58 @@ fn compaction_scene(state: &mut State) {
     compaction.status = opencode_kit::model::CompactionStatus::Completed;
     state.transcript.messages.push(opencode_kit::model::Message::Compaction(compaction));
     state.touch_rows();
+}
+
+/// A running pi-subagents async workflow: a subagent tool call on the timeline, its live status
+/// snapshot (normally delivered through the `subagent-async` widget), and the activity capsule.
+fn subagent_scene(state: &mut State, panel_open: bool) {
+    projects_scene(state);
+    state.transcript = opencode_kit::model::Transcript::default();
+    state.identity_loaded = true;
+    state.identity.session_id = Some("demo".into());
+    state.transcript.session = state.session_id.clone();
+    let messages = vec![
+        serde_json::json!({"role":"user","content":"并行展开前端首屏与后端状态机排查"}),
+        serde_json::json!({
+            "role":"assistant",
+            "content":[
+                {"type":"text","text":"并行展开前端首屏与后端状态机排查："},
+                {"type":"toolCall","id":"call-sub-demo","name":"subagent","arguments":{
+                    "workflow":"parallel",
+                    "args":{"tasks":[
+                        {"agent":"delegate","label":"前端首屏与WS合并排查","task":"只读分析前端首屏合并逻辑"},
+                        {"agent":"delegate","label":"后端状态机与缓存重建排查","task":"只读分析后端缓存与状态机"}
+                    ]}
+                }}
+            ],
+            "timestamp": 1_700_000_000_000i64
+        }),
+        serde_json::json!({
+            "role":"toolResult","toolCallId":"call-sub-demo","toolName":"subagent","isError":false,
+            "content":[{"type":"text","text":"Run fan-out: 0/64 used, 64 remaining\nAsync workflow [run-demo]\n\nDetached."}],
+            "details":{"mode":"workflow","runId":"run-demo","asyncId":"run-demo","results":[]}
+        }),
+    ];
+    crate::apply::history(state, &messages);
+    let now = state.now_ms();
+    let snapshot = serde_json::json!({
+        "kind":"pi-subagents.async-status-snapshot","version":1,"generatedAt":now,
+        "runs":[{
+            "id":"run-demo","kind":"workflow","label":"delegate","state":"running",
+            "startedAt": now - 42_000,
+            "children":[
+                {"id":"task-1","kind":"step","label":"前端首屏与WS合并排查","state":"running","agent":"delegate",
+                 "model":"magpie/deepseek-v4.1-flash","thinking":"high","startedAt": now - 40_000,
+                 "activity":{"currentTool":"read","turnCount":3,"toolCount":7}},
+                {"id":"task-2","kind":"step","label":"后端状态机与缓存重建排查","state":"queued","agent":"delegate",
+                 "model":"magpie/deepseek-v4.1-flash","thinking":"high","startedAt": now - 2_000}
+            ]
+        }]
+    });
+    state.subagents.snapshot = crate::subagents::Snapshot::parse(&snapshot);
+    state.subagents.panel_open = panel_open;
+    state.touch_rows();
+    state.touch_chrome();
 }
 
 /// The project switcher: the chip in the sidebar head and its menu.

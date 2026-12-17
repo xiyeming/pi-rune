@@ -82,6 +82,7 @@ pub struct SessionState {
     pub window_title: Option<String>,
     pub pending_export: Option<crate::state::PendingExport>,
     pub todos: crate::todos::TodoState,
+    pub subagents: crate::subagents::SubagentsState,
     pub pending_todo_ops: Vec<serde_json::Value>,
 }
 
@@ -122,6 +123,7 @@ impl Default for SessionState {
             window_title: None,
             pending_export: None,
             todos: crate::todos::TodoState::default(),
+            subagents: crate::subagents::SubagentsState::default(),
             pending_todo_ops: Vec::new(),
         }
     }
@@ -166,6 +168,7 @@ impl SessionState {
             window_title: state.window_title.take(),
             pending_export: state.pending_export.take(),
             todos: std::mem::take(&mut state.todos),
+            subagents: std::mem::take(&mut state.subagents),
             pending_todo_ops: std::mem::take(&mut state.pending_todo_ops),
         }
     }
@@ -206,6 +209,7 @@ impl SessionState {
         state.window_title = self.window_title;
         state.pending_export = self.pending_export;
         state.todos = self.todos;
+        state.subagents = self.subagents;
         state.pending_todo_ops = self.pending_todo_ops;
     }
 }

@@ -213,6 +213,10 @@ pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return handled;
     }
 
+    if ev.key == Key::Escape && crate::subagents::escape(state) {
+        return true;
+    }
+
     if let Some(handled) = dock_keys(state, ev, _tx) {
         return handled;
     }

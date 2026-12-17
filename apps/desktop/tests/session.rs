@@ -2481,6 +2481,88 @@ fn todo_right_panel_manages_items_and_updates_locally() {
 }
 
 #[test]
+fn subagent_snapshot_renders_the_activity_capsule_panel_and_no_raw_widget() {
+    use pi_protocol::ui::UiRequest;
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.session_id = Some("demo".into());
+    let messages = vec![
+        json!({"role":"user","content":"并行分析"}),
+        json!({"role":"assistant","content":[
+            {"type":"text","text":"展开子代理："},
+            {"type":"toolCall","id":"call-sub-1","name":"subagent","arguments":{
+                "workflow":"parallel","args":{"tasks":[
+                    {"agent":"delegate","label":"前端首屏排查","task":"read"},
+                    {"agent":"delegate","label":"后端状态机排查","task":"read"}
+                ]}
+            }}
+        ]}),
+        json!({"role":"toolResult","toolCallId":"call-sub-1","toolName":"subagent","isError":false,
+               "content":[{"type":"text","text":"Run fan-out"}],
+               "details":{"mode":"workflow","runId":"run-1","asyncId":"run-1"}}),
+    ];
+    pi_client_desktop::apply::history(&mut state, &messages);
+    let now = state.now_ms();
+    let snapshot = json!({
+        "kind":"pi-subagents.async-status-snapshot","version":1,"runs":[{
+            "id":"run-1","kind":"workflow","label":"delegate","state":"running","startedAt": now - 3000,
+            "children":[
+                {"id":"task-1","kind":"step","label":"前端首屏排查","state":"running","agent":"delegate","startedAt": now - 3000},
+                {"id":"task-2","kind":"step","label":"后端状态机排查","state":"queued","agent":"delegate","startedAt": now - 1000}
+            ]
+        }]
+    });
+    let widget = serde_json::json!({
+        "type":"extension_ui_request","id":"w1","method":"setWidget",
+        "widgetKey":"subagent-async","widgetLines":[format!("PI_SUBAGENT_ASYNC_JSON:{snapshot}")]
+    });
+    apply(&mut state, Record::ExtensionUi(UiRequest::from_value(&widget).unwrap()));
+    let mut rt = runtime_home_with_project(state);
+    let shown = texts(&rt);
+    assert!(!shown.contains("PI_SUBAGENT_ASYNC_JSON"), "raw widget leaked: {shown}");
+    assert!(shown.contains("2 subagents"), "capsule count missing: {shown}");
+    assert!(shown.contains("Delegate"), "subagent timeline row missing: {shown}");
+    let (chip, _) = rt.presented("subagent-chip").expect("activity capsule");
+    let (composer, _) = rt.presented("composer").expect("composer");
+    assert!(chip[1] + chip[3] <= composer[1] + 0.5, "capsule should sit above the composer");
+    rt.click("subagent-chip");
+    rt.frame(0.0);
+    assert!(rt.presented("subagent-panel").is_some(), "activity panel missing");
+    assert!(rt.presented("subagent-row-run-1-task-1").is_some());
+    assert!(rt.presented("subagent-row-run-1-task-2").is_some());
+    let (panel, _) = rt.presented("subagent-panel").expect("panel");
+    assert!(panel[1] + panel[3] <= chip[1] + 0.5, "panel should open above the capsule: panel={panel:?} chip={chip:?}");
+    let escape = rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() };
+    rt.update(|s, tx| {
+        assert!(pi_client_desktop::keys::on_key(s, &escape, tx));
+        assert!(!s.subagents.panel_open);
+    });
+    for _ in 0..5 { rt.frame(0.2); }
+    assert!(rt.presented("subagent-panel").is_none(), "Escape closes the activity panel: {:?}", rt.presented("subagent-panel"));
+
+    // A pi completion report becomes the same Finished notice row opencode-rune draws.
+    rt.update(|s, _| {
+        apply(s, record(json!({
+            "type":"message_end",
+            "message":{"role":"custom","customType":"subagent-notify","content":"Background task failed: workflow",
+                       "display":false,"details":{"runs":[{"agent":"workflow","status":"failed","runId":"run-1"}]}}
+        })));
+    });
+    rt.frame(0.0);
+    let done = texts(&rt);
+    assert!(done.contains("Failed") && done.contains("Workflow"), "completion report row missing: {done}");
+    // Clearing the widget removes the capsule and any running-work chrome.
+    rt.update(|s, _| {
+        let clear = json!({"type":"extension_ui_request","id":"w2","method":"setWidget","widgetKey":"subagent-async"});
+        apply(s, Record::ExtensionUi(UiRequest::from_value(&clear).unwrap()));
+        assert!(!s.subagents.is_busy());
+    });
+    for _ in 0..5 { rt.frame(0.2); }
+    assert!(rt.presented("subagent-chip").is_none(), "cleared widget removes the activity capsule");
+    assert!(!texts(&rt).contains("2 subagents"));
+}
+
+#[test]
 fn todo_entry_appended_event_updates_the_session_state() {
     let mut state = State::default();
     let record = record(json!({

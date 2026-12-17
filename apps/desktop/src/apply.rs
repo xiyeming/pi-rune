@@ -432,6 +432,9 @@ pub fn history(state: &mut State, messages: &[Value]) -> bool {
             }
             // Our tool rows own tool output; a `toolResult` message would duplicate it.
             "toolResult" => {}
+            "custom" => {
+                out.extend(crate::subagents::notices_from_custom(&id, message));
+            }
             "bashExecution" => {
                 let command = message.get("command").and_then(Value::as_str).unwrap_or("");
                 let output = message.get("output").and_then(Value::as_str).unwrap_or("");
@@ -472,7 +475,14 @@ pub fn history(state: &mut State, messages: &[Value]) -> bool {
     !state.transcript.messages.is_empty()
 }
 
-fn tool_results(messages: &[Value]) -> std::collections::HashMap<String, (String, bool)> {
+#[derive(Clone, Debug)]
+struct ToolResult {
+    text: String,
+    is_error: bool,
+    details: Value,
+}
+
+fn tool_results(messages: &[Value]) -> std::collections::HashMap<String, ToolResult> {
     let mut out = std::collections::HashMap::new();
     for message in messages {
         if message.get("role").and_then(Value::as_str) != Some("toolResult") {
@@ -486,13 +496,27 @@ fn tool_results(messages: &[Value]) -> std::collections::HashMap<String, (String
             continue;
         };
         let is_error = message.get("isError").and_then(Value::as_bool).unwrap_or(false);
-        out.insert(id.to_owned(), (content_text(message), is_error));
+        let details = message.get("details").cloned().unwrap_or(Value::Null);
+        out.insert(id.to_owned(), ToolResult { text: content_text(message), is_error, details });
     }
     out
 }
 
+/// Tool metadata in the shape the reused timeline reads: pi's `output` / `metadata.isError`
+/// wrapper for ordinary tools, plus opencode-kit's `sessionID` / `status` for `subagent` calls.
+fn tool_metadata(name: &str, output: &str, is_error: bool, details: Option<&Value>) -> Value {
+    if crate::subagents::is_subagent_tool(name) {
+        crate::subagents::result_metadata(name, output, is_error, details)
+    } else {
+        serde_json::json!({
+            "output": output,
+            "metadata": { "isError": is_error },
+        })
+    }
+}
+
 /// A message's parts, by content index.
-fn parts_of(message: &Value, tools: &std::collections::HashMap<String, (String, bool)>) -> Parts {
+fn parts_of(message: &Value, tools: &std::collections::HashMap<String, ToolResult>) -> Parts {
     let mut out = Vec::new();
     match message.get("content") {
         Some(Value::String(text)) => out.push(Part::Text { text: ProseText::settled(text) }),
@@ -514,15 +538,15 @@ fn parts_of(message: &Value, tools: &std::collections::HashMap<String, (String, 
                         let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
                         let status = match tools.get(id) {
                             None => ToolStatus::Running,
-                            Some((_, true)) => ToolStatus::Error,
+                            Some(result) if result.is_error => ToolStatus::Error,
                             Some(_) => ToolStatus::Completed,
                         };
-                        let input = block.get("arguments").cloned().unwrap_or(Value::Null);
+                        let input = crate::subagents::adapt_input(
+                            name,
+                            &block.get("arguments").cloned().unwrap_or(Value::Null),
+                        );
                         let metadata = match tools.get(id) {
-                            Some((text, is_error)) => serde_json::json!({
-                                "output": text,
-                                "metadata": { "isError": is_error },
-                            }),
+                            Some(result) => tool_metadata(name, &result.text, result.is_error, Some(&result.details)),
                             None => Value::Null,
                         };
                         out.push(Part::tool(id, name, status, Vec::new(), ToolPayload::new(name, input, metadata)));
@@ -745,6 +769,7 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
                 return false;
             };
             let output = event.tool_result().map(result_text).unwrap_or_default();
+            let details = event.tool_result().and_then(|r| r.get("details")).cloned().unwrap_or(Value::Null);
             let is_error = event.is_error();
             let name = event.str_field("toolName").unwrap_or("tool").to_owned();
             let changed = state
@@ -754,14 +779,11 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
                     };
                     tool.status = if is_error { ToolStatus::Error } else { ToolStatus::Completed };
                     // Keep the call's input (the row's title reads it) and add what it returned.
-                    let input = tool.payload.input();
+                    let input = crate::subagents::adapt_input(&name, &tool.payload.input());
                     tool.payload = ToolPayload::new(
                         &name,
                         input,
-                        serde_json::json!({
-                            "output": output,
-                            "metadata": { "isError": is_error },
-                        }),
+                        tool_metadata(&name, &output, is_error, Some(&details)),
                     );
                 })
                 .is_some();
@@ -956,7 +978,10 @@ fn apply_assistant_update(state: &mut State, event: &Event) -> bool {
         AssistantEventKind::ToolCallEnd { content_index, tool_call } => {
             let id = tool_call.get("id").and_then(Value::as_str).unwrap_or_default();
             let name = tool_call.get("name").and_then(Value::as_str).unwrap_or("tool");
-            let input = tool_call.get("arguments").cloned().unwrap_or(Value::Null);
+            let input = crate::subagents::adapt_input(
+                name,
+                &tool_call.get("arguments").cloned().unwrap_or(Value::Null),
+            );
             state.set_tool(
                 message,
                 content_index as usize,
@@ -1019,8 +1044,15 @@ fn apply_message_end(state: &mut State, message: &Value) -> bool {
             state.touch_rows();
             true
         }
-        // `custom` and `bashExecution` are not folder into the transcript yet: the timeline has no
-        // row for them, and inventing one would render pi's shapes as OpenCode's.
+        "custom" => {
+            let notices = crate::subagents::notices_from_custom(&state.next_id(), message);
+            if notices.is_empty() {
+                return false;
+            }
+            state.transcript.messages.extend(notices);
+            state.touch_rows();
+            true
+        }
         _ => false,
     }
 }
@@ -1084,6 +1116,10 @@ fn apply_ui(state: &mut State, request: UiRequest) -> bool {
                 state.touch_chrome();
             }
             UiBody::Widget { key, lines, placement } => {
+                if state.subagents.handle_widget(&key, lines.as_deref()) {
+                    state.touch_chrome();
+                    return true;
+                }
                 match lines.filter(|lines| !lines.is_empty()) {
                     Some(lines) => {
                         state.widgets.insert(key, crate::state::Widget { lines, placement });
@@ -1629,6 +1665,71 @@ mod tests {
             )),
         );
         assert!(state.faults.iter().any(|fault| fault.message.contains("blocked")));
+    }
+
+    #[test]
+    fn subagent_widgets_are_parsed_instead_of_rendered_as_raw_text() {
+        let mut state = State::default();
+        let snapshot = json!({
+            "kind":"pi-subagents.async-status-snapshot","version":1,"runs":[{
+                "id":"run-1","kind":"workflow","label":"delegate","state":"running","startedAt":10,
+                "children":[{"id":"task-1","kind":"step","label":"frontend","state":"running","agent":"delegate"}]
+            }]
+        });
+        let line = format!("PI_SUBAGENT_ASYNC_JSON:{}", snapshot);
+        assert!(apply(&mut state, Record::ExtensionUi(ui("setWidget", json!({
+            "method":"setWidget","widgetKey":"subagent-async","widgetLines":[line]
+        })))));
+        assert!(state.widgets.is_empty(), "the raw widget must not be shown");
+        assert_eq!(state.subagents.active_count(&state.transcript), 1);
+        assert!(state.subagents.is_busy());
+        // Inspect replies are host-ignored, never shown either.
+        assert!(apply(&mut state, Record::ExtensionUi(ui("setWidget", json!({
+            "method":"setWidget","widgetKey":"subagent-inspect",
+            "widgetLines":["PI_SUBAGENT_INSPECT_JSON:{\"kind\":\"pi-subagents.inspect-reply\"}"]
+        })))));
+        assert!(state.widgets.is_empty());
+        // Clearing the widget ends the live capsule.
+        assert!(apply(&mut state, Record::ExtensionUi(ui("setWidget", json!({
+            "method":"setWidget","widgetKey":"subagent-async"
+        })))));
+        assert!(!state.subagents.is_busy());
+        assert!(state.subagents.snapshot.is_none());
+    }
+
+    #[test]
+    fn subagent_tool_results_carry_async_id_and_custom_messages_become_notices() {
+        let mut state = State::default();
+        let messages = vec![
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"subagent","arguments":{
+                "workflow":"parallel","args":{"tasks":[{"agent":"delegate","label":"frontend","task":"read"}]}
+            }}]}),
+            json!({"role":"toolResult","toolCallId":"c1","toolName":"subagent","isError":false,
+                   "content":[{"type":"text","text":"Run fan-out"}],
+                   "details":{"mode":"workflow","runId":"run-1","asyncId":"run-1"}}),
+            json!({"role":"custom","customType":"subagent-notify","content":"Background task failed",
+                   "display":false,"details":{"runs":[{"agent":"workflow","status":"failed","runId":"run-1"}]}}),
+        ];
+        history(&mut state, &messages);
+        let has_async = state.transcript.messages.iter().any(|m| match m {
+            Message::Assistant(a) => a.parts.iter().any(|p| match p {
+                Part::Tool(t) => t.payload.metadata().get("sessionID").and_then(Value::as_str) == Some("run-1")
+                    && t.payload.input().get("agent").and_then(Value::as_str) == Some("delegate"),
+                _ => false,
+            }),
+            _ => false,
+        });
+        assert!(has_async, "history must preserve the subagent async id and input");
+        assert!(state.transcript.messages.iter().any(|m| matches!(m, Message::Notice(_))), "completion report became a notice row");
+
+        // Live message_end for a custom message follows the same path.
+        let mut live = State::default();
+        assert!(apply(&mut live, ev(json!({
+            "type":"message_end",
+            "message":{"role":"custom","customType":"subagent-notify","content":"done","display":true,
+                       "details":{"runs":[{"agent":"delegate","status":"completed","runId":"run-2"}]}}
+        }))));
+        assert!(live.transcript.messages.iter().any(|m| matches!(m, Message::Notice(_))));
     }
 
     #[test]

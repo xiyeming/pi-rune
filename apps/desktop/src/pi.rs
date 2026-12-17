@@ -327,6 +327,7 @@ fn reset_for_project(state: &mut State) {
     state.path_attachments.clear();
     state.pill_values.clear();
     state.faults.clear();
+    state.subagents.clear();
     state.touch_rows();
     state.touch_chrome();
 }
@@ -358,7 +359,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     //    (`CommitWhy::POLL`); the clock is a plain field, so nothing else would dirty it.
     //
     // Without the second half the background froze until a pointer event dirtied something else.
-    let clock_driven = state.streaming || crate::settings::animates(state.prefs.background);
+    let clock_driven = state.streaming || state.subagents.is_busy() || crate::settings::animates(state.prefs.background);
     if clock_driven {
         tx.wake_after(std::time::Duration::ZERO);
     }
@@ -427,7 +428,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     // Sidebar relative stamps (`刚刚`, `45秒`, `3分`) use the wall clock, so request a frame once a
     // second while sessions are listed and mark the view changed when the second ticks.
-    if !state.sessions.is_empty() {
+    if !state.sessions.is_empty() || state.subagents.is_busy() {
         tx.wake_after(std::time::Duration::from_secs(1));
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1316,6 +1317,7 @@ pub fn reset_session(state: &mut State) {
     state.pending_cancels.clear();
     state.evicted = 0;
     state.todos = Default::default();
+    state.subagents.clear();
     state.history_pending = true;
     state.touch_rows();
     state.touch_chrome();

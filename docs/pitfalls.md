@@ -1104,12 +1104,26 @@
 - **修复**：头部改为「已完成 done/total + 清除已完成」摘要；增加更清晰的 4pt 进度条；输入行统一 32pt 高并加边框；筛选改成带计数的分段控件（全部/未完成/已完成）；任务改为 8pt 圆角卡片，正文占满整行，状态胶囊（带圆点）+ 编辑/删除图标移到第二行右侧，编辑/删除改用 opencode 图标（PENCIL_LINE/CLOSE），完成态用 CHECK 图标，进行中行带 accent 底色/边框；空状态用 CHECKLIST 图标居中提示。
 - **验证**：保留全部既有 `todo-*` key 与交互单测；`--scene todo` 900x720 静帧检查中文窄面板下正文不再被状态列挤压。
 
+### 141. pi-subagents 子代理样式/逻辑对齐 opencode-rune
+- **现象**：pi-subagents 运行时，输入框上方出现一个原始灰框，内容是 `PI_SUBAGENT_ASYNC_JSON:{"kind":"pi-subagents.async-status-snapshot",...}`；没有 opencode-rune 那样的子代理胶囊和运行列表，时间线 launch 行也没有 agent/task，后台完成通知完全没显示。
+- **原因**：
+  - `PI_SUBAGENT_ASYNC_JSON:` 是 pi-subagents 给 RPC host 的 `subagent-async` widget 协议（`docs/observability.md` 明确 host 不应原样渲染），我们之前把它当普通 `setWidget` 文本卡片显示。
+  - `subagent` 工具调用的 pi 参数是 `{workflow, args:{tasks:[...]}}` / `{agent,task,...}`，toolResult 的 `details` 带 `asyncId/runId/mode`；而 opencode-kit 的 subagent event row 读的是 input `description`/`agent` 和 metadata `sessionID`/`status`，两边完全没映射。
+  - 后台完成通知是 `role:"custom"` 的消息（`subagent-notify` / `subagent-incremental-child-notify`），之前的 history/apply 忽略所有 custom 消息，opencode-kit 的 `NoticeKind::Finished` 报告行也就没有出现。
+- **修复（复用 opencode-rune UI）**：
+  - 新增 `subagents.rs`：解析 `PI_SUBAGENT_ASYNC_JSON:` 快照（runs/children/state/activity/model/thinking），`subagent-inspect` 只吞掉不渲染；不再把 raw widget 存进 `state.widgets`。
+  - 复用 `session_view` 的 subagent event row / `TimelineHost::{subagent_run, subagents_awaited, is_session_live}`：`adapt_input` 给 pi 的 subagent 调用补 `description`/`agent`，`result_metadata` 把 `details.asyncId` 映射为 `sessionID` 且置 `status:"running"`（仅异步 `asyncId` 才算后台运行，foreground workflow 的 `runId` 不能误判）；快照映射到 `subagent_card::Run`，`subagents_awaited` 让 Working 显示「正在等待子智能体」。
+  - 胶囊和运行面板直接复用 opencode-rune 的视觉 token/组件：`session_view::composer::composer_fill`、`activity_ring_sized`、`CAPSULE_FILL/RADIUS/RING`、`p.raised` 阴影、`session_view::popover::badge`、`subagent_card::run_time`、`scroller` + `MenuScroll`；胶囊计数用 `opencode_i18n::plural!("session.activity.subagents", n)`。面板在 root 用 `.above("subagent-chip", 8.0)` 锚定，`anchored_backdrop` 点击外部关闭，Esc 关闭（`keys.rs` 在 interrupt 之前处理）。
+  - `history` 和实时 `message_end` 都把 `role:"custom"` 映射为 `NoticeKind::Finished`（`subagent-notify` 必显示，incremental child 仅 display=true 显示），其他 display=true 的扩展消息变为文本 Notice；`subagent-notify` details 按 runs 生成报告行。
+  - `SubagentsState` 进入 `State` / `SessionState` 的 capture/restore；切会话、切项目、重置会清理；subagent 运行期间 `pi::poll` 保持时钟唤醒以刷新 spinner/耗时。
+- **验证**：`subagents::tests`（快照解析、malformed/foreign widget、工具 input/metadata 映射、custom→Notice、run_for_call）、`apply::tests`（raw widget 不显示/清理、history/live 通知）、session UI 测试（无 raw JSON、2 subagents 胶囊、点击出列表、面板在胶囊上方、Esc 关闭、完成报告行、清除 widget 胶囊消失）；`--scene subagent` / `--scene subagent-panel` 静帧检查。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 380 个测试，上述守卫都在里面
+cargo test                      # 388 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

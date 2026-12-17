@@ -137,12 +137,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         state.prefs.panel_blur.clamp(0.0, crate::settings::PANEL_BLUR_MAX)
     };
+    let activity_pills = crate::subagents::capsule(state, p).into_iter().collect();
     let session = session_view::timeline_area(
         state,
         &session_pal,
         &state.session_id,
         Some(&state.transcript),
-        Vec::new(),
+        activity_pills,
         header,
     );
 
@@ -482,6 +483,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .child(shell),
         );
 
+    // The subagent activity list over the composer (opencode-rune's popover), below modals/dialogs.
+    let root = crate::subagents::layers(state, p).into_iter().fold(root, El::child);
     // Overlays, in the desktop's order: timeline-owned modals, then the picker, then pi's dialog.
     let root = session_view::overlays(state, p, cx).into_iter().fold(root, El::child);
     let root = session_view::pickers::view::layer(state, p).into_iter().fold(root, El::child);
@@ -2108,8 +2111,16 @@ fn widget_block(
     placement: pi_protocol::ui::WidgetPlacement,
 ) -> Option<El> {
     let mut lines: Vec<&String> = Vec::new();
-    for widget in state.widgets.values() {
-        if widget.placement == placement {
+    for (key, widget) in &state.widgets {
+        if key == crate::subagents::ASYNC_WIDGET_KEY || key == crate::subagents::INSPECT_WIDGET_KEY {
+            continue;
+        }
+        if widget.placement == placement
+            && !widget.lines.iter().any(|line| {
+                line.starts_with(crate::subagents::ASYNC_WIDGET_PREFIX)
+                    || line.starts_with(crate::subagents::INSPECT_WIDGET_PREFIX)
+            })
+        {
             lines.extend(widget.lines.iter());
         }
     }
