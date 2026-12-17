@@ -1318,6 +1318,9 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
             .h(h)
             .shrink()
             .min_h(0.0)
+            // A painted dialog face without a hit region lets pointer presses and hover fall
+            // through to the workspace panels under the modal (notably its Markdown preview).
+            .hit()
             .border(1.0, p.border)
             // Keep the 1 px border outside the layout box: the opaque Markdown/code body would
             // otherwise paint over the left, right and bottom sides, leaving only the top edge.
@@ -1389,6 +1392,7 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 .w_full()
                 .h_full()
                 .fill(p.bg_deep.alpha(0.45))
+                .hit()
                 .justify_center()
                 .center_y()
                 .child(card),

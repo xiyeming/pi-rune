@@ -15,7 +15,7 @@ use pi_client_desktop::state::State;
 use pi_client_desktop::view::view;
 use pi_protocol::event::Event;
 use pi_protocol::record::Record;
-use rune::{Env, Runtime};
+use rune::{Cursor, Env, Runtime};
 use serde_json::{Value, json};
 
 fn env() -> Env {
@@ -361,6 +361,43 @@ fn attachment_chips_show_the_name_size_and_a_remove_button() {
         remove.iter().any(|l| l.to_lowercase().contains("remove")),
         "no remove affordance: {remove:?}"
     );
+}
+
+#[test]
+fn markdown_preview_text_is_selectable_and_keeps_pointer_hits_inside_the_modal() {
+    let scratch = std::env::temp_dir().join(format!("pi-md-view-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    std::fs::write(scratch.join("README.md"), "# Heading\n\nSelectable paragraph here.\n").expect("md");
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.projects.active = Some(scratch.clone());
+    let cache = state.view.media.image_cache();
+    let view = FileView::load(&scratch, "README.md", &cache).expect("load markdown");
+    assert!(view.preview);
+    state.file_view = Some(view);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let element = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref().is_some_and(|text| text.contains("Selectable paragraph")))
+        .expect("markdown text rendered");
+    let [x, y, w, h] = element.rect;
+    let mid_y = y + h / 2.0;
+    rt.pointer_move(x + 4.0, mid_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), Cursor::Text, "markdown text has an I-beam cursor, not the panel behind");
+    rt.pointer_down(x + 4.0, mid_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x + w - 4.0, mid_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x + w - 4.0, mid_y);
+    rt.frame(1.0 / 60.0);
+    let selected = rt.selected_text().unwrap_or_default();
+    assert!(selected.contains("Selectable paragraph"), "drag selected {selected:?}");
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[test]

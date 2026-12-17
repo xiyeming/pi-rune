@@ -1202,6 +1202,11 @@
   - 修复 CI 偶发失败：`attachment_chips_show_the_name_size_and_a_remove_button` 之前用异步解码的图片附件，首帧处于 Loading 无名占位，跟解码线程竞速；改为同步渲染的文本附件卡片。
 - **验证**：本地 414 测试通过，clippy 0 告警；推送后 Release warm 任务在 main 生成缓存，后续发布恢复命中。
 
+### 154. Markdown 阅读模式鼠标穿透到后方面板、无法选中复制
+- **原因**：`file_viewer::markdown_body` 用 `Markdown::borrowed().images(...).build_str(...)`，从未调用 `.selectable(true)`。Markdown 默认不可选中，渲染出的文本不是命中目标；文件弹窗的卡片/遮罩只有填充没有 `.hit()`，于是文字区域的按键与悬停直接穿透到下层会话/面板，也选不中内容。
+- **修复**：Markdown 阅读模式加 `.style(opencode_ui::style::markdown_style(p, p.text, width))`（跟随主题的选中色/排版）与 `.selectable(true)`；`file-view-card`、`file-view-overlay` 加 `.hit()`，弹窗范围整体拦住指针，避免点到后面的工作区。新增集成测试 `markdown_preview_text_is_selectable_and_keeps_pointer_hits_inside_the_modal`：读取 Markdown 文本矩形，悬停应为 I-beam 光标，拖拽应选中文本。
+- **验证**：完整 415 测试通过，clippy 0 告警；`file-view` 场景正常渲染。
+
 ---
 
 ## 复查入口
