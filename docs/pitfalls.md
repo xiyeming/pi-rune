@@ -1140,12 +1140,16 @@
   - **验证**：单测覆盖 1.6MB 单行压缩 JS 中 80 个匹配的 snippet 上限（≤230B）与 UTF-8 边界；session UI 测试覆盖默认 120 行上限、Show more 展开剩余行；重新运行完整测试与 clippy。
 - **搜索标签文字**：右侧面板 Search 标签由放大镜图标改回文字「搜索 / Search」；同时将标签左右内边距收紧到 2pt、间距 0，五个标签在 240pt 窄面板下仍不压到历史按钮（保留原 `todo_tab_and_history_fit_in_the_right_panel_header` 断言）。
 
+### 144. 右侧标签布局优化与 fetch MCP 连接失败
+- **标签布局**：之前为让五个文字标签塞进 240pt 面板，固定用了 2pt 内边距、0 间距，在正常面板宽度下也显得挤在一起（`变更文件 搜索...`）。改为按面板宽度响应式：`panel_w < 280pt` 时用紧凑 `gap 1 / px 1.5` 保证 240pt 下仍不压到历史按钮；正常/宽面板用 `gap 2 / px 6` 的常规胶囊间距。Search 保持文字「搜索 / Search」。新增宽面板几何测试断言标签间距 ≥1.5pt 且搜索标签宽度 ≥36pt。
+- **fetch MCP 报错**：toast `MCP servers need attention: fetch: failed: MCP connection closed` 是 pi 自身的 `ctx.ui.notify(..., "warning")`，根因是 `~/.pi/agent/mcp.json` 的 `fetch` 使用 `uvx mcp-server-fetch`，uvx 每次先访问 pypi 校验元数据；本机网络异常（pypi TLS EOF）时即使缓存已有 `mcp-server-fetch` 仍启动失败。将用户配置的 `fetch.args` 改为 `["--offline", "mcp-server-fetch"]`，`uvx --offline mcp-server-fetch --help` 已验证可从本地缓存正常启动；重启客户端/pi 子进程后不再报 MCP connection closed（网页抓取本身仍受网络恢复影响）。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 403 个测试，上述守卫都在里面
+cargo test                      # 404 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

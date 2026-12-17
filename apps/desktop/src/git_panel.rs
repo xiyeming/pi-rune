@@ -672,7 +672,12 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         .filter(|key| plugin_tabs.iter().any(|(candidate, _)| candidate == key))
         .map(str::to_owned);
     let has_plugin = active_plugin.is_some();
-    let mut tabs = row().key("git-tabs").gap(0.0).center_y();
+    // At the 240 pt minimum the five labels need compact spacing to clear the history button;
+    // a normal/wide panel gets comfortable 6 pt pills and visible gaps instead of crushed text.
+    let panel_w = state.prefs.side_panel_width.clamp(240.0, side_max.max(240.0));
+    let compact = panel_w < 280.0;
+    let (tab_gap, tab_px) = if compact { (1.0, 1.5) } else { (2.0, 6.0) };
+    let mut tabs = row().key("git-tabs").gap(tab_gap).center_y();
     let todo_tab_label = if state.todos.items.is_empty() {
         crate::i18n::t("Todo")
     } else {
@@ -692,8 +697,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
     ] {
         let active = gp.tab == tab && !has_plugin;
         // A row, not the text itself: `center_y` centres children, and a bare text leaf has
-        // none, so its glyphs sat at the top of the 26 pt pill instead of the middle. Tabs stay
-        // compact (2 pt sides, no gap) so all five labels clear the history button at 240 pt.
+        // none, so its glyphs sat at the top of the 26 pt pill instead of the middle.
         tabs = tabs.child(
             row()
                 .key(format!("git-tab-{}", match tab {
@@ -704,7 +708,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                     Tab::Todo => "todo",
                 }))
                 .h(24.0)
-                .px(2.0)
+                .px(tab_px)
                 .center_y()
                 .radius(5.0)
                 .shrink()

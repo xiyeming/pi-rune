@@ -2803,6 +2803,23 @@ fn todo_tab_and_history_fit_in_the_right_panel_header() {
 }
 
 #[test]
+fn wide_right_panel_tabs_use_text_labels_and_comfortable_spacing() {
+    let mut state = project_state();
+    state.prefs.side_panel_width = 320.0;
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Changes;
+    state.git_panel.is_repo = true;
+    let rt = runtime_at(state, (1280.0, 720.0));
+    let (changes, _) = rt.presented("git-tab-changes").expect("changes tab");
+    let (files, _) = rt.presented("git-tab-files").expect("files tab");
+    let (search, _) = rt.presented("git-tab-search").expect("search tab");
+    assert!(texts(&rt).contains("Search"), "Search tab must show its text label");
+    assert!(files[0] - (changes[0] + changes[2]) >= 1.5, "tabs need breathing room: {changes:?} {files:?}");
+    assert!(search[0] - (files[0] + files[2]) >= 1.5, "search tab needs breathing room");
+    assert!(search[2] >= 36.0, "search tab should be a roomy text pill: {search:?}");
+}
+
+#[test]
 fn git_panel_switches_changes_tree_and_list_and_keeps_unicode_paths() {
     let mut state = project_state();
     state.identity_loaded = true;
