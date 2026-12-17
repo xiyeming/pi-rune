@@ -606,6 +606,10 @@ mod tests {
             image: None,
             bytes: text.len(),
             find: FileFindState::default(),
+            scroll_y: rune::Live::new(0.0),
+            drag_anchor: None,
+            scroll_hit_needs_correction: false,
+            click_run: None,
         };
         v.find = FileFindState { open: true, query: TextEdit::new("match"), replacement: TextEdit::new("done"), ..Default::default() };
         refresh(&mut v);

@@ -31,6 +31,16 @@ pub struct FileView {
     pub bytes: usize,
     /// This file's Ctrl+F / Ctrl+H find-and-replace state.
     pub find: crate::file_find::FileFindState,
+    /// The code editor's vertical scroll offset, shared with the wheel viewport so a press can
+    /// correct Rune's text-hit point (which ignores the fast-scroll translation).
+    pub scroll_y: rune::Live<f32>,
+    /// Selection anchor while a pointer drag started in a scrolled editor is selecting.
+    pub drag_anchor: Option<usize>,
+    /// Whether Rune's text-hit mapping ignored the editor's scroll offset on this platform
+    /// (native retained scrolling) so queries must apply the offset themselves.
+    pub scroll_hit_needs_correction: bool,
+    /// Multi-click run for the scrolled editor (claimed presses bypass Rune's click run).
+    pub click_run: Option<(std::time::Instant, [f32; 2], u32)>,
 }
 
 impl FileView {
@@ -56,6 +66,10 @@ impl FileView {
             image,
             bytes: bytes.len(),
             find: crate::file_find::FileFindState::default(),
+            scroll_y: rune::Live::new(0.0),
+            drag_anchor: None,
+            scroll_hit_needs_correction: false,
+            click_run: None,
         })
     }
 }
@@ -152,7 +166,7 @@ fn code_surface(view: &FileView, state: &State, content: El) -> El {
     surface
 }
 
-pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -> El {
+pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) -> El {
     if let Some(key) = crate::plugins::file_view_key(state, &view.rel) {
         return crate::plugins::panel(state, p, &key);
     }
@@ -168,7 +182,6 @@ pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -
         c.layer_01 = base;
         c.layer_02 = base;
     }
-    let editor_h = cx.layout_size("file-code-surface").map_or(460.0, |size| (size[1] - 12.0).max(120.0));
     let src = view.edit.text.as_str();
     match view.kind {
         Kind::Image => {
@@ -249,6 +262,7 @@ pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -
             .child(text(format!("{} bytes", view.bytes)).font(UI).color(p.muted)),
         _ => {
             let highlights = crate::file_find::highlights(view, p);
+            let scroll_y = view.scroll_y.clone();
             let content = code_surface(view, state,
                 col()
                 .key("file-code-editor")
@@ -257,10 +271,35 @@ pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -
                 .shrink()
                 .min_h(0.0)
                 .padding(6.0)
+                .on_pointer_move_local(|s: &mut State, p: rune::PointerEvent, tx: &mut Tx| {
+                    if let Some(view) = crate::file_find::active_view_mut(s) {
+                        if !p.pressing {
+                            view.drag_anchor = None;
+                            return;
+                        }
+                        let Some(anchor) = view.drag_anchor else { return };
+                        let sy = view.scroll_y.get();
+                        let adjust = if view.scroll_hit_needs_correction { sy } else { 0.0 };
+                        let (wx, wy) = (p.window_x, p.window_y);
+                        tx.text_offset_at("input", wx, wy + adjust, move |s: &mut State, off, _tx| {
+                            let Some(off) = off else { return };
+                            let Some(view) = crate::file_find::active_view_mut(s) else { return };
+                            let len = view.edit.text.len();
+                            view.edit.set_selection(anchor.min(len), off.min(len));
+                            s.touch_chrome();
+                        });
+                    }
+                })
                 .child(
                     {
                         let mut editor = rune_kit::code_editor::CodeEditor::new(&view.edit)
-                            .height(editor_h)
+                            // The editor's own internal viewport hides its scroll offset from
+                            // the client. An app-owned viewport exposes it through
+                            // `on_scroll_offset`, which the press handler needs: Rune's press-time
+                            // text-hit mapping ignores the scroll offset on native retained
+                            // scrolling, so clicking line 48 after scrolling otherwise placed the
+                            // caret on line 28.
+                            .internal_scroll(false)
                             .wrap(true)
                             .tab_width(4)
                             .indent_with_tab(true)
@@ -279,17 +318,130 @@ pub fn body(view: &FileView, p: &Pal, state: &State, cx: &mut rune::Cx<State>) -
                                     crate::file_find::refresh(v);
                                 }
                                 s.touch_chrome();
+                            })
+                            .on_input_press(|s: &mut State, press, tx| {
+                                let Some(view) = crate::file_find::active_view_mut(s) else { return false };
+                                let sy = view.scroll_y.get();
+                                // At the top Rune's own hit-test is exact; only the scrolled case
+                                // needs the offset check (native retained scrolling leaves the
+                                // text-hit layout at the unscrolled origin).
+                                if sy <= 0.5 {
+                                    return false;
+                                }
+                                let Some(builtin) = press.offset() else { return false };
+                                let p = press.pointer();
+                                let (wx0, wy0) = (p.window_x, p.window_y);
+                                let now = std::time::Instant::now();
+                                let mut clicks = 1u32;
+                                if let Some((at, pos, n)) = view.click_run
+                                    && now.duration_since(at) <= std::time::Duration::from_millis(500)
+                                    && (wx0 - pos[0]).abs() <= 4.0
+                                    && (wy0 - pos[1]).abs() <= 4.0
+                                {
+                                    clicks = (n + 1).min(3);
+                                }
+                                view.click_run = Some((now, [wx0, wy0], clicks));
+                                let shift = press.mods().shift;
+                                let anchor = view.edit.anchor;
+                                let focused = view.edit.focused;
+                                if !focused {
+                                    tx.focus("input", false);
+                                }
+                                let (wx, wy) = (p.window_x, p.window_y);
+                                tx.text_line("input", builtin, move |s: &mut State, line, tx| {
+                                    // `TextLine` is positioned after scrolling; compare its box
+                                    // with the pointer window y to see whether `builtin` (computed
+                                    // by Rune's own hit-test) already reflects the scroll offset.
+                                    let needs = !line.is_some_and(|l| {
+                                        wy >= l.rect[1] - 1.0 && wy <= l.rect[1] + l.rect[3] + 1.0
+                                    });
+                                    if let Some(view) = crate::file_find::active_view_mut(s) {
+                                        view.scroll_hit_needs_correction = needs;
+                                    }
+                                    if !needs {
+                                        apply_code_press(s, builtin, clicks, shift, anchor);
+                                    } else {
+                                        // Rune's press-time hit-test just missed the scroll
+                                        // translation; the next frame's layout has it, so query
+                                        // the same window point after a refresh and apply there.
+                                        s.touch_chrome();
+                                        tx.text_offset_at("input", wx, wy, move |s: &mut State, off, _tx| {
+                                            if let Some(off) = off {
+                                                apply_code_press(s, off, clicks, shift, anchor);
+                                            }
+                                        });
+                                    }
+                                });
+                                true
                             });
                         if let Some(lang) = rune_kit::syntax::lang_for_path(&view.rel) {
                             editor = editor.language(lang);
                         }
-                        editor.build(&kit)
+                        col()
+                            .key("file-code-scroll")
+                            .w_full()
+                            .grow(1.0)
+                            .shrink()
+                            .min_h(0.0)
+                            .scroll(rune::ScrollSpec { stick_bottom: false })
+                            .on_scroll_offset(move |pos: rune::ScrollPos| {
+                                scroll_y.set(pos.offset[1]);
+                            })
+                            .child(editor.build(&kit))
                     },
                 ),
             );
             crate::file_find::wrap(content, crate::file_find::bar(view, p))
         }
     }
+}
+
+/// Applies a click/double/triple-click selection at a corrected editor byte offset.
+fn apply_code_press(s: &mut State, off: usize, clicks: u32, shift: bool, anchor: usize) {
+    let Some(view) = crate::file_find::active_view_mut(s) else { return };
+    let len = view.edit.text.len();
+    let off = off.min(len);
+    match clicks {
+        1 => {
+            let start = if shift { anchor.min(len) } else { off };
+            view.edit.set_selection(start, off);
+            view.drag_anchor = (!shift).then_some(off);
+        }
+        2 => {
+            let (a, b) = word_bounds(&view.edit.text, off);
+            view.edit.set_selection(a, b);
+            view.drag_anchor = None;
+        }
+        _ => {
+            let (a, b) = line_bounds(&view.edit.text, off);
+            view.edit.set_selection(a, b);
+            view.drag_anchor = None;
+        }
+    }
+    s.touch_chrome();
+}
+
+/// The word around a byte offset, for a double click in a scrolled editor.
+fn word_bounds(text: &str, off: usize) -> (usize, usize) {
+    let mut off = off.min(text.len());
+    while !text.is_char_boundary(off) {
+        off -= 1;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let start = text[..off].char_indices().rev().take_while(|(_, c)| is_word(*c)).last().map_or(off, |(i, _)| i);
+    let end = text[off..].char_indices().take_while(|(_, c)| is_word(*c)).last().map_or(off, |(i, c)| off + i + c.len_utf8());
+    if start == end { (off, off) } else { (start, end) }
+}
+
+/// The whole source line around a byte offset, for a triple click in a scrolled editor.
+fn line_bounds(text: &str, off: usize) -> (usize, usize) {
+    let mut off = off.min(text.len());
+    while !text.is_char_boundary(off) {
+        off -= 1;
+    }
+    let start = text[..off].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[off..].find('\n').map_or(text.len(), |i| off + i);
+    (start, end)
 }
 
 /// Resolves a Markdown image source (`![alt](src)`) against the open file's folder. Remote and
@@ -478,5 +630,14 @@ mod tests {
         assert_eq!(super::classify(Path::new("a.png"), false), Kind::Image);
         assert_eq!(super::classify(Path::new("a.rs"), true), Kind::Text);
         assert_eq!(super::classify(Path::new("a.zip"), false), Kind::Binary);
+    }
+
+    #[test]
+    fn scrolled_editor_word_and_line_bounds_handle_utf8() {
+        assert_eq!(super::word_bounds("return null;", 3), (0, 6));
+        assert_eq!(super::word_bounds("故障 FAULT", 4), (0, "故障".len()));
+        assert_eq!(super::word_bounds("故障 FAULT", 8), ("故障 ".len(), "故障 FAULT".len()));
+        assert_eq!(super::line_bounds("one\ntwo\nthree", 5), (4, 7));
+        assert_eq!(super::line_bounds("one\ntwo", 99), (4, 7));
     }
 }

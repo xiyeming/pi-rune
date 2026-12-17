@@ -1212,6 +1212,14 @@
 - **修复**：阅读模式改用 `MarkdownStyle::from_kit(kit).selection(p.timeline_selection)`，保留 built-in syntax highlighter 与代码块着色，仅覆盖选中色；同时保留 `.selectable(true)` 与弹窗 `.hit()`。
 - **验证**：新增 `markdown_preview_keeps_code_fence_syntax_highlighting`：渲染 `bash` fence 后统计代码块矩形内 glyph 的颜色数，必须 ≥2（修复前只有 1 种纯色）；完整 416 测试通过，clippy 0 告警。
 
+### 156. 文件编辑弹窗滚动后点击行号/位置焦点偏移
+- **原因**：Rune 的 `input_text_point`/`InputPress::offset` 在原生 GPU 保留滚动路径下，文本命中布局仍停在内层滚动视口的未滚动原点。滚动到 20 行后点击第 48 行，实际按未滚动坐标命中第 28 行（偏移量正好是滚动偏移）。这是平台/运行时层问题，headless 测试（无 GPU 保留滚动）无法复现；必须用原生窗口 + xdotool 验证。
+- **修复**：
+  - `file_viewer` 的代码编辑器改用应用持有的滚动视口（`CodeEditor::internal_scroll(false)` + `.scroll(...)`），通过 `.on_scroll_offset` 把滚动偏移保存在 `FileView.scroll_y`（`Live<f32>`）。
+  - 在 `CodeEditor::on_input_press` 中用 `Tx::text_line` 拿到的实际行框与指针窗口 y 对比判断命中是否忽略了滚动；忽略时下一帧刷新后用正确的窗口点查询 `Tx::text_offset_at` 并应用选区/光标。用自维护的 `click_run` 处理单击/双击选词/三击选行；`on_pointer_move_local` 处理滚动后的拖拽选区（修正坐标后选择）。
+  - `word_bounds`/`line_bounds` 辅助函数处理 UTF-8 词/行边界。
+- **验证**：新增 `code_editor_click_after_scroll_lands_on_the_clicked_line_and_focuses`（点击第 40 行落点正确、聚焦、拖拽选到下一行）；原生窗口 xdotool 测试滚动后点击第 48 行，active line 落在第 48 行；双击/拖拽选区验证通过。418 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

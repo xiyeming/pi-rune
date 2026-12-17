@@ -574,6 +574,10 @@ fn file_view_modal_keeps_its_border_visible_around_the_body() {
         image: None,
         bytes: 0,
         find: Default::default(),
+        scroll_y: rune::Live::new(0.0),
+        drag_anchor: None,
+        scroll_hit_needs_correction: false,
+        click_run: None,
     });
     let mut rt = runtime_at(state, (900.0, 720.0));
     rt.frame(0.0);
@@ -600,6 +604,10 @@ fn open_file_tabs_do_not_push_the_composer_past_the_panel() {
         image: None,
         bytes: 0,
         find: Default::default(),
+        scroll_y: rune::Live::new(0.0),
+        drag_anchor: None,
+        scroll_hit_needs_correction: false,
+        click_run: None,
     });
     let mut rt = runtime_at(state, (900.0, 720.0));
     rt.frame(0.0);
@@ -3097,4 +3105,62 @@ fn tests_use_an_isolated_config_dir() {
         "tests must not point at the real config dir: {}",
         dir.display()
     );
+}
+
+
+#[test]
+fn code_editor_click_after_scroll_lands_on_the_clicked_line_and_focuses() {
+    let scratch = std::env::temp_dir().join(format!("pi-code-scroll-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let text: String = (0..120).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(scratch.join("Long.txt"), &text).expect("write");
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.projects.active = Some(scratch.clone());
+    let cache = state.view.media.image_cache();
+    let view = FileView::load(&scratch, "Long.txt", &cache).expect("load");
+    state.file_view = Some(view);
+    let mut rt = runtime_at(state, (900.0, 720.0));
+    rt.frame(0.0);
+    let scroll = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("file-code-scroll")).expect("scroll viewport").rect;
+    for _ in 0..3 {
+        rt.wheel(scroll[0] + scroll[2] / 2.0, scroll[1] + scroll[3] / 2.0, -120.0);
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let scrolled = rt.state.file_view.as_ref().expect("view").scroll_y.get();
+    assert!(scrolled > 0.5, "the editor scrolled: {scrolled}");
+    let input = rt.elements().into_iter().find(|e| e.path.ends_with("/code-pane/input")).expect("editor input").rect;
+    let line = 39usize;
+    let click_x = input[0] + 34.0;
+    let click_y = input[1] + line as f32 * 18.0 + 9.0;
+    rt.pointer_move(click_x, click_y);
+    rt.pointer_down(click_x, click_y);
+    rt.pointer_up(click_x, click_y);
+    rt.frame(1.0 / 60.0);
+    let edit = &rt.state.file_view.as_ref().expect("view").edit;
+    let focus = edit.focus.min(edit.text.len());
+    assert_eq!(edit.text[..focus].matches('\n').count(), line, "caret matches click after scroll");
+    assert!(edit.focused, "the click focuses the scrolled editor");
+    // Drag-selecting from the scrolled editor extends only to the pointer's corrected line.
+    let input = rt.elements().into_iter().find(|e| e.path.ends_with("/code-pane/input")).expect("editor input").rect;
+    let from = (input[0] + 4.0, input[1] + line as f32 * 18.0 + 9.0);
+    let to = (input[0] + 34.0, input[1] + (line + 1) as f32 * 18.0 + 9.0);
+    rt.pointer_move(from.0, from.1);
+    rt.pointer_down(from.0, from.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(to.0, to.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(to.0, to.1);
+    rt.frame(1.0 / 60.0);
+    let edit = &rt.state.file_view.as_ref().expect("view").edit;
+    let a = edit.anchor.min(edit.focus);
+    let b = edit.anchor.max(edit.focus);
+    let selected = &edit.text[a..b.min(edit.text.len())];
+    assert!(selected.contains(&format!("{line}\nline ")), "drag selected {selected:?}");
+    let _ = std::fs::remove_dir_all(&scratch);
 }
