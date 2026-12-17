@@ -1144,6 +1144,11 @@
 - **标签布局**：之前为让五个文字标签塞进 240pt 面板，固定用了 2pt 内边距、0 间距，在正常面板宽度下也显得挤在一起（`变更文件 搜索...`）。改为按面板宽度响应式：`panel_w < 280pt` 时用紧凑 `gap 1 / px 1.5` 保证 240pt 下仍不压到历史按钮；正常/宽面板用 `gap 2 / px 6` 的常规胶囊间距。Search 保持文字「搜索 / Search」。新增宽面板几何测试断言标签间距 ≥1.5pt 且搜索标签宽度 ≥36pt。
 - **fetch MCP 报错**：toast `MCP servers need attention: fetch: failed: MCP connection closed` 是 pi 自身的 `ctx.ui.notify(..., "warning")`，根因是 `~/.pi/agent/mcp.json` 的 `fetch` 使用 `uvx mcp-server-fetch`，uvx 每次先访问 pypi 校验元数据；本机网络异常（pypi TLS EOF）时即使缓存已有 `mcp-server-fetch` 仍启动失败。将用户配置的 `fetch.args` 改为 `["--offline", "mcp-server-fetch"]`，`uvx --offline mcp-server-fetch --help` 已验证可从本地缓存正常启动；重启客户端/pi 子进程后不再报 MCP connection closed（网页抓取本身仍受网络恢复影响）。
 
+### 145. 右侧标签栏位置偏上
+- **现象**：标签栏胶囊/文字比右侧历史按钮高约 5pt，贴近面板顶边。
+- **原因**：`git-tabs-scroll` 高度 34pt 放在 40pt 居中 header 中，但 `scroll_xy()` 的子项从视口顶部对齐（y=11），而 24pt 的标签行中心在 y=23，历史按钮中心在 y=28。
+- **修复**：把 `git-tabs-scroll` 视口高度改为 24pt（由 40pt header 的 `center_y()` 居中到 y=16..40），标签行与历史按钮中心对齐；`todo_tab_and_history_fit_in_the_right_panel_header` 增加垂直中心差 ≤1pt 的断言。
+
 ---
 
 ## 复查入口

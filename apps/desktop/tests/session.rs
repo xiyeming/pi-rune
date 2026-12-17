@@ -2797,9 +2797,14 @@ fn todo_tab_and_history_fit_in_the_right_panel_header() {
     let (panel, _) = rt.presented("git-panel").expect("right panel");
     let (history, _) = rt.presented("git-history-open").expect("history icon button");
     let (todo, _) = rt.presented("git-tab-todo").expect("todo tab");
+    let (changes, _) = rt.presented("git-tab-changes").expect("changes tab");
     assert!(history[0] >= panel[0] && history[0] + history[2] <= panel[0] + panel[2] + 0.5, "history stays inside the panel");
     assert!(todo[0] + todo[2] <= history[0] + 0.5, "tabs stop before the history icon");
     assert!(history[2] <= 28.0, "history is a compact icon button");
+    assert!(
+        ((changes[1] + changes[3] * 0.5) - (history[1] + history[3] * 0.5)).abs() <= 1.0,
+        "tabs should be vertically centered with the history button: changes={changes:?} history={history:?}"
+    );
 }
 
 #[test]

@@ -1021,12 +1021,14 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 }
             }),
     );
+    // The 24 pt viewport is centered by the 40 pt header: a 34 pt scroll box aligned its child at
+    // the top, leaving the tab row ~5 pt higher than the history button on the right.
     let tabs_scroll = col()
         .key("git-tabs-scroll")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(34.0)
+        .h(24.0)
         .scroll_xy()
         .child(tabs);
     frame
