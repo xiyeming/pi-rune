@@ -1094,6 +1094,46 @@ fn task_editor_with_many_env_vars_and_tags_stays_inside_its_card_and_window() {
 }
 
 #[test]
+fn task_log_modal_allows_dragging_a_selection_across_many_lines() {
+    use std::sync::{Arc, Mutex};
+    let lines: Vec<String> = (0..8).map(|i| format!("log line number {i} with some words")).collect();
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Run;
+    state.tasks.history.insert(
+        "demo task".into(),
+        pi_client_desktop::tasks_ui::TaskHistory {
+            status: pi_client_desktop::tasks_ui::RunStatus::Succeeded,
+            last_line: lines.last().unwrap().clone(),
+            output: Arc::new(Mutex::new(lines)),
+            command_line: "demo".into(),
+        },
+    );
+    state.tasks.log_modal = Some("demo task".into());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let first = elements.iter().find(|e| e.key.as_deref() == Some("modal-log-line-0")).expect("line 0").rect;
+    let last = elements.iter().find(|e| e.key.as_deref() == Some("modal-log-line-7")).expect("line 7").rect;
+    let (x0, y0) = (first[0] + 2.0, first[1] + first[3] / 2.0);
+    let (x1, y1) = (last[0] + last[2] - 2.0, last[1] + last[3] / 2.0);
+    rt.pointer_move(x0, y0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), Cursor::Text, "log lines have an I-beam cursor");
+    rt.pointer_down(x0, y0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x1, y1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x1, y1);
+    rt.frame(1.0 / 60.0);
+    let selected = rt.selected_text().unwrap_or_default();
+    for i in 0..8 {
+        assert!(selected.contains(&format!("log line number {i}")), "selection stops early: {selected:?}");
+    }
+}
+
+#[test]
 fn task_tags_are_shown_and_filter_the_run_panel() {
     let mut state = project_state();
     state.identity_loaded = true;

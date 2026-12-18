@@ -1332,12 +1332,17 @@
 - **修复**：任务删除确认（`project_ui::confirm_with_tx` 对 `DeleteTask`/`DeleteTasks` 调 `tx.instant()`）、刷新按钮、标签筛选 pill/任务标签 chip、标签管理删除、任务编辑保存等会改变任务列表的操作都在同一事务里 `tx.instant()`，列表立即重排；刷新图标加 `.motion(Spring::NONE)`，由 `tasks_ui::poll` 每帧计算角度直接旋转，不再叠加布局弹簧。
 - **验证**：`refresh_icon_spins_and_poll_expires_the_animation`、`run_panel_refreshes_external_tasks_and_delete_all_confirms_them`、`single_external_task_delete_confirms_removes_entry_and_toasts_deleted` 通过；完整 462 测试通过，clippy 0 告警。
 
+### 173. 任务日志弹窗多行选择只能选到两行、无法跟随鼠标
+- **原因**：日志弹窗把每一行渲染成独立的 `text(...).selectable(true)` 元素，但外层 `col` 没有 `.selection_group(true)`。Rune 对不在 selection group 里的 selectable 文本按独立选区处理，拖拽跨行时会停在元素边界，无法跟随鼠标跨多行。
+- **修复**：`log-modal-lines`（展开的日志弹窗）与 `task-inline-log-{idx}`（任务卡内联日志）都加上 `.selection_group(true)`，拖拽/Shift 点击/Cmd+A 会按树顺序跨全部行选择，复制时以换行连接。
+- **验证**：新增 `task_log_modal_allows_dragging_a_selection_across_many_lines`（8 行日志，鼠标从第 0 行拖到第 7 行，断言选中文本包含所有 8 行；并校验 I-beam 光标）；完整 463 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 462 个测试，上述守卫都在里面
+cargo test                      # 463 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

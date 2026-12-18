@@ -1726,7 +1726,13 @@ pub fn panel(state: &State, p: &Pal) -> El {
         if expanded && let Some(h) = history {
             let lines = h.output.lock().unwrap_or_else(|e| e.into_inner());
             let tail: Vec<String> = lines.iter().rev().take(80).rev().cloned().collect();
-            let mut log_col = col().key(format!("task-inline-log-{idx}")).w_full().gap(1.0).max_h(220.0).scroll(rune::ScrollSpec { stick_bottom: true });
+            let mut log_col = col()
+                .key(format!("task-inline-log-{idx}"))
+                .w_full()
+                .gap(1.0)
+                .max_h(220.0)
+                .selection_group(true)
+                .scroll(rune::ScrollSpec { stick_bottom: true });
             for (li, line) in tail.iter().enumerate() {
                 log_col = log_col.child(
                     text(line.clone())
@@ -1955,7 +1961,14 @@ fn log_modal_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     let w = (win[0] * 0.78).clamp(520.0, 1000.0);
     let h = (win[1] * 0.78).clamp(360.0, 720.0);
     let lines = history.output.lock().unwrap_or_else(|e| e.into_inner());
-    let mut body = col().key("log-modal-lines").w_full().gap(2.0).padding(10.0);
+    // One selection group across all lines: without it each line is an independent selectable
+    // text, so a mouse drag stops at the first line boundary.
+    let mut body = col()
+        .key("log-modal-lines")
+        .w_full()
+        .gap(2.0)
+        .padding(10.0)
+        .selection_group(true);
     for (i, line) in lines.iter().enumerate() {
         body = body.child(
             text(line.clone())
