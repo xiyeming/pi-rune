@@ -1115,7 +1115,12 @@ fn files_panel_button_shows_and_hides_dotfiles_in_tree_and_flat_list() {
     state.files = pi_client_desktop::files::index(&scratch);
     pi_client_desktop::git_panel::rebuild_tree(&mut state);
     let mut rt = runtime(state);
-    assert!(rt.presented("git-files-show-hidden").is_some(), "hidden files toggle button");
+    let (hidden_btn, _) = rt.presented("git-files-show-hidden").expect("hidden files toggle button");
+    let (view_btn, _) = rt.presented("git-files-view-mode").expect("files view mode button");
+    assert!(
+        hidden_btn[0] + hidden_btn[2] <= view_btn[0] + 0.5,
+        "hidden-files button must sit before the file view icon: hidden={hidden_btn:?} view={view_btn:?}"
+    );
     let before = texts(&rt);
     assert!(before.contains("visible.txt"), "{before}");
     assert!(!before.contains(".env"), "hidden file hidden by default: {before}");

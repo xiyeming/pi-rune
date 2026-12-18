@@ -1345,6 +1345,11 @@
   - 新增 `files::index_with_hidden`，平铺列表和过滤搜索在 `show_hidden` 时使用包含根级隐藏文件的索引；切换树/列表时重新构建；项目切换清理缓存索引。
 - **验证**：`index_with_hidden_keeps_dotfiles_but_skips_noise_dirs` 与 `files_panel_button_shows_and_hides_dotfiles_in_tree_and_flat_list`（默认隐藏、打开按钮显示 `.env`/`.github`、`.git`/`node_modules` 仍隐藏、平铺列表包含 `.github/workflows/ci.yml` 与 `src/.hidden.rs`、再次关闭恢复隐藏）；完整 465 测试通过，clippy 0 告警。
 
+### 175. 隐藏文件按钮顺序调整
+- **需求**：把 Files 面板的「显示隐藏文件」按钮调整到文件视图图标前面。
+- **修复**：将 `git-files-show-hidden` 按钮移入 branch-bar 的 Files 子项链，放在 `git-files-view-mode`（文件视图图标）之前，保证眼睛图标在文件图标左侧；去掉原先独立渲染节点。
+- **验证**：`files_panel_button_shows_and_hides_dotfiles_in_tree_and_flat_list` 增加几何断言 `hidden_btn.right <= view_btn.left`；465 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

@@ -1169,6 +1169,30 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                         ).color(p.icon_muted))
                 }))
                 .children((gp.tab == Tab::Files).then(|| {
+                    let show = gp.show_hidden;
+                    row()
+                        .key("git-files-show-hidden")
+                        .role("button")
+                        .label(crate::i18n::t(if show { "Hide hidden files" } else { "Show hidden files" }))
+                        .help(crate::i18n::t(if show { "Hide hidden files" } else { "Show hidden files" }))
+                        .w(26.0)
+                        .h(24.0)
+                        .justify_center()
+                        .center_y()
+                        .radius(5.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(|s: &mut State| {
+                            s.git_panel.show_hidden = !s.git_panel.show_hidden;
+                            rebuild_tree(s);
+                            s.touch_chrome();
+                        })
+                        .child(
+                            rune::icon(if show { &EYE_OFF } else { &EYE }, 15.0)
+                                .color(if show { p.accent } else { p.icon_muted }),
+                        )
+                }))
+                .children((gp.tab == Tab::Files).then(|| {
                     let list_mode = gp.files_list;
                     row()
                         .key("git-files-view-mode")
@@ -1196,30 +1220,6 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                             15.0,
                         ).color(p.icon_muted))
                 }))
-        }))
-        .children((!has_plugin && gp.tab == Tab::Files).then(|| {
-            let show = gp.show_hidden;
-            row()
-                .key("git-files-show-hidden")
-                .role("button")
-                .label(crate::i18n::t(if show { "Hide hidden files" } else { "Show hidden files" }))
-                .help(crate::i18n::t(if show { "Hide hidden files" } else { "Show hidden files" }))
-                .w(26.0)
-                .h(24.0)
-                .justify_center()
-                .center_y()
-                .radius(5.0)
-                .hover(p.hover)
-                .hit()
-                .on_press(|s: &mut State| {
-                    s.git_panel.show_hidden = !s.git_panel.show_hidden;
-                    rebuild_tree(s);
-                    s.touch_chrome();
-                })
-                .child(
-                    rune::icon(if show { &EYE_OFF } else { &EYE }, 15.0)
-                        .color(if show { p.accent } else { p.icon_muted }),
-                )
         }))
         .children((!has_plugin && gp.tab == Tab::Files).then(|| {
             row().key("git-filter-bar").w_full().px(12.0).pb(6.0).child(
