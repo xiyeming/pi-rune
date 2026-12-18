@@ -1350,6 +1350,13 @@
 - **修复**：将 `git-files-show-hidden` 按钮移入 branch-bar 的 Files 子项链，放在 `git-files-view-mode`（文件视图图标）之前，保证眼睛图标在文件图标左侧；去掉原先独立渲染节点。
 - **验证**：`files_panel_button_shows_and_hides_dotfiles_in_tree_and_flat_list` 增加几何断言 `hidden_btn.right <= view_btn.left`；465 测试通过，clippy 0 告警。
 
+### 176. 运行面板视觉风格统一
+- **问题**：运行中的任务卡片使用 `p.row_active.alpha(0.35)` 整块填色，在透明/毛玻璃面板上形成一叠不透明的灰色方块；运行任务条嵌套了带边框的折叠按钮与操作胶囊，层级过重，与设置/侧栏的扁平轻量风格不一致。
+- **修复**：
+  - 任务卡片改为透明底 + 运行态极淡强调色（`p.accent.alpha(0.05)`）与左侧 2px 强调条；删除操作不再常驻红色，改为 muted + hover 危险色。
+  - 运行任务条外框改为 `p.layer1.alpha(0.35)` + 0.5px 细边；折叠标题与「全部停止/全部重启/清空」去掉常驻填充/边框；运行状态改为小号 pill；数量改为独立小徽标。
+- **验证**：`many_running_tasks_stay_inside_the_active_runs_strip` 增加扁平控件断言（`tasks-active-toggle`/`tasks-stop-all`/`tasks-restart-all` 无边框，`tasks-active-count` 存在）；全量测试 465 通过，clippy 无告警，`tasks-running` 截图检查。
+
 ---
 
 ## 复查入口

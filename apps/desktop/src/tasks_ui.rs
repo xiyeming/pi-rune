@@ -1034,13 +1034,13 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
         .shrink()
         .min_h(0.0)
         .max_h(30.0 + actions_h + list_h + 2.0)
-        .radius(6.0)
-        .clip_rounded(6.0)
-        .fill(p.layer1.alpha(0.5))
-        .border(1.0, p.border);
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .fill(p.layer1.alpha(0.35))
+        .border(0.5, p.border.alpha(0.8));
     let toggle_key = if collapsed { "Expand running tasks" } else { "Collapse running tasks" };
     col_el = col_el.child(
-        row().key("tasks-active-head").w_full().h(30.0).px(6.0).gap(4.0).center_y()
+        row().key("tasks-active-head").w_full().h(30.0).px(6.0).gap(6.0).center_y()
             .child(
                 row()
                     .key("tasks-active-toggle")
@@ -1051,10 +1051,8 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                     .px(6.0)
                     .gap(4.0)
                     .center_y()
-                    .radius(5.0)
-                    .fill(p.layer2.alpha(0.55))
-                    .border(1.0, p.border)
-                    .hover(p.hover)
+                    .radius(6.0)
+                    .hover(p.hover.alpha(0.45))
                     .hit()
                     .on_press(|s: &mut State| {
                         s.tasks.runs_collapsed = !s.tasks.runs_collapsed;
@@ -1067,18 +1065,20 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                             &rune_theme_opencode::icons::CHEVRON_DOWN
                         },
                         14.0,
-                    ).color(p.text))
+                    ).color(p.icon_muted))
                     .child(text(crate::i18n::t(toggle_key)).font(LABEL).color(p.text)),
             )
             .child(
-                text(format!("{} ({active_count})", crate::i18n::t("Running tasks")))
-                    .font(LABEL)
-                    .color(p.muted)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate_fade(),
+                row()
+                    .key("tasks-active-count")
+                    .h(18.0)
+                    .px(6.0)
+                    .center_y()
+                    .radius(9.0)
+                    .fill(p.layer2.alpha(0.55))
+                    .child(text(active_count.to_string()).font(LABEL).color(p.muted)),
             )
+            .child(el().grow(1.0))
     );
     if collapsed {
         return col_el;
@@ -1094,10 +1094,8 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                 .px(6.0)
                 .gap(3.0)
                 .center_y()
-                .radius(5.0)
-                .fill(p.layer2.alpha(0.45))
-                .border(1.0, p.border)
-                .hover(p.hover)
+                .radius(6.0)
+                .hover(p.hover.alpha(0.45))
                 .hit()
                 .on_press(move |s: &mut State| press(s))
                 .child(text(glyph).font(LABEL).color(color))
@@ -1170,7 +1168,7 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                     .justify_center()
                     .center_y()
                     .shrink()
-                    .radius(5.0)
+                    .radius(6.0)
                     .hover(p.accent.alpha(0.14))
                     .hit()
                     .on_press(move |s: &mut State| restart(s, run_id))
@@ -1188,7 +1186,7 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                 .justify_center()
                 .center_y()
                 .shrink()
-                .radius(5.0)
+                .radius(6.0)
                 .hover(p.danger.alpha(0.14))
                 .hit()
                 .on_press(move |s: &mut State| request_stop(s, run_id))
@@ -1204,7 +1202,7 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                 .justify_center()
                 .center_y()
                 .shrink()
-                .radius(5.0)
+                .radius(6.0)
                 .hover(p.hover)
                 .hit()
                 .on_press(move |s: &mut State| {
@@ -1223,10 +1221,19 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
                 .py(3.0)
                 .gap(8.0)
                 .center_y()
-                .radius(5.0)
-                .hover(p.hover.alpha(0.25))
+                .radius(6.0)
+                .hover(p.hover.alpha(0.35))
                 .help(tip)
-                .child(text(badge).font(LABEL).color(color).shrink())
+                .child(
+                    row()
+                        .h(18.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(9.0)
+                        .shrink()
+                        .fill(color.alpha(0.14))
+                        .child(text(badge).font(LABEL).color(color)),
+                )
                 .child(
                     col()
                         .key(format!("active-run-text-{run_id}"))
@@ -1555,11 +1562,15 @@ pub fn panel(state: &State, p: &Pal) -> El {
         let mut card = col()
             .key(format!("task-{idx}"))
             .w_full()
-            .padding(8.0)
+            .padding(10.0)
             .radius(8.0)
-            .fill(if running { p.row_active.alpha(0.35) } else { rune::Color::TRANSPARENT })
-            .hover(p.hover.alpha(0.4))
-            .gap(4.0);
+            // Running tasks get only a faint accent tint and a left accent stripe, so the list
+            // reads as part of the panel instead of a stack of opaque grey slabs.
+            .fill(if running { p.accent.alpha(0.05) } else { rune::Color::TRANSPARENT })
+            .hover(p.hover.alpha(0.35))
+            .gap(5.0)
+            .border_layout()
+            .border_sides([0.0, 0.0, 0.0, if running { 2.0 } else { 0.0 }], p.accent.alpha(0.75));
         card = card.child(
             row()
                 .w_full()
@@ -1719,7 +1730,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                             });
                             s.touch_chrome();
                         })
-                        .child(text(crate::i18n::t("Delete")).font(LABEL).color(p.danger))
+                        .child(text(crate::i18n::t("Delete")).font(LABEL).color(p.muted))
                 })),
         );
         // Inline collapsible log under the task row: wrapped, selectable lines + actions.

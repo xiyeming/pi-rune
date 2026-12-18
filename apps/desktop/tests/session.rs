@@ -1477,6 +1477,21 @@ fn many_running_tasks_stay_inside_the_active_runs_strip() {
     assert!(strip[3] <= 264.5, "active runs strip is {} tall", strip[3]);
     assert!(rt.presented("tasks-stop-all").is_some(), "stop all action missing");
     assert!(rt.presented("tasks-restart-all").is_some(), "restart all action missing");
+    let elements = rt.elements();
+    for key in ["tasks-active-toggle", "tasks-stop-all", "tasks-restart-all"] {
+        let el = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            el.border_color.is_none(),
+            "{key} should be a flat borderless control matching the panel style"
+        );
+    }
+    assert!(
+        elements.iter().any(|e| e.key.as_deref() == Some("tasks-active-count")),
+        "active count chip missing"
+    );
     assert!(
         strip[1] + strip[3] <= scroll[1] + 0.5,
         "active strip bottom {} overlaps task list top {}",
