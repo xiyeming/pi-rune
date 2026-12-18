@@ -1297,6 +1297,11 @@
   - 标签 chip 改为圆角 pill：任务卡标签行、编辑弹窗预设标签行和已选任务标签行全部加 `flex_wrap()`，超出自动换行；样式统一为 22/20 高、圆角 11/10、细边框与强调态填充，已选标签用 `#tag ×` 双文本。
 - **验证**：新增 `task_editor_with_many_env_vars_and_tags_stays_inside_its_card_and_window`（700×560 窗口、20 个环境变量、18 个长标签：断言卡片在窗口内、保存/取消在卡片底边以内、字段滚动区存在、所有标签 chip 不越过卡片左右边框且换到多行）；完整 456 测试通过，clippy 0 告警。
 
+### 168. 运行面板重复的标签管理入口（# 按钮）
+- **现象**：标签筛选下拉里已有「标签管理…」，筛选行又额外放了一个 `#` 按钮，属于重复入口。
+- **修复**：移除 `tasks-manage-tags` 的 `#` 按钮；标签下拉现在始终显示（即使没有标签也能打开「标签管理…」），标签管理统一从下拉进入。
+- **验证**：`filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed` 断言 `tasks-manage-tags` 不再出现、`tasks-tag-select` 存在并可通过标签管理弹窗增删标签；完整测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

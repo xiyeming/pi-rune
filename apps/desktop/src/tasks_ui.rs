@@ -1214,7 +1214,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         }
     }
     available_tags.sort_by_key(|tag| tag.to_lowercase());
-    if !available_tags.is_empty() {
+    {
         let tag_label = ts
             .tag_filter
             .as_deref()
@@ -1284,26 +1284,6 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .child(text("▾").font(LABEL).color(p.faint)),
         );
     }
-    chips = chips.child(
-        row()
-            .key("tasks-manage-tags")
-            .role("button")
-            .label(crate::i18n::t("Manage tags"))
-            .help(crate::i18n::t("Manage tags"))
-            .w(26.0)
-            .h(26.0)
-            .justify_center()
-            .center_y()
-            .radius(6.0)
-            .hover(p.hover)
-            .hit()
-            .on_press(|s: &mut State| {
-                s.tasks.tag_editor = true;
-                s.tasks.tag_new = TextEdit::default();
-                s.touch_chrome();
-            })
-            .child(text("#").font(UI).color(p.muted)),
-    );
     chips = chips.child(el().grow(1.0));
     chips = chips.child(
         row()

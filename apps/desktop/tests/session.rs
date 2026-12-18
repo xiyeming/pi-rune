@@ -1099,7 +1099,8 @@ fn filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed() {
     assert!(rt.presented("tasks-bulk-actions").is_some(), "bulk actions bar");
     assert!(rt.presented("tasks-run-all").is_some());
     assert!(rt.presented("tasks-delete-all").is_some());
-    assert!(rt.presented("tasks-manage-tags").is_some());
+    assert!(rt.presented("tasks-tag-select").is_some());
+    assert!(rt.presented("tasks-manage-tags").is_none(), "no extra # button: tag management lives in the tag dropdown");
     let shown = texts(&rt);
     assert!(shown.contains("alpha") && shown.contains("gamma") && !shown.contains("beta"), "{shown}");
 
@@ -1131,7 +1132,11 @@ fn filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed() {
     for f in 0..20 {
         rt.frame(f as f64 * 0.05);
     }
-    rt.click("tasks-manage-tags");
+    rt.update(|s, _| {
+        s.tasks.tag_editor = true;
+        s.tasks.tag_new = rune::TextEdit::default();
+        s.touch_chrome();
+    });
     rt.frame(0.0);
     assert!(rt.presented("task-tags-card").is_some());
     rt.update(|s, _| {
