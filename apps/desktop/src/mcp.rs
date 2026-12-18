@@ -21,16 +21,60 @@ impl Origin {
     }
 }
 
+/// Connection method for an MCP server. pi speaks stdio (command) and streamable HTTP
+/// natively; legacy SSE is tunnelled through this client's `--mcp-sse-bridge` stdio helper.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Transport {
+    #[default]
+    Command,
+    Http,
+    Sse,
+}
+
+impl Transport {
+    pub const ALL: [Transport; 3] = [Transport::Command, Transport::Http, Transport::Sse];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::Http => "http",
+            Self::Sse => "sse",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Command => "Command",
+            Self::Http => "HTTP",
+            Self::Sse => "SSE",
+        }
+    }
+}
+
+/// Argument inserted before the SSE URL when a server is launched through the local bridge.
+pub const SSE_BRIDGE_FLAG: &str = "--mcp-sse-bridge";
+/// Environment variable carrying the JSON `headers` map to the SSE bridge.
+pub const SSE_HEADERS_ENV: &str = "PI_RUNE_MCP_HEADERS";
+
+/// The command pi should spawn for an SSE server: this same binary in bridge mode.
+pub fn sse_bridge_command() -> String {
+    std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "pi-client".to_owned())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServer {
     pub name: String,
     pub summary: String,
     pub origin: Origin,
     pub enabled: bool,
+    pub transport: Transport,
     pub command: Option<String>,
     pub url: Option<String>,
     pub args: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
+    pub headers: std::collections::BTreeMap<String, String>,
     /// True when the project config overrides a global server of the same name.
     pub shadowed_global: bool,
 }
@@ -45,27 +89,12 @@ fn read_file(path: &Path, origin: Origin) -> Vec<McpServer> {
         .map(|(name, shape)| {
             let command = shape.get("command").and_then(serde_json::Value::as_str);
             let url = shape.get("url").and_then(serde_json::Value::as_str);
-            let args = shape
-                .get("args")
-                .and_then(serde_json::Value::as_array)
-                .map(|items| {
-                    items.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join(" ")
-                })
-                .unwrap_or_default();
-            let summary = match (command, url) {
-                (Some(cmd), _) => {
-                    if args.is_empty() { cmd.to_owned() } else { format!("{cmd} {args}") }
-                }
-                (None, Some(url)) => url.to_owned(),
-                (None, None) => origin.label().to_owned(),
-            };
-            let enabled = shape.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(true);
-            let arg_list: Vec<String> = shape
+            let raw_args: Vec<String> = shape
                 .get("args")
                 .and_then(serde_json::Value::as_array)
                 .map(|items| items.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
                 .unwrap_or_default();
-            let env = shape
+            let env: std::collections::BTreeMap<String, String> = shape
                 .get("env")
                 .and_then(serde_json::Value::as_object)
                 .map(|map| {
@@ -74,15 +103,55 @@ fn read_file(path: &Path, origin: Origin) -> Vec<McpServer> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let raw_headers: std::collections::BTreeMap<String, String> = shape
+                .get("headers")
+                .and_then(serde_json::Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let declared_type = shape.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+            let bridge_url = raw_args
+                .iter()
+                .position(|arg| arg == SSE_BRIDGE_FLAG)
+                .and_then(|idx| raw_args.get(idx + 1).cloned());
+            let (transport, command, url, args, env, headers) = if let Some(bridge_url) = bridge_url {
+                let headers = env
+                    .get(SSE_HEADERS_ENV)
+                    .and_then(|raw| serde_json::from_str::<std::collections::BTreeMap<String, String>>(raw).ok())
+                    .unwrap_or(raw_headers);
+                (Transport::Sse, None, Some(bridge_url), Vec::new(), std::collections::BTreeMap::new(), headers)
+            } else if declared_type == "sse" {
+                (Transport::Sse, None, url.map(str::to_owned), Vec::new(), std::collections::BTreeMap::new(), raw_headers)
+            } else if let Some(command) = command {
+                (Transport::Command, Some(command.to_owned()), None, raw_args, env, std::collections::BTreeMap::new())
+            } else if let Some(url) = url {
+                (Transport::Http, None, Some(url.to_owned()), Vec::new(), std::collections::BTreeMap::new(), raw_headers)
+            } else {
+                (Transport::Command, None, None, Vec::new(), env, std::collections::BTreeMap::new())
+            };
+            let summary = match transport {
+                Transport::Command => match (&command, args.is_empty()) {
+                    (Some(cmd), true) => cmd.clone(),
+                    (Some(cmd), false) => format!("{cmd} {}", args.join(" ")),
+                    (None, _) => origin.label().to_owned(),
+                },
+                Transport::Http | Transport::Sse => url.clone().unwrap_or_else(|| origin.label().to_owned()),
+            };
+            let enabled = shape.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(true);
             McpServer {
                 name: name.clone(),
                 summary,
                 origin,
                 enabled,
-                command: command.map(str::to_owned),
-                url: url.map(str::to_owned),
-                args: arg_list,
+                transport,
+                command,
+                url,
+                args,
                 env,
+                headers,
                 shadowed_global: false,
             }
         })
@@ -124,10 +193,12 @@ pub fn load(cwd: Option<&str>, used: &[String]) -> Vec<McpServer> {
             summary: "mcp__".to_owned(),
             origin: Origin::Session,
             enabled: true,
+            transport: Transport::Command,
             command: None,
             url: None,
             args: Vec::new(),
             env: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
             shadowed_global: false,
         });
     }
@@ -179,7 +250,23 @@ pub fn config_warnings(cwd: Option<&str>) -> Vec<String> {
             Ok(value) if !value.get("mcpServers").is_none_or(serde_json::Value::is_object) => {
                 warnings.push(format!("{label}: mcpServers is not an object ({})", path.display()));
             }
-            Ok(_) => {}
+            Ok(value) => {
+                if let Some(servers) = value.get("mcpServers").and_then(serde_json::Value::as_object) {
+                    for (name, shape) in servers {
+                        let declared = shape.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                        let bridged = shape
+                            .get("args")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|args| args.iter().any(|v| v.as_str() == Some(SSE_BRIDGE_FLAG)));
+                        if declared == "sse" && !bridged {
+                            warnings.push(format!(
+                                "{label}: server \"{name}\": legacy SSE is not supported by pi; edit and save it in pi-rune to use the local SSE bridge ({})",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
         }
     };
     check(global_path(), "global");
@@ -206,15 +293,25 @@ fn write_root(path: &Path, value: &serde_json::Value) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// Writes (or replaces) one MCP server in the chosen scope file.
+/// One server's editable connection settings, in whichever transport the user picked.
+#[derive(Clone, Debug)]
+pub struct ServerEntry {
+    pub transport: Transport,
+    pub endpoint: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+/// Writes (or replaces) one MCP server in the chosen scope file. Command servers keep the
+/// standard `command`/`args`/`env` shape, HTTP servers write `type: http` + `url` + `headers`,
+/// and SSE servers write a stdio bridge command because pi rejects legacy `sse` entries.
 pub fn save_server(
     cwd: Option<&str>,
     project: bool,
     original: Option<&str>,
     name: &str,
-    endpoint: &str,
-    args: &[String],
-    env: &std::collections::BTreeMap<String, String>,
+    entry: &ServerEntry,
 ) -> Result<(), String> {
     let path = if project {
         project_path(cwd).ok_or_else(|| "no project open".to_owned())?
@@ -235,17 +332,41 @@ pub fn save_server(
     let map = servers.as_object_mut().ok_or("mcpServers is not an object")?;
     let previous = original.and_then(|old| map.remove(old));
     let mut shape = serde_json::Map::new();
-    let endpoint = endpoint.trim();
-    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        shape.insert("url".into(), serde_json::json!(endpoint));
-    } else {
-        shape.insert("command".into(), serde_json::json!(endpoint));
-        if !args.is_empty() {
-            shape.insert("args".into(), serde_json::json!(args));
+    let endpoint = entry.endpoint.trim();
+    match entry.transport {
+        Transport::Command => {
+            shape.insert("command".into(), serde_json::json!(endpoint));
+            if !entry.args.is_empty() {
+                shape.insert("args".into(), serde_json::json!(&entry.args));
+            }
+            if !entry.env.is_empty() {
+                shape.insert("env".into(), serde_json::json!(&entry.env));
+            }
         }
-    }
-    if !env.is_empty() {
-        shape.insert("env".into(), serde_json::json!(env));
+        Transport::Http => {
+            shape.insert("type".into(), serde_json::json!("http"));
+            shape.insert("url".into(), serde_json::json!(endpoint));
+            if !entry.headers.is_empty() {
+                shape.insert("headers".into(), serde_json::json!(&entry.headers));
+            }
+        }
+        Transport::Sse => {
+            shape.insert("command".into(), serde_json::json!(sse_bridge_command()));
+            shape.insert(
+                "args".into(),
+                serde_json::json!([SSE_BRIDGE_FLAG, endpoint]),
+            );
+            let mut bridge_env = std::collections::BTreeMap::new();
+            if !entry.headers.is_empty() {
+                bridge_env.insert(
+                    SSE_HEADERS_ENV.to_owned(),
+                    serde_json::to_string(&entry.headers).map_err(|e| e.to_string())?,
+                );
+            }
+            if !bridge_env.is_empty() {
+                shape.insert("env".into(), serde_json::json!(bridge_env));
+            }
+        }
     }
     if let Some(enabled) = previous.as_ref().and_then(|p| p.get("enabled")).cloned() {
         shape.insert("enabled".into(), enabled);
@@ -377,20 +498,75 @@ mod tests {
         let cwd = dir.to_string_lossy().into_owned();
         let mut env = std::collections::BTreeMap::new();
         env.insert("TOKEN".to_owned(), "value".to_owned());
-        super::save_server(Some(&cwd), true, None, "demo", "npx", &["-y".into(), "pkg".into()], &env).unwrap();
+        super::save_server(Some(&cwd), true, None, "demo", &ServerEntry {
+            transport: Transport::Command,
+            endpoint: "npx".into(),
+            args: vec!["-y".into(), "pkg".into()],
+            env: env.clone(),
+            headers: std::collections::BTreeMap::new(),
+        }).unwrap();
         let loaded = read_file(&super::project_path(Some(&cwd)).unwrap(), Origin::Project);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "demo");
         assert_eq!(loaded[0].args, vec!["-y".to_owned(), "pkg".to_owned()]);
         assert_eq!(loaded[0].env.get("TOKEN").map(String::as_str), Some("value"));
         // Renaming keeps one entry and preserves the enabled flag.
-        super::save_server(Some(&cwd), true, Some("demo"), "demo2", "https://example/mcp", &[], &env).unwrap();
+        super::save_server(Some(&cwd), true, Some("demo"), "demo2", &ServerEntry {
+            transport: Transport::Http,
+            endpoint: "https://example/mcp".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+        }).unwrap();
         let loaded = read_file(&super::project_path(Some(&cwd)).unwrap(), Origin::Project);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "demo2");
         assert_eq!(loaded[0].url.as_deref(), Some("https://example/mcp"));
         super::remove_server(Some(&cwd), true, "demo2").unwrap();
         assert!(read_file(&super::project_path(Some(&cwd)).unwrap(), Origin::Project).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supports_command_http_and_sse_transports_round_trip() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-mcp-transports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("API_KEY".to_owned(), "secret".to_owned());
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("Authorization".to_owned(), "Bearer ${TOKEN}".to_owned());
+        let empty = std::collections::BTreeMap::new();
+        let save = |name: &str, entry: ServerEntry| super::save_server(Some(&cwd), true, None, name, &entry).unwrap();
+        save("cmd", ServerEntry { transport: Transport::Command, endpoint: "uvx".into(), args: vec!["mcp-server-fetch".into()], env: env.clone(), headers: empty.clone() });
+        save("http", ServerEntry { transport: Transport::Http, endpoint: "https://example.com/mcp".into(), args: Vec::new(), env: empty.clone(), headers: headers.clone() });
+        save("sse", ServerEntry { transport: Transport::Sse, endpoint: "https://example.com/sse".into(), args: Vec::new(), env: empty.clone(), headers: headers.clone() });
+        let path = super::project_path(Some(&cwd)).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["mcpServers"]["cmd"]["command"], "uvx");
+        assert_eq!(raw["mcpServers"]["cmd"]["args"][0], "mcp-server-fetch");
+        assert_eq!(raw["mcpServers"]["http"]["type"], "http");
+        assert_eq!(raw["mcpServers"]["http"]["url"], "https://example.com/mcp");
+        assert_eq!(raw["mcpServers"]["http"]["headers"]["Authorization"], "Bearer ${TOKEN}");
+        assert_eq!(raw["mcpServers"]["sse"]["args"][0], SSE_BRIDGE_FLAG);
+        assert_eq!(raw["mcpServers"]["sse"]["args"][1], "https://example.com/sse");
+        assert!(raw["mcpServers"]["sse"].get("type").is_none(), "pi rejects type=sse");
+        let loaded = read_file(&path, Origin::Project);
+        let by_name = |name: &str| loaded.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(by_name("cmd").transport, Transport::Command);
+        assert_eq!(by_name("http").transport, Transport::Http);
+        assert_eq!(by_name("http").headers.get("Authorization").map(String::as_str), Some("Bearer ${TOKEN}"));
+        assert_eq!(by_name("sse").transport, Transport::Sse);
+        assert_eq!(by_name("sse").url.as_deref(), Some("https://example.com/sse"));
+        assert_eq!(by_name("sse").headers.get("Authorization").map(String::as_str), Some("Bearer ${TOKEN}"));
+        assert_eq!(by_name("sse").summary, "https://example.com/sse");
+        // Manually authored legacy type=sse is still recognised for editing, with a warning.
+        std::fs::write(&path, r#"{"mcpServers":{"manual":{"type":"sse","url":"https://example.com/sse"}}}"#).unwrap();
+        let loaded = read_file(&path, Origin::Project);
+        assert_eq!(loaded[0].transport, Transport::Sse);
+        let warnings = config_warnings(Some(&cwd));
+        assert!(warnings.iter().any(|w| w.contains("legacy SSE")), "{warnings:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1375,6 +1375,15 @@
 - **修复**：运行任务条外层由满宽改为左右各缩进 8px（与下方任务卡片内容左右边距对齐），并把外框描边从 `p.border.alpha(0.8)` 降为 `p.border.alpha(0.35)`；内部间距保持不变，测试中的高度上限与行溢出约束继续通过。
 - **验证**：`many_running_tasks_stay_inside_the_active_runs_strip` 仍断言头部按钮与运行行全部在框内；465 测试通过，clippy 0 告警，`tasks-running` 截图确认框体左右收窄并与其他卡片对齐。
 
+### 179. MCP 支持命令 / HTTP / SSE 三种接入方式
+- **背景**：扩展页 MCP 编辑器此前只有单个「Command or URL」输入框，靠 `http://` / `https://` 前缀猜测是命令还是 URL；没有显式 `type`、请求头与 SSE 方式。
+- **事实核查**：pi 1.10.0 的 `docs/mcp.md` 明确写「legacy SSE transport is not supported」，实测向 `mcp.json` 写 `{"type":"sse","url":...}` 时 `pi mcp list --json` 报错 `legacy SSE transport is not supported; use the streamable HTTP URL`。pi 原生只支持 `stdio`、`http`、`streamable-http`。
+- **实现**：
+  - `mcp::Transport::{Command, Http, Sse}`；编辑器新增「接入方式」三选一并按方式切换字段：命令显示 Command/Arguments/Env，HTTP/SSE 显示 URL/HTTP headers（`Name: value` 每行，支持 `${VAR}`）；列表行显示接入方式标签。
+  - 保存格式：命令写 `command`/`args`/`env`；HTTP 写 `type: "http"`/`url`/`headers`；SSE 写 `command: <当前 pi-client 可执行文件>` + `args: ["--mcp-sse-bridge", url]` + `env.PI_RUNE_MCP_HEADERS`（请求头 JSON）。手动写的旧版 `type: "sse"` 仍可识别编辑，并在顶栏给出迁移警告。
+  - 新增 `mcp_bridge.rs`：`pi-client --mcp-sse-bridge <url>` 作为 stdio MCP 服务器运行，GET SSE 流等待 `endpoint` 事件，把 stdin 的每一行 JSON-RPC POST 到该 endpoint，把 SSE `message` 事件压成单行 JSON-RPC 写回 stdout；支持相对 endpoint 解析、`${VAR}` 请求头展开、流断开重连、POST 失败返回 JSON-RPC error。
+- **验证**：单元测试覆盖解析/往返/三方式保存/SSE parser/URL 解析/header 展开/mock SSE 端到端；UI 测试覆盖三方式切换并落盘；真实用 `pi mcp list --json` 连接本地 mock SSE MCP 服务器返回 `state: connected`、`tools: ["echo"]`。全量测试 471 通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

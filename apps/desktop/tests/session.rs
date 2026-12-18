@@ -2655,6 +2655,86 @@ fn extensions_page_offers_search_filters_and_mcp_editor() {
     assert!(rt.presented("ext-mcp-template-fetch").is_some());
     assert!(rt.presented("ext-mcp-name-input").is_some());
     assert!(rt.presented("ext-mcp-scope-global").is_some());
+    for transport in ["command", "http", "sse"] {
+        assert!(
+            rt.presented(&format!("ext-mcp-transport-{transport}")).is_some(),
+            "{transport} transport option missing"
+        );
+    }
+}
+
+#[test]
+fn mcp_editor_saves_command_http_and_sse_transports() {
+    let scratch = std::env::temp_dir().join(format!("pi-mcp-editor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut state = project_state();
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.settings_page = Some(pi_client_desktop::settings::Page::Extensions);
+    let mut rt = runtime_home(state);
+    let config = scratch.join(".pi/mcp.json");
+
+    let add = |rt: &mut Runtime<State>, patch: &dyn Fn(&mut pi_client_desktop::ext_ui::McpEditor)| {
+        rt.click("ext-mcp-add");
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            let ed = s.ext.editor.as_mut().expect("editor open");
+            ed.project = true;
+            patch(ed);
+        });
+        rt.frame(0.0);
+        rt.click("ext-mcp-save");
+        rt.frame(0.0);
+    };
+
+    // HTTP: type + url + headers.
+    add(&mut rt, &|ed| {
+        ed.name = rune::TextEdit::new("remote-http");
+        ed.transport = pi_client_desktop::mcp::Transport::Http;
+        ed.endpoint = rune::TextEdit::new("https://example.com/mcp");
+        ed.headers = rune::TextEdit::new("Authorization: Bearer ${TOKEN}");
+    });
+
+    // SSE: stored as the stdio bridge command because pi rejects type=sse.
+    add(&mut rt, &|ed| {
+        ed.name = rune::TextEdit::new("remote-sse");
+        ed.transport = pi_client_desktop::mcp::Transport::Sse;
+        ed.endpoint = rune::TextEdit::new("https://example.com/sse");
+        ed.headers = rune::TextEdit::new("X-Api-Key: secret");
+    });
+
+    // Command: command + args + env.
+    add(&mut rt, &|ed| {
+        ed.name = rune::TextEdit::new("local-cmd");
+        ed.transport = pi_client_desktop::mcp::Transport::Command;
+        ed.endpoint = rune::TextEdit::new("uvx");
+        ed.args = rune::TextEdit::new("mcp-server-fetch");
+        ed.env = rune::TextEdit::new("DO_NOT_TRACK=1");
+    });
+
+    let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(raw["mcpServers"]["remote-http"]["type"], "http");
+    assert_eq!(raw["mcpServers"]["remote-http"]["url"], "https://example.com/mcp");
+    assert_eq!(raw["mcpServers"]["remote-http"]["headers"]["Authorization"], "Bearer ${TOKEN}");
+    assert_eq!(raw["mcpServers"]["remote-sse"]["args"][0], "--mcp-sse-bridge");
+    assert_eq!(raw["mcpServers"]["remote-sse"]["args"][1], "https://example.com/sse");
+    assert_eq!(
+        raw["mcpServers"]["remote-sse"]["env"]["PI_RUNE_MCP_HEADERS"],
+        "{\"X-Api-Key\":\"secret\"}"
+    );
+    assert!(raw["mcpServers"]["remote-sse"].get("type").is_none());
+    assert_eq!(raw["mcpServers"]["local-cmd"]["command"], "uvx");
+    assert_eq!(raw["mcpServers"]["local-cmd"]["args"][0], "mcp-server-fetch");
+    assert_eq!(raw["mcpServers"]["local-cmd"]["env"]["DO_NOT_TRACK"], "1");
+
+    let loaded = pi_client_desktop::mcp::load(Some(&scratch.to_string_lossy()), &[]);
+    let by_name = |name: &str| loaded.iter().find(|server| server.name == name).unwrap();
+    assert_eq!(by_name("remote-http").transport, pi_client_desktop::mcp::Transport::Http);
+    assert_eq!(by_name("remote-sse").transport, pi_client_desktop::mcp::Transport::Sse);
+    assert_eq!(by_name("remote-sse").url.as_deref(), Some("https://example.com/sse"));
+    assert_eq!(by_name("remote-sse").headers.get("X-Api-Key").map(String::as_str), Some("secret"));
+    assert_eq!(by_name("local-cmd").transport, pi_client_desktop::mcp::Transport::Command);
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[test]

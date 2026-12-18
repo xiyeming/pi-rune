@@ -21,6 +21,13 @@ fn main() {
             std::process::exit(1);
         }
     }
+    // MCP SSE bridge helper: pi launches this binary as a stdio MCP server when an SSE server is
+    // configured, so it must not touch the GUI or the application preferences.
+    if raw_args.get(1).is_some_and(|arg| arg == "--mcp-sse-bridge") {
+        let url = raw_args.get(2).and_then(|arg| arg.to_str()).unwrap_or_default().to_owned();
+        let headers = pi_client_desktop::mcp_bridge::headers_from_env();
+        std::process::exit(pi_client_desktop::mcp_bridge::run(&url, headers));
+    }
     // Rune's own tooling flags decide it before they are forwarded: a snapshot run must not spawn
     // a `pi` child, or the picture depends on this machine's sessions and on a process starting.
     let tooling = std::env::args().skip(1).any(|arg| {

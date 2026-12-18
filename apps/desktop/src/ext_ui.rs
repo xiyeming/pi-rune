@@ -63,10 +63,12 @@ pub struct McpEditor {
     pub original_name: Option<String>,
     pub original_project: bool,
     pub project: bool,
+    pub transport: crate::mcp::Transport,
     pub name: TextEdit,
     pub endpoint: TextEdit,
     pub args: TextEdit,
     pub env: TextEdit,
+    pub headers: TextEdit,
     pub error: Option<String>,
 }
 
@@ -659,6 +661,16 @@ pub fn view(state: &State, p: &Pal) -> El {
             &format!("ext-mcp-origin-{index}"),
             origin_label(origin),
             if origin == "project" { p.accent } else { p.muted },
+        ));
+        tags.push(tag(
+            p,
+            &format!("ext-mcp-transport-{index}"),
+            t(server.transport.label()),
+            match server.transport {
+                crate::mcp::Transport::Command => p.muted,
+                crate::mcp::Transport::Http => p.info,
+                crate::mcp::Transport::Sse => p.accent,
+            },
         ));
         if server.shadowed_global {
             tags.push(tag(
@@ -1495,6 +1507,7 @@ pub fn open_editor(state: &mut State, server: Option<&crate::mcp::McpServer>) {
             original_name: Some(server.name.clone()),
             original_project: server.origin == crate::mcp::Origin::Project,
             project: server.origin == crate::mcp::Origin::Project,
+            transport: server.transport,
             name: TextEdit::new(&server.name),
             endpoint: TextEdit::new(
                 server
@@ -1512,16 +1525,26 @@ pub fn open_editor(state: &mut State, server: Option<&crate::mcp::McpServer>) {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
+            headers: TextEdit::new(
+                server
+                    .headers
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
             error: None,
         },
         None => McpEditor {
             original_name: None,
             original_project: false,
             project: false,
+            transport: crate::mcp::Transport::Command,
             name: TextEdit::default(),
             endpoint: TextEdit::default(),
             args: TextEdit::default(),
             env: TextEdit::default(),
+            headers: TextEdit::default(),
             error: None,
         },
     };
@@ -1547,30 +1570,69 @@ fn save_editor(state: &mut State) {
         state.touch_chrome();
         return;
     }
-    let args: Vec<String> = ed
-        .args
-        .text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let mut env: BTreeMap<String, String> = BTreeMap::new();
-    for (line_no, line) in ed.env.text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+    let is_command = ed.transport == crate::mcp::Transport::Command;
+    if !is_command && !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+        if let Some(editor) = state.ext.editor.as_mut() {
+            editor.error = Some(t("URL must start with http:// or https://."));
         }
-        match line.split_once('=') {
-            Some((key, value)) if !key.trim().is_empty() => {
-                env.insert(key.trim().to_owned(), value.trim().to_owned());
+        state.touch_chrome();
+        return;
+    }
+    let args: Vec<String> = if is_command {
+        ed.args
+            .text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    if is_command {
+        for (line_no, line) in ed.env.text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
             }
-            _ => {
-                if let Some(editor) = state.ext.editor.as_mut() {
-                    editor.error = Some(format!("{} {}", t("Line"), line_no + 1) + ": " + &t("Expected KEY=VALUE"));
+            match line.split_once('=') {
+                Some((key, value)) if !key.trim().is_empty() => {
+                    env.insert(key.trim().to_owned(), value.trim().to_owned());
                 }
-                state.touch_chrome();
-                return;
+                _ => {
+                    if let Some(editor) = state.ext.editor.as_mut() {
+                        editor.error = Some(format!("{} {}", t("Line"), line_no + 1) + ": " + &t("Expected KEY=VALUE"));
+                    }
+                    state.touch_chrome();
+                    return;
+                }
+            }
+        }
+    }
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    if !is_command {
+        for (line_no, line) in ed.headers.text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parsed = line
+                .split_once(':')
+                .or_else(|| line.split_once('='))
+                .map(|(key, value)| (key.trim(), value.trim()))
+                .filter(|(key, _)| !key.is_empty());
+            match parsed {
+                Some((key, value)) => {
+                    headers.insert(key.to_owned(), value.to_owned());
+                }
+                None => {
+                    if let Some(editor) = state.ext.editor.as_mut() {
+                        editor.error = Some(format!("{} {}", t("Line"), line_no + 1) + ": " + &t("Expected NAME: value"));
+                    }
+                    state.touch_chrome();
+                    return;
+                }
             }
         }
     }
@@ -1587,14 +1649,19 @@ fn save_editor(state: &mut State) {
     } else {
         None
     };
+    let entry = crate::mcp::ServerEntry {
+        transport: ed.transport,
+        endpoint: endpoint.clone(),
+        args,
+        env,
+        headers,
+    };
     match crate::mcp::save_server(
         cwd.as_deref(),
         ed.project,
         preserve_original,
         &name,
-        &endpoint,
-        &args,
-        &env,
+        &entry,
     ) {
         Ok(()) => {
             state.ext.editor = None;
@@ -1710,6 +1777,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
     for (id, name, command, args) in TEMPLATES {
         templates = templates.child(ghost(p, &format!("ext-mcp-template-{id}"), name, move |s, _tx| {
             if let Some(ed) = s.ext.editor.as_mut() {
+                ed.transport = crate::mcp::Transport::Command;
                 ed.name = TextEdit::new(name);
                 ed.endpoint = TextEdit::new(command);
                 ed.args = TextEdit::new(args);
@@ -1728,12 +1796,46 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         false,
         |s| s.ext.editor.as_mut().map(|ed| &mut ed.name),
     );
+    let mut transports = row().key("ext-mcp-transports").gap(4.0).center_y();
+    for option in crate::mcp::Transport::ALL {
+        let active = editor.transport == option;
+        transports = transports.child(
+            row()
+                .key(format!("ext-mcp-transport-{}", option.id()))
+                .role("button")
+                .label(t(option.label()))
+                .h(26.0)
+                .px(9.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if active { p.row_active.alpha(0.45) } else { rune::Color::TRANSPARENT })
+                .hover(p.hover.alpha(0.45))
+                .hit()
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    if let Some(ed) = s.ext.editor.as_mut() {
+                        ed.transport = option;
+                        ed.error = None;
+                        s.touch_chrome();
+                    }
+                })
+                .child(
+                    text(t(option.label()))
+                        .font(if active { UI } else { opencode_ui::style::UI_SMALL })
+                        .color(if active { p.text } else { p.muted }),
+                ),
+        );
+    }
+    let is_command = editor.transport == crate::mcp::Transport::Command;
     let endpoint_field = editor_field(
         p,
         "ext-mcp-endpoint",
-        &t("Command or URL"),
+        &t(if is_command { "Command" } else { "URL" }),
         &editor.endpoint,
-        "npx / uvx / https://…",
+        match editor.transport {
+            crate::mcp::Transport::Command => "npx / uvx / node",
+            crate::mcp::Transport::Http => "https://example.com/mcp",
+            crate::mcp::Transport::Sse => "https://example.com/sse",
+        },
         false,
         |s| s.ext.editor.as_mut().map(|ed| &mut ed.endpoint),
     );
@@ -1755,6 +1857,15 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         true,
         |s| s.ext.editor.as_mut().map(|ed| &mut ed.env),
     );
+    let headers_field = editor_field(
+        p,
+        "ext-mcp-headers",
+        &t("HTTP headers"),
+        &editor.headers,
+        &t("Name: value per line"),
+        true,
+        |s| s.ext.editor.as_mut().map(|ed| &mut ed.headers),
+    );
 
     let mut body = col()
         .key("ext-mcp-body")
@@ -1763,6 +1874,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         .gap(10.0)
         .child(row().w_full().gap(8.0).center_y().child(text(title).font(opencode_ui::dialog::TITLE).color(p.text)).child(el().grow(1.0)))
         .child(row().w_full().gap(8.0).center_y().child(text(t("Scope")).font(LABEL).color(p.muted)).child(scope))
+        .child(row().w_full().gap(8.0).center_y().child(text(t("Transport")).font(LABEL).color(p.muted)).child(transports))
         .child(
             row()
                 .w_full()
@@ -1772,9 +1884,21 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 .child(templates),
         )
         .child(name_field)
-        .child(endpoint_field)
-        .child(args_field)
-        .child(env_field);
+        .child(endpoint_field);
+    if is_command {
+        body = body.child(args_field).child(env_field);
+    } else {
+        body = body.child(headers_field);
+        if editor.transport == crate::mcp::Transport::Sse {
+            body = body.child(
+                text(t("SSE is bridged through pi-rune's local stdio process because pi does not support legacy SSE directly."))
+                    .font(LABEL)
+                    .color(p.muted)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+    }
     if let Some(error) = editor.error.as_ref() {
         body = body.child(text(error.clone()).font(UI).color(p.danger).wrap().w_full());
     }
@@ -1790,12 +1914,14 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         s.ext.editor = None;
                         s.touch_chrome();
                     })
-                    .build(&opencode_ui::palette::kit(p)),
+                    .build(&opencode_ui::palette::kit(p))
+                    .key("ext-mcp-cancel"),
             )
             .child(
                 button(t("Save"), rune_kit::ButtonVariant::Contrast)
                     .on_press(|s: &mut State| save_editor(s))
-                    .build(&opencode_ui::palette::kit(p)),
+                    .build(&opencode_ui::palette::kit(p))
+                    .key("ext-mcp-save"),
             ),
     );
     let card = dialog_card(p, DialogKind::Form)
