@@ -1025,98 +1025,113 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
     let list_h = if shown_rows == 0 {
         0.0
     } else {
-        shown_rows as f32 * 38.0 + shown_rows.saturating_sub(1) as f32 * 2.0 + 8.0
+        shown_rows as f32 * 36.0 + shown_rows.saturating_sub(1) as f32 * 2.0 + 8.0
     };
-    let actions_h = if !collapsed && !state.tasks.runs.is_empty() { 26.0 } else { 0.0 };
     let mut col_el = col()
         .key("tasks-active-runs")
         .w_full()
         .shrink()
         .min_h(0.0)
-        .max_h(30.0 + actions_h + list_h + 2.0)
+        .max_h(30.0 + list_h)
         .radius(8.0)
         .clip_rounded(8.0)
         .fill(p.layer1.alpha(0.35))
         .border(0.5, p.border.alpha(0.8));
     let toggle_key = if collapsed { "Expand running tasks" } else { "Collapse running tasks" };
-    col_el = col_el.child(
-        row().key("tasks-active-head").w_full().h(30.0).px(6.0).gap(6.0).center_y()
-            .child(
-                row()
-                    .key("tasks-active-toggle")
-                    .role("button")
-                    .label(crate::i18n::t(toggle_key))
-                    .help(crate::i18n::t(toggle_key))
-                    .h(24.0)
-                    .px(6.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(6.0)
-                    .hover(p.hover.alpha(0.45))
-                    .hit()
-                    .on_press(|s: &mut State| {
-                        s.tasks.runs_collapsed = !s.tasks.runs_collapsed;
-                        s.touch_chrome();
-                    })
-                    .child(rune::icon(
+    let mut head = row()
+        .key("tasks-active-head")
+        .w_full()
+        .h(30.0)
+        .px(6.0)
+        .gap(2.0)
+        .center_y()
+        .child(
+            row()
+                .key("tasks-active-toggle")
+                .role("button")
+                .label(crate::i18n::t(toggle_key))
+                .help(crate::i18n::t(toggle_key))
+                .h(24.0)
+                .px(6.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .shrink()
+                .min_w(0.0)
+                .hover(p.hover.alpha(0.45))
+                .hit()
+                .on_press(|s: &mut State| {
+                    s.tasks.runs_collapsed = !s.tasks.runs_collapsed;
+                    s.touch_chrome();
+                })
+                .child(
+                    rune::icon(
                         if collapsed {
                             &rune_theme_opencode::icons::CHEVRON_RIGHT
                         } else {
                             &rune_theme_opencode::icons::CHEVRON_DOWN
                         },
                         14.0,
-                    ).color(p.icon_muted))
-                    .child(text(crate::i18n::t(toggle_key)).font(LABEL).color(p.text)),
-            )
-            .child(
-                row()
-                    .key("tasks-active-count")
-                    .h(18.0)
-                    .px(6.0)
-                    .center_y()
-                    .radius(9.0)
-                    .fill(p.layer2.alpha(0.55))
-                    .child(text(active_count.to_string()).font(LABEL).color(p.muted)),
-            )
-            .child(el().grow(1.0))
-    );
+                    )
+                    .color(p.icon_muted),
+                )
+                .child(
+                    text(crate::i18n::t("Running tasks"))
+                        .font(LABEL)
+                        .color(p.text)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate_fade(),
+                )
+                .child(
+                    row()
+                        .key("tasks-active-count")
+                        .h(18.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(6.0)
+                        .shrink()
+                        .fill(p.layer2.alpha(0.55))
+                        .child(text(active_count.to_string()).font(LABEL).color(p.muted)),
+                ),
+        )
+        .child(el().grow(1.0));
+    let action = |key: &'static str, label: &'static str, glyph: &'static str, color: rune::Color, hover: rune::Color, press: fn(&mut State)| {
+        row()
+            .key(key)
+            .role("button")
+            .label(crate::i18n::t(label))
+            .help(crate::i18n::t(label))
+            .w(22.0)
+            .h(22.0)
+            .justify_center()
+            .center_y()
+            .shrink()
+            .radius(6.0)
+            .hover(hover)
+            .hit()
+            .on_press(move |s: &mut State| press(s))
+            .child(text(glyph).font(LABEL).color(color))
+    };
+    if active_count > 0 {
+        head = head
+            .child(action("tasks-stop-all", "Stop all", "■", p.danger, p.danger.alpha(0.14), request_stop_all))
+            .child(action("tasks-restart-all", "Restart all", "↻", p.accent, p.accent.alpha(0.14), request_restart_all));
+    }
+    head = head.child(action(
+        "tasks-clear-finished",
+        "Clear finished",
+        "×",
+        p.muted,
+        p.hover.alpha(0.45),
+        |s: &mut State| {
+            s.tasks.runs.retain(|r| !r.done.load(Ordering::Relaxed));
+            s.touch_chrome();
+        },
+    ));
+    col_el = col_el.child(head);
     if collapsed {
         return col_el;
-    }
-    {
-        let action = |key: &'static str, label: &'static str, glyph: &'static str, color: rune::Color, press: fn(&mut State)| {
-            row()
-                .key(key)
-                .role("button")
-                .label(crate::i18n::t(label))
-                .help(crate::i18n::t(label))
-                .h(22.0)
-                .px(6.0)
-                .gap(3.0)
-                .center_y()
-                .radius(6.0)
-                .hover(p.hover.alpha(0.45))
-                .hit()
-                .on_press(move |s: &mut State| press(s))
-                .child(text(glyph).font(LABEL).color(color))
-                .child(text(crate::i18n::t(label)).font(LABEL).color(color))
-        };
-        let mut actions_row = row().key("tasks-active-actions").w_full().h(26.0).px(4.0).gap(4.0).center_y();
-        if active_count > 0 {
-            actions_row = actions_row
-                .child(action("tasks-stop-all", "Stop all", "■", p.danger, request_stop_all))
-                .child(action("tasks-restart-all", "Restart all", "↻", p.accent, request_restart_all));
-        }
-        actions_row = actions_row
-            .child(el().grow(1.0))
-            .child(
-                text(crate::i18n::t("Clear")).role("button").label(crate::i18n::t("Clear finished")).help(crate::i18n::t("Clear finished")).font(LABEL).color(p.muted).px(5.0).h(22.0).center_y().radius(5.0).hover(p.hover).hit().shrink()
-                    .on_press(|s: &mut State| {
-                        s.tasks.runs.retain(|r| !r.done.load(Ordering::Relaxed));
-                        s.touch_chrome();
-                    }),
-            );
-        col_el = col_el.child(actions_row);
     }
     // The list carries its own bounded height so rows scroll inside the strip instead of
     // painting over the task list below when several tasks run at once.
@@ -1216,20 +1231,20 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
             row()
                 .key(format!("active-run-{run_id}"))
                 .w_full()
-                .min_h(38.0)
+                .min_h(36.0)
                 .px(6.0)
-                .py(3.0)
-                .gap(8.0)
+                .py(2.0)
+                .gap(6.0)
                 .center_y()
                 .radius(6.0)
-                .hover(p.hover.alpha(0.35))
+                .hover(p.hover.alpha(0.3))
                 .help(tip)
                 .child(
                     row()
                         .h(18.0)
                         .px(6.0)
                         .center_y()
-                        .radius(9.0)
+                        .radius(6.0)
                         .shrink()
                         .fill(color.alpha(0.14))
                         .child(text(badge).font(LABEL).color(color)),
@@ -1274,7 +1289,7 @@ fn copy_log(state: &mut State, label: &str, tx: &mut Tx) {
 /// The Run tab body inside the right-hand panel.
 pub fn panel(state: &State, p: &Pal) -> El {
     let ts = &state.tasks;
-    let mut list = col().key("tasks-list").w_full().gap(2.0).padding(8.0);
+    let mut list = col().key("tasks-list").w_full().gap(1.0).padding(8.0);
 
     // Source filter as a compact dropdown select instead of a row of chips.
     let current_label = match ts.source_filter {
@@ -1562,65 +1577,94 @@ pub fn panel(state: &State, p: &Pal) -> El {
         let mut card = col()
             .key(format!("task-{idx}"))
             .w_full()
-            .padding(10.0)
+            .px(8.0)
+            .py(6.0)
             .radius(8.0)
-            // Running tasks get only a faint accent tint and a left accent stripe, so the list
-            // reads as part of the panel instead of a stack of opaque grey slabs.
-            .fill(if running { p.accent.alpha(0.05) } else { rune::Color::TRANSPARENT })
-            .hover(p.hover.alpha(0.35))
-            .gap(5.0)
-            .border_layout()
-            .border_sides([0.0, 0.0, 0.0, if running { 2.0 } else { 0.0 }], p.accent.alpha(0.75));
-        card = card.child(
+            .fill(rune::Color::TRANSPARENT)
+            .hover(p.hover.alpha(0.3))
+            .gap(3.0);
+        let mut title_row = row()
+            .w_full()
+            .h(24.0)
+            .gap(4.0)
+            .center_y()
+            .child(
+                text(task.label.clone())
+                    .font(UI_MED)
+                    .color(p.text)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate_fade(),
+            );
+        if !status_text.is_empty() {
+            title_row = title_row.child(
+                row()
+                    .key(format!("task-status-{idx}"))
+                    .h(18.0)
+                    .px(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(status_color.alpha(0.16))
+                    .child(text(status_text).font(LABEL).color(status_color)),
+            );
+        }
+        title_row = title_row.child(
             row()
-                .w_full()
-                .gap(6.0)
+                .key(format!("task-badge-{idx}"))
+                .h(18.0)
+                .px(6.0)
+                .gap(4.0)
                 .center_y()
-                .child(text(task.label.clone()).font(UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
-                .children((!status_text.is_empty()).then(|| {
-                    row()
-                        .key(format!("task-status-{idx}"))
-                        .h(18.0)
-                        .px(6.0)
-                        .center_y()
-                        .radius(4.0)
-                        .fill(status_color.alpha(0.16))
-                        .child(text(status_text).font(LABEL).color(status_color))
-                }))
-                .child(
-                    row()
-                        .key(format!("task-badge-{idx}"))
-                        .h(18.0)
-                        .px(6.0)
-                        .gap(4.0)
-                        .center_y()
-                        .radius(4.0)
-                        .fill(p.layer2.alpha(0.6))
-                        .child(el().size(6.0, 6.0).radius(3.0).fill(badge_color))
-                        .child(text(crate::i18n::t(task.source.label())).font(LABEL).color(p.muted)),
-                )
-                .child(
-                    row()
-                        .key(format!("task-run-{idx}"))
-                        .w(26.0)
-                        .h(26.0)
-                        .justify_center()
-                        .center_y()
-                        .radius(6.0)
-                        .hover(p.hover)
-                        .hit()
-                        .on_press(move |s: &mut State| {
-                            if let Some(id) = active_run { request_stop(s, id); } else { run(s, &task_for_run); }
-                        })
-                        .child(text(if running { "■" } else { "▶" }).font(LABEL).color(if running { p.danger } else { p.accent })),
-                ),
+                .radius(6.0)
+                .fill(p.layer2.alpha(0.55))
+                .child(el().size(5.0, 5.0).radius(2.5).fill(badge_color))
+                .child(text(crate::i18n::t(task.source.label())).font(LABEL).color(p.muted)),
         );
-        // Tag chips: click one to filter the Run tab by that tag (click again to clear).
+        if let Some(id) = active_run {
+            title_row = title_row.child(
+                row()
+                    .key(format!("task-restart-{idx}"))
+                    .role("button")
+                    .label(crate::i18n::t("Restart task"))
+                    .help(crate::i18n::t("Restart task"))
+                    .w(22.0)
+                    .h(22.0)
+                    .justify_center()
+                    .center_y()
+                    .radius(6.0)
+                    .hover(p.accent.alpha(0.14))
+                    .hit()
+                    .on_press(move |s: &mut State| restart(s, id))
+                    .child(text("↻").font(LABEL).color(p.accent)),
+            );
+        }
+        title_row = title_row.child(
+            row()
+                .key(format!("task-run-{idx}"))
+                .w(22.0)
+                .h(22.0)
+                .justify_center()
+                .center_y()
+                .radius(6.0)
+                .hover(if running { p.danger.alpha(0.14) } else { p.accent.alpha(0.14) })
+                .hit()
+                .on_press(move |s: &mut State| {
+                    if let Some(id) = active_run { request_stop(s, id); } else { run(s, &task_for_run); }
+                })
+                .child(text(if running { "■" } else { "▶" }).font(LABEL).color(if running { p.danger } else { p.accent })),
+        );
+        card = card.child(title_row);
+
+        // Meta row: tags on the left, task actions on the right. Every task card uses the same
+        // two/three-row compact layout whether it is idle or running.
+        let mut meta_row = row().w_full().gap(6.0).center_y();
         if !task.tags.is_empty() {
-            // Pills wrap onto extra lines inside the card instead of running past the right edge.
             let mut tags_row = row()
                 .key(format!("task-tags-{idx}"))
-                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .gap(4.0)
                 .flex_wrap();
             for (tag_idx, tag) in task.tags.iter().take(8).enumerate() {
@@ -1633,12 +1677,12 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .role("button")
                         .label(format!("#{tag}"))
                         .help(crate::i18n::t("Filter by tag"))
-                        .h(20.0)
-                        .px(8.0)
+                        .h(18.0)
+                        .px(6.0)
                         .center_y()
-                        .radius(10.0)
-                        .fill(if selected { p.accent.alpha(0.16) } else { p.layer2.alpha(0.65) })
-                        .border(0.5, if selected { p.accent.alpha(0.45) } else { p.border })
+                        .radius(6.0)
+                        .fill(if selected { p.accent.alpha(0.16) } else { p.layer2.alpha(0.55) })
+                        .border(0.5, if selected { p.accent.alpha(0.45) } else { p.border.alpha(0.7) })
                         .hover(p.hover.alpha(0.55))
                         .hit()
                         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1653,51 +1697,24 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     text(format!("+{}", task.tags.len() - 8))
                         .font(LABEL)
                         .color(p.faint)
-                        .h(20.0),
+                        .h(18.0),
                 );
             }
-            card = card.child(tags_row);
-        }
-        // Subtitle: latest log line only (never the raw command).
-        if !latest.is_empty() {
-            let l = label.clone();
-            card = card.child(
-                row()
-                    .key(format!("task-latest-{idx}"))
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .hit()
-                    .on_press(move |s: &mut State| {
-                        s.tasks.expanded_log = if s.tasks.expanded_log.as_deref() == Some(&l) { None } else { Some(l.clone()) };
-                        s.touch_chrome();
-                    })
-                    .child(text(latest).font(LABEL).color(if expanded { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate_fade())
-                    .child(
-                        row()
-                            .key(format!("task-log-toggle-{idx}"))
-                            .h(20.0)
-                            .px(6.0)
-                            .gap(3.0)
-                            .center_y()
-                            .radius(5.0)
-                            .hover(p.hover)
-                            .child(text(if expanded { crate::i18n::t("Collapse") } else { crate::i18n::t("Logs") }).font(LABEL).color(p.muted))
-                            .child(text(if expanded { "▴" } else { "▾" }).font(LABEL).color(p.faint)),
-                    ),
-            );
+            meta_row = meta_row.child(tags_row);
+        } else {
+            meta_row = meta_row.child(el().grow(1.0));
         }
         let l_term = label.clone();
-        card = card.child(
-            row().w_full().gap(8.0).pl(2.0).center_y()
+        meta_row = meta_row.child(
+            row().gap(2.0).center_y().shrink()
                 .child(
-                    row().key(format!("task-term-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
+                    row().key(format!("task-term-{idx}")).h(20.0).px(5.0).center_y().radius(5.0).hover(p.hover).hit()
                         .on_press(move |s: &mut State| open_in_terminal(s, &l_term))
                         .child(text(crate::i18n::t("Terminal")).font(LABEL).color(p.muted)),
                 )
                 .child({
                     let t = task_for_edit.clone();
-                    row().key(format!("task-edit-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
+                    row().key(format!("task-edit-{idx}")).h(20.0).px(5.0).center_y().radius(5.0).hover(p.hover).hit()
                         .on_press(move |s: &mut State| open_editor(s, Some(&t)))
                         .child(text(crate::i18n::t("Edit")).font(LABEL).color(p.muted))
                 })
@@ -1709,8 +1726,10 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .role("button")
                         .label(crate::i18n::t("Delete task"))
                         .help(crate::i18n::t("Delete task"))
-                        .px(4.0)
-                        .radius(4.0)
+                        .h(20.0)
+                        .px(5.0)
+                        .center_y()
+                        .radius(5.0)
                         .hover(p.danger.alpha(0.16))
                         .hit()
                         .on_press(move |s: &mut State| {
@@ -1733,6 +1752,38 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .child(text(crate::i18n::t("Delete")).font(LABEL).color(p.muted))
                 })),
         );
+        card = card.child(meta_row);
+
+        // Subtitle: latest log line only (never the raw command).
+        if !latest.is_empty() {
+            let l = label.clone();
+            card = card.child(
+                row()
+                    .key(format!("task-latest-{idx}"))
+                    .w_full()
+                    .h(20.0)
+                    .gap(6.0)
+                    .center_y()
+                    .hit()
+                    .on_press(move |s: &mut State| {
+                        s.tasks.expanded_log = if s.tasks.expanded_log.as_deref() == Some(&l) { None } else { Some(l.clone()) };
+                        s.touch_chrome();
+                    })
+                    .child(text(latest).font(LABEL).color(if expanded { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                    .child(
+                        row()
+                            .key(format!("task-log-toggle-{idx}"))
+                            .h(18.0)
+                            .px(5.0)
+                            .gap(2.0)
+                            .center_y()
+                            .radius(5.0)
+                            .hover(p.hover)
+                            .child(text(if expanded { crate::i18n::t("Collapse") } else { crate::i18n::t("Logs") }).font(LABEL).color(p.muted))
+                            .child(text(if expanded { "▴" } else { "▾" }).font(LABEL).color(p.faint)),
+                    ),
+            );
+        }
         // Inline collapsible log under the task row: wrapped, selectable lines + actions.
         if expanded && let Some(h) = history {
             let lines = h.output.lock().unwrap_or_else(|e| e.into_inner());
@@ -1788,7 +1839,6 @@ pub fn panel(state: &State, p: &Pal) -> El {
 
     let bulk_bar = (!visible.is_empty()).then(|| {
         let count = visible.len();
-        let custom_count = visible.iter().filter(|t| t.source == tasks::TaskSource::Custom).count();
         row()
             .key("tasks-bulk-actions")
             .w_full()
@@ -1815,27 +1865,23 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .on_press(|s: &mut State| run_all_filtered(s))
                     .child(text(format!("▶ {}", crate::i18n::t("Start all"))).font(LABEL).color(p.accent)),
             )
-            .child({
-                let mut b = row()
+            .child(
+                row()
                     .key("tasks-delete-all")
                     .role("button")
                     .label(crate::i18n::t("Delete all"))
-                    .help(crate::i18n::t("Delete filtered custom tasks"))
+                    .help(crate::i18n::t("Delete filtered tasks"))
                     .h(26.0)
                     .px(8.0)
                     .gap(4.0)
                     .center_y()
                     .radius(6.0)
-                    .fill(p.danger.alpha(0.10))
-                    .hover(p.danger.alpha(0.18))
-                    .hit();
-                if custom_count > 0 {
-                    b = b.on_press(|s: &mut State| request_delete_filtered(s));
-                } else {
-                    b = b.opacity(0.45).on_press(|s: &mut State| request_delete_filtered(s));
-                }
-                b.child(text(format!("× {}", crate::i18n::t("Delete all"))).font(LABEL).color(p.danger))
-            })
+                    .fill(p.danger.alpha(0.14))
+                    .hover(p.danger.alpha(0.24))
+                    .hit()
+                    .on_press(|s: &mut State| request_delete_filtered(s))
+                    .child(text(format!("× {}", crate::i18n::t("Delete all"))).font(LABEL).color(p.danger)),
+            )
     });
 
     col()

@@ -1255,7 +1255,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Start all", "全部启动"),
     ("Start all filtered tasks", "启动当前筛选出的全部任务"),
     ("Delete all", "全部删除"),
-    ("Delete filtered custom tasks", "删除当前筛选出的自定义任务"),
+    ("Delete filtered tasks", "删除当前筛选出的全部任务"),
     ("Delete filtered tasks?", "删除筛选出的任务？"),
     ("Delete task", "删除任务"),
     ("Delete this task?", "删除此任务？"),

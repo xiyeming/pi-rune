@@ -1288,6 +1288,17 @@ fn run_panel_refreshes_external_tasks_and_delete_all_confirms_them() {
     let mut rt = runtime(state);
     assert!(texts(&rt).contains("alpha"));
     assert!(!texts(&rt).contains("delta"));
+    let elements = rt.elements();
+    let delete_all = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("tasks-delete-all"))
+        .expect("delete all button");
+    assert!(
+        delete_all.opacity > 0.99 && delete_all.layer_opacity > 0.99,
+        "Delete all must stay as prominent as Start all even when only external tasks exist"
+    );
+    let (card, _) = rt.presented("task-0").expect("task card");
+    assert!(card[3] <= 68.0, "task card should be compact, got height {}", card[3]);
 
     // An external edit to .zed/tasks.json appears after clicking the Run panel's refresh button.
     zed_write(&[("alpha", &["dev"]), ("beta", &["dev"]), ("delta", &["dev"])]);
@@ -1510,6 +1521,19 @@ fn many_running_tasks_stay_inside_the_active_runs_strip() {
         rt.frame(f as f64 * 0.05);
     }
     assert!(rt.presented("tasks-active-list").is_some(), "expanded strip shows rows again");
+    for key in ["tasks-active-toggle", "tasks-stop-all", "tasks-restart-all", "tasks-clear-finished"] {
+        let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            rect[0] >= strip[0] - 0.5 && rect[0] + rect[2] <= strip[0] + strip[2] + 0.5,
+            "{key} at {rect:?} overflows the strip {strip:?}"
+        );
+    }
+    let (toggle, _) = rt.presented("tasks-active-toggle").expect("toggle");
+    let (clear, _) = rt.presented("tasks-clear-finished").expect("clear");
+    assert!(
+        toggle[0] + toggle[2] <= clear[0] + 0.5,
+        "running-task actions should sit to the right of the header title"
+    );
     for i in 1..=5u64 {
         for key in [
             format!("active-run-{i}"),

@@ -1357,6 +1357,19 @@
   - 运行任务条外框改为 `p.layer1.alpha(0.35)` + 0.5px 细边；折叠标题与「全部停止/全部重启/清空」去掉常驻填充/边框；运行状态改为小号 pill；数量改为独立小徽标。
 - **验证**：`many_running_tasks_stay_inside_the_active_runs_strip` 增加扁平控件断言（`tasks-active-toggle`/`tasks-stop-all`/`tasks-restart-all` 无边框，`tasks-active-count` 存在）；全量测试 465 通过，clippy 无告警，`tasks-running` 截图检查。
 
+### 177. 运行面板按钮/卡片布局收口
+- **反馈**：按钮布局混乱；运行中任务卡片与其余卡片不统一且过宽；「全部删除」始终比其他按钮更淡；任务卡片不够紧凑。
+- **根因**：
+  - 运行任务区标题、数量、操作被拆成两行且操作左对齐，窄面板下按钮溢出；`tasks-active-head` 的切换文案是「收起/展开」，丢失「正在运行的任务」标题。
+  - 运行卡片带额外填充/描边与更大内边距，和普通卡片两套结构。
+  - `tasks-delete-all` 在 `custom_count == 0` 时被 `.opacity(0.45)` 压淡，但外部（Zed/VS Code）任务同样可删。
+  - 卡片 10px 内边距 + 多行独立排布，运行状态可达 3~4 行。
+- **修复**：
+  - 运行任务区单行头：箭头 + 「Running tasks」+ 数量徽标，右侧仅保留三个 22px 图标按钮（全部停止/全部重启/清空），带本地化 label/help；行高 36，6 行总高 264。
+  - 所有任务卡片统一为扁平紧凑模板：`px8 py6`，标题行（标题 | 状态 | 来源 | 重启/启动/停止）→ 元信息行（标签左、终端/编辑/删除右）→ 可选最新日志行；运行态不再有独立底色/边框。
+  - 「全部删除」移除 `custom_count` 降透明度分支，和「全部启动」同为 26px 高、0.14 alpha 填充；帮助文案改为 `Delete filtered tasks` /「删除当前筛选出的全部任务」。
+- **验证**：`run_panel_refreshes_external_tasks_and_delete_all_confirms_them` 断言外部任务下 `tasks-delete-all` 的 `opacity` 与 `layer_opacity` 均为 1、卡片高度 ≤ 68；`many_running_tasks_stay_inside_the_active_runs_strip` 断言头部按钮全部在条内且位于标题右侧；465 测试通过，clippy 0 告警，并用 8 个 Zed 任务 + 6 个运行任务截图确认紧凑布局与头部按钮不溢出。
+
 ---
 
 ## 复查入口
