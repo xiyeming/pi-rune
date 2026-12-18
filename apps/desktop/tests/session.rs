@@ -1191,8 +1191,15 @@ fn run_panel_refreshes_external_tasks_and_delete_all_confirms_them() {
     zed_write(&[("alpha", &["dev"]), ("beta", &["dev"]), ("delta", &["dev"])]);
     rt.click("tasks-reload");
     rt.frame(0.0);
-    assert!(texts(&rt).contains("delta"), "refresh button must reload external task files");
-    assert!(texts(&rt).contains("gamma"), "vscode tasks loaded too");
+    let after_reload = texts(&rt);
+    assert!(after_reload.contains("delta"), "refresh button must reload external task files");
+    assert!(after_reload.contains("gamma"), "vscode tasks loaded too");
+    assert!(after_reload.contains("Tasks refreshed"), "refresh shows a toast: {after_reload}");
+    rt.update(|s, _| {
+        assert!(s.tasks.reload_spin_start.is_some(), "refresh icon starts its spin animation");
+        let angle = pi_client_desktop::tasks_ui::reload_spin_angle(s);
+        assert!(angle >= 0.0);
+    });
 
     // Filter by tag `dev`: alpha, beta, delta (Zed) + gamma (VS Code) are all deletable, and
     // Delete all must ask for confirmation even though none of them are custom tasks.

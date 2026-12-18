@@ -39,6 +39,8 @@ pub struct TasksState {
     /// Tag-manager modal (preset tag library) and its new-tag input.
     pub tag_editor: bool,
     pub tag_new: TextEdit,
+    /// Start instant of the refresh-button spin/toast feedback while a reload is animating.
+    pub reload_spin_start: Option<std::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -150,6 +152,30 @@ impl TasksState {
             self.custom = tasks::CustomTasks::default();
         }
         self.loaded_cwd = cwd.map(str::to_owned);
+    }
+}
+
+/// How long the refresh icon spins after a click.
+const RELOAD_SPIN: std::time::Duration = std::time::Duration::from_millis(650);
+
+/// Eased rotation angle for the refresh icon (0 when idle, 2π after one turn).
+pub fn reload_spin_angle(state: &State) -> f32 {
+    let Some(start) = state.tasks.reload_spin_start else { return 0.0 };
+    let p = (start.elapsed().as_secs_f32() / RELOAD_SPIN.as_secs_f32()).clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - p).powi(3);
+    std::f32::consts::TAU * eased
+}
+
+/// Advances/expires the refresh-button animation; keeps a short frame loop alive while spinning.
+pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
+    let Some(start) = state.tasks.reload_spin_start else { return false };
+    if start.elapsed() < RELOAD_SPIN {
+        tx.wake_after(std::time::Duration::from_millis(16));
+        true
+    } else {
+        state.tasks.reload_spin_start = None;
+        state.touch_chrome();
+        true
     }
 }
 
@@ -408,15 +434,17 @@ pub fn run(state: &mut State, task: &Task) {
 
 fn spawn_task(state: &mut State, task: &Task, announce: bool) {
     let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) else { return };
-    let workdir = tasks::resolve_cwd(&root, task.cwd.as_deref());
+    // Resolve the task environment first (including .env + project/task references) so
+    // command, args and cwd can also reference those resolved variables.
+    let envs = tasks::resolve_env(&root, &state.tasks.custom.env, &task.env);
+    let cwd_expanded = task.cwd.as_deref().map(|cwd| tasks::expand_vars_with(cwd, &root, &envs));
+    let workdir = tasks::resolve_cwd(&root, cwd_expanded.as_deref());
     if !workdir.is_dir() {
         state.note_fault(format!("Working directory does not exist: {}", workdir.display()), None);
         return;
     }
-    let command = tasks::expand_vars(&task.command, &root);
-    let args: Vec<String> = task.args.iter().map(|a| tasks::expand_vars(a, &root)).collect();
-    let mut envs = state.tasks.custom.env.clone();
-    envs.extend(task.env.iter().map(|(k, v)| (k.clone(), tasks::expand_vars(v, &root))));
+    let command = tasks::expand_vars_with(&task.command, &root, &envs);
+    let args: Vec<String> = task.args.iter().map(|a| tasks::expand_vars_with(a, &root, &envs)).collect();
 
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
@@ -940,9 +968,18 @@ pub fn sync_history(state: &mut State) {
 fn open_in_terminal(state: &mut State, label: &str) {
     let task = state.tasks.all.iter().find(|t| t.label == label).cloned();
     let root = state.cwd.as_deref().map(std::path::PathBuf::from);
-    let cmd = if let (Some(root), Some(task)) = (&root, &task) {
-        let command = tasks::expand_vars(&task.command, root);
-        let args = task.args.iter().map(|a| quote(&tasks::expand_vars(a, root))).collect::<Vec<_>>().join(" ");
+    let resolved_env = root
+        .as_ref()
+        .zip(task.as_ref())
+        .map(|(root, task)| tasks::resolve_env(root, &state.tasks.custom.env, &task.env));
+    let cmd = if let (Some(root), Some(task), Some(envs)) = (&root, &task, &resolved_env) {
+        let command = tasks::expand_vars_with(&task.command, root, envs);
+        let args = task
+            .args
+            .iter()
+            .map(|a| quote(&tasks::expand_vars_with(a, root, envs)))
+            .collect::<Vec<_>>()
+            .join(" ");
         format!("{command} {args}")
     } else if let Some(h) = state.tasks.history.get(label) {
         h.command_line.clone()
@@ -952,11 +989,11 @@ fn open_in_terminal(state: &mut State, label: &str) {
     if !state.terminal_open {
         crate::term::toggle(state);
     }
-    if let (Some(root), Some(task)) = (&root, &task) {
-        let dir = tasks::resolve_cwd(root, task.cwd.as_deref());
+    if let (Some(root), Some(task), Some(envs)) = (&root, &task, &resolved_env) {
+        let cwd_expanded = task.cwd.as_deref().map(|cwd| tasks::expand_vars_with(cwd, root, envs));
+        let dir = tasks::resolve_cwd(root, cwd_expanded.as_deref());
         let quoted_dir = if cfg!(windows) { dir.display().to_string() } else { quote(&dir.display().to_string()) };
-        let mut envs = state.tasks.custom.env.clone();
-        envs.extend(task.env.iter().map(|(k, v)| (k.clone(), tasks::expand_vars(v, root))));
+        let envs = envs.clone();
         let cd = if cfg!(windows) { format!("cd /d {quoted_dir}") } else { format!("cd {quoted_dir}") };
         let full = if cfg!(windows) {
             let sets = envs.iter().map(|(k, v)| format!("set {k}={v}")).collect::<Vec<_>>().join(" && ");
@@ -1360,8 +1397,20 @@ pub fn panel(state: &State, p: &Pal) -> El {
             .radius(6.0)
             .hover(p.hover)
             .hit()
-            .on_press(|s: &mut State| { reload(s); s.touch_chrome(); })
-            .child(text("↻").font(UI).color(p.muted)),
+            .on_press(|s: &mut State| {
+                reload(s);
+                s.tasks.reload_spin_start = Some(std::time::Instant::now());
+                let count = s.tasks.all.len();
+                s.note_said("Tasks refreshed", format!("{count} {}", crate::i18n::t("tasks")));
+                s.touch_chrome();
+            })
+            .child(
+                text("↻")
+                    .key("tasks-reload-icon")
+                    .font(UI)
+                    .color(if ts.reload_spin_start.is_some() { p.accent } else { p.muted })
+                    .rotate(reload_spin_angle(state)),
+            ),
     );
 
     let mut filter_bar = row().key("tasks-filter").w_full().px(12.0).pb(6.0).gap(4.0).center_y().child(
@@ -2261,6 +2310,22 @@ pub fn debug_open_long_task(state: &mut State) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn refresh_icon_spins_and_poll_expires_the_animation() {
+        let mut state = State::default();
+        assert_eq!(reload_spin_angle(&state), 0.0);
+        state.tasks.reload_spin_start = Some(std::time::Instant::now() - std::time::Duration::from_millis(250));
+        let angle = reload_spin_angle(&state);
+        assert!(angle > 0.0 && angle <= std::f32::consts::TAU, "angle={angle}");
+        let mut tx = Tx::default();
+        assert!(poll(&mut state, &mut tx), "running animation keeps frames alive");
+        assert!(state.tasks.reload_spin_start.is_some());
+        state.tasks.reload_spin_start = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(poll(&mut state, &mut tx), "finishing frame redraws");
+        assert!(state.tasks.reload_spin_start.is_none());
+        assert_eq!(reload_spin_angle(&state), 0.0);
+    }
 
     #[test]
     fn tag_library_add_delete_and_per_task_removal_persist() {

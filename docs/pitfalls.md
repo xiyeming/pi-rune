@@ -1319,12 +1319,20 @@
   - 拆分 `save_custom_tasks()` 为静默保存/重载：保存任务提示 `Task saved` 带任务名，环境变量保存提示 `Environment variables saved`，单个删除提示 `Task deleted`，批量删除提示 `Tasks deleted`（带数量），不再复用错误的“已保存”文案；补全中英文条目。
 - **验证**：新增 `single_external_task_delete_confirms_removes_entry_and_toasts_deleted`（断言删除按钮有宽度、确认弹窗出现并提及 `.zed/tasks.json`、确认后文件只剩 beta、toast 为 Task deleted 且不包含 Task saved / custom tasks updated）；完整 460 测试通过，clippy 0 告警。
 
+### 171. 任务 env 中的变量引用不展开 / 刷新按钮缺少动画与提示
+- **现象**：任务 env 值里的 `${env:NAME}` / `${workspaceFolder}` 不生效或引用同一配置里的其他变量得到空值；点击刷新按钮没有反馈。
+- **原因**：`spawn_task` 只对 `task.env` 调 `expand_vars`，项目级 `custom.env` 原样传给子进程；`expand_vars` 的 `${env:NAME}` 只查 OS 环境，不读取项目 `.env` / 项目 env / 任务 env，也不支持 env 之间的引用；命令/参数/工作目录同样只在 OS env 里查。刷新按钮 `on_press` 只调用 `reload()` + `touch_chrome()`，无状态、无 toast。
+- **修复**：
+  - `tasks::load_dotenv` 解析项目 `.env`（注释、`export`、引号）；`tasks::resolve_env` 合并 process env + `.env`（不覆盖已有 OS 变量）+ 项目 `env` + 任务 `env`，用带环检测的递归解析 `${workspaceFolder}` / `${env:NAME}`；`tasks::expand_vars_with` 让 command、args、cwd 也使用解析后的 env 映射。`spawn_task` 与 `open_in_terminal` 都先解析 env，再展开 command/args/cwd 并传给子进程/终端。
+  - 刷新按钮点击设置 `TasksState.reload_spin_start`，`tasks_ui::poll` 在 650ms 内每 16ms 请求重绘，`reload_spin_angle` 以 ease-out 旋转 ↻ 图标并高亮为强调色；同时 `note_said("Tasks refreshed", "<count> tasks")` 显示「任务已刷新」toast。
+- **验证**：`resolves_env_references_from_dotenv_project_and_task_definitions`（.env + 项目 env + 任务 env 递归引用/覆盖/引号）；`refresh_icon_spins_and_poll_expires_the_animation`；集成测试 `run_panel_refreshes_external_tasks_and_delete_all_confirms_them` 断言刷新后显示 `Tasks refreshed` 且 `reload_spin_start` 启动；完整 462 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 460 个测试，上述守卫都在里面
+cargo test                      # 462 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

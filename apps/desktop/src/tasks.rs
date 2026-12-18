@@ -437,6 +437,12 @@ pub fn update_external_task(root: &Path, source: TaskSource, original_label: &st
 /// Expands VS Code / Zed variables (`${workspaceFolder}`, `${workspaceRoot}`,
 /// `${workspaceFolderBasename}`, `${userHome}`, `${env:NAME}`) against the project root.
 pub fn expand_vars(input: &str, root: &Path) -> String {
+    expand_vars_with(input, root, &BTreeMap::new())
+}
+
+/// Like [`expand_vars`], resolving `${env:NAME}` from `env` first and then the process
+/// environment. `env` is the already-resolved project/task/dotenv environment.
+pub fn expand_vars_with(input: &str, root: &Path, env: &BTreeMap<String, String>) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let base = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut out = String::with_capacity(input.len());
@@ -453,12 +459,126 @@ pub fn expand_vars(input: &str, root: &Path) -> String {
             "workspaceFolder" | "workspaceRoot" => root.display().to_string(),
             "workspaceFolderBasename" => base.clone(),
             "userHome" => home.clone(),
-            _ => token.strip_prefix("env:").and_then(|k| std::env::var(k).ok()).unwrap_or_default(),
+            _ => token
+                .strip_prefix("env:")
+                .and_then(|k| {
+                    env.get(k)
+                        .cloned()
+                        .or_else(|| std::env::var(k).ok())
+                })
+                .unwrap_or_default(),
         };
         out.push_str(&replacement);
         rest = &after[end + 1..];
     }
     out.push_str(rest);
+    out
+}
+
+/// Reads a project `.env` file (`KEY=VALUE` lines, `#` comments, optional `export ` prefix and
+/// surrounding single/double quotes). Missing/unreadable files return an empty map.
+pub fn load_dotenv(root: &Path) -> BTreeMap<String, String> {
+    let Ok(raw) = std::fs::read_to_string(root.join(".env")) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for line in raw.lines() {
+        let mut line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim_start();
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let mut value = value.trim();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = &value[1..value.len() - 1];
+        }
+        out.insert(key.to_owned(), value.to_owned());
+    }
+    out
+}
+
+/// Builds the environment for a task: process env + project `.env` (missing keys only) +
+/// project-level `custom.env` + task-level `task.env`, with every `${workspaceFolder}` /
+/// `${env:NAME}` reference resolved recursively across the merged definitions. A referenced
+/// name prefers the merged task/project/dotenv definitions and falls back to the process env.
+pub fn resolve_env(
+    root: &Path,
+    project: &BTreeMap<String, String>,
+    task: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let process: BTreeMap<String, String> = std::env::vars().collect();
+    let mut defs: BTreeMap<String, String> = BTreeMap::new();
+    for (key, value) in load_dotenv(root) {
+        if !process.contains_key(&key) {
+            defs.insert(key, value);
+        }
+    }
+    defs.extend(project.iter().map(|(k, v)| (k.clone(), v.clone())));
+    defs.extend(task.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let mut resolved = BTreeMap::new();
+    for key in defs.keys() {
+        resolve_env_key(key, root, &defs, &process, &mut resolved, &mut std::collections::BTreeSet::new());
+    }
+    resolved
+}
+
+fn resolve_env_key(
+    key: &str,
+    root: &Path,
+    defs: &BTreeMap<String, String>,
+    process: &BTreeMap<String, String>,
+    resolved: &mut BTreeMap<String, String>,
+    visiting: &mut std::collections::BTreeSet<String>,
+) -> String {
+    if let Some(value) = resolved.get(key) {
+        return value.clone();
+    }
+    if !visiting.insert(key.to_owned()) {
+        // Cycle: fall back to the process env (or empty) rather than recursing forever.
+        return process.get(key).cloned().unwrap_or_default();
+    }
+    let raw = defs.get(key).cloned().unwrap_or_default();
+    let home = process.get("HOME").cloned().unwrap_or_default();
+    let base = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.as_str();
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let token = &after[..end];
+        let replacement = match token {
+            "workspaceFolder" | "workspaceRoot" => root.display().to_string(),
+            "workspaceFolderBasename" => base.clone(),
+            "userHome" => home.clone(),
+            _ => match token.strip_prefix("env:") {
+                Some(name) if defs.contains_key(name) => {
+                    resolve_env_key(name, root, defs, process, resolved, visiting)
+                }
+                Some(name) => process.get(name).cloned().unwrap_or_default(),
+                None => String::new(),
+            },
+        };
+        out.push_str(&replacement);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    visiting.remove(key);
+    resolved.insert(key.to_owned(), out.clone());
     out
 }
 
@@ -581,6 +701,41 @@ mod tests {
         assert_eq!(env["RUST_LOG"], "debug");
         assert_eq!(env["API_URL"], "https://example.com");
         assert!(parse_env_lines("BAD_LINE").is_err());
+    }
+
+    #[test]
+    fn resolves_env_references_from_dotenv_project_and_task_definitions() {
+        let root = std::env::temp_dir().join(format!("pi-rune-env-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "# comment\nBASE_TOKEN=dotenv-value\nFROM_DOTENV=\"${env:BASE_TOKEN}-x\"\nexport QUOTED='a b'\n",
+        )
+        .unwrap();
+        let mut project = BTreeMap::new();
+        project.insert("PROJECT_DIR".into(), "${workspaceFolder}/backend".into());
+        project.insert("PROJECT_COPY".into(), "${env:PROJECT_DIR}/logs".into());
+        project.insert("SHARED".into(), "project".into());
+        let mut task = BTreeMap::new();
+        task.insert("SHARED".into(), "task".into());
+        task.insert("DERIVED".into(), "${env:SHARED}/${env:PROJECT_COPY}".into());
+        task.insert("DOTENV_REF".into(), "${env:FROM_DOTENV}".into());
+        task.insert("QUOTED_REF".into(), "${env:QUOTED}".into());
+        let env = resolve_env(&root, &project, &task);
+        assert_eq!(env["PROJECT_DIR"], format!("{}/backend", root.display()));
+        assert_eq!(env["PROJECT_COPY"], format!("{}/backend/logs", root.display()));
+        assert_eq!(env["SHARED"], "task");
+        assert_eq!(env["DERIVED"], format!("task/{}/backend/logs", root.display()));
+        assert_eq!(env["DOTENV_REF"], "dotenv-value-x");
+        assert_eq!(env["QUOTED_REF"], "a b");
+        assert_eq!(env["BASE_TOKEN"], "dotenv-value");
+        // Workspace/env expansion for command, args and cwd uses the resolved map too.
+        assert_eq!(
+            expand_vars_with("${env:DERIVED}", &root, &env),
+            format!("task/{}/backend/logs", root.display())
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

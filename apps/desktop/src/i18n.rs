@@ -1264,6 +1264,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("The task entry is removed from .vscode/tasks.json. Project files are untouched.", "该任务条目将从 .vscode/tasks.json 移除，项目文件不受影响。"),
     ("Task deleted", "任务已删除"),
     ("Tasks deleted", "已删除任务"),
+    ("Tasks refreshed", "任务已刷新"),
     ("Environment variables saved", "环境变量已保存"),
     ("project environment updated", "项目环境已更新"),
     ("The custom task definitions are removed from .pi-rune/tasks.json.", "自定义任务定义将从 .pi-rune/tasks.json 中移除。"),
