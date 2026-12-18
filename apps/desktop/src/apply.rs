@@ -786,6 +786,7 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
             } else {
                 CompactionStatus::Completed
             };
+            let failure_message = failure.clone();
             let error = failure.map(|message| ("compaction".to_owned(), message));
 
             let Some(index) = state
@@ -822,6 +823,15 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
                 }
                 request_stats(state);
             }
+            if status == CompactionStatus::Failed
+                && !aborted
+                && let Some(message) = failure_message.as_deref()
+            {
+                state.note_fault(
+                    format!("{}: {message}", crate::i18n::t("Compaction failed")),
+                    None,
+                );
+            }
             state.touch_rows();
             state.touch_chrome();
             true
@@ -840,14 +850,25 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
         EventKind::AutoRetryEnd => {
             let success = event.get("success").and_then(serde_json::Value::as_bool).unwrap_or(true);
             let final_error = event.str_field("finalError").map(str::to_owned);
-            with_last_assistant(state, |assistant| {
+            let changed = with_last_assistant(state, |assistant| {
                 assistant.set_retry(None);
                 if !success {
                     assistant.set_error(final_error.clone().or_else(|| {
                         Some("the model kept failing; retries stopped".to_owned())
                     }));
                 }
-            })
+            });
+            if !success {
+                let message = final_error
+                    .unwrap_or_else(|| "the model kept failing; retries stopped".to_owned());
+                state.note_fault(
+                    format!("{}: {message}", crate::i18n::t("Model request failed")),
+                    None,
+                );
+                true
+            } else {
+                changed
+            }
         }
         EventKind::QueueUpdate => {
             let Some(queue) = event.queue_update() else {
@@ -893,6 +914,16 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
             };
             let delta = event.str_field("delta").unwrap_or("");
             apply_shell_delta(state, id, delta)
+        }
+        EventKind::ExtensionError => {
+            let path = event.str_field("extensionPath").unwrap_or("extension");
+            let hook = event.str_field("event").unwrap_or("handler");
+            let error = event.error_text().unwrap_or("error");
+            state.note_fault(
+                format!("{} ({path} · {hook}): {error}", crate::i18n::t("Extension error")),
+                None,
+            );
+            true
         }
         _ => false,
     }
@@ -1061,7 +1092,7 @@ fn apply_ui(state: &mut State, request: UiRequest) -> bool {
         match request.body {
             UiBody::Notify { message, level } => match level {
                 NotifyLevel::Info => state.note_said("pi", message),
-                NotifyLevel::Warning => state.note_said("pi", message),
+                NotifyLevel::Warning => state.note_warning(message),
                 // An error from an extension is a failure to look at, not a line to scroll past.
                 NotifyLevel::Error => state.note_fault(message, None),
             },
@@ -1109,6 +1140,7 @@ fn apply_ui(state: &mut State, request: UiRequest) -> bool {
         return true;
     }
     let rich = crate::dialog::RichAsk::parse(&request);
+    let notice = crate::dialog::notice_detail(&request);
     let dialog = Dialog {
         request,
         answer: rune::TextEdit::default(),
@@ -1132,6 +1164,9 @@ fn apply_ui(state: &mut State, request: UiRequest) -> bool {
     state.dialog = Some(dialog);
     state.permission_raw_open = false;
     state.menu_index = 0;
+    if !state.in_background_poll {
+        state.note_active_input(notice.0, &notice.1);
+    }
     state.touch_chrome();
     true
 }
@@ -1900,6 +1935,86 @@ mod tests {
         .unwrap();
         assert!(apply(&mut state, Record::Response(levels)));
         assert_eq!(state.thinking_levels, vec!["off", "minimal", "high"]);
+    }
+
+    #[test]
+    fn exceptions_and_permission_dialogs_produce_notifications() {
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.desktop_notifications = false;
+        state.prefs.notification_sound = false;
+        state.window_focused = false;
+        state.window_title = Some("Active".into());
+        assert!(apply(
+            &mut state,
+            ev(json!({
+                "type": "extension_error",
+                "extensionPath": "/p/ext.ts",
+                "event": "tool_call",
+                "error": "boom"
+            }))
+        ));
+        assert!(state.faults.iter().any(|fault| fault.message.contains("Extension error") && fault.message.contains("boom")));
+        let toast = state.toasts.current().expect("extension error toast");
+        assert!(toast.title.contains("Extension error") && toast.title.contains("boom"), "{}", toast.title);
+
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.desktop_notifications = false;
+        state.prefs.notification_sound = false;
+        state.window_focused = false;
+        assert!(apply(
+            &mut state,
+            ev(json!({
+                "type": "auto_retry_end",
+                "success": false,
+                "attempt": 3,
+                "finalError": "provider overloaded"
+            }))
+        ));
+        assert!(state.faults.iter().any(|fault| fault.message.contains("Model request failed") && fault.message.contains("provider overloaded")));
+
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.desktop_notifications = false;
+        state.prefs.notification_sound = false;
+        state.window_focused = false;
+        apply(&mut state, ev(json!({"type": "compaction_start", "reason": "threshold"})));
+        assert!(apply(
+            &mut state,
+            ev(json!({
+                "type": "compaction_end",
+                "reason": "threshold",
+                "aborted": false,
+                "errorMessage": "context summarizer failed"
+            }))
+        ));
+        assert!(state.faults.iter().any(|fault| fault.message.contains("Compaction failed") && fault.message.contains("context summarizer failed")));
+
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.desktop_notifications = false;
+        state.prefs.notification_sound = false;
+        state.window_focused = false;
+        state.window_title = Some("Active".into());
+        let permission = serde_json::json!({
+            "kind": "shell",
+            "command": "rm -rf build",
+            "workspace": "/ws"
+        });
+        let request = UiRequest::from_value(&json!({
+            "type": "extension_ui_request",
+            "id": "perm-1",
+            "method": "select",
+            "title": format!("Allow shell command?\n{}\n{}", crate::dialog::PERMISSION_TITLE, permission),
+            "options": ["Deny", "Allow once", "Allow for this session", "Always allow"]
+        }))
+        .expect("permission request");
+        assert!(apply(&mut state, Record::ExtensionUi(request)));
+        let toast = state.toasts.current().expect("permission toast");
+        assert_eq!(toast.title, "Permission needed");
+        let desc = toast.description.clone().unwrap_or_default();
+        assert!(desc.contains("Allow shell command?") && desc.contains("rm -rf build"), "{desc}");
     }
 
     #[test]

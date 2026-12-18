@@ -562,9 +562,18 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
+    let active_was_streaming = state.streaming;
+    let active_faults_before = state.faults.len();
     if poll_agent(state) {
         changed = true;
         sync_active_session_key(state);
+    }
+    // Active session finished while the window was unfocused/hidden: notify. If this tick also
+    // recorded a fault (process exit, retry failure), `note_fault` already handled the alert.
+    if state.supervisor.is_some()
+        && notify_active_settled(state, active_was_streaming, active_faults_before)
+    {
+        changed = true;
     }
     let background = poll_background(state);
     changed |= background.changed;
@@ -572,8 +581,12 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         state.note_background_finished(&key, &title);
         changed = true;
     }
-    for (key, title) in background.waiting {
-        state.note_background_input(&key, &title);
+    for wait in background.waiting {
+        state.note_background_input_detail(&wait.key, &wait.title, wait.permission, &wait.detail);
+        changed = true;
+    }
+    for fault in background.errors {
+        state.note_background_fault(&fault.key, &fault.title, &fault.message, fault.retry_in);
         changed = true;
     }
     let background_animating = state.dialog.is_some()
@@ -702,10 +715,74 @@ fn poll_agent(state: &mut State) -> bool {
     changed
 }
 
+struct PendingWait {
+    key: crate::runtime::SessionKey,
+    title: String,
+    permission: bool,
+    detail: String,
+}
+
+struct BackgroundFault {
+    key: crate::runtime::SessionKey,
+    title: String,
+    message: String,
+    retry_in: Option<f64>,
+}
+
 struct BackgroundPoll {
     changed: bool,
     finished: Vec<(crate::runtime::SessionKey, String)>,
-    waiting: Vec<(crate::runtime::SessionKey, String)>,
+    waiting: Vec<PendingWait>,
+    errors: Vec<BackgroundFault>,
+}
+
+enum TurnOutcome {
+    Finished,
+    Error(String),
+    Stopped,
+}
+
+/// Handles the active session's idle transition: notify completion/error only when `poll_agent`
+/// did not already record a fault on this tick.
+fn notify_active_settled(state: &mut State, was_streaming: bool, faults_before: usize) -> bool {
+    if !was_streaming || state.streaming || state.faults.len() != faults_before {
+        return false;
+    }
+    match last_turn_outcome(state) {
+        TurnOutcome::Finished => {
+            let title = state.session_title();
+            state.note_active_finished(&title);
+            true
+        }
+        TurnOutcome::Error(message) => {
+            state.note_fault(
+                format!("{}: {message}", crate::i18n::t("Model request failed")),
+                None,
+            );
+            true
+        }
+        TurnOutcome::Stopped => false,
+    }
+}
+
+/// Classifies the latest assistant step so completion and error notifications do not double up.
+fn last_turn_outcome(state: &State) -> TurnOutcome {
+    for message in state.transcript.messages.iter().rev() {
+        let opencode_kit::model::Message::Assistant(assistant) = message else {
+            continue;
+        };
+        if let Some(error) = assistant.error() {
+            return TurnOutcome::Error(error.to_owned());
+        }
+        if let Some(failure) = assistant.failure() {
+            if failure.kind == "aborted" {
+                return TurnOutcome::Stopped;
+            }
+            return TurnOutcome::Error(failure.message.clone());
+        }
+        return TurnOutcome::Finished;
+    }
+    TurnOutcome::Finished
 }
 
 fn session_title(state: &State, runtime: &crate::runtime::SessionRuntime) -> String {
@@ -744,6 +821,7 @@ fn poll_background(state: &mut State) -> BackgroundPoll {
         changed: false,
         finished: Vec::new(),
         waiting: Vec::new(),
+        errors: Vec::new(),
     };
     if state.runtimes.values().all(|runtime| runtime.state.supervisor.is_none()) {
         return out;
@@ -751,6 +829,7 @@ fn poll_background(state: &mut State) -> BackgroundPoll {
     let mut runtimes: Vec<crate::runtime::SessionRuntime> =
         std::mem::take(&mut state.runtimes).into_values().collect();
     let active = crate::runtime::SessionState::capture(state);
+    state.in_background_poll = true;
     let mut migrated = Vec::new();
     for runtime in runtimes.iter_mut() {
         if runtime.state.supervisor.is_none() {
@@ -760,23 +839,67 @@ fn poll_background(state: &mut State) -> BackgroundPoll {
         session.restore(state);
         let before_streaming = state.streaming || runtime.was_streaming;
         let before_dialog = state.dialog.is_some();
-        let before_faults = state.faults.len();
+        let before_fault_messages: Vec<String> =
+            state.faults.iter().map(|fault| fault.message.clone()).collect();
         let changed = poll_agent(state);
         let now_streaming = state.streaming;
         let now_dialog = state.dialog.is_some();
         let title = session_title(state, runtime);
-        if before_streaming && !now_streaming && state.supervisor.is_some() {
-            runtime.unread = true;
-            out.finished.push((runtime.key.clone(), title.clone()));
-            out.changed = true;
+        let new_faults: Vec<crate::state::Fault> = state
+            .faults
+            .iter()
+            .filter(|fault| !before_fault_messages.contains(&fault.message))
+            .cloned()
+            .collect();
+        if before_streaming
+            && !now_streaming
+            && state.supervisor.is_some()
+            && new_faults.is_empty()
+        {
+            match last_turn_outcome(state) {
+                TurnOutcome::Finished => {
+                    runtime.unread = true;
+                    out.finished.push((runtime.key.clone(), title.clone()));
+                    out.changed = true;
+                }
+                TurnOutcome::Error(message) => {
+                    runtime.unread = true;
+                    out.errors.push(BackgroundFault {
+                        key: runtime.key.clone(),
+                        title: title.clone(),
+                        message: format!("{}: {message}", crate::i18n::t("Model request failed")),
+                        retry_in: None,
+                    });
+                    out.changed = true;
+                }
+                TurnOutcome::Stopped => {}
+            }
         }
         if !before_dialog && now_dialog {
-            out.waiting.push((runtime.key.clone(), title));
+            let (permission, detail) = state
+                .dialog
+                .as_ref()
+                .map(|dialog| crate::dialog::notice_detail(&dialog.request))
+                .unwrap_or((false, String::new()));
+            out.waiting.push(PendingWait {
+                key: runtime.key.clone(),
+                title: title.clone(),
+                permission,
+                detail,
+            });
             out.changed = true;
         }
-        if state.faults.len() > before_faults && !now_streaming {
+        if !new_faults.is_empty() {
             runtime.unread = true;
             out.changed = true;
+            for fault in new_faults {
+                out.errors.push(BackgroundFault {
+                    key: runtime.key.clone(),
+                    title: title.clone(),
+                    message: fault.message,
+                    retry_in: fault.retry_in,
+                });
+            }
         }
         runtime.state = crate::runtime::SessionState::capture(state);
         if matches!(runtime.key, crate::runtime::SessionKey::Draft { .. })
@@ -808,6 +931,7 @@ fn poll_background(state: &mut State) -> BackgroundPoll {
         }
     }
     active.restore(state);
+    state.in_background_poll = false;
     state.runtimes = runtimes
         .into_iter()
         .map(|runtime| (runtime.key.clone(), runtime))
@@ -1628,6 +1752,58 @@ mod tests {
         });
         let (tag, _) = command_for(&state).expect("extension command");
         assert_eq!(tag, "prompt");
+    }
+
+    #[test]
+    fn active_completion_notifies_only_for_finished_or_failed_turns() {
+        let make = || {
+            let mut state = State::default();
+            state.prefs.notices = true;
+            state.prefs.desktop_notifications = false;
+            state.prefs.notification_sound = false;
+            state.window_focused = false;
+            state.window_title = Some("Active session".into());
+            state.streaming = false;
+            state
+        };
+
+        let mut state = make();
+        state.transcript.messages.push(opencode_kit::model::Message::Assistant(
+            opencode_kit::model::Assistant::default(),
+        ));
+        assert!(notify_active_settled(&mut state, true, 0));
+        let toast = state.toasts.current().expect("finished toast");
+        assert_eq!(toast.title, "Session finished");
+        assert_eq!(toast.description.as_deref(), Some("Active session"));
+
+        // Focused window: a finished turn does not interrupt.
+        let mut state = make();
+        state.window_focused = true;
+        state.transcript.messages.push(opencode_kit::model::Message::Assistant(
+            opencode_kit::model::Assistant::default(),
+        ));
+        assert!(notify_active_settled(&mut state, true, 0));
+        assert!(state.toasts.current().is_none());
+
+        // Failed step: error notification, not "Session finished".
+        let mut state = make();
+        let mut assistant = opencode_kit::model::Assistant::default();
+        assistant.set_error(Some("provider overloaded".into()));
+        state.transcript.messages.push(opencode_kit::model::Message::Assistant(assistant));
+        assert!(notify_active_settled(&mut state, true, 0));
+        assert!(state.faults.iter().any(|fault| fault.message.contains("provider overloaded")));
+
+        // Aborted turn stays quiet.
+        let mut state = make();
+        let mut assistant = opencode_kit::model::Assistant::default();
+        assistant.set_failure(Some(opencode_kit::model::StepError {
+            kind: "aborted".into(),
+            message: "stopped".into(),
+            ..Default::default()
+        }));
+        state.transcript.messages.push(opencode_kit::model::Message::Assistant(assistant));
+        assert!(!notify_active_settled(&mut state, true, 0));
+        assert!(state.toasts.current().is_none());
     }
 
     #[test]

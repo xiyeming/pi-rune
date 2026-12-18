@@ -313,6 +313,13 @@ pub struct State {
     /// Set after asking pi to reload resources; a short timer re-fetches commands/models once
     /// the reload flow has had time to finish.
     pub reload_refresh_at: Option<std::time::Instant>,
+    /// Whether the main window currently has keyboard focus (updated by `App::on_focus`).
+    pub window_focused: bool,
+    /// Whether the main window is visible (updated by `App::on_visibility`; hidden to tray false).
+    pub window_visible: bool,
+    /// True while `poll_background` swaps a background session into the shared fields: active
+    /// window notifications must not fire for swapped-in sessions; they get their own notices.
+    pub in_background_poll: bool,
     /// The highlighted row in whichever composer menu is open.
     pub menu_index: usize,
     /// ⌘K's box (client actions and pi's commands), when it is open.
@@ -501,6 +508,9 @@ impl Default for State {
             file_refresh_at: None,
             mention_was_open: false,
             reload_refresh_at: None,
+            window_focused: true,
+            window_visible: true,
+            in_background_poll: false,
             menu_index: 0,
             add_menu_open: false,
             disabled_skills: std::collections::HashSet::new(),
@@ -792,6 +802,27 @@ impl State {
         true
     }
 
+    /// Whether an active-window notification should be escalated to the OS/sound: only when
+    /// the window has no keyboard focus or is hidden/minimised.
+    fn should_alert_externally(&self) -> bool {
+        !self.window_focused || !self.window_visible
+    }
+
+    fn external_alert(&self, title: &str, body: &str) {
+        if self.prefs.desktop_notifications {
+            crate::notify::desktop_notify(title, body);
+        }
+        crate::notify::play_sound(&self.prefs);
+    }
+
+    /// The active session's display title for notifications.
+    pub fn session_title(&self) -> String {
+        self.window_title
+            .clone()
+            .or_else(|| self.identity.session_name.clone())
+            .unwrap_or_else(|| crate::i18n::t("Session"))
+    }
+
     pub fn note_fault(&mut self, message: impl Into<String>, retry_in: Option<f64>) {
         let message = message.into();
         if self.faults.iter().any(|f| f.message == message) {
@@ -800,29 +831,58 @@ impl State {
         // The vector is the bounded record (`pi.rs` reads it to know a reconnect landed); the
         // toast is what the user sees. A failure stays until dismissed when it will retry, and
         // leaves on its own otherwise — a wall of persistent warnings is not a notice.
-        if !self.prefs.notices {
-            self.faults.push(Fault { message, retry_in });
-            if self.faults.len() > 3 {
-                self.faults.remove(0);
-            }
+        self.faults.push(Fault { message: message.clone(), retry_in });
+        if self.faults.len() > 3 {
+            self.faults.remove(0);
+        }
+        if !self.prefs.notify_errors || self.in_background_poll {
+            // Background faults are surfaced by `poll_background` with the session's name; the
+            // record above is what that pass diffs against.
             self.touch_chrome();
             return;
         }
-        match retry_in {
-            Some(seconds) => opencode_ui::toast::fail(
-                self,
-                message.clone(),
-                format!("retrying in {seconds:.0}s"),
-            ),
-            None => {
-                let mut entry = opencode_ui::toast::Entry::new(message.clone(), None, false);
-                entry.action = None;
-                opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
+        if self.prefs.notices {
+            match retry_in {
+                Some(seconds) => opencode_ui::toast::fail(
+                    self,
+                    message.clone(),
+                    format!("retrying in {seconds:.0}s"),
+                ),
+                None => {
+                    let mut entry = opencode_ui::toast::Entry::new(message.clone(), None, false);
+                    entry.action = None;
+                    opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
+                }
             }
         }
-        self.faults.push(Fault { message, retry_in });
-        if self.faults.len() > 3 {
-            self.faults.remove(0);
+        if self.should_alert_externally() {
+            let body = match retry_in {
+                Some(seconds) => format!("{message} (retrying in {seconds:.0}s)"),
+                None => message,
+            };
+            self.external_alert(&crate::i18n::t("Error"), &body);
+        }
+        self.touch_chrome();
+    }
+
+    /// A warning from pi / an extension: a normal fading notice, escalated when the window is
+    /// unfocused or hidden (classified with errors rather than success notices).
+    pub fn note_warning(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        if !self.prefs.notify_errors {
+            self.touch_chrome();
+            return;
+        }
+        if self.prefs.notices {
+            let entry = opencode_ui::toast::Entry::new(
+                crate::i18n::t("Warning"),
+                Some(message.clone()),
+                false,
+            );
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
+        }
+        if self.should_alert_externally() {
+            self.external_alert(&crate::i18n::t("Warning"), &message);
         }
         self.touch_chrome();
     }
@@ -879,6 +939,9 @@ impl State {
 
     /// Background session finished: toast + optional desktop notification + sound.
     pub fn note_background_finished(&mut self, key: &crate::runtime::SessionKey, title: &str) {
+        if !self.prefs.notify_session_finished {
+            return;
+        }
         let mut entry = opencode_ui::toast::Entry::new(
             crate::i18n::t("Session finished"),
             Some(title.to_owned()),
@@ -893,20 +956,35 @@ impl State {
         if self.prefs.notices {
             opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
         }
-        if self.prefs.desktop_notifications {
-            crate::notify::desktop_notify(&crate::i18n::t("Session finished"), title);
-        }
-        crate::notify::play_sound(&self.prefs);
+        self.external_alert(&crate::i18n::t("Session finished"), title);
         self.touch_chrome();
     }
 
     /// Background session is blocked on an extension dialog / permission prompt.
     pub fn note_background_input(&mut self, key: &crate::runtime::SessionKey, title: &str) {
-        let mut entry = opencode_ui::toast::Entry::new(
-            crate::i18n::t("Session needs input"),
-            Some(title.to_owned()),
-            false,
-        );
+        self.note_background_input_detail(key, title, false, "");
+    }
+
+    /// Background session waits on a permission prompt or dialog; `permission` changes the
+    /// title, `detail` carries the dialog heading/permission summary.
+    pub fn note_background_input_detail(
+        &mut self,
+        key: &crate::runtime::SessionKey,
+        title: &str,
+        permission: bool,
+        detail: &str,
+    ) {
+        if !self.prefs.notify_needs_input {
+            return;
+        }
+        let heading = crate::i18n::t(if permission { "Permission needed" } else { "Session needs input" });
+        let detail = detail.trim();
+        let mut body = title.to_owned();
+        if !detail.is_empty() {
+            body.push_str(" — ");
+            body.push_str(detail);
+        }
+        let mut entry = opencode_ui::toast::Entry::new(heading.clone(), Some(body.clone()), false);
         if let Some(path) = key.path() {
             entry.buttons = vec![opencode_ui::toast::ToastButton::primary(
                 crate::i18n::t("Open"),
@@ -916,10 +994,114 @@ impl State {
         if self.prefs.notices {
             opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
         }
-        if self.prefs.desktop_notifications {
-            crate::notify::desktop_notify(&crate::i18n::t("Session needs input"), title);
+        self.external_alert(&heading, &body);
+        self.touch_chrome();
+    }
+
+    /// A fault while polling a background session: worth a toast/OS alert even when the window
+    /// is focused, because the active session is a different one.
+    pub fn note_background_fault(
+        &mut self,
+        key: &crate::runtime::SessionKey,
+        title: &str,
+        message: &str,
+        retry_in: Option<f64>,
+    ) {
+        if !self.prefs.notify_errors {
+            return;
         }
-        crate::notify::play_sound(&self.prefs);
+        let heading = crate::i18n::t("Session error");
+        let body = format!("{title} — {message}");
+        let retrying = retry_in.is_some();
+        if self.prefs.notices {
+            let mut entry = opencode_ui::toast::Entry::new(
+                heading.clone(),
+                Some(body.clone()),
+                retrying,
+            );
+            if let Some(path) = key.path() {
+                entry.buttons = vec![opencode_ui::toast::ToastButton::primary(
+                    crate::i18n::t("Open"),
+                    Notice::OpenSession(path.to_path_buf()),
+                )];
+            }
+            if let Some(seconds) = retry_in {
+                entry.next = Some(format!("retrying in {seconds:.0}s"));
+            }
+            let secs = if retrying { None } else { Some(self.prefs.notice_seconds) };
+            opencode_ui::toast::show(self, entry, secs);
+        }
+        let external_body = match retry_in {
+            Some(seconds) => format!("{body} (retrying in {seconds:.0}s)"),
+            None => body,
+        };
+        self.external_alert(&heading, &external_body);
+        self.touch_chrome();
+    }
+
+    /// The active session finished while the window was unfocused or hidden: in-app toast (when
+    /// notices are on), OS notification and sound.
+    pub fn note_active_finished(&mut self, title: &str) {
+        if self.in_background_poll || !self.prefs.notify_session_finished || !self.should_alert_externally() {
+            return;
+        }
+        let heading = crate::i18n::t("Session finished");
+        if self.prefs.notices {
+            let entry = opencode_ui::toast::Entry::new(heading.clone(), Some(title.to_owned()), false);
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
+        }
+        self.external_alert(&heading, title);
+        self.touch_chrome();
+    }
+
+    /// The active session is waiting on a permission prompt or extension dialog while the window
+    /// is unfocused or hidden.
+    pub fn note_active_input(&mut self, permission: bool, detail: &str) {
+        if self.in_background_poll || !self.prefs.notify_needs_input || !self.should_alert_externally() {
+            return;
+        }
+        let heading = crate::i18n::t(if permission { "Permission needed" } else { "Session needs input" });
+        let title = self.session_title();
+        let detail = detail.trim();
+        let mut body = title;
+        if !detail.is_empty() {
+            body.push_str(" — ");
+            body.push_str(detail);
+        }
+        if self.prefs.notices {
+            let entry = opencode_ui::toast::Entry::new(heading.clone(), Some(body.clone()), false);
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
+        }
+        self.external_alert(&heading, &body);
+        self.touch_chrome();
+    }
+
+    /// A Run-panel task finished or failed. Success only notifies when the window is unfocused or
+    /// hidden; failures also show an in-app error toast (unless stopped by the user).
+    pub fn note_task_finished(&mut self, label: &str, ok: bool) {
+        if ok {
+            if !self.prefs.notify_session_finished || !self.should_alert_externally() {
+                return;
+            }
+            let heading = crate::i18n::t("Task finished");
+            if self.prefs.notices {
+                let entry = opencode_ui::toast::Entry::new(heading.clone(), Some(label.to_owned()), false);
+                opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
+            }
+            self.external_alert(&heading, label);
+        } else {
+            if !self.prefs.notify_errors {
+                return;
+            }
+            let heading = crate::i18n::t("Task failed");
+            if self.prefs.notices {
+                let entry = opencode_ui::toast::Entry::new(heading.clone(), Some(label.to_owned()), false);
+                opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
+            }
+            if self.should_alert_externally() {
+                self.external_alert(&heading, label);
+            }
+        }
         self.touch_chrome();
     }
 
@@ -1241,6 +1423,96 @@ mod tests {
             })
             .expect("retrying fault toast");
         assert!(matches!(persistent.timer, rune_kit::ToastTimer::Forever), "retrying faults persist");
+    }
+
+    #[test]
+    fn notification_scenarios_follow_focus_categories_and_permission_kind() {
+        let key = crate::runtime::SessionKey::file(std::path::PathBuf::from("/tmp/s.jsonl"));
+        let toast_titles = |state: &State| -> Vec<String> {
+            state
+                .toasts
+                .stack
+                .entries()
+                .iter()
+                .filter_map(|entry| match &entry.options {
+                    opencode_ui::toast::Shown::Status(notice) => Some(notice.title.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Focused active session completion: no extra alert.
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.desktop_notifications = false;
+        state.prefs.notification_sound = false;
+        state.window_focused = true;
+        state.window_visible = true;
+        state.note_active_finished("Active");
+        assert!(state.toasts.current().is_none(), "focused completion does not toast");
+        // Unfocused/hidden: toast + OS/sound path (OS/sound disabled here to avoid spawning).
+        state.window_focused = false;
+        state.note_active_finished("Active");
+        let toast = state.toasts.current().expect("unfocused completion toast");
+        assert_eq!(toast.title, "Session finished");
+        assert_eq!(toast.description.as_deref(), Some("Active"));
+
+        // Category switches suppress the whole scene.
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.desktop_notifications = false;
+        state.prefs.notification_sound = false;
+        state.prefs.notify_session_finished = false;
+        state.window_focused = false;
+        state.note_active_finished("Active");
+        state.note_background_finished(&key, "Bg");
+        assert!(state.toasts.current().is_none());
+        state.prefs.notify_needs_input = false;
+        state.note_active_input(true, "allow?");
+        state.note_background_input_detail(&key, "Bg", true, "allow?");
+        assert!(state.toasts.current().is_none());
+        state.prefs.notify_errors = false;
+        state.note_fault("boom", None);
+        assert!(state.faults.iter().any(|fault| fault.message == "boom"));
+        assert!(state.toasts.current().is_none());
+
+        // Permission prompts carry the permission title and detail for active + background.
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.desktop_notifications = false;
+        state.prefs.notification_sound = false;
+        state.window_focused = false;
+        state.window_title = Some("Active session".into());
+        state.note_active_input(true, "Allow running cargo test?");
+        let toast = state.toasts.current().expect("permission toast");
+        assert_eq!(toast.title, "Permission needed");
+        let desc = toast.description.clone().unwrap_or_default();
+        assert!(desc.contains("Active session") && desc.contains("Allow running cargo test?"), "{desc}");
+
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.desktop_notifications = false;
+        state.prefs.notification_sound = false;
+        state.note_background_input_detail(&key, "Bg session", true, "Allow writing file?");
+        let toast = state.toasts.current().expect("background permission toast");
+        assert_eq!(toast.title, "Permission needed");
+        assert!(toast.buttons.iter().any(|button| matches!(
+            &button.action,
+            Notice::OpenSession(path) if path.as_os_str() == "/tmp/s.jsonl"
+        )));
+
+        // Background fault: titled with session context, persistent when it will retry.
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.desktop_notifications = false;
+        state.prefs.notification_sound = false;
+        state.note_background_fault(&key, "Bg session", "MCP closed", Some(2.0));
+        assert_eq!(toast_titles(&state), vec!["Session error"]);
+        let entry = state.toasts.stack.entries().last().expect("fault toast");
+        assert!(matches!(entry.timer, rune_kit::ToastTimer::Forever));
+        let current = state.toasts.current().expect("fault entry");
+        assert!(current.persistent);
+        assert_eq!(current.next.as_deref(), Some("retrying in 2s"));
     }
 
     #[test]

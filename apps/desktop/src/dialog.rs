@@ -750,6 +750,40 @@ impl PermissionKind {
     }
 }
 
+/// A concise summary of a dialog for notifications: `(is_permission, detail)`.
+pub fn notice_detail(request: &UiRequest) -> (bool, String) {
+    let detail = if let Some(permission) = PermissionAsk::parse(request) {
+        let mut parts: Vec<String> = Vec::new();
+        if !permission.question.trim().is_empty() {
+            parts.push(permission.question.trim().to_owned());
+        }
+        if !permission.detail.trim().is_empty() {
+            parts.push(permission.detail.trim().to_owned());
+        }
+        let joined = parts.join(" — ");
+        return (true, truncate_notice(&joined, 160));
+    } else {
+        let heading = request.heading().trim().to_owned();
+        if heading.is_empty() {
+            format!("{:?}", request.method)
+        } else {
+            heading
+        }
+    };
+    (false, truncate_notice(&detail, 160))
+}
+
+fn truncate_notice(text: &str, limit: usize) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() <= limit {
+        single
+    } else {
+        let mut cut: String = single.chars().take(limit.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    }
+}
+
 /// A structured permission request (the guard's `select` with the marker + JSON title).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PermissionAsk {

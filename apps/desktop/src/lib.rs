@@ -504,7 +504,12 @@ pub fn run(dir: Option<PathBuf>) {
         .on_close_request(crate::tray::on_close_request)
         .on_close(pi::shutdown)
         .on_quit(pi::shutdown)
+        .on_focus(|state, focused, _tx| {
+            state.window_focused = focused;
+            state.touch_chrome();
+        })
         .on_visibility(|state, shown, tx| {
+            state.window_visible = shown;
             opencode_ui::toast::visibility(state, shown, tx);
             state.touch_chrome();
         });

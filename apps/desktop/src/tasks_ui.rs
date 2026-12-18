@@ -49,6 +49,8 @@ pub struct TaskHistory {
     pub last_line: String,
     pub output: Arc<Mutex<Vec<String>>>,
     pub command_line: String,
+    /// Set when the user explicitly stopped the run, so the completion isn't reported as a failure.
+    pub stopped: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -519,6 +521,7 @@ fn spawn_task(state: &mut State, task: &Task, announce: bool) {
                 last_line: "Starting…".into(),
                 output: output.clone(),
                 command_line: cmd_line.clone(),
+                stopped: false,
             });
             let run_id = state.tasks.next_run_id;
             state.tasks.next_run_id += 1;
@@ -630,6 +633,9 @@ pub fn stop(state: &mut State, run_id: u64) {
             ok.store(false, Ordering::Relaxed);
             done.store(true, Ordering::Relaxed);
         }
+        if let Some(history) = state.tasks.history.get_mut(&label) {
+            history.stopped = true;
+        }
         state.note_said("Task stopped", label);
     }
     state.touch_chrome();
@@ -674,6 +680,12 @@ pub fn restart(state: &mut State, run_id: u64) {
 /// Terminates every running task tree when the window closes. Runs synchronously (in parallel
 /// threads joined here) so the process exit cannot orphan Gradle/Java/Node children.
 pub fn shutdown(state: &mut State) {
+    let labels: Vec<String> = state.tasks.runs.iter().map(|run| run.label.clone()).collect();
+    for label in &labels {
+        if let Some(history) = state.tasks.history.get_mut(label) {
+            history.stopped = true;
+        }
+    }
     let mut workers = Vec::new();
     for run in state.tasks.runs.iter() {
         if run.done.load(Ordering::Relaxed) {
@@ -714,6 +726,18 @@ pub fn request_stop_all(state: &mut State) {
 }
 
 pub fn stop_all(state: &mut State) {
+    let labels: Vec<String> = state
+        .tasks
+        .runs
+        .iter()
+        .filter(|run| !run.done.load(Ordering::Relaxed))
+        .map(|run| run.label.clone())
+        .collect();
+    for label in &labels {
+        if let Some(history) = state.tasks.history.get_mut(label) {
+            history.stopped = true;
+        }
+    }
     let mut stopped = 0usize;
     for run in state.tasks.runs.iter() {
         if run.done.load(Ordering::Relaxed) {
@@ -950,6 +974,7 @@ pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 
 
 pub fn sync_history(state: &mut State) {
+    let mut finished: Vec<(String, bool)> = Vec::new();
     for running in &state.tasks.runs {
         let done = running.done.load(Ordering::Relaxed);
         let ok = running.ok.load(Ordering::Relaxed);
@@ -957,11 +982,18 @@ pub fn sync_history(state: &mut State) {
         let lines = running.output.lock().unwrap_or_else(|e| e.into_inner());
         let last = lines.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
         if let Some(h) = state.tasks.history.get_mut(&running.label) {
+            let was = h.status;
             h.status = status;
             if !last.is_empty() {
                 h.last_line = last;
             }
+            if was == RunStatus::Running && status != RunStatus::Running && !h.stopped {
+                finished.push((running.label.clone(), status == RunStatus::Succeeded));
+            }
         }
+    }
+    for (label, ok) in finished {
+        state.note_task_finished(&label, ok);
     }
 }
 
@@ -2525,6 +2557,52 @@ mod tests {
         }
         assert!(done.load(Ordering::Relaxed), "stopped task never reported done");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_completion_and_failure_notify_once_and_stopped_runs_stay_quiet() {
+        use std::sync::atomic::AtomicBool;
+        let make = |label: &str, ok: bool, stopped: bool| {
+            let mut state = State::default();
+            state.prefs.notices = true;
+            state.prefs.desktop_notifications = false;
+            state.prefs.notification_sound = false;
+            state.window_focused = false;
+            state.tasks.history.insert(
+                label.to_owned(),
+                TaskHistory {
+                    status: RunStatus::Running,
+                    last_line: "Starting…".into(),
+                    output: Arc::new(Mutex::new(Vec::new())),
+                    command_line: "cmd".into(),
+                    stopped,
+                },
+            );
+            state.tasks.runs.push(RunningTask {
+                run_id: 1,
+                id: format!("custom:{label}"),
+                label: label.to_owned(),
+                command_line: "cmd".into(),
+                output: Arc::new(Mutex::new(Vec::new())),
+                child: Arc::new(Mutex::new(None)),
+                done: Arc::new(AtomicBool::new(true)),
+                ok: Arc::new(AtomicBool::new(ok)),
+            });
+            state
+        };
+        let mut state = make("build", true, false);
+        sync_history(&mut state);
+        assert_eq!(state.toasts.current().map(|entry| entry.title.as_str()), Some("Task finished"));
+        sync_history(&mut state);
+        assert_eq!(state.toasts.stack.entries().len(), 1, "completion notifies once");
+
+        let mut state = make("build", false, false);
+        sync_history(&mut state);
+        assert_eq!(state.toasts.current().map(|entry| entry.title.as_str()), Some("Task failed"));
+
+        let mut state = make("build", false, true);
+        sync_history(&mut state);
+        assert!(state.toasts.current().is_none(), "user-stopped task is not a failure");
     }
 
     #[test]

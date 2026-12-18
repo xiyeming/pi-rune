@@ -1170,6 +1170,7 @@ fn task_log_modal_allows_dragging_a_selection_across_many_lines() {
             last_line: lines.last().unwrap().clone(),
             output: Arc::new(Mutex::new(lines)),
             command_line: "demo".into(),
+            stopped: false,
         },
     );
     state.tasks.log_modal = Some("demo task".into());
@@ -3436,6 +3437,9 @@ fn notifications_page_configures_desktop_and_sound_settings() {
     let mut rt = runtime_home(state);
     assert!(rt.presented("notify-desktop-switch").is_some());
     assert!(rt.presented("notify-sound-switch").is_some());
+    for key in ["switch-notify-finished", "switch-notify-input", "switch-notify-errors"] {
+        assert!(rt.presented(key).is_some(), "event switch {key}");
+    }
     for id in ["none", "bell", "complete", "message", "custom"] {
         assert!(rt.presented(&format!("notify-sound-{id}")).is_some(), "preset {id}");
     }

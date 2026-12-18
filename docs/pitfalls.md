@@ -1408,6 +1408,17 @@
   - 不自动消失：带 `retry_in` 的故障（`ToastTimer::Forever`）、`toast::fail_details`（pi-client 未用）、上传中卡片（无上传时下一次 poll 自动关闭）；关闭方式 × / Escape / `clear_faults`。
 - **验证**：新增 `notices_expire_after_the_configured_duration`（包含直接断言 `pi::poll` 超时返回 `true`）、`every_timed_notice_uses_the_configured_duration`、`clearing_faults_only_dismisses_fault_toasts`；全量 477 测试通过，clippy 0 告警。
 
+### 182. 补全多场景通知逻辑
+- **需求**：会话完成、权限通知、异常等场景需要统一、可配置的通知（应用内 toast / 系统桌面通知 / 提示音）。
+- **实现**：
+  - `Prefs` 新增 `notify_session_finished` / `notify_needs_input` / `notify_errors`（默认 true，落盘并往返测试）；设置 → 通知新增「通知场景」三个开关，并保留全局的 Show notices / Desktop notifications / Notification sound。
+  - 新增窗口状态 `window_focused` / `window_visible`（`App::on_focus` / `on_visibility` 同步），以及 `in_background_poll` 标记，避免后台会话被临时换入活动字段时误用活动会话的通知路径。
+  - **会话完成**：后台会话完成 Ⓐ Note 仍在失焦/隐藏时通知；活动会话在 `pi::poll` 检测 streaming→idle 后，若窗口失焦或隐藏则 `note_active_finished` 发 toast+系统通知+音效；用户主动中止（`aborted`）静默；错误结束走异常通知而非「已完成」。
+  - **权限/输入**：活动会话 dialog 到达且窗口失焦/隐藏时 `note_active_input`，结构化权限请求（`PermissionAsk`）标题为「需要权限」并带权限摘要/详情；后台会话把权限与 dialog 标题一起传给 `note_background_input_detail`（带 Open 按钮，可一键切过去）；扩展 Notify 的 warning 走 `note_warning`。
+  - **异常**：`extension_error` 事件、`auto_retry_end` 最终失败、`compaction_end` 非中止失败、pi 进程故障/命令拒绝等统一走 `note_fault`；活动会话失焦/隐藏时同时桌面通知+音效；后台会话新故障由 `poll_background` diff 后调用 `note_background_fault`（带会话名、失败原因，重试中为持久卡片）。`note_fault` 在后台轮询时只记录不弹，避免重复。
+  - **任务完成/失败**：`sync_history` 检测 Running→Succeeded/Failed 通知一次；失败卡为「任务失败」，成功仅在窗口失焦/隐藏时通知；用户手动停止（`TaskHistory.stopped`）不报失败；`stop_all`/关闭窗口同样标记停止。
+- **验证**：`active_completion_notifies_only_for_finished_or_failed_turns`、`exceptions_and_permission_dialogs_produce_notifications`、`notification_scenarios_follow_focus_categories_and_permission_kind`、`task_completion_and_failure_notify_once_and_stopped_runs_stay_quiet`，以及设置页开关断言；全量测试 481 通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

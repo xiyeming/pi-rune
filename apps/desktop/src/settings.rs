@@ -305,9 +305,15 @@ pub struct Prefs {
     pub custom_background: Option<String>,
     /// Projects collapsed in the sidebar tree.
     pub collapsed_projects: std::collections::BTreeSet<String>,
-    /// Send OS desktop notifications for background sessions.
+    /// Send OS desktop notifications for notification events.
     pub desktop_notifications: bool,
-    /// Play a sound when a background session finishes or needs input.
+    /// Notify when a session finishes (active unfocused/hidden or background).
+    pub notify_session_finished: bool,
+    /// Notify when a session waits for permission or input.
+    pub notify_needs_input: bool,
+    /// Notify on faults, failed retries, extension errors, failed compaction or failed tasks.
+    pub notify_errors: bool,
+    /// Play a sound for notification events.
     pub notification_sound: bool,
     /// Sound preset: `none`, `bell`, `complete`, `message`, or `custom`.
     pub notification_sound_preset: String,
@@ -882,6 +888,9 @@ impl Default for Prefs {
             custom_background: None,
             collapsed_projects: std::collections::BTreeSet::new(),
             desktop_notifications: true,
+            notify_session_finished: true,
+            notify_needs_input: true,
+            notify_errors: true,
             notification_sound: true,
             notification_sound_preset: "complete".to_owned(),
             notification_sound_file: String::new(),
@@ -1114,6 +1123,9 @@ pub fn load(dir: &std::path::Path) -> Prefs {
             .map(|items| items.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
             .unwrap_or_default(),
         desktop_notifications: value.get("desktop_notifications").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        notify_session_finished: value.get("notify_session_finished").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        notify_needs_input: value.get("notify_needs_input").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        notify_errors: value.get("notify_errors").and_then(serde_json::Value::as_bool).unwrap_or(true),
         notification_sound: value.get("notification_sound").and_then(serde_json::Value::as_bool).unwrap_or(true),
         notification_sound_preset: value
             .get("notification_sound_preset")
@@ -1191,6 +1203,9 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "custom_background": prefs.custom_background,
         "collapsed_projects": prefs.collapsed_projects,
         "desktop_notifications": prefs.desktop_notifications,
+        "notify_session_finished": prefs.notify_session_finished,
+        "notify_needs_input": prefs.notify_needs_input,
+        "notify_errors": prefs.notify_errors,
         "notification_sound": prefs.notification_sound,
         "notification_sound_preset": prefs.notification_sound_preset,
         "notification_sound_file": prefs.notification_sound_file,
@@ -2563,12 +2578,44 @@ fn notifications(state: &State, p: &Pal) -> El {
             })),
     );
 
+    let event_rows = vec![
+        setting(
+            p,
+            "notify-event-finished",
+            &crate::i18n::t("Notify when a session finishes"),
+            &crate::i18n::t("Covers active sessions when the window is unfocused or hidden, and background sessions."),
+            switch(p, "switch-notify-finished", prefs.notify_session_finished, |s| {
+                s.prefs.notify_session_finished = !s.prefs.notify_session_finished;
+                crate::settings::save_prefs(s);
+            }),
+        ),
+        setting(
+            p,
+            "notify-event-input",
+            &crate::i18n::t("Notify when permission or input is needed"),
+            &crate::i18n::t("Covers permission prompts and extension dialogs from background or unfocused sessions."),
+            switch(p, "switch-notify-input", prefs.notify_needs_input, |s| {
+                s.prefs.notify_needs_input = !s.prefs.notify_needs_input;
+                crate::settings::save_prefs(s);
+            }),
+        ),
+        setting(
+            p,
+            "notify-event-errors",
+            &crate::i18n::t("Notify on errors"),
+            &crate::i18n::t("Covers pi process faults, failed model retries, extension errors, failed compaction and failed tasks."),
+            switch(p, "switch-notify-errors", prefs.notify_errors, |s| {
+                s.prefs.notify_errors = !s.prefs.notify_errors;
+                crate::settings::save_prefs(s);
+            }),
+        ),
+    ];
     let background_rows = vec![
         setting(
             p,
             "desktop-notifications",
             &crate::i18n::t("Desktop notifications"),
-            &crate::i18n::t("Notify the OS when a background session finishes or needs input."),
+            &crate::i18n::t("Send OS notifications for the enabled events above, including background sessions."),
             switch(p, "notify-desktop-switch", prefs.desktop_notifications, |s| {
                 s.prefs.desktop_notifications = !s.prefs.desktop_notifications;
                 crate::settings::save_prefs(s);
@@ -2578,7 +2625,7 @@ fn notifications(state: &State, p: &Pal) -> El {
             p,
             "notification-sound",
             &crate::i18n::t("Notification sound"),
-            &crate::i18n::t("Play a sound for background session events. Choose a preset or a custom audio file."),
+            &crate::i18n::t("Play a sound for the enabled events above. Choose a preset or a custom audio file."),
             switch(p, "notify-sound-switch", prefs.notification_sound, |s| {
                 s.prefs.notification_sound = !s.prefs.notification_sound;
                 crate::settings::save_prefs(s);
@@ -2622,7 +2669,8 @@ fn notifications(state: &State, p: &Pal) -> El {
         .w_full()
         .gap(22.0)
         .child(section(p, &crate::i18n::t("Notices"), list(p, "notices", rows)))
-        .child(section(p, &crate::i18n::t("Background sessions"), list(p, "background-notify", background_rows)))
+        .child(section(p, &crate::i18n::t("Notification events"), list(p, "notification-events", event_rows)))
+        .child(section(p, &crate::i18n::t("Desktop & sound"), list(p, "background-notify", background_rows)))
 }
 
 /// About: the facts worth reading off — versions and where things live.
@@ -2934,6 +2982,9 @@ mod tests {
             custom_background: None,
             collapsed_projects: std::collections::BTreeSet::new(),
             desktop_notifications: true,
+            notify_session_finished: false,
+            notify_needs_input: false,
+            notify_errors: false,
             notification_sound: true,
             notification_sound_preset: "complete".to_owned(),
             notification_sound_file: String::new(),
