@@ -953,6 +953,56 @@ fn a_permission_request_renders_as_a_structured_card_with_capped_command() {
 }
 
 #[test]
+fn task_tags_are_shown_and_filter_the_run_panel() {
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Run;
+    let cwd = "/home/u/src/pi-rune";
+    state.cwd = Some(cwd.into());
+    state.tasks.loaded_cwd = Some(cwd.into());
+    let task = |label: &str, tags: &[&str]| pi_client_desktop::tasks::Task {
+        id: format!("custom:{label}"),
+        label: label.into(),
+        command: "echo".into(),
+        args: vec![label.into()],
+        cwd: None,
+        env: Default::default(),
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        source: pi_client_desktop::tasks::TaskSource::Custom,
+    };
+    state.tasks.all = vec![
+        task("alpha", &["backend", "api"]),
+        task("beta", &["frontend"]),
+        task("gamma", &["backend", "ci"]),
+    ];
+    let mut rt = runtime(state);
+    assert!(rt.presented("tasks-tag-select").is_some(), "tag filter dropdown");
+    for key in ["task-tags-0", "task-tag-0-0", "task-tag-0-1", "task-tag-1-0", "task-tag-2-0"] {
+        assert!(rt.presented(key).is_some(), "{key} missing");
+    }
+    let shown = texts(&rt);
+    assert!(shown.contains("#backend"), "{shown}");
+    assert!(shown.contains("#frontend"), "{shown}");
+    // Clicking a tag chip filters to tasks carrying that tag; clicking it again clears.
+    rt.click("task-tag-0-0");
+    rt.frame(0.0);
+    let filtered = texts(&rt);
+    assert!(filtered.contains("alpha"), "{filtered}");
+    assert!(filtered.contains("gamma"), "{filtered}");
+    assert!(!filtered.contains("beta"), "non-matching task hidden: {filtered}");
+    for f in 0..20 {
+        rt.frame(f as f64 * 0.05);
+    }
+    assert!(rt.presented("task-2").is_none(), "only the two matching task cards remain");
+    rt.click("task-tag-0-0");
+    rt.frame(0.0);
+    let all = texts(&rt);
+    assert!(all.contains("alpha") && all.contains("beta") && all.contains("gamma"), "{all}");
+}
+
+#[test]
 fn many_running_tasks_stay_inside_the_active_runs_strip() {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};

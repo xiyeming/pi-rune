@@ -1,6 +1,6 @@
 ---
 name: pi-rune-tasks
-description: Create, edit, or explain custom tasks for the pi-rune desktop Run panel in .pi-rune/tasks.json (label, command, args, cwd, project and per-task env vars, variable expansion), and use existing .zed/tasks.json, .vscode/tasks.json, or Makefile targets when present. Use when the user asks to add a task, build/test/dev/run script, run configuration, or modify .pi-rune/tasks.json. 当用户要求创建或修改 pi-rune 运行面板的自定义任务、添加构建/测试/启动脚本、调整任务环境变量或编辑 .pi-rune/tasks.json 时使用。
+description: Create, edit, or explain custom tasks for the pi-rune desktop Run panel in .pi-rune/tasks.json (label, command, args, cwd, tags, project and per-task env vars, variable expansion), and use existing .zed/tasks.json, .vscode/tasks.json, or Makefile targets when present. Use when the user asks to add a task, build/test/dev/run script, run configuration, or modify .pi-rune/tasks.json. 当用户要求创建或修改 pi-rune 运行面板的自定义任务、添加构建/测试/启动脚本、给任务加标签或按标签筛选、调整任务环境变量或编辑 .pi-rune/tasks.json 时使用。
 ---
 
 # Creating pi-rune Run-panel tasks
@@ -25,6 +25,7 @@ pi-rune's right-panel **Run** tab discovers tasks from four places in the projec
       "command": "./mvnw",
       "args": ["spring-boot:run"],
       "cwd": "backend/depot-server",
+      "tags": ["backend", "java"],
       "env": {
         "DEBUG": "1"
       }
@@ -48,6 +49,7 @@ Fields:
   - `command` (required, string): executable or shell command (e.g. `"cargo"`, `"npm"`, `"./gradlew"`, `"./mvnw"`).
   - `args` (optional, string[]): arguments appended to the command.
   - `cwd` (optional, string): working directory, relative to the project root or absolute; must exist.
+  - `tags` (optional, string[] or comma-separated string): multiple free-form tags (e.g. `["backend", "test"]`), trimmed, leading `#` stripped, deduplicated case-insensitively, max 16. Tags render as `#tag` chips under each task; clicking a chip filters the Run tab by that tag (click again to clear), and the tag dropdown beside the source filter also filters by tag. Text search also matches tags.
   - `env` (optional, object<string,string>): per-task variables; override the top-level `env`.
 - JSON is parsed with JSONC stripping, but write clean JSON with 2-space indentation.
 - `${workspaceFolder}`, `${workspaceRoot}`, `${workspaceFolderBasename}`, `${userHome}`, and `${env:NAME}` are expanded in `command`, `args`, `cwd`, and env values.

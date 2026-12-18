@@ -1272,12 +1272,20 @@
 - **实现**：在 `apps/desktop/pi-skills/` 新增 `pi-rune-tasks/SKILL.md`（`.pi-rune/tasks.json` 结构、`env`/`tasks`/`label`/`command`/`args`/`cwd`、变量展开、shell 执行方式、Zed/VS Code/Makefile 来源与保留已有任务）和 `pi-rune-plugins/SKILL.md`（客户端插件 `plugin.json` 全部字段与校验规则、权限白名单、JSONL 协议、声明式 UI 节点、宿主 API、安装/启用/调试流程，以及 pi 扩展路线）；描述含中英文触发词。`guard.rs` 用 `include_str!` 编译进二进制，`ensure_installed` 原子写入 `~/.config/pi-rune/skills/<name>/SKILL.md`（内容未变不重写），`guard::launch` 给每个 pi 子进程追加 `--skill <dir>`。
 - **验证**：新增 `bundled_skills_are_valid_routable_agent_skills`、`bundled_skills_are_materialised_under_the_config_skills_directory`；用真实 `pi --mode rpc --skill ...` 查询 `get_commands` 确认返回 `skill:pi-rune-tasks` 与 `skill:pi-rune-plugins`；完整 450 测试通过，clippy 0 告警。
 
+### 165. 任务标签与按标签筛选
+- **需求**：任务支持添加多个标签，并可按标签筛选。
+- **实现**：
+  - `Task.tags: Vec<String>`；`.pi-rune/tasks.json` 的 `tags` 支持字符串数组或逗号/空格分隔字符串，`tasks::normalize_tags` 统一 trim、去掉前导 `#`、忽略空值、大小写不敏感去重、单标签最多 32 字符且最多 16 个；Zed/VS Code JSON 任务也读取现有 `tags` 并在编辑保存时写回/清理；`save_custom` 持久化 `tags`。
+  - Run 面板：任务卡下方显示 `#tag` chips（超过 8 个显示 `+N`），点击 chip 按该标签筛选（再点同一标签取消）；来源筛选旁新增 `tasks-tag-select` 下拉（全部标签 / 各标签）；文本过滤同时匹配标签；`reload` 后若当前筛选标签已不存在则自动清除。
+  - 任务编辑弹窗新增「标签（逗号分隔）」输入（`task-tags-input`）；内置换 `pi-rune-tasks` skill 同步说明 `tags` 字段与筛选方式。
+- **验证**：`custom_tasks_round_trip_multiple_tags_and_normalise_input`、`task_editor_persists_multiple_tags_to_custom_tasks`、`task_tags_are_shown_and_filter_the_run_panel`；完整 453 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 450 个测试，上述守卫都在里面
+cargo test                      # 453 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

@@ -31,7 +31,49 @@ pub struct Task {
     pub args: Vec<String>,
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// Free-form tags shown as chips in the Run panel and used by the tag filter.
+    pub tags: Vec<String>,
     pub source: TaskSource,
+}
+
+/// Normalises tags from JSON arrays/strings or the task editor: trim, drop leading `#`, drop
+/// empties, truncate, deduplicate case-insensitively and keep at most 16 tags.
+pub fn normalize_tags<I: IntoIterator<Item = String>>(raw: I) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let trimmed = item.trim().trim_start_matches('#').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tag: String = trimmed.chars().take(32).collect();
+        if out.iter().any(|existing| existing.eq_ignore_ascii_case(&tag)) {
+            continue;
+        }
+        out.push(tag);
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    out
+}
+
+/// Reads a `tags` field that may be an array of strings or a comma-separated string.
+pub fn tags_value(value: Option<&serde_json::Value>) -> Vec<String> {
+    let raw: Vec<String> = match value {
+        Some(serde_json::Value::Array(items)) => {
+            items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()
+        }
+        Some(serde_json::Value::String(s)) => {
+            s.split(|c: char| c == ',' || c.is_whitespace()).map(str::to_owned).collect()
+        }
+        _ => Vec::new(),
+    };
+    normalize_tags(raw)
+}
+
+/// Parses the comma/whitespace separated tags field in the task editor.
+pub fn parse_tag_input(text: &str) -> Vec<String> {
+    normalize_tags(text.split(|c: char| c == ',' || c.is_whitespace()).map(str::to_owned))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -142,6 +184,7 @@ pub fn load_zed(root: &Path) -> Vec<Task> {
                 args: strings(item.get("args")),
                 cwd: item.get("cwd").and_then(serde_json::Value::as_str).map(str::to_owned),
                 env: env_map(item.get("env")),
+                tags: tags_value(item.get("tags")),
                 source: TaskSource::Zed,
             })
         })
@@ -166,6 +209,7 @@ pub fn load_vscode(root: &Path) -> Vec<Task> {
                 args: strings(item.get("args")),
                 cwd: options.and_then(|o| o.get("cwd")).and_then(serde_json::Value::as_str).map(str::to_owned),
                 env: env_map(options.and_then(|o| o.get("env")).or_else(|| item.get("env"))),
+                tags: tags_value(item.get("tags")),
                 source: TaskSource::VsCode,
             })
         })
@@ -225,6 +269,7 @@ pub fn load_make(root: &Path) -> Vec<Task> {
             args: vec![target],
             cwd: None,
             env: BTreeMap::new(),
+            tags: Vec::new(),
             source: TaskSource::Makefile,
         })
         .collect()
@@ -252,6 +297,7 @@ pub fn load_custom(root: &Path) -> CustomTasks {
                 args: strings(item.get("args")),
                 cwd: item.get("cwd").and_then(serde_json::Value::as_str).map(str::to_owned),
                 env: env_map(item.get("env")),
+                tags: tags_value(item.get("tags")),
                 source: TaskSource::Custom,
             })
         })
@@ -270,6 +316,7 @@ pub fn save_custom(root: &Path, custom: &CustomTasks) -> Result<(), String> {
                 "args": t.args,
                 "cwd": t.cwd,
                 "env": t.env,
+                "tags": t.tags,
             })
         })
         .collect();
@@ -325,6 +372,11 @@ pub fn update_external_task(root: &Path, source: TaskSource, original_label: &st
         opts.insert("cwd".into(), serde_json::json!(task.cwd));
         opts.insert("env".into(), serde_json::json!(task.env));
         obj.insert("options".into(), serde_json::Value::Object(opts));
+    }
+    if task.tags.is_empty() {
+        obj.remove("tags");
+    } else {
+        obj.insert("tags".into(), serde_json::json!(task.tags));
     }
     let tmp = path.with_extension("json.tmp");
     let out = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
@@ -400,6 +452,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_tasks_round_trip_multiple_tags_and_normalise_input() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-task-tags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".pi-rune")).unwrap();
+        std::fs::write(
+            dir.join(".pi-rune/tasks.json"),
+            r##"{"tasks":[
+                {"label":"a","command":"echo","tags":["backend","Test","#ci","backend"]},
+                {"label":"b","command":"echo","tags":"web, e2e"},
+                {"label":"c","command":"echo"}
+            ]}"##,
+        )
+        .unwrap();
+        let mut custom = super::load_custom(&dir);
+        assert_eq!(custom.tasks[0].tags, vec!["backend", "Test", "ci"]);
+        assert_eq!(custom.tasks[1].tags, vec!["web", "e2e"]);
+        assert!(custom.tasks[2].tags.is_empty());
+        custom.tasks[0].tags = super::parse_tag_input("  backend, api  #v2 backend,, ");
+        assert_eq!(custom.tasks[0].tags, vec!["backend", "api", "v2"]);
+        super::save_custom(&dir, &custom).unwrap();
+        let loaded = super::load_custom(&dir);
+        assert_eq!(loaded.tasks[0].tags, vec!["backend", "api", "v2"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn strips_jsonc_comments_and_trailing_commas() {
         let src = r#"{
   // a comment
@@ -453,6 +531,7 @@ mod repo_fixture_test {
             args: vec!["$APP_ENV".into()],
             cwd: None,
             env: task_env,
+            tags: vec!["backend".into(), "test".into()],
             source: super::TaskSource::Custom,
         });
         super::save_custom(&dir, &custom).unwrap();

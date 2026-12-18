@@ -33,6 +33,8 @@ pub struct TasksState {
     /// Whether the active-runs strip shows its rows (header can fold it to one line).
     pub runs_collapsed: bool,
     pub source_filter: Option<tasks::TaskSource>,
+    /// Selected tag filter (case-insensitive tag name), or all tasks when `None`.
+    pub tag_filter: Option<String>,
     pub sort_by_source: bool,
 }
 
@@ -58,6 +60,7 @@ pub struct TaskEditor {
     pub command: TextEdit,
     pub args: TextEdit,
     pub cwd: TextEdit,
+    pub tags: TextEdit,
     pub env_rows: Vec<EnvRow>,
     pub error: Option<String>,
 }
@@ -152,6 +155,11 @@ pub fn reload(state: &mut State) {
         let (all, custom) = tasks::load_all(&root);
         state.tasks.all = all;
         state.tasks.custom = custom;
+    }
+    if let Some(selected) = state.tasks.tag_filter.clone()
+        && !state.tasks.all.iter().any(|t| t.tags.iter().any(|tag| tag.eq_ignore_ascii_case(&selected)))
+    {
+        state.tasks.tag_filter = None;
     }
 }
 
@@ -558,6 +566,7 @@ fn open_editor(state: &mut State, task: Option<&Task>) {
             command: TextEdit::new(&t.command),
             args: TextEdit::new(t.args.join(" ")),
             cwd: TextEdit::new(t.cwd.as_deref().unwrap_or("")),
+            tags: TextEdit::new(t.tags.join(", ")),
             env_rows: env_rows_from(&t.env),
             error: None,
         },
@@ -568,6 +577,7 @@ fn open_editor(state: &mut State, task: Option<&Task>) {
             command: TextEdit::default(),
             args: TextEdit::default(),
             cwd: TextEdit::default(),
+            tags: TextEdit::default(),
             env_rows: vec![EnvRow::default()],
             error: None,
         },
@@ -599,6 +609,7 @@ fn save_editor(state: &mut State) {
         args: editor.args.text.split_whitespace().map(str::to_owned).collect(),
         cwd: (!editor.cwd.text.trim().is_empty()).then(|| editor.cwd.text.trim().to_owned()),
         env,
+        tags: tasks::parse_tag_input(&editor.tags.text),
         source: tasks::TaskSource::Custom,
     };
     if matches!(editor.source, tasks::TaskSource::Zed | tasks::TaskSource::VsCode)
@@ -1010,6 +1021,77 @@ pub fn panel(state: &State, p: &Pal) -> El {
             .child(text(current_label).font(UI).color(p.text))
             .child(text("▾").font(LABEL).color(p.faint)),
     );
+    // Tag filter: one selected tag (or all), populated from every task's tags.
+    let mut available_tags: Vec<String> = Vec::new();
+    for task in &ts.all {
+        for tag in &task.tags {
+            if !available_tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+                available_tags.push(tag.clone());
+            }
+        }
+    }
+    available_tags.sort_by_key(|tag| tag.to_lowercase());
+    if !available_tags.is_empty() {
+        let tag_label = ts
+            .tag_filter
+            .as_deref()
+            .map(|tag| format!("#{tag}"))
+            .unwrap_or_else(|| crate::i18n::t("All tags"));
+        chips = chips.child(
+            row()
+                .key("tasks-tag-select")
+                .h(26.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .fill(p.layer2.alpha(0.55))
+                .hover(p.hover.alpha(0.6))
+                .hit()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    let mut menu = opencode_ui::popup::Menu::new(crate::i18n::t("Filter by tag"));
+                    let all = crate::i18n::t("All tags");
+                    menu = menu.item(
+                        opencode_ui::popup::Item::new("__all__", all)
+                            .checked(s.tasks.tag_filter.is_none()),
+                    );
+                    let mut tags: Vec<String> = Vec::new();
+                    for task in &s.tasks.all {
+                        for tag in &task.tags {
+                            if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+                                tags.push(tag.clone());
+                            }
+                        }
+                    }
+                    tags.sort_by_key(|tag| tag.to_lowercase());
+                    for tag in tags {
+                        let checked = s
+                            .tasks
+                            .tag_filter
+                            .as_deref()
+                            .is_some_and(|current| current.eq_ignore_ascii_case(&tag));
+                        menu = menu.item(
+                            opencode_ui::popup::Item::new(tag.clone(), format!("#{tag}")).checked(checked),
+                        );
+                    }
+                    opencode_ui::popup::open_drawn(
+                        s,
+                        menu,
+                        opencode_ui::popup::PopupAnchor::Key("tasks-tag-select".into()),
+                        tx,
+                        |s, picked, _tx| {
+                            s.tasks.tag_filter = match picked {
+                                Some("__all__") | None => None,
+                                Some(tag) => Some(tag.to_owned()),
+                            };
+                            s.touch_chrome();
+                        },
+                    );
+                })
+                .child(text(tag_label).font(UI).color(p.text))
+                .child(text("▾").font(LABEL).color(p.faint)),
+        );
+    }
     chips = chips.child(el().grow(1.0));
     chips = chips.child(
         row()
@@ -1095,7 +1177,17 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .all
         .iter()
         .filter(|t| ts.source_filter.is_none_or(|src| t.source == src))
-        .filter(|t| query.is_empty() || t.label.to_lowercase().contains(&query) || t.command.to_lowercase().contains(&query))
+        .filter(|t| {
+            ts.tag_filter
+                .as_deref()
+                .is_none_or(|tag| t.tags.iter().any(|candidate| candidate.eq_ignore_ascii_case(tag)))
+        })
+        .filter(|t| {
+            query.is_empty()
+                || t.label.to_lowercase().contains(&query)
+                || t.command.to_lowercase().contains(&query)
+                || t.tags.iter().any(|tag| tag.to_lowercase().contains(&query))
+        })
         .collect();
     if ts.sort_by_source {
         visible.sort_by_key(|t| (t.source as u8, t.label.to_lowercase()));
@@ -1177,6 +1269,48 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .child(text(if running { "■" } else { "▶" }).font(LABEL).color(if running { p.danger } else { p.accent })),
                 ),
         );
+        // Tag chips: click one to filter the Run tab by that tag (click again to clear).
+        if !task.tags.is_empty() {
+            let mut tags_row = row().key(format!("task-tags-{idx}")).w_full().gap(4.0).center_y();
+            for (tag_idx, tag) in task.tags.iter().take(8).enumerate() {
+                let selected = ts
+                    .tag_filter
+                    .as_deref()
+                    .is_some_and(|current| current.eq_ignore_ascii_case(tag));
+                let tag_for_click = tag.clone();
+                let tag_color = if selected { p.accent } else { p.muted };
+                tags_row = tags_row.child(
+                    row()
+                        .key(format!("task-tag-{idx}-{tag_idx}"))
+                        .role("button")
+                        .label(format!("#{tag}"))
+                        .help(crate::i18n::t("Filter by tag"))
+                        .h(18.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(4.0)
+                        .fill(if selected { p.accent.alpha(0.18) } else { p.layer2.alpha(0.6) })
+                        .hover(p.hover.alpha(0.5))
+                        .hit()
+                        .on_press(move |s: &mut State| {
+                            let same = s
+                                .tasks
+                                .tag_filter
+                                .as_deref()
+                                .is_some_and(|current| current.eq_ignore_ascii_case(&tag_for_click));
+                            s.tasks.tag_filter = if same { None } else { Some(tag_for_click.clone()) };
+                            s.touch_chrome();
+                        })
+                        .child(text(format!("#{tag}")).font(LABEL).color(tag_color)),
+                );
+            }
+            if task.tags.len() > 8 {
+                tags_row = tags_row.child(
+                    text(format!("+{}", task.tags.len() - 8)).font(LABEL).color(p.faint),
+                );
+            }
+            card = card.child(tags_row);
+        }
         // Subtitle: latest log line only (never the raw command).
         if !latest.is_empty() {
             let l = label.clone();
@@ -1529,6 +1663,7 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                             ),
                     )
                     .child(input("task-cwd", &crate::i18n::t("Working directory (optional)"), &editor.cwd, "crates/core", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.cwd)))
+                    .child(input("task-tags", &crate::i18n::t("Tags (comma separated)"), &editor.tags, "backend, test", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.tags)))
                     .child(env_rows_editor(&editor.env_rows, p, true))
                     .children(editor.error.as_ref().map(|e| text(e.clone()).font(UI).color(p.danger)))
                     .child(
@@ -1578,6 +1713,7 @@ pub fn debug_open_long_task(state: &mut State) {
         command: TextEdit::new("sh"),
         args: TextEdit::new("-c echo APP_ENV=$APP_ENV; echo SHARED_TOKEN=$SHARED_TOKEN; echo TASK_ONLY=$TASK_ONLY;cho aaa=$aaa;"),
         cwd: TextEdit::new("crates/core"),
+        tags: TextEdit::new("demo, ui"),
         env_rows: vec![EnvRow::default()],
         error: None,
     });
@@ -1587,6 +1723,31 @@ pub fn debug_open_long_task(state: &mut State) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn task_editor_persists_multiple_tags_to_custom_tasks() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-task-editor-tags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = State::default();
+        state.cwd = Some(dir.display().to_string());
+        open_editor(&mut state, None);
+        {
+            let editor = state.tasks.editor.as_mut().unwrap();
+            editor.label = TextEdit::new("backend test");
+            editor.command = TextEdit::new("cargo");
+            editor.args = TextEdit::new("test");
+            editor.tags = TextEdit::new("backend, test api, #backend");
+        }
+        save_editor(&mut state);
+        let saved = tasks::load_custom(&dir);
+        assert_eq!(saved.tasks.len(), 1);
+        assert_eq!(saved.tasks[0].label, "backend test");
+        assert_eq!(saved.tasks[0].tags, vec!["backend", "test", "api"]);
+        let task = state.tasks.all.iter().find(|t| t.label == "backend test").expect("task reloaded");
+        assert_eq!(task.tags, vec!["backend", "test", "api"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn stopping_a_long_running_task_returns_immediately() {
@@ -1602,6 +1763,7 @@ mod tests {
             args: if cfg!(windows) { vec!["-n".into(), "30".into()] } else { vec!["30".into()] },
             cwd: None,
             env: Default::default(),
+            tags: Vec::new(),
             source: tasks::TaskSource::Custom,
         };
         run(&mut state, &task);
@@ -1632,6 +1794,7 @@ mod tests {
             args: if cfg!(windows) { vec!["-n".into(), "30".into()] } else { vec!["30".into()] },
             cwd: None,
             env: Default::default(),
+            tags: Vec::new(),
             source: tasks::TaskSource::Custom,
         };
         run(&mut state, &task);
@@ -1656,6 +1819,7 @@ mod tests {
             args: if cfg!(windows) { vec!["-n".into(), "30".into()] } else { vec!["30".into()] },
             cwd: None,
             env: Default::default(),
+            tags: Vec::new(),
             source: tasks::TaskSource::Custom,
         };
         state.tasks.all.push(task.clone());

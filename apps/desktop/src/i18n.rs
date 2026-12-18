@@ -1232,6 +1232,9 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Show window", "显示窗口"),
     ("System tray unavailable", "系统托盘不可用"),
     ("Large file — read-only preview", "大文件只读预览"),
+    ("All tags", "全部标签"),
+    ("Filter by tag", "按标签筛选"),
+    ("Tags (comma separated)", "标签（逗号分隔）"),
     ("the window was minimized to the taskbar instead", "窗口已改为最小化到任务栏"),
 ];
 
