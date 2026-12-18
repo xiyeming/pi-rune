@@ -1330,7 +1330,8 @@ pub fn view(state: &State, p: &Pal, win: [f32; 2], show_rail: bool) -> El {
 /// live width as the sidebar, with one row per page.
 pub fn rail(state: &State, p: &Pal) -> El {
     let page = state.settings_page.unwrap_or(Page::General);
-    let (surface, blur) = panel_look(&state.prefs, p.bg_base);
+    let base = session_base(&state.prefs, p.bg_base);
+    let (surface, blur) = panel_look(&state.prefs, base);
     let mut card = col()
         .key("settings-rail")
         .live_width(&state.sidebar_w_live)

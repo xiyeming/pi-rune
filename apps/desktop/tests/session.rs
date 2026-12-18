@@ -2151,6 +2151,40 @@ fn the_appearance_page_sets_the_session_column_s_surface() {
 }
 
 #[test]
+fn a_solid_session_surface_colours_the_left_and_right_panels_too() {
+    let mut state = project_state();
+    state.prefs.session_surface = pi_client_desktop::settings::Surface::Solid;
+    state.prefs.session_hex = "#123456".into();
+    state.git_panel.open = true;
+    let rt = runtime_home_with_project(state);
+    let want = rune::Color::srgb_u8(0x12, 0x34, 0x56);
+    let elements = rt.elements();
+    for key in ["sidebar", "panel-frame", "git-panel"] {
+        let el = elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} missing"));
+        assert!((el.fill.r - want.r).abs() < 0.002, "{key} red: {:?}", el.fill);
+        assert!((el.fill.g - want.g).abs() < 0.002, "{key} green: {:?}", el.fill);
+        assert!((el.fill.b - want.b).abs() < 0.002, "{key} blue: {:?}", el.fill);
+    }
+    // The settings rail stands in for the sidebar and follows the same surface.
+    let mut state = project_state();
+    state.prefs.session_surface = pi_client_desktop::settings::Surface::Solid;
+    state.prefs.session_hex = "#123456".into();
+    state.settings_page = Some(pi_client_desktop::settings::Page::Appearance);
+    let rt = runtime_home_with_project(state);
+    let elements = rt.elements();
+    let rail = elements
+        .iter()
+        .find(|el| el.key.as_deref() == Some("settings-rail"))
+        .expect("settings rail");
+    assert!((rail.fill.r - want.r).abs() < 0.002);
+    assert!((rail.fill.g - want.g).abs() < 0.002);
+    assert!((rail.fill.b - want.b).abs() < 0.002);
+}
+
+#[test]
 fn the_background_can_be_dimmed_under_the_shell() {
     // A bright ground lifts the glass panels' text: the dim layer is a black wash between the
     // ground and the shell, and its strength is a preference.

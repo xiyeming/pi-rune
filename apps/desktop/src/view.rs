@@ -1201,7 +1201,10 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
         }
     }
 
-    let (surface, blur) = crate::settings::panel_look(&state.prefs, p.bg_base);
+    // Same panel surface as the session column: a solid session colour paints the left sidebar
+    // too, so all three cards of the shell share one surface.
+    let base = crate::settings::session_base(&state.prefs, p.bg_base);
+    let (surface, blur) = crate::settings::panel_look(&state.prefs, base);
     let mut card = col()
         .key("sidebar")
         .live_width(&state.sidebar_w_live)

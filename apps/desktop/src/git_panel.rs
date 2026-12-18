@@ -985,9 +985,10 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
     );
     let branch_label = if gp.branch.is_empty() { crate::i18n::t("Files") } else { format!("⎇ {}{sync}", gp.branch) };
 
-    // Same card surface as the session list and the session column (`bg_base`), so the right
-    // rail reads as a third card of the shell, not a lighter box beside it.
-    let (surface, blur) = crate::settings::panel_look(&state.prefs, p.bg_base);
+    // Same card surface as the session list and the session column, including a solid session
+    // colour, so the right rail reads as a third card of the shell, not a lighter box beside it.
+    let base = crate::settings::session_base(&state.prefs, p.bg_base);
+    let (surface, blur) = crate::settings::panel_look(&state.prefs, base);
     let mut frame = col()
         .key("git-panel")
         .live_width(&state.side_panel_w_live)

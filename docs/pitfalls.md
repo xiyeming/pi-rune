@@ -1247,12 +1247,17 @@
 - **文件列表不实时**：`state.files` 此前只在启动和切换项目时构建一次，新复制文件永远看不到。新增 `files::poll`（在 `pi::poll` 中调用）：`@` 菜单刚打开时立即启动后台线程重新 `files::index`，菜单保持打开时每 750ms 节流刷新，结果通过 channel + `Waker` 回主线程更新 `state.files`；项目切换时丢弃旧目录的在途结果并重置计时。大仓库只在 `@` 打开时后台遍历，不阻塞 UI。
 - **验证**：新增 `a_mention_opens_on_a_later_line_and_after_natural_text`、`a_mention_after_a_pill_opens_without_a_space`、`a_mention_opens_at_the_caret_in_the_middle_of_a_draft`、`a_new_workspace_file_appears_in_the_mention_index_while_the_menu_is_open`、托盘菜单中英文标签与 `tray_availability_tracks_the_host_state`；438 测试通过，clippy 0 告警；原生中文配置下 dbusmenu `GetLayout` 实测返回「显示窗口 / 退出 pi-rune」。
 
+### 161. 「会话面板」纯色只改了中间会话列，左右面板仍是主题色
+- **原因**：`view.rs` 的会话列用 `settings::session_base(&prefs, p.bg_base)` 再交给 `panel_look`，而左侧栏、右侧 Files & Git 面板以及设置页 rail 仍直接传 `p.bg_base`；选了纯色后只有中间列变色，三张卡片颜色不一致。
+- **修复**：左侧栏（`view.rs::sidebar`）、右侧面板（`git_panel::panel`）与设置页左栏（`settings::rail`）统一先调用 `settings::session_base` 再 `panel_look`，这样主题模式仍跟随主题，纯色模式左/中/右三块同时使用 `session_hex` 与相同的面板透明度/毛玻璃；同步更新设置页说明与中英文文案。
+- **验证**：新增 `a_solid_session_surface_colours_the_left_and_right_panels_too`，断言 `sidebar`、`panel-frame`、`git-panel` 与设置页 `settings-rail` 的填充色都是 `#123456`；完整 439 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 438 个测试，上述守卫都在里面
+cargo test                      # 439 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
