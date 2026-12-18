@@ -1036,7 +1036,7 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
         .radius(8.0)
         .clip_rounded(8.0)
         .fill(p.layer1.alpha(0.35))
-        .border(0.5, p.border.alpha(0.8));
+        .border(0.5, p.border.alpha(0.35));
     let toggle_key = if collapsed { "Expand running tasks" } else { "Collapse running tasks" };
     let mut head = row()
         .key("tasks-active-head")
@@ -1894,7 +1894,13 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .child(chips)
         .children(tag_filter_bar)
         .children(bulk_bar)
-        .children((!ts.runs.is_empty()).then(|| active_runs_strip(state, p)))
+        .children((!ts.runs.is_empty()).then(|| {
+            row()
+                .key("tasks-active-wrap")
+                .w_full()
+                .px(8.0)
+                .child(active_runs_strip(state, p))
+        }))
         .child(
             col()
                 .key("tasks-scroll")

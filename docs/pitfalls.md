@@ -1370,6 +1370,11 @@
   - 「全部删除」移除 `custom_count` 降透明度分支，和「全部启动」同为 26px 高、0.14 alpha 填充；帮助文案改为 `Delete filtered tasks` /「删除当前筛选出的全部任务」。
 - **验证**：`run_panel_refreshes_external_tasks_and_delete_all_confirms_them` 断言外部任务下 `tasks-delete-all` 的 `opacity` 与 `layer_opacity` 均为 1、卡片高度 ≤ 68；`many_running_tasks_stay_inside_the_active_runs_strip` 断言头部按钮全部在条内且位于标题右侧；465 测试通过，clippy 0 告警，并用 8 个 Zed 任务 + 6 个运行任务截图确认紧凑布局与头部按钮不溢出。
 
+### 178. 运行任务区外框收窄
+- **反馈**：「Running tasks」外框太宽/太醒目，希望缩窄一点。
+- **修复**：运行任务条外层由满宽改为左右各缩进 8px（与下方任务卡片内容左右边距对齐），并把外框描边从 `p.border.alpha(0.8)` 降为 `p.border.alpha(0.35)`；内部间距保持不变，测试中的高度上限与行溢出约束继续通过。
+- **验证**：`many_running_tasks_stay_inside_the_active_runs_strip` 仍断言头部按钮与运行行全部在框内；465 测试通过，clippy 0 告警，`tasks-running` 截图确认框体左右收窄并与其他卡片对齐。
+
 ---
 
 ## 复查入口
