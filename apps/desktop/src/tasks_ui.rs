@@ -1359,14 +1359,20 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         menu,
                         opencode_ui::popup::PopupAnchor::Key("tasks-tag-select".into()),
                         tx,
-                        |s, picked, _tx| match picked {
+                        |s, picked, tx| match picked {
                             Some("__manage__") => {
                                 s.tasks.tag_editor = true;
                                 s.tasks.tag_new = TextEdit::default();
                                 s.touch_chrome();
                             }
-                            Some("__all__") | None => clear_tag_filters(s),
-                            Some(tag) => toggle_tag_filter(s, tag),
+                            Some("__all__") | None => {
+                                tx.instant();
+                                clear_tag_filters(s);
+                            }
+                            Some(tag) => {
+                                tx.instant();
+                                toggle_tag_filter(s, tag);
+                            }
                         },
                     );
                 })
@@ -1397,7 +1403,9 @@ pub fn panel(state: &State, p: &Pal) -> El {
             .radius(6.0)
             .hover(p.hover)
             .hit()
-            .on_press(|s: &mut State| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                // Snap the task list layout immediately; only the icon rotates.
+                tx.instant();
                 reload(s);
                 s.tasks.reload_spin_start = Some(std::time::Instant::now());
                 let count = s.tasks.all.len();
@@ -1409,6 +1417,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .key("tasks-reload-icon")
                     .font(UI)
                     .color(if ts.reload_spin_start.is_some() { p.accent } else { p.muted })
+                    .motion(rune::Spring::NONE)
                     .rotate(reload_spin_angle(state)),
             ),
     );
@@ -1488,7 +1497,10 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .border(0.5, if selected { p.accent.alpha(0.45) } else { p.border })
                     .hover(p.hover.alpha(0.5))
                     .hit()
-                    .on_press(move |s: &mut State| toggle_tag_filter(s, &tag_for_click))
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        tx.instant();
+                        toggle_tag_filter(s, &tag_for_click);
+                    })
                     .child(text(format!("#{tag}")).font(LABEL).color(if selected { p.accent } else { p.muted })),
             );
         }
@@ -1507,7 +1519,10 @@ pub fn panel(state: &State, p: &Pal) -> El {
                     .border(0.5, p.border)
                     .hover(p.hover.alpha(0.5))
                     .hit()
-                    .on_press(|s: &mut State| clear_tag_filters(s))
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        tx.instant();
+                        clear_tag_filters(s);
+                    })
                     .child(text(format!("× {}", crate::i18n::t("Clear tags"))).font(LABEL).color(p.muted)),
             );
         }
@@ -1615,7 +1630,10 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .border(0.5, if selected { p.accent.alpha(0.45) } else { p.border })
                         .hover(p.hover.alpha(0.55))
                         .hit()
-                        .on_press(move |s: &mut State| toggle_tag_filter(s, &tag_for_click))
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            tx.instant();
+                            toggle_tag_filter(s, &tag_for_click);
+                        })
                         .child(text(format!("#{tag}")).font(LABEL).color(tag_color)),
                 );
             }
@@ -2146,7 +2164,10 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                             )
                             .child(
                                 button(crate::i18n::t("Save"), rune_kit::ButtonVariant::Contrast)
-                                    .on_press(|s: &mut State| save_editor(s))
+                                    .on_press(|s: &mut State, tx: &mut Tx| {
+                                        tx.instant();
+                                        save_editor(s);
+                                    })
                                     .build(&opencode_ui::palette::kit(p))
                                     .key("task-editor-save"),
                             ),
@@ -2199,7 +2220,8 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                             .radius(5.0)
                             .hover(p.danger.alpha(0.16))
                             .hit()
-                            .on_press(move |s: &mut State| {
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                tx.instant();
                                 remove_tag_everywhere(s, &tag_for_delete);
                                 s.note_said("Tag deleted", tag_for_delete.clone());
                             })

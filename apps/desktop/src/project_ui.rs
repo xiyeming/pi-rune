@@ -350,7 +350,7 @@ pub fn confirm_keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> Option<bo
             Some(true)
         }
         Key::Enter => {
-            confirm(state);
+            confirm_with_tx(state, _tx);
             Some(true)
         }
         Key::Text(text) if remembers && text == " " => {
@@ -364,9 +364,22 @@ pub fn confirm_keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> Option<bo
 
 /// Runs the card's action.
 pub fn confirm(state: &mut State) {
+    let mut tx = Tx::default();
+    confirm_with_tx(state, &mut tx);
+}
+
+/// Runs the card's action with the handler's transaction (task deletions snap the list layout
+/// instead of animating rows with a layout spring).
+pub fn confirm_with_tx(state: &mut State, tx: &mut Tx) {
     let Some(confirm) = state.confirm.take() else {
         return;
     };
+    if matches!(
+        confirm.action,
+        crate::state::ConfirmAction::DeleteTask { .. } | crate::state::ConfirmAction::DeleteTasks(_)
+    ) {
+        tx.instant();
+    }
     let remember = state.confirm_remember;
     state.confirm_remember = false;
     if remember
@@ -457,7 +470,7 @@ fn button(p: &Pal, key: &str, label: &str, primary: bool, danger: bool) -> El {
     };
     let builder = opencode_ui::widgets::button(label, variant);
     let builder = if primary {
-        builder.on_press(|s: &mut State, _tx: &mut Tx| confirm(s))
+        builder.on_press(|s: &mut State, tx: &mut Tx| confirm_with_tx(s, tx))
     } else {
         builder.on_press(|s: &mut State, _tx: &mut Tx| {
             s.confirm = None;

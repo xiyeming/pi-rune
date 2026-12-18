@@ -1327,6 +1327,11 @@
   - 刷新按钮点击设置 `TasksState.reload_spin_start`，`tasks_ui::poll` 在 650ms 内每 16ms 请求重绘，`reload_spin_angle` 以 ease-out 旋转 ↻ 图标并高亮为强调色；同时 `note_said("Tasks refreshed", "<count> tasks")` 显示「任务已刷新」toast。
 - **验证**：`resolves_env_references_from_dotenv_project_and_task_definitions`（.env + 项目 env + 任务 env 递归引用/覆盖/引号）；`refresh_icon_spins_and_poll_expires_the_animation`；集成测试 `run_panel_refreshes_external_tasks_and_delete_all_confirms_them` 断言刷新后显示 `Tasks refreshed` 且 `reload_spin_start` 启动；完整 462 测试通过，clippy 0 告警。
 
+### 172. 删除任务 / 刷新列表时布局弹簧动画很怪
+- **原因**：Rune 默认对布局变化使用 layout spring；任务列表卡片按数据重建、行高变化或增删时，整列在弹簧上滑动/回弹，删除和刷新看起来像在抖。刷新图标的 `.rotate` 也默认跟随元素布局弹簧，角度会滞后。
+- **修复**：任务删除确认（`project_ui::confirm_with_tx` 对 `DeleteTask`/`DeleteTasks` 调 `tx.instant()`）、刷新按钮、标签筛选 pill/任务标签 chip、标签管理删除、任务编辑保存等会改变任务列表的操作都在同一事务里 `tx.instant()`，列表立即重排；刷新图标加 `.motion(Spring::NONE)`，由 `tasks_ui::poll` 每帧计算角度直接旋转，不再叠加布局弹簧。
+- **验证**：`refresh_icon_spins_and_poll_expires_the_animation`、`run_panel_refreshes_external_tasks_and_delete_all_confirms_them`、`single_external_task_delete_confirms_removes_entry_and_toasts_deleted` 通过；完整 462 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
