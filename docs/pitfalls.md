@@ -1258,12 +1258,21 @@
 - **实时刷新**：`state.files`/文件视图只在打开时读一次，AI 改动文件后已打开的标签/弹窗不会更新。`FileView` 记录 `DiskStamp`（mtime + len），`file_viewer::poll` 在 `pi::poll` 中每 ~400ms 检查一次所有打开视图（弹窗和标签页）；文件变化且视图**未编辑**（`edit.text == saved_text`）时重读并保留光标/焦点，同步 `saved_text`、`find` 匹配与大小；有未保存编辑则绝不覆盖；保存自身写盘后刷新 stamp。通过 `tx.wake_after(250ms)` 仅在存在打开文件时驱动定时轮询。
 - **验证**：新增 `log_highlight::tests`（路径识别/字段高亮/大小写与边界/范围合法）；集成测试 `wrapped_log_lines_stay_inside_the_code_padding_and_wrap_long_tokens`（断言续行 glyph 不落在 gutter 与 input 之间且长行确实折行）、`log_files_get_log_syntax_highlighting`（渲染出 ≥3 种颜色）、`unmodified_open_files_refresh_when_the_agent_changes_them_on_disk`（弹窗与标签页自动刷新，脏缓冲不覆盖）；完整 446 测试通过，clippy 0 告警。
 
+### 163. 打开 4.2MB / 37500 行中英混合 warn.log 闪退
+- **现象**：打开 `railway/.../logs/warn.log`（4.2 MB、37,500 行，ASCII 时间戳/类名与中文混合）应用直接 panic 退出。
+- **根因**：Rune `CodeEditor` 是**非虚拟化**编辑器。开启 `wrap` 且显示行号/当前行高亮时，`GutterPlan::build_with_folds → visual_rows_per_logical_line` 会把整篇文档（或 >8 行的连续变更切片）一次性交给 `rune::text::measure_lines_with`，内部走 Parley `RangedStyleBuilder`；大量字符串/字体回退产生的 style run 超过 `u16::MAX`（65535）时触发 `parley ... range.rs:164: too many styles` panic。与自定义日志高亮 span 数量无关（去掉行号/当前行后仍会在 input 排版阶段遇到上限，且首帧耗时 5s+）。
+- **修复**：
+  - 大文本/日志（`Kind::Text` 且 >512 KiB 或 >5000 行）改用只读**虚拟化行视图**：`El::virtual_rows` 仅排版当前可见行，每行独立 `rich` + `wrap_anywhere` + `selectable`，保留行号、自动换行与日志高亮（`.log` 用 `log_highlight`，其它按扩展名用内置 lexer）；头部显示「大文件只读预览」badge，不构建 `CodeEditor`，不再触碰整篇 Parley 排版上限，首帧瞬间完成。
+  - `FileView` 增加 `large_lines`（行首偏移索引）与 `large_rev`，磁盘刷新/项目替换后重建索引；`file_find::open` 在只读大文件预览下不打开普通查找条。
+  - `log_highlight` 仍保留 512 KiB / 12k token 上限，防止普通 `CodeEditor` 路径的自定义高亮 span 过多。
+- **验证**：新增 `log_highlight::huge_logs_are_bounded_for_parleys_style_budget` 与集成测试 `large_mixed_script_logs_open_in_the_virtualized_viewer_without_crashing`（6000 行中英日志断言使用虚拟化行视图、无 `input` 全量编辑器、有高亮色与只读 badge）；原生 Hyprland/XWayland 实测打开真实 `warn.log` 不再闪退、换行与行号对齐、高亮可见；完整 448 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 446 个测试，上述守卫都在里面
+cargo test                      # 448 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

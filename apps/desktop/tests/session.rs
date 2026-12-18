@@ -572,6 +572,45 @@ fn unmodified_open_files_refresh_when_the_agent_changes_them_on_disk() {
 }
 
 #[test]
+fn large_mixed_script_logs_open_in_the_virtualized_viewer_without_crashing() {
+    // Regression: a 4.2 MB / 37k-line mixed Chinese+ASCII log crashed in Parley ("too many
+    // styles") because the non-virtualized CodeEditor shaped the whole document for wrap
+    // measurement. Large logs now use virtual rows with per-line highlighting.
+    let scratch = std::env::temp_dir().join(format!("pi-large-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let mut log = String::with_capacity(600_000);
+    for i in 0..6000 {
+        log.push_str(&format!(
+            "2026-12-18 11:14:{:02}.024 [main] WARN  com.railway.infrastructure.SchemaReconciler - [SchemaSync] depot-kingbase 多余索引: monitor_operation.idx_monitor_operation_dev_time（未删除） count={i} payload=[{{\"device_id\":\"SH001\",\"enabled\":true}}]\n",
+            i % 60
+        ));
+    }
+    std::fs::write(scratch.join("warn.log"), &log).expect("log");
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.projects.active = Some(scratch.clone());
+    let cache = state.view.media.image_cache();
+    let view = FileView::load(&scratch, "warn.log", &cache).expect("load large log");
+    assert!(view.large_lines.is_some(), "large log should use the virtualized viewer");
+    state.file_view = Some(view);
+    let rt = runtime_at(state, (900.0, 720.0));
+    let elements = rt.elements();
+    assert!(elements.iter().any(|e| e.key.as_deref() == Some("file-log-rows")), "virtual log rows");
+    assert!(elements.iter().any(|e| e.key.as_deref() == Some("file-large-badge")), "read-only badge");
+    assert!(!elements.iter().any(|e| e.key.as_deref() == Some("input")), "no full-document CodeEditor");
+    let colors: std::collections::HashSet<[u32; 4]> = rt
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == rune::render::KIND_GLYPH)
+        .map(|i| i.fill.map(f32::to_bits))
+        .collect();
+    assert!(colors.len() >= 3, "expected log highlighting in the virtual viewer, got {}", colors.len());
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
 fn an_empty_composer_draws_no_attachment_strip() {
     let state = state_with(Vec::new());
     let rt = runtime(state);
@@ -703,6 +742,8 @@ fn file_view_modal_keeps_its_border_visible_around_the_body() {
         preview: false,
         image: None,
         bytes: 0,
+        large_lines: None,
+        large_rev: 0,
         find: Default::default(),
         scroll_y: rune::Live::new(0.0),
         drag_anchor: None,
@@ -734,6 +775,8 @@ fn open_file_tabs_do_not_push_the_composer_past_the_panel() {
         preview: false,
         image: None,
         bytes: 0,
+        large_lines: None,
+        large_rev: 0,
         find: Default::default(),
         scroll_y: rune::Live::new(0.0),
         drag_anchor: None,

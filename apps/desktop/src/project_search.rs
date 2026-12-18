@@ -587,6 +587,7 @@ fn sync_open_file(state: &mut State, rel: &str, text: &str) {
         if view.rel == rel && !view.is_dirty() {
             view.edit = TextEdit::new(text.to_owned());
             view.saved_text = text.to_owned();
+            view.refresh_large_lines();
             crate::file_find::refresh(view);
         }
     };

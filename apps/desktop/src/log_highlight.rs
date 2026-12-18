@@ -15,25 +15,36 @@ pub fn is_log_path(path: &str) -> bool {
     name.ends_with(".log") || name.ends_with(".logs") || name.contains(".log.")
 }
 
+/// Synchronous highlighter work is bounded like Rune's built-in one: Parley has a hard style-run
+/// ceiling per laid-out document, and a multi-megabyte log with tens of thousands of highlighted
+/// tokens would otherwise panic ("too many styles") in the editor's wrap measurement. Past this
+/// budget the rest of the file renders in the default ink.
+const MAX_SCAN_BYTES: usize = 512 * 1024;
+const MAX_HIGHLIGHTS: usize = 12_000;
+
 /// Highlights timestamps, levels, thread tags, JSON strings/keys, numbers, booleans and
-/// `key=value` keys in `code`. Returned ranges are sorted, non-overlapping and on char boundaries.
+/// `key=value` keys in `code`. Returned ranges are sorted, non-overlapping and on char boundaries,
+/// bounded to the first 512 KiB / 12k tokens so huge logs stay safe in the non-virtualized editor.
 pub fn highlights(code: &str) -> Vec<Highlight> {
     let mut out = Vec::new();
+    let limit = code.len().min(MAX_SCAN_BYTES);
     let mut start = 0usize;
     let bytes = code.as_bytes();
-    while start < code.len() {
+    while start < limit && out.len() < MAX_HIGHLIGHTS {
         let end = code[start..].find('\n').map_or(code.len(), |i| start + i);
-        highlight_line(code, start, end, &mut out);
-        if end >= code.len() || bytes.get(end) != Some(&b'\n') {
+        let line_end = end.min(limit);
+        highlight_line(code, start, line_end, &mut out);
+        if out.len() >= MAX_HIGHLIGHTS || end >= limit || end >= code.len() || bytes.get(end) != Some(&b'\n') {
             break;
         }
         start = end + 1;
     }
+    out.truncate(MAX_HIGHLIGHTS);
     out
 }
 
 fn push(out: &mut Vec<Highlight>, start: usize, end: usize, kind: Syntax) {
-    if start < end {
+    if start < end && out.len() < MAX_HIGHLIGHTS {
         out.push((start..end, kind.into()));
     }
 }
@@ -291,6 +302,17 @@ mod tests {
         assert!(got.iter().any(|(t, k)| *t == "error" && *k == Syntax::Keyword), "{got:?}");
         assert!(got.iter().any(|(t, k)| *t == "warn" && *k == Syntax::Type), "{got:?}");
         assert!(!got.iter().any(|(t, _)| *t == "INFOBAR"), "{got:?}");
+    }
+
+    #[test]
+    fn huge_logs_are_bounded_for_parleys_style_budget() {
+        let line = "2026-12-18 11:14:50.024 [main] WARN  com.railway.Report - message payload=[{\"device_id\":\"SH001\",\"enabled\":true,\"n\":12}]\n";
+        let code = line.repeat(40_000);
+        let ranges = highlights(&code);
+        assert!(!ranges.is_empty());
+        assert!(ranges.len() <= MAX_HIGHLIGHTS, "too many highlight ranges: {}", ranges.len());
+        let last = ranges.last().unwrap().0.end;
+        assert!(last <= MAX_SCAN_BYTES, "highlight past scan budget: {last}");
     }
 
     #[test]

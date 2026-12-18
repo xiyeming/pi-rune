@@ -110,7 +110,7 @@ fn refresh_active(state: &mut State) {
 /// Opens Ctrl+F / Ctrl+H in the active file viewer. Preview modes switch to Source first.
 pub fn open(state: &mut State, replace: bool, tx: &mut Tx) {
     let Some(view) = active_view_mut(state) else { return };
-    if matches!(view.kind, Kind::Image | Kind::Binary) {
+    if matches!(view.kind, Kind::Image | Kind::Binary) || view.large_lines.is_some() {
         return;
     }
     if matches!(view.kind, Kind::Markdown | Kind::Csv) && view.preview {
@@ -605,6 +605,8 @@ mod tests {
             preview: false,
             image: None,
             bytes: text.len(),
+            large_lines: None,
+            large_rev: 0,
             find: FileFindState::default(),
             scroll_y: rune::Live::new(0.0),
             drag_anchor: None,

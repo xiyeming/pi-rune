@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use opencode_code_view::data::delimited::Table;
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI, UI_MED};
-use rune::{El, SurfaceFit, TextEdit, Tx, col, el, row, text};
+use rune::{Align, El, GrowthSpec, SurfaceFit, TextEdit, Tx, col, el, rich, row, text};
 
 use crate::state::State;
 
@@ -33,6 +33,13 @@ pub enum Kind {
     Binary,
 }
 
+/// Files above this size / line count use the virtualized read-only viewer instead of the
+/// non-virtualized `CodeEditor`. `CodeEditor` lays out the whole document in Parley, whose
+/// u16 style-run ceiling can panic on multi-megabyte mixed-script logs (and takes seconds to
+/// build); virtual rows build only the visible lines and keep wrap + highlighting.
+const LARGE_PREVIEW_BYTES: usize = 512 * 1024;
+const LARGE_PREVIEW_LINES: usize = 5_000;
+
 pub struct FileView {
     pub rel: String,
     pub abs: PathBuf,
@@ -42,6 +49,10 @@ pub struct FileView {
     pub preview: bool,
     pub image: Option<rune::Image>,
     pub bytes: usize,
+    /// For a large text file: byte offset of each logical line start (virtualized view).
+    pub large_lines: Option<Vec<usize>>,
+    /// Bumped whenever the large-view content is reloaded from disk.
+    pub large_rev: u64,
     /// This file's Ctrl+F / Ctrl+H find-and-replace state.
     pub find: crate::file_find::FileFindState,
     /// The code editor's vertical scroll offset, shared with the wheel viewport so a press can
@@ -58,9 +69,31 @@ pub struct FileView {
     pub disk_stamp: Option<DiskStamp>,
 }
 
+fn needs_large_preview(text: &str) -> bool {
+    text.len() > LARGE_PREVIEW_BYTES
+        || text.bytes().filter(|&b| b == b'\n').take(LARGE_PREVIEW_LINES + 1).count() > LARGE_PREVIEW_LINES
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' && i + 1 < text.len() {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
 impl FileView {
     pub fn is_dirty(&self) -> bool {
         self.edit.text != self.saved_text
+    }
+
+    /// Recomputes the virtualized-view line index after replacing the buffer text.
+    pub fn refresh_large_lines(&mut self) {
+        self.large_lines = (self.kind == Kind::Text && needs_large_preview(&self.saved_text))
+            .then(|| line_starts(&self.saved_text));
+        self.large_rev = self.large_rev.wrapping_add(1);
     }
 
     pub fn load(cwd: &Path, rel: &str, cache: &rune::ImageCache) -> Result<Self, String> {
@@ -72,6 +105,7 @@ impl FileView {
         let image = if kind == Kind::Image { Some(cache.file(&abs, 1024.0, 1.0)) } else { None };
         let preview = matches!(kind, Kind::Markdown | Kind::Csv);
         let saved_text = text.unwrap_or_default().to_owned();
+        let large = (kind == Kind::Text && needs_large_preview(&saved_text)).then(|| line_starts(&saved_text));
         Ok(Self {
             rel: rel.to_owned(),
             abs,
@@ -81,6 +115,8 @@ impl FileView {
             preview,
             image,
             bytes: bytes.len(),
+            large_lines: large,
+            large_rev: 0,
             find: crate::file_find::FileFindState::default(),
             scroll_y: rune::Live::new(0.0),
             drag_anchor: None,
@@ -170,6 +206,7 @@ fn refresh_from_disk(view: &mut FileView) -> bool {
     edit.focused = focused;
     view.edit = edit;
     view.saved_text = text;
+    view.refresh_large_lines();
     crate::file_find::refresh(view);
     true
 }
@@ -248,6 +285,90 @@ fn code_surface(view: &FileView, state: &State, content: El) -> El {
     surface
 }
 
+/// Read-only virtualized viewer for large text/log files: only mounted line rows are shaped, so a
+/// multi-megabyte log opens instantly and never reaches Parley's full-document style limit. Logs
+/// keep timestamp/level/JSON highlighting per row, wrap long lines, select/copy text, and show
+/// line numbers.
+fn large_file_body(view: &FileView, state: &State, p: &Pal, kit: &rune_kit::Kit, starts: &[usize]) -> El {
+    let count = starts.len().max(1);
+    let font = kit.ty.mono;
+    let line_h = font.line_px();
+    let digits = count.to_string().len().max(3);
+    let num_w = digits as f32 * 7.8 + 4.0;
+    let theme = rune_kit::syntax::SyntaxTheme::from_kit(kit);
+    let log = crate::log_highlight::is_log_path(&view.rel);
+    let lang = (!log).then(|| rune_kit::syntax::lang_for_path(&view.rel)).flatten();
+    let builtin = rune_kit::syntax::Highlighter::builtin();
+    let ink = p.text;
+    let number_ink = p.faint;
+    let selection = p.timeline_selection;
+    let rev = (view.large_rev, state.chrome_version);
+    let rows = col()
+        .key("file-log-rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .selection_group(true)
+        .virtual_rows(
+            count,
+            line_h,
+            |_: &State, i| format!("file-log-row-{i}").into(),
+            move |s: &State, i| {
+                let Some(view) = crate::file_find::active_view(s) else { return el() };
+                let Some(starts) = view.large_lines.as_deref() else { return el() };
+                let start = starts.get(i).copied().unwrap_or(0).min(view.edit.text.len());
+                let raw_end = view.edit.text[start..].find('\n').map_or(view.edit.text.len(), |j| start + j);
+                let raw = &view.edit.text[start..raw_end];
+                let line = raw.strip_suffix('\r').unwrap_or(raw);
+                let highlights = if log {
+                    crate::log_highlight::highlights(line)
+                } else if let Some(lang) = lang {
+                    builtin.highlight(Some(lang), line).to_vec()
+                } else {
+                    Vec::new()
+                };
+                let spans = theme.spans(&highlights, 0);
+                row()
+                    .key(format!("file-log-line-{i}"))
+                    .w_full()
+                    .items_start()
+                    .gap(8.0)
+                    .pl(16.0)
+                    .pr(16.0)
+                    .py(1.0)
+                    .child(
+                        text(format!("{}", i + 1))
+                            .font(font)
+                            .color(number_ink)
+                            .w(num_w)
+                            .shrink()
+                            .align(Align::End),
+                    )
+                    .child(
+                        rich(line.to_owned(), spans)
+                            .font(font)
+                            .color(ink)
+                            .wrap_anywhere()
+                            .selectable(true)
+                            .selection_color(selection)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+            },
+        )
+        .virtual_rows_version(rev)
+        .virtual_overscan(0.5, 0.25);
+    col()
+        .key("file-log-scroll")
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .child(col().key("file-log-list").w_full().padding(6.0).child(rows))
+}
+
 pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) -> El {
     if let Some(key) = crate::plugins::file_view_key(state, &view.rel) {
         return crate::plugins::panel(state, p, &key);
@@ -263,6 +384,9 @@ pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) 
         c.page = base;
         c.layer_01 = base;
         c.layer_02 = base;
+    }
+    if let Some(starts) = view.large_lines.as_deref() {
+        return code_surface(view, state, large_file_body(view, state, p, &kit, starts));
     }
     let src = view.edit.text.as_str();
     match view.kind {
@@ -652,7 +776,22 @@ pub fn header_actions(view: &FileView, p: &Pal) -> Vec<El> {
                 .child(text(if preview { crate::i18n::t("Source") } else { crate::i18n::t("Preview") }).font(UI).color(p.text)),
         );
     }
-    if !matches!(view.kind, Kind::Image | Kind::Binary) {
+    if view.large_lines.is_some() {
+        out.push(
+            row()
+                .key("file-large-badge")
+                .h(26.0)
+                .px(10.0)
+                .center_y()
+                .radius(6.0)
+                .fill(p.layer2)
+                .child(
+                    text(crate::i18n::t("Large file — read-only preview"))
+                        .font(UI)
+                        .color(p.muted),
+                ),
+        );
+    } else if !matches!(view.kind, Kind::Image | Kind::Binary) {
         let dirty = view.is_dirty();
         out.push(
             row()

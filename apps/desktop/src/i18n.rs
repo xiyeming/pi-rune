@@ -1231,6 +1231,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Quit pi-rune", "退出 pi-rune"),
     ("Show window", "显示窗口"),
     ("System tray unavailable", "系统托盘不可用"),
+    ("Large file — read-only preview", "大文件只读预览"),
     ("the window was minimized to the taskbar instead", "窗口已改为最小化到任务栏"),
 ];
 
