@@ -341,8 +341,10 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     state.clock = seconds;
     // A drawn menu's aim and repost timers are the popup system's: tick them with the clock.
     opencode_ui::popup::poll(state, tx);
-    // A notice's five seconds run on the same clock; hovering or a hidden window pauses them.
-    opencode_ui::toast::poll(state, seconds, tx);
+    // Notices run on the same clock; hovering or a hidden window pauses them. The poll's return
+    // value must reach Rune's frame driver or a toast that timed out stays painted until some
+    // unrelated state change rebuilds the view.
+    let toast_changed = opencode_ui::toast::poll(state, seconds, tx);
     // A dismissed composer menu reopens as soon as the draft changes, which happens between
     // frames: settle it here, before the view reads it.
     crate::menu::settle_dismissal(state);
@@ -377,7 +379,8 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if state.file_view.is_some() || !state.open_files.is_empty() {
         tx.wake_after(std::time::Duration::from_millis(250));
     }
-    let mut changed = crate::tray::poll(state, tx);
+    let mut changed = toast_changed;
+    changed |= crate::tray::poll(state, tx);
     changed |= crate::files::poll(state);
     changed |= crate::file_viewer::poll(state);
     changed |= session_view::poll(state, seconds, tx);

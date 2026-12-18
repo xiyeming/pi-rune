@@ -1904,6 +1904,39 @@ fn the_palette_hugs_its_rows_and_shares_its_input_box_column() {
     assert!(card[2] > 600.0, "the card is {} wide", card[2]);
 }
 
+
+#[test]
+fn notices_expire_after_the_configured_duration() {
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.prefs.notices = true;
+    state.prefs.notice_seconds = 3.0;
+    state.note_said("hello", "world");
+    let mut rt = runtime(state);
+    rt.poll = Some(pi_client_desktop::pi::poll);
+    for _ in 0..40 {
+        rt.frame(0.025);
+    }
+    assert!(rt.presented("toast-stack").is_some(), "still visible before 3s");
+    for _ in 0..100 {
+        rt.frame(0.025);
+    }
+    rt.update(|s, _| {
+        assert!(s.toasts.current().is_none(), "toast removed from state after 3s");
+    });
+    assert!(rt.presented("toast-stack").is_none(), "toast should disappear after 3s");
+
+    // The poll's return value is what asks Rune to rebuild the view when only the toast timer fired.
+    let mut state = State::default();
+    state.prefs.notice_seconds = 3.0;
+    state.note_said("hello", "world");
+    let mut tx = rune::Tx::default();
+    assert!(!pi_client_desktop::pi::poll(&mut state, 0.0, &mut tx));
+    assert!(pi_client_desktop::pi::poll(&mut state, 3.1, &mut tx), "toast timeout must report a change");
+    assert!(state.toasts.current().is_none());
+}
+
 #[test]
 fn a_notice_sits_above_the_composer_rather_than_over_it() {
     // A notice that covers the input box hides the thing the user is about to do; the reference's

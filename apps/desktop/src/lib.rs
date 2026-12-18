@@ -503,7 +503,11 @@ pub fn run(dir: Option<PathBuf>) {
         .on_key_capture(keys::on_capture)
         .on_close_request(crate::tray::on_close_request)
         .on_close(pi::shutdown)
-        .on_quit(pi::shutdown);
+        .on_quit(pi::shutdown)
+        .on_visibility(|state, shown, tx| {
+            opencode_ui::toast::visibility(state, shown, tx);
+            state.touch_chrome();
+        });
     // `keep_running` lets the window hide to the tray without ending the event loop; headless
     // snapshots have no tray and should still exit on their own. The tray itself is created once
     // the first frame is up, on the UI thread (required by AppKit).

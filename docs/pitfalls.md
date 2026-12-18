@@ -1392,6 +1392,22 @@
   - `pi::command_for` 将 `/reload` 映射为发送 `/pi-rune-reload` 扩展命令；`submit` 拦截 `reload`：运行中提示等待，空闲时触发重载并提示「已重新加载 / 资源已刷新」，无 child 时只提示不启动 pi。`toggle::reload_pi` 改发 `/pi-rune-reload`，并在 600ms 后重新拉取 commands/models/state。
 - **验证**：新增菜单/面板/command_for/guard 测试；真实 pi RPC `-e pi-rune-reload.js` 发送 `/pi-rune-reload` 返回 `success:true, disposition:"handled"`；注意 `get_commands` 不再暴露隐藏命令由过滤保证。全量测试 474 通过，clippy 0 告警。
 
+### 181. Toast 自动消失与设置时长
+- **问题**：用户发现「已重新加载」「已启动任务」等 toast 长时间不自动消失，并询问是否采用了设置里的时长。分析全部 toast 后确认 4 个问题：
+  1. `pi::poll` 调用 `opencode_ui::toast::poll` 后**丢弃了返回值**，超时后 stack 已删除 toast，但 `poll` 返回 `false` 时 Rune 不重建视图，卡片留在屏幕上直到其他状态变化；手动 `rt.update` 测试不暴露，需用 `rt.poll = Some(pi::poll)` 驱动帧才复现。
+  2. `note_written` / `note_hidden` / `note_background_finished` / `note_background_input` / `note_update` 把时长写成 `notice_seconds * 2.0`，与设置页「How long they stay」以及普通提示不一致。
+  3. `App` 未挂 `.on_visibility`，窗口隐藏时 `opencode_ui::toast::visibility` 从未被通知，隐藏暂停计时没有生效。
+  4. `clear_faults()` 用 `toast::dismiss` 关掉「最新一条」toast，可能误关普通的保存/刷新提示，真正的重连故障卡片反而残留。
+- **修复**：
+  - `let toast_changed = opencode_ui::toast::poll(state, seconds, tx)` 并并入 `pi::poll` 的 `changed`（`changed = toast_changed | tray::poll | …`）。
+  - 所有会自动消失的 toast 统一使用 `prefs.notice_seconds`（默认 3s，设置可选 3/5/8/12s，读取范围 1..30s）；带重试的 `note_fault(..., Some(retry_in))` 继续调用 `toast::fail` 为永久卡片，直到关闭或 `clear_faults`。
+  - `App::new(...).on_visibility` 调用 `opencode_ui::toast::visibility`，隐藏窗口暂停计时。
+  - `clear_faults` 仅按故障标题匹配并 `dismiss_id` 对应故障卡片，不再误关其他 toast。
+- **所有 Toast 消失规则**：
+  - 自动消失：`note_said`、普通 `note_fault(None)`、写入文件/隐藏会话/后台完成/后台等待输入/更新可用 = 设置秒数；鼠标悬停在栈上、按住、Alt+T/焦点展开、窗口隐藏期间暂停计时，离开/显示后继续剩余时间；可手动点 × 或触发 action 立即关闭。
+  - 不自动消失：带 `retry_in` 的故障（`ToastTimer::Forever`）、`toast::fail_details`（pi-client 未用）、上传中卡片（无上传时下一次 poll 自动关闭）；关闭方式 × / Escape / `clear_faults`。
+- **验证**：新增 `notices_expire_after_the_configured_duration`（包含直接断言 `pi::poll` 超时返回 `true`）、`every_timed_notice_uses_the_configured_duration`、`clearing_faults_only_dismisses_fault_toasts`；全量 477 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

@@ -854,7 +854,7 @@ impl State {
             ),
         ];
         if self.prefs.notices {
-            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
         }
         self.touch_chrome();
     }
@@ -872,7 +872,7 @@ impl State {
             Notice::Unhide(path.to_path_buf()),
         )];
         if self.prefs.notices {
-            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
         }
         self.touch_chrome();
     }
@@ -891,7 +891,7 @@ impl State {
             )];
         }
         if self.prefs.notices {
-            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
         }
         if self.prefs.desktop_notifications {
             crate::notify::desktop_notify(&crate::i18n::t("Session finished"), title);
@@ -914,7 +914,7 @@ impl State {
             )];
         }
         if self.prefs.notices {
-            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
         }
         if self.prefs.desktop_notifications {
             crate::notify::desktop_notify(&crate::i18n::t("Session needs input"), title);
@@ -939,7 +939,7 @@ impl State {
             Notice::OpenUrl(url.to_owned()),
         )];
         if self.prefs.notices {
-            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds * 2.0));
+            opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
         }
         self.touch_chrome();
     }
@@ -957,9 +957,26 @@ impl State {
 
     pub fn clear_faults(&mut self) {
         if !self.faults.is_empty() {
+            let messages: std::collections::HashSet<String> =
+                self.faults.iter().map(|fault| fault.message.clone()).collect();
+            // The notices that said so go with the state they described — and only those, never
+            // whatever unrelated toast happens to be newest in front.
+            let ids: Vec<u64> = self
+                .toasts
+                .stack
+                .entries()
+                .iter()
+                .filter_map(|entry| match &entry.options {
+                    opencode_ui::toast::Shown::Status(notice) if messages.contains(&notice.title) => {
+                        Some(entry.id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            for id in ids {
+                opencode_ui::toast::dismiss_id(self, id);
+            }
             self.faults.clear();
-            // The notice that said so goes with the state it described.
-            opencode_ui::toast::dismiss(self);
             self.touch_chrome();
         }
     }
@@ -1176,6 +1193,76 @@ mod tests {
         state.prefs.notice_seconds = 9.0;
         state.note_said("hello", "now it shows");
         assert!(state.toasts.current().is_some());
+    }
+
+    #[test]
+    fn every_timed_notice_uses_the_configured_duration() {
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.notice_seconds = 7.0;
+        state.prefs.notification_sound_preset = "none".to_owned();
+        let due_of = |state: &State, title: &str| -> Option<f64> {
+            state.toasts.stack.entries().iter().find_map(|entry| {
+                match &entry.options {
+                    opencode_ui::toast::Shown::Status(notice) if notice.title == title => match entry.timer {
+                        rune_kit::ToastTimer::Running { due } => Some(due),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            })
+        };
+        state.note_said("said", "desc");
+        assert_eq!(due_of(&state, "said"), Some(7.0), "plain notice");
+        state.note_written("written", std::path::Path::new("/tmp/pi-notice-test.html"));
+        assert_eq!(due_of(&state, "written"), Some(7.0), "file notice");
+        state.note_hidden(std::path::Path::new("/tmp/pi-notice-test.jsonl"));
+        assert_eq!(due_of(&state, "Removed from the list"), Some(7.0), "undo notice");
+        state.note_update("9.9.9", "https://example.com/release");
+        assert_eq!(due_of(&state, "Update available"), Some(7.0), "update notice");
+        let key = crate::runtime::SessionKey::file(std::path::PathBuf::from("/tmp/pi-notice-session.jsonl"));
+        state.note_background_finished(&key, "Finished task");
+        assert_eq!(due_of(&state, "Session finished"), Some(7.0), "background completion");
+        state.note_background_input(&key, "Waiting task");
+        assert_eq!(due_of(&state, "Session needs input"), Some(7.0), "background input");
+        state.note_fault("temporary fault", None);
+        assert_eq!(due_of(&state, "temporary fault"), Some(7.0), "non-retrying fault");
+
+        // A fault that will retry stays until dismissed (× / Esc) or cleared when pi recovers.
+        state.note_fault("retrying fault", Some(2.0));
+        let persistent = state
+            .toasts
+            .stack
+            .entries()
+            .iter()
+            .find(|entry| match &entry.options {
+                opencode_ui::toast::Shown::Status(notice) => notice.title == "retrying fault",
+                _ => false,
+            })
+            .expect("retrying fault toast");
+        assert!(matches!(persistent.timer, rune_kit::ToastTimer::Forever), "retrying faults persist");
+    }
+
+    #[test]
+    fn clearing_faults_only_dismisses_fault_toasts() {
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.note_fault("pi exited", Some(1.0));
+        state.note_said("Reloaded", "Resources refreshed.");
+        state.clear_faults();
+        assert!(state.faults.is_empty());
+        let titles: Vec<String> = state
+            .toasts
+            .stack
+            .entries()
+            .iter()
+            .filter_map(|entry| match &entry.options {
+                opencode_ui::toast::Shown::Status(notice) => Some(notice.title.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!titles.iter().any(|title| title == "pi exited"), "fault toast dismissed: {titles:?}");
+        assert!(titles.iter().any(|title| title == "Reloaded"), "unrelated toast kept: {titles:?}");
     }
 
     #[test]
