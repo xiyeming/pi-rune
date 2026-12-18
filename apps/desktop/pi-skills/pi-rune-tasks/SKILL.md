@@ -16,6 +16,7 @@ pi-rune's right-panel **Run** tab discovers tasks from four places in the projec
 
 ```json
 {
+  "tags": ["backend", "java", "test"],
   "env": {
     "SPRING_PROFILES_ACTIVE": "dev"
   },
@@ -43,13 +44,14 @@ pi-rune's right-panel **Run** tab discovers tasks from four places in the projec
 
 Fields:
 
+- Top-level `tags` (optional, string[]): the preset tag library shown in the task editor and tag manager. Tags used by custom tasks are merged into it automatically; deleting a preset tag in the tag manager also removes it from this project's custom tasks.
 - Top-level `env`: `object<string,string>`, applied to every custom task in this project.
 - `tasks`: array of objects. Each task:
   - `label` (required, string): display name; task id is `custom:<label>`. Keep labels unique and stable.
   - `command` (required, string): executable or shell command (e.g. `"cargo"`, `"npm"`, `"./gradlew"`, `"./mvnw"`).
   - `args` (optional, string[]): arguments appended to the command.
   - `cwd` (optional, string): working directory, relative to the project root or absolute; must exist.
-  - `tags` (optional, string[] or comma-separated string): multiple free-form tags (e.g. `["backend", "test"]`), trimmed, leading `#` stripped, deduplicated case-insensitively, max 16. Tags render as `#tag` chips under each task; clicking a chip filters the Run tab by that tag (click again to clear), and the tag dropdown beside the source filter also filters by tag. Text search also matches tags.
+  - `tags` (optional, string[] or comma-separated string): multiple free-form tags (e.g. `["backend", "test"]`), trimmed, leading `#` stripped, deduplicated case-insensitively, max 16. In the task editor you can toggle preset tags or type new ones directly (new tags join the preset library); selected task tags are removable chips. Tags render as `#tag` chips under each task; clicking a chip filters the Run tab by that tag (click again to clear), and the tag dropdown beside the source filter also filters by tag. Text search also matches tags.
   - `env` (optional, object<string,string>): per-task variables; override the top-level `env`.
 - JSON is parsed with JSONC stripping, but write clean JSON with 2-space indentation.
 - `${workspaceFolder}`, `${workspaceRoot}`, `${workspaceFolderBasename}`, `${userHome}`, and `${env:NAME}` are expanded in `command`, `args`, `cwd`, and env values.
@@ -62,4 +64,4 @@ Fields:
 1. Inspect the project first (`pom.xml`/`build.gradle`/`package.json`/`Cargo.toml`/existing tasks) so commands match the project's real toolchain.
 2. Read any existing `.pi-rune/tasks.json` and **preserve** its other tasks and env entries; add or update only what the user asked for. Do not create duplicate tasks that already exist in `.zed/tasks.json`, `.vscode/tasks.json`, or the Makefile unless the user wants a custom override.
 3. Write `.pi-rune/tasks.json` (create `.pi-rune/` if needed) with valid JSON.
-4. Verify the JSON parses and referenced paths/tools exist. Tell the user to open/refresh the Run tab (right panel) and click the task; runs support parallel tasks, stop/restart, history output, and “open in terminal”.
+4. Verify the JSON parses and referenced paths/tools exist. Tell the user to open/refresh the Run tab (right panel) and click the task; runs support parallel tasks, stop/restart, history output, and “open in terminal”. The Run panel's tag filter/source/text filters produce a visible result list with **Start all** and **Delete all** bulk actions (Delete all only removes matching custom `.pi-rune/tasks.json` tasks, after confirmation; external Makefile/Zed/VS Code tasks stay untouched). The `#` button opens tag management for creating/deleting preset tags.

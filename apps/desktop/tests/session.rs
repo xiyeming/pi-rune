@@ -1003,6 +1003,117 @@ fn task_tags_are_shown_and_filter_the_run_panel() {
 }
 
 #[test]
+fn filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed() {
+    let scratch = std::env::temp_dir().join(format!("pi-task-bulk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Run;
+    let root = pi_client_desktop::tasks::CustomTasks {
+        tags: vec!["backend".into(), "test".into()],
+        env: Default::default(),
+        tasks: vec![
+            pi_client_desktop::tasks::Task {
+                id: "custom:alpha".into(),
+                label: "alpha".into(),
+                command: "true".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: Default::default(),
+                tags: vec!["backend".into(), "api".into()],
+                source: pi_client_desktop::tasks::TaskSource::Custom,
+            },
+            pi_client_desktop::tasks::Task {
+                id: "custom:beta".into(),
+                label: "beta".into(),
+                command: "true".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: Default::default(),
+                tags: vec!["frontend".into()],
+                source: pi_client_desktop::tasks::TaskSource::Custom,
+            },
+        ],
+    };
+    pi_client_desktop::tasks::save_custom(&scratch, &root).unwrap();
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.tasks.loaded_cwd = state.cwd.clone();
+    state.tasks.custom = root.clone();
+    let mut external = root.tasks[0].clone();
+    external.id = "zed:gamma".into();
+    external.label = "gamma".into();
+    external.tags = vec!["backend".into()];
+    external.source = pi_client_desktop::tasks::TaskSource::Zed;
+    state.tasks.all = vec![root.tasks[0].clone(), root.tasks[1].clone(), external];
+    state.tasks.tag_filter = Some("backend".into());
+    let mut rt = runtime(state);
+    assert!(rt.presented("tasks-bulk-actions").is_some(), "bulk actions bar");
+    assert!(rt.presented("tasks-run-all").is_some());
+    assert!(rt.presented("tasks-delete-all").is_some());
+    assert!(rt.presented("tasks-manage-tags").is_some());
+    let shown = texts(&rt);
+    assert!(shown.contains("alpha") && shown.contains("gamma") && !shown.contains("beta"), "{shown}");
+
+    // Start all filtered tasks (alpha custom + gamma external; beta filtered out).
+    rt.click("tasks-run-all");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        let labels: Vec<_> = s.tasks.runs.iter().map(|r| r.label.clone()).collect();
+        assert!(labels.contains(&"alpha".into()) && labels.contains(&"gamma".into()), "{labels:?}");
+        assert!(!labels.contains(&"beta".into()), "{labels:?}");
+        // Clear the test's spawned runs before they linger in the active strip.
+        s.tasks.runs.clear();
+    });
+
+    // Delete all filtered custom tasks (gamma is external and stays untouched).
+    rt.click("tasks-delete-all");
+    rt.frame(0.0);
+    assert!(rt.presented("confirm-ok").is_some(), "confirmation card");
+    rt.click("confirm-ok");
+    rt.frame(0.0);
+    let saved = pi_client_desktop::tasks::load_custom(&scratch);
+    assert_eq!(saved.tasks.len(), 1);
+    assert_eq!(saved.tasks[0].label, "beta");
+    rt.update(|s, _| {
+        s.tasks.runs.clear();
+    });
+
+    // Tag manager: preset creation and deletion updates the library and custom tasks.
+    for f in 0..20 {
+        rt.frame(f as f64 * 0.05);
+    }
+    rt.click("tasks-manage-tags");
+    rt.frame(0.0);
+    assert!(rt.presented("task-tags-card").is_some());
+    rt.update(|s, _| {
+        s.tasks.tag_new = rune::TextEdit::new("release");
+    });
+    rt.click("tag-manage-add");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert!(s.tasks.custom.tags.iter().any(|t| t == "release"), "{:?}", s.tasks.custom.tags);
+    });
+    // `release` was appended last: delete it through its manager row.
+    let last = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.as_deref())
+        .filter(|k| k.starts_with("tag-manage-del-"))
+        .map(|k| k["tag-manage-del-".len()..].parse::<usize>().unwrap_or(0))
+        .max()
+        .expect("tag manager delete button");
+    rt.click(&format!("tag-manage-del-{last}"));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert!(!s.tasks.custom.tags.iter().any(|t| t == "release"), "{:?}", s.tasks.custom.tags);
+    });
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
 fn many_running_tasks_stay_inside_the_active_runs_strip() {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};

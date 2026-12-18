@@ -1280,12 +1280,21 @@
   - 任务编辑弹窗新增「标签（逗号分隔）」输入（`task-tags-input`）；内置换 `pi-rune-tasks` skill 同步说明 `tags` 字段与筛选方式。
 - **验证**：`custom_tasks_round_trip_multiple_tags_and_normalise_input`、`task_editor_persists_multiple_tags_to_custom_tasks`、`task_tags_are_shown_and_filter_the_run_panel`；完整 453 测试通过，clippy 0 告警。
 
+### 166. 预设标签库、任务标签选择/删除与筛选结果批量操作
+- **需求**：标签可预设创建；编辑任务时可选择已有标签或直接创建新标签；标签管理可删除标签；任务上的标签也可删除；筛选结果支持一键全部启动和一键删除。
+- **实现**：
+  - `.pi-rune/tasks.json` 顶层新增 `tags: Vec<String>` 作为预设标签库；`tasks::load_custom` 读取并把现有自定义任务上的标签合并进预设库，`save_custom` 写回。`CustomTasks.tags` 随 `state.tasks.custom` 持久化。
+  - Run 面板筛选行新增 `#` 标签管理按钮（标签下拉菜单也提供「标签管理…」）；弹窗可查看每个预设标签及使用任务数、输入框直接添加多个预设标签（`tag-manage-add`）、逐行删除（`tag-manage-del-N`，`remove_tag_everywhere` 同时从预设库和所有自定义任务移除并清理当前筛选）。
+  - 任务编辑弹窗：保留「标签（逗号分隔）」输入（直接输入新标签保存后自动进入预设库），新增预设标签 chips 行（点击切换选中/取消）和「任务标签」chips 行（点击 `#tag ×` 单独从任务移除）；Zed/VS Code 任务也支持读取/写回 `tags`。
+  - 筛选结果栏新增批量操作：`tasks-run-all`（`run_all_filtered` 启动当前文本/来源/标签筛选后的全部任务，跳过已在运行的任务）与 `tasks-delete-all`（`request_delete_filtered` 弹出确认，`ConfirmAction::DeleteTasks` → `delete_many` 删除匹配的自定义任务；Makefile/Zed/VS Code 外部任务不改动）。
+- **验证**：`custom_tasks_round_trip_multiple_tags_and_normalise_input`、`tag_library_add_delete_and_per_task_removal_persist`、`task_tags_are_shown_and_filter_the_run_panel`、`filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed`；完整 455 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 453 个测试，上述守卫都在里面
+cargo test                      # 455 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

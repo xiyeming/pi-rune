@@ -78,6 +78,9 @@ pub fn parse_tag_input(text: &str) -> Vec<String> {
 
 #[derive(Clone, Debug, Default)]
 pub struct CustomTasks {
+    /// Preset tag library persisted in `.pi-rune/tasks.json` under `"tags"`. Task tags are merged
+    /// into this pool on load/save so direct creation in the editor makes them selectable next time.
+    pub tags: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub tasks: Vec<Task>,
 }
@@ -282,7 +285,7 @@ pub fn custom_path(root: &Path) -> PathBuf {
 pub fn load_custom(root: &Path) -> CustomTasks {
     let Some(json) = read_jsonc(&custom_path(root)) else { return CustomTasks::default() };
     let env = env_map(json.get("env"));
-    let tasks = json
+    let tasks: Vec<Task> = json
         .get("tasks")
         .and_then(serde_json::Value::as_array)
         .into_iter()
@@ -302,7 +305,17 @@ pub fn load_custom(root: &Path) -> CustomTasks {
             })
         })
         .collect();
-    CustomTasks { env, tasks }
+    // Keep the preset library in sync with tags used by existing custom tasks.
+    let mut preset = tags_value(json.get("tags"));
+    for task in &tasks {
+        for tag in &task.tags {
+            if !preset.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+                preset.push(tag.clone());
+            }
+        }
+    }
+    let tags = normalize_tags(preset);
+    CustomTasks { tags, env, tasks }
 }
 
 pub fn save_custom(root: &Path, custom: &CustomTasks) -> Result<(), String> {
@@ -320,7 +333,7 @@ pub fn save_custom(root: &Path, custom: &CustomTasks) -> Result<(), String> {
             })
         })
         .collect();
-    let value = serde_json::json!({ "env": custom.env, "tasks": tasks });
+    let value = serde_json::json!({ "tags": custom.tags, "env": custom.env, "tasks": tasks });
     let path = custom_path(root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -466,6 +479,8 @@ mod tests {
         )
         .unwrap();
         let mut custom = super::load_custom(&dir);
+        assert_eq!(custom.tags, vec!["backend", "Test", "ci", "web", "e2e"]);
+        custom.tags.push("preset".into());
         assert_eq!(custom.tasks[0].tags, vec!["backend", "Test", "ci"]);
         assert_eq!(custom.tasks[1].tags, vec!["web", "e2e"]);
         assert!(custom.tasks[2].tags.is_empty());
@@ -474,6 +489,7 @@ mod tests {
         super::save_custom(&dir, &custom).unwrap();
         let loaded = super::load_custom(&dir);
         assert_eq!(loaded.tasks[0].tags, vec!["backend", "api", "v2"]);
+        assert!(loaded.tags.contains(&"preset".to_owned()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

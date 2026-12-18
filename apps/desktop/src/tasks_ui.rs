@@ -36,6 +36,9 @@ pub struct TasksState {
     /// Selected tag filter (case-insensitive tag name), or all tasks when `None`.
     pub tag_filter: Option<String>,
     pub sort_by_source: bool,
+    /// Tag-manager modal (preset tag library) and its new-tag input.
+    pub tag_editor: bool,
+    pub tag_new: TextEdit,
 }
 
 #[derive(Clone)]
@@ -161,6 +164,175 @@ pub fn reload(state: &mut State) {
     {
         state.tasks.tag_filter = None;
     }
+}
+
+/// All known tags for the project: preset library plus tags carried by any task, sorted
+/// case-insensitively and deduplicated.
+pub fn known_tags(state: &State) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for tag in &state.tasks.custom.tags {
+        if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+            tags.push(tag.clone());
+        }
+    }
+    for task in &state.tasks.all {
+        for tag in &task.tags {
+            if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+                tags.push(tag.clone());
+            }
+        }
+    }
+    tags.sort_by_key(|tag| tag.to_lowercase());
+    tags
+}
+
+/// The Run-panel task list after applying the text query, source filter, tag filter and sort.
+pub fn filtered_tasks(state: &State) -> Vec<Task> {
+    let ts = &state.tasks;
+    let query = ts.filter.text.trim().to_lowercase();
+    let mut visible: Vec<Task> = ts
+        .all
+        .iter()
+        .filter(|t| ts.source_filter.is_none_or(|src| t.source == src))
+        .filter(|t| {
+            ts.tag_filter
+                .as_deref()
+                .is_none_or(|tag| t.tags.iter().any(|candidate| candidate.eq_ignore_ascii_case(tag)))
+        })
+        .filter(|t| {
+            query.is_empty()
+                || t.label.to_lowercase().contains(&query)
+                || t.command.to_lowercase().contains(&query)
+                || t.tags.iter().any(|tag| tag.to_lowercase().contains(&query))
+        })
+        .cloned()
+        .collect();
+    if ts.sort_by_source {
+        visible.sort_by_key(|t| (t.source as u8, t.label.to_lowercase()));
+    } else {
+        visible.sort_by_key(|t| t.label.to_lowercase());
+    }
+    visible
+}
+
+/// Starts every task in the current filtered result, skipping tasks already running.
+pub fn run_all_filtered(state: &mut State) {
+    let tasks = filtered_tasks(state);
+    let running: std::collections::HashSet<String> = state
+        .tasks
+        .runs
+        .iter()
+        .filter(|r| !r.done.load(Ordering::Relaxed))
+        .map(|r| r.label.to_lowercase())
+        .collect();
+    let mut started = 0usize;
+    for task in tasks {
+        if running.contains(&task.label.to_lowercase()) {
+            continue;
+        }
+        spawn_task(state, &task, false);
+        started += 1;
+    }
+    if started > 0 {
+        state.note_said("Started tasks", started.to_string());
+    } else {
+        state.note_said("No tasks started", "every matching task is already running");
+    }
+    state.touch_chrome();
+}
+
+/// Asks before deleting the custom tasks in the current filtered result.
+pub fn request_delete_filtered(state: &mut State) {
+    let labels: Vec<String> = filtered_tasks(state)
+        .into_iter()
+        .filter(|t| t.source == tasks::TaskSource::Custom)
+        .map(|t| t.label)
+        .collect();
+    if labels.is_empty() {
+        state.note_said("No custom tasks to delete", "external Makefile / Zed / VS Code tasks stay untouched");
+        return;
+    }
+    state.confirm = Some(crate::state::Confirm {
+        title: "Delete filtered tasks?".to_owned(),
+        subject: format!("{} {}", labels.len(), crate::i18n::t("tasks")),
+        detail: String::new(),
+        note: "The custom task definitions are removed from .pi-rune/tasks.json.".to_owned(),
+        ok: "Delete all".to_owned(),
+        danger: true,
+        action: crate::state::ConfirmAction::DeleteTasks(labels),
+    });
+    state.touch_chrome();
+}
+
+pub fn delete_many(state: &mut State, labels: &[String]) {
+    state.custom_tasks_mut().tasks.retain(|t| !labels.iter().any(|label| label == &t.label));
+    persist_custom(state);
+    state.touch_chrome();
+}
+
+fn persist_custom_quiet(state: &mut State) {
+    if let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) {
+        if let Err(err) = tasks::save_custom(&root, &state.tasks.custom) {
+            state.note_fault(err, None);
+        } else {
+            reload(state);
+        }
+    }
+    state.touch_chrome();
+}
+
+fn add_preset_tags(state: &mut State, new_tags: Vec<String>) {
+    let merged = tasks::normalize_tags(state.tasks.custom.tags.clone().into_iter().chain(new_tags));
+    if merged == state.tasks.custom.tags {
+        return;
+    }
+    state.tasks.custom.tags = merged;
+    persist_custom_quiet(state);
+}
+
+fn remove_tag_everywhere(state: &mut State, tag: &str) {
+    state.tasks.custom.tags.retain(|existing| !existing.eq_ignore_ascii_case(tag));
+    for task in &mut state.tasks.custom.tasks {
+        task.tags.retain(|existing| !existing.eq_ignore_ascii_case(tag));
+    }
+    if state
+        .tasks
+        .tag_filter
+        .as_deref()
+        .is_some_and(|current| current.eq_ignore_ascii_case(tag))
+    {
+        state.tasks.tag_filter = None;
+    }
+    persist_custom_quiet(state);
+}
+
+fn editor_tag_list(editor: &TaskEditor) -> Vec<String> {
+    tasks::parse_tag_input(&editor.tags.text)
+}
+
+fn set_editor_tags(state: &mut State, tags: Vec<String>) {
+    if let Some(editor) = state.tasks.editor.as_mut() {
+        editor.tags = TextEdit::new(tasks::normalize_tags(tags).join(", "));
+        state.touch_chrome();
+    }
+}
+
+fn toggle_editor_tag(state: &mut State, tag: &str) {
+    let Some(editor) = state.tasks.editor.as_ref() else { return };
+    let mut tags = editor_tag_list(editor);
+    if let Some(at) = tags.iter().position(|existing| existing.eq_ignore_ascii_case(tag)) {
+        tags.remove(at);
+    } else {
+        tags.push(tag.to_owned());
+    }
+    set_editor_tags(state, tags);
+}
+
+fn remove_editor_tag(state: &mut State, tag: &str) {
+    let Some(editor) = state.tasks.editor.as_ref() else { return };
+    let mut tags = editor_tag_list(editor);
+    tags.retain(|existing| !existing.eq_ignore_ascii_case(tag));
+    set_editor_tags(state, tags);
 }
 
 fn quote(arg: &str) -> String {
@@ -625,6 +797,17 @@ fn save_editor(state: &mut State) {
         return;
     }
     // Custom and Makefile tasks live in .pi-rune/tasks.json (Makefile edits become an override).
+    // Any newly typed tag becomes part of the preset tag library so it is selectable next time.
+    let preset = tasks::normalize_tags(
+        state
+            .tasks
+            .custom
+            .tags
+            .clone()
+            .into_iter()
+            .chain(task.tags.clone()),
+    );
+    state.custom_tasks_mut().tags = preset;
     state.custom_tasks_mut().tasks.retain(|t| t.label != label && editor.editing_label.as_deref() != Some(t.label.as_str()));
     state.custom_tasks_mut().tasks.push(task);
     persist_custom(state);
@@ -650,9 +833,10 @@ pub fn delete(state: &mut State, label: &str) {
 }
 
 pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    if (state.tasks.editor.is_some() || state.tasks.env_editor) && ev.key == Key::Escape {
+    if (state.tasks.editor.is_some() || state.tasks.env_editor || state.tasks.tag_editor) && ev.key == Key::Escape {
         state.tasks.editor = None;
         state.tasks.env_editor = false;
+        state.tasks.tag_editor = false;
         state.touch_chrome();
         return true;
     }
@@ -969,7 +1153,6 @@ fn copy_log(state: &mut State, label: &str, tx: &mut Tx) {
 /// The Run tab body inside the right-hand panel.
 pub fn panel(state: &State, p: &Pal) -> El {
     let ts = &state.tasks;
-    let query = ts.filter.text.trim().to_lowercase();
     let mut list = col().key("tasks-list").w_full().gap(2.0).padding(8.0);
 
     // Source filter as a compact dropdown select instead of a row of chips.
@@ -1074,16 +1257,25 @@ pub fn panel(state: &State, p: &Pal) -> El {
                             opencode_ui::popup::Item::new(tag.clone(), format!("#{tag}")).checked(checked),
                         );
                     }
+                    menu = menu.item(opencode_ui::popup::Item::new(
+                        "__manage__",
+                        crate::i18n::t("Manage tags…"),
+                    ));
                     opencode_ui::popup::open_drawn(
                         s,
                         menu,
                         opencode_ui::popup::PopupAnchor::Key("tasks-tag-select".into()),
                         tx,
                         |s, picked, _tx| {
-                            s.tasks.tag_filter = match picked {
-                                Some("__all__") | None => None,
-                                Some(tag) => Some(tag.to_owned()),
-                            };
+                            if picked == Some("__manage__") {
+                                s.tasks.tag_editor = true;
+                                s.tasks.tag_new = TextEdit::default();
+                            } else {
+                                s.tasks.tag_filter = match picked {
+                                    Some("__all__") | None => None,
+                                    Some(tag) => Some(tag.to_owned()),
+                                };
+                            }
                             s.touch_chrome();
                         },
                     );
@@ -1092,6 +1284,26 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .child(text("▾").font(LABEL).color(p.faint)),
         );
     }
+    chips = chips.child(
+        row()
+            .key("tasks-manage-tags")
+            .role("button")
+            .label(crate::i18n::t("Manage tags"))
+            .help(crate::i18n::t("Manage tags"))
+            .w(26.0)
+            .h(26.0)
+            .justify_center()
+            .center_y()
+            .radius(6.0)
+            .hover(p.hover)
+            .hit()
+            .on_press(|s: &mut State| {
+                s.tasks.tag_editor = true;
+                s.tasks.tag_new = TextEdit::default();
+                s.touch_chrome();
+            })
+            .child(text("#").font(UI).color(p.muted)),
+    );
     chips = chips.child(el().grow(1.0));
     chips = chips.child(
         row()
@@ -1173,27 +1385,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
     if ts.all.is_empty() {
         list = list.child(text(crate::i18n::t("No tasks found. Add one with +, or define Makefile / .vscode / .zed tasks.")).font(UI).color(p.muted).wrap().padding(8.0));
     }
-    let mut visible: Vec<&Task> = ts
-        .all
-        .iter()
-        .filter(|t| ts.source_filter.is_none_or(|src| t.source == src))
-        .filter(|t| {
-            ts.tag_filter
-                .as_deref()
-                .is_none_or(|tag| t.tags.iter().any(|candidate| candidate.eq_ignore_ascii_case(tag)))
-        })
-        .filter(|t| {
-            query.is_empty()
-                || t.label.to_lowercase().contains(&query)
-                || t.command.to_lowercase().contains(&query)
-                || t.tags.iter().any(|tag| tag.to_lowercase().contains(&query))
-        })
-        .collect();
-    if ts.sort_by_source {
-        visible.sort_by_key(|t| (t.source as u8, t.label.to_lowercase()));
-    } else {
-        visible.sort_by_key(|a| a.label.to_lowercase());
-    }
+    let visible = filtered_tasks(state);
     for (idx, task) in visible.iter().enumerate() {
         let badge_color = match task.source {
             tasks::TaskSource::Zed => p.accent,
@@ -1419,6 +1611,58 @@ pub fn panel(state: &State, p: &Pal) -> El {
 
 
 
+    let bulk_bar = (!visible.is_empty()).then(|| {
+        let count = visible.len();
+        let custom_count = visible.iter().filter(|t| t.source == tasks::TaskSource::Custom).count();
+        row()
+            .key("tasks-bulk-actions")
+            .w_full()
+            .px(12.0)
+            .pb(6.0)
+            .gap(6.0)
+            .center_y()
+            .child(text(format!("{count} {}", crate::i18n::t("tasks"))).font(LABEL).color(p.muted))
+            .child(el().grow(1.0))
+            .child(
+                row()
+                    .key("tasks-run-all")
+                    .role("button")
+                    .label(crate::i18n::t("Start all"))
+                    .help(crate::i18n::t("Start all filtered tasks"))
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(p.accent.alpha(0.14))
+                    .hover(p.accent.alpha(0.24))
+                    .hit()
+                    .on_press(|s: &mut State| run_all_filtered(s))
+                    .child(text(format!("▶ {}", crate::i18n::t("Start all"))).font(LABEL).color(p.accent)),
+            )
+            .child({
+                let mut b = row()
+                    .key("tasks-delete-all")
+                    .role("button")
+                    .label(crate::i18n::t("Delete all"))
+                    .help(crate::i18n::t("Delete filtered custom tasks"))
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(p.danger.alpha(0.10))
+                    .hover(p.danger.alpha(0.18))
+                    .hit();
+                if custom_count > 0 {
+                    b = b.on_press(|s: &mut State| request_delete_filtered(s));
+                } else {
+                    b = b.opacity(0.45).on_press(|s: &mut State| request_delete_filtered(s));
+                }
+                b.child(text(format!("× {}", crate::i18n::t("Delete all"))).font(LABEL).color(p.danger))
+            })
+    });
+
     col()
         .key("tasks-panel")
         .w_full()
@@ -1427,6 +1671,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .min_h(0.0)
         .child(filter_bar)
         .child(chips)
+        .children(bulk_bar)
         .children((!ts.runs.is_empty()).then(|| active_runs_strip(state, p)))
         .child(
             col()
@@ -1664,6 +1909,63 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                     )
                     .child(input("task-cwd", &crate::i18n::t("Working directory (optional)"), &editor.cwd, "crates/core", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.cwd)))
                     .child(input("task-tags", &crate::i18n::t("Tags (comma separated)"), &editor.tags, "backend, test", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.tags)))
+                    .child({
+                        let selected = editor_tag_list(editor);
+                        let known = known_tags(state);
+                        let mut preset_row = row().key("task-tags-presets").w_full().gap(4.0).center_y();
+                        if known.is_empty() {
+                            preset_row = preset_row.child(text(crate::i18n::t("No preset tags yet — type one above or manage tags.")).font(LABEL).color(p.faint));
+                        }
+                        for (ti, tag) in known.iter().enumerate() {
+                            let chosen = selected.iter().any(|s| s.eq_ignore_ascii_case(tag));
+                            let tag_for_click = tag.clone();
+                            preset_row = preset_row.child(
+                                row()
+                                    .key(format!("task-tags-preset-{ti}"))
+                                    .role("button")
+                                    .label(format!("#{tag}"))
+                                    .help(crate::i18n::t("Toggle tag"))
+                                    .h(22.0)
+                                    .px(7.0)
+                                    .center_y()
+                                    .radius(5.0)
+                                    .fill(if chosen { p.accent.alpha(0.18) } else { p.layer2.alpha(0.6) })
+                                    .border(1.0, if chosen { p.accent.alpha(0.45) } else { p.border })
+                                    .hover(p.hover.alpha(0.5))
+                                    .hit()
+                                    .on_press(move |s: &mut State| toggle_editor_tag(s, &tag_for_click))
+                                    .child(text(format!("#{tag}")).font(LABEL).color(if chosen { p.accent } else { p.muted })),
+                            );
+                        }
+                        let mut selected_row = row().key("task-tags-selected").w_full().gap(4.0).center_y();
+                        for (si, tag) in selected.iter().enumerate() {
+                            let tag_for_click = tag.clone();
+                            selected_row = selected_row.child(
+                                row()
+                                    .key(format!("task-tags-remove-{si}"))
+                                    .role("button")
+                                    .label(format!("#{tag} ×"))
+                                    .help(crate::i18n::t("Remove tag"))
+                                    .h(22.0)
+                                    .px(7.0)
+                                    .center_y()
+                                    .radius(5.0)
+                                    .fill(p.accent.alpha(0.14))
+                                    .hover(p.danger.alpha(0.16))
+                                    .hit()
+                                    .on_press(move |s: &mut State| remove_editor_tag(s, &tag_for_click))
+                                    .child(text(format!("#{tag} ×")).font(LABEL).color(p.text)),
+                            );
+                        }
+                        col().key("task-tags-picker").w_full().gap(5.0)
+                            .child(text(crate::i18n::t("Preset tags")).font(LABEL).color(p.muted))
+                            .child(preset_row)
+                            .children((!selected.is_empty()).then(|| {
+                                col().key("task-tags-selected-wrap").w_full().gap(4.0)
+                                    .child(text(crate::i18n::t("Task tags")).font(LABEL).color(p.muted))
+                                    .child(selected_row)
+                            }))
+                    })
                     .child(env_rows_editor(&editor.env_rows, p, true))
                     .children(editor.error.as_ref().map(|e| text(e.clone()).font(UI).color(p.danger)))
                     .child(
@@ -1674,6 +1976,95 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
             );
         let children = sized_modal("task-editor-modal", p, DialogSize::Large, Fit::Content, win, card);
         return Some(col().key("task-editor-overlay").absolute(0.0, 0.0).w_full().h_full().children(children));
+    }
+    if state.tasks.tag_editor {
+        let presets = state.tasks.custom.tags.clone();
+        let mut rows_col = col().key("tag-manager-list").w_full().gap(4.0);
+        if presets.is_empty() {
+            rows_col = rows_col.child(text(crate::i18n::t("No preset tags yet.")).font(UI).color(p.muted));
+        }
+        for (idx, tag) in presets.iter().enumerate() {
+            let used = state
+                .tasks
+                .custom
+                .tasks
+                .iter()
+                .filter(|t| t.tags.iter().any(|candidate| candidate.eq_ignore_ascii_case(tag)))
+                .count();
+            let tag_for_delete = tag.clone();
+            rows_col = rows_col.child(
+                row()
+                    .key(format!("tag-manage-row-{idx}"))
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(p.layer1.alpha(0.6))
+                    .child(text(format!("#{tag}")).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0))
+                    .children((used > 0).then(|| {
+                        text(format!("{used} {}", crate::i18n::t("tasks")))
+                            .font(LABEL)
+                            .color(p.faint)
+                    }))
+                    .child(
+                        row()
+                            .key(format!("tag-manage-del-{idx}"))
+                            .role("button")
+                            .label(crate::i18n::t("Delete tag"))
+                            .help(crate::i18n::t("Delete tag"))
+                            .w(24.0)
+                            .h(24.0)
+                            .justify_center()
+                            .center_y()
+                            .radius(5.0)
+                            .hover(p.danger.alpha(0.16))
+                            .hit()
+                            .on_press(move |s: &mut State| {
+                                remove_tag_everywhere(s, &tag_for_delete);
+                                s.note_said("Tag deleted", tag_for_delete.clone());
+                            })
+                            .child(text("×").font(UI).color(p.danger)),
+                    ),
+            );
+        }
+        let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
+            .key("task-tags-card")
+            .w(560.0)
+            .border(1.0, p.border)
+            .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.tag_editor = false; s.touch_chrome(); })
+            .child(
+                col().key("task-tags-body").w_full().padding(16.0).gap(10.0)
+                    .child(text(crate::i18n::t("Manage tags")).font(opencode_ui::dialog::TITLE).color(p.text))
+                    .child(text(crate::i18n::t("Preset tags are suggested when editing a task. Deleting a tag also removes it from this project's custom tasks.")).font(UI).color(p.muted).wrap())
+                    .child(col().key("tag-manager-scroll").max_h(220.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(rows_col))
+                    .child(
+                        row().key("tag-manager-add-row").w_full().gap(6.0).center_y()
+                            .child(col().grow(1.0).shrink().min_w(0.0).child(
+                                boxed_field(&state.tasks.tag_new, "tag-new-box", "backend, test", p, |s: &mut State| Some(&mut s.tasks.tag_new)),
+                            ))
+                            .child(
+                                button(crate::i18n::t("Add tag"), rune_kit::ButtonVariant::Contrast)
+                                    .on_press(|s: &mut State| {
+                                        let tags = tasks::parse_tag_input(&s.tasks.tag_new.text);
+                                        if !tags.is_empty() {
+                                            add_preset_tags(s, tags);
+                                            s.tasks.tag_new = TextEdit::default();
+                                        }
+                                        s.touch_chrome();
+                                    })
+                                    .build(&opencode_ui::palette::kit(p))
+                                    .key("tag-manage-add"),
+                            ),
+                    )
+                    .child(
+                        row().key("task-tags-foot").w_full().gap(8.0).justify_end()
+                            .child(button(crate::i18n::t("Close"), rune_kit::ButtonVariant::Ghost).on_press(|s: &mut State| { s.tasks.tag_editor = false; s.touch_chrome(); }).build(&opencode_ui::palette::kit(p))),
+                    ),
+            );
+        let children = sized_modal("task-tags-modal", p, DialogSize::Normal, Fit::Content, win, card);
+        return Some(col().key("task-tags-overlay").absolute(0.0, 0.0).w_full().h_full().children(children));
     }
     if state.tasks.env_editor {
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
@@ -1723,6 +2114,52 @@ pub fn debug_open_long_task(state: &mut State) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn tag_library_add_delete_and_per_task_removal_persist() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-tag-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = State::default();
+        state.cwd = Some(dir.display().to_string());
+
+        // Create a task with a new tag directly: it joins the preset library too.
+        open_editor(&mut state, None);
+        {
+            let editor = state.tasks.editor.as_mut().unwrap();
+            editor.label = TextEdit::new("build");
+            editor.command = TextEdit::new("cargo");
+            editor.args = TextEdit::new("build");
+            editor.tags = TextEdit::new("backend, api");
+        }
+        save_editor(&mut state);
+        let saved = tasks::load_custom(&dir);
+        assert_eq!(saved.tasks[0].tags, vec!["backend", "api"]);
+        assert_eq!(saved.tags, vec!["backend", "api"]);
+
+        // Preset creation from the manager's Add tag input.
+        state.tasks.tag_new = TextEdit::new("ci, backend");
+        let new_tags = tasks::parse_tag_input(&state.tasks.tag_new.text);
+        add_preset_tags(&mut state, new_tags);
+        assert_eq!(tasks::load_custom(&dir).tags, vec!["backend", "api", "ci"]);
+
+        // Removing one tag from a task in the editor leaves the preset library intact.
+        let task = state.tasks.all.iter().find(|t| t.label == "build").unwrap().clone();
+        open_editor(&mut state, Some(&task));
+        remove_editor_tag(&mut state, "backend");
+        toggle_editor_tag(&mut state, "ci");
+        save_editor(&mut state);
+        let saved = tasks::load_custom(&dir);
+        assert_eq!(saved.tasks[0].tags, vec!["api", "ci"]);
+        assert!(saved.tags.contains(&"backend".to_owned()));
+
+        // Deleting a tag from the manager removes it from presets and custom tasks.
+        remove_tag_everywhere(&mut state, "ci");
+        let saved = tasks::load_custom(&dir);
+        assert!(!saved.tags.iter().any(|t| t == "ci"));
+        assert_eq!(saved.tasks[0].tags, vec!["api"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn task_editor_persists_multiple_tags_to_custom_tasks() {

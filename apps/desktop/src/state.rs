@@ -99,6 +99,8 @@ pub enum ConfirmAction {
     TrashFile(std::path::PathBuf),
     /// Remove a custom task from .pi-rune/tasks.json.
     DeleteTask(String),
+    /// Remove several custom tasks (the current filtered Run-panel results).
+    DeleteTasks(Vec<String>),
     /// Remove an environment-variable row (task editor or project env editor).
     DeleteEnvVar { in_task: bool, index: usize },
     /// Replace all matches in one project-search result file.
