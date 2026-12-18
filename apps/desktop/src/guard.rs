@@ -13,6 +13,8 @@ use crate::settings::{ApprovalMode, Prefs};
 /// `contributes`-style plain JS extension; pi loads it via `-e` with no npm dependencies.
 const EXTENSION: &str = include_str!("../pi-extensions/pi-rune-guard.js");
 const TODOS_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-todos.js");
+const TASKS_SKILL: &str = include_str!("../pi-skills/pi-rune-tasks/SKILL.md");
+const PLUGINS_SKILL: &str = include_str!("../pi-skills/pi-rune-plugins/SKILL.md");
 
 pub fn permissions_path() -> PathBuf {
     crate::projects::config_dir().join("permissions.json")
@@ -30,6 +32,16 @@ pub fn todos_extension_path() -> PathBuf {
         .join("extensions")
         .join("pi-rune-todos")
         .join("index.js")
+}
+
+/// Bundled Agent Skill directories materialised beside the extensions and loaded through
+/// `--skill` for every spawned pi. They teach the agent the client's own task and plugin formats.
+pub fn tasks_skill_dir() -> PathBuf {
+    crate::projects::config_dir().join("skills").join("pi-rune-tasks")
+}
+
+pub fn plugins_skill_dir() -> PathBuf {
+    crate::projects::config_dir().join("skills").join("pi-rune-plugins")
 }
 
 /// What a spawned pi needs to load the guard.
@@ -60,6 +72,13 @@ pub fn ensure_installed() -> Result<(), String> {
     let current_todos = std::fs::read_to_string(&todos_path).ok();
     if current_todos.as_deref() != Some(TODOS_EXTENSION) {
         write_atomic(&todos_path, TODOS_EXTENSION)?;
+    }
+    for (dir, text) in [(tasks_skill_dir(), TASKS_SKILL), (plugins_skill_dir(), PLUGINS_SKILL)] {
+        let path = dir.join("SKILL.md");
+        let current = std::fs::read_to_string(&path).ok();
+        if current.as_deref() != Some(text) {
+            write_atomic(&path, text)?;
+        }
     }
     Ok(())
 }
@@ -103,6 +122,10 @@ pub fn launch(prefs: &Prefs) -> GuardLaunch {
                 extension_path().to_string_lossy().into_owned(),
                 "-e".to_owned(),
                 todos_extension_path().to_string_lossy().into_owned(),
+                "--skill".to_owned(),
+                tasks_skill_dir().to_string_lossy().into_owned(),
+                "--skill".to_owned(),
+                plugins_skill_dir().to_string_lossy().into_owned(),
             ],
             env: vec![
                 (
@@ -139,6 +162,38 @@ mod tests {
         assert!(TODOS_EXTENSION.contains("todowrite"));
         assert!(TODOS_EXTENSION.contains("pi.appendEntry"));
         assert!(TODOS_EXTENSION.contains("pi-rune-todo"));
+    }
+
+    #[test]
+    fn bundled_skills_are_valid_routable_agent_skills() {
+        for (text, name, needle) in [
+            (TASKS_SKILL, "pi-rune-tasks", ".pi-rune/tasks.json"),
+            (PLUGINS_SKILL, "pi-rune-plugins", "plugin.json"),
+        ] {
+            assert!(text.starts_with("---\n"), "frontmatter missing");
+            assert!(text.contains(&format!("name: {name}")), "name missing: {name}");
+            assert!(text.contains("description: "), "description missing: {name}");
+            assert!(text.contains(needle), "expected guidance missing: {needle}");
+            assert!(text.contains("中文") || text.contains("当用户"), "Chinese routing keywords missing");
+        }
+    }
+
+    #[test]
+    fn bundled_skills_are_materialised_under_the_config_skills_directory() {
+        let dir = std::env::temp_dir().join(format!("pi-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::projects::set_config_dir_override(Some(dir.clone()));
+        ensure_installed().unwrap();
+        let launch = launch(&Prefs::default());
+        let tasks = tasks_skill_dir();
+        let plugins = plugins_skill_dir();
+        assert!(tasks.join("SKILL.md").is_file());
+        assert!(plugins.join("SKILL.md").is_file());
+        assert!(launch.args.windows(2).any(|pair| pair[0] == "--skill" && pair[1] == tasks.to_string_lossy()));
+        assert!(launch.args.windows(2).any(|pair| pair[0] == "--skill" && pair[1] == plugins.to_string_lossy()));
+        assert!(tasks.starts_with(&dir) && plugins.starts_with(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::projects::set_config_dir_override(None);
     }
 
     #[test]

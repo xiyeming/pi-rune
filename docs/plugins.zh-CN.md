@@ -3,6 +3,7 @@
 > 状态：**M1 + 部分 M2 已实现**：清单解析与子进程 JSONL 运行时、声明式右侧面板、Palette 贡献、设置贡献行（switch/input/select，持久化到 `plugins-data/<id>/settings.json` 并推送 `settings.changed`）、插件快捷键贡献（接入设置→快捷键可录制/重置）、宿主对话框 `dialog.confirm/select/input/editor`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`notify`、`storage.*`、`open.*`、`prompt.send`，以及插件安装/替换/卸载、崩溃重试、日志和示例 Todo 插件 `examples/plugins/example.todo/`。文件查看器贡献 `contributes.fileViewers` 已实现（按扩展名匹配，打开文件时发 `file.open` 事件并渲染插件返回的 JSON UI，示例见 `examples/plugins/example.todo/`）。主题贡献 `contributes.themes`（按 token 覆盖调色板，出现在 Appearance 配色方案）与背景贡献 `contributes.backgrounds`（WGSL 文件，出现在背景下拉菜单）也已实现；同时转发 `agent.start`/`agent.settled`/`transcript.changed` 事件。尚未实现：内嵌 JS 运行时、消息/工具渲染钩子与签名更新。本文回答三个问题：**如何实现**、**能实现哪些能力**、**插件怎么写**。
 > 现有基础：pi 扩展（TypeScript，运行在 `pi` 进程内）已经可用；`pi-rune` 客户端已有命令面板、设置中心、右侧面板、终端、运行面板、文件查看器、自定义快捷键、通知等可挂载点。
 > **pi-rune 内置 pi 扩展：** `pi-rune-guard`（权限审批）与 `pi-rune-todos`（会话 Todo 列表 / `todowrite`）编译进桌面二进制，释放到 `~/.config/pi-rune/extensions/`，通过 `pi -e` 自动加载，用户无需单独安装。客户端插件仍为可选项，放在 `~/.config/pi-rune/plugins/`。
+> **内置技能：** `pi-rune-tasks`（运行面板 `.pi-rune/tasks.json` 自定义任务）与 `pi-rune-plugins`（客户端插件 / pi 扩展开发）同样编译进二进制，释放到 `~/.config/pi-rune/skills/<name>/SKILL.md`，通过 `--skill` 自动加载到每个 pi 子进程，可直接用 `/skill:pi-rune-tasks`、`/skill:pi-rune-plugins` 调用，也会按中英文描述自动路由。
 
 
 ## 1. 总体结论（推荐路线）

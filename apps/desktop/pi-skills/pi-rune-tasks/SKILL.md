@@ -1,0 +1,63 @@
+---
+name: pi-rune-tasks
+description: Create, edit, or explain custom tasks for the pi-rune desktop Run panel in .pi-rune/tasks.json (label, command, args, cwd, project and per-task env vars, variable expansion), and use existing .zed/tasks.json, .vscode/tasks.json, or Makefile targets when present. Use when the user asks to add a task, build/test/dev/run script, run configuration, or modify .pi-rune/tasks.json. 当用户要求创建或修改 pi-rune 运行面板的自定义任务、添加构建/测试/启动脚本、调整任务环境变量或编辑 .pi-rune/tasks.json 时使用。
+---
+
+# Creating pi-rune Run-panel tasks
+
+pi-rune's right-panel **Run** tab discovers tasks from four places in the project root:
+
+1. `.pi-rune/tasks.json` — the client-managed custom tasks (editable in the Run tab; **prefer this** for new tasks).
+2. `.zed/tasks.json`
+3. `.vscode/tasks.json` (JSONC comments/trailing commas accepted)
+4. `Makefile` targets (non-indented targets; `.PHONY`, patterns, and built-in specials skipped)
+
+## `.pi-rune/tasks.json` format
+
+```json
+{
+  "env": {
+    "SPRING_PROFILES_ACTIVE": "dev"
+  },
+  "tasks": [
+    {
+      "label": "Backend: run",
+      "command": "./mvnw",
+      "args": ["spring-boot:run"],
+      "cwd": "backend/depot-server",
+      "env": {
+        "DEBUG": "1"
+      }
+    },
+    {
+      "label": "Frontend: test",
+      "command": "npm",
+      "args": ["test"],
+      "cwd": "web",
+      "env": {}
+    }
+  ]
+}
+```
+
+Fields:
+
+- Top-level `env`: `object<string,string>`, applied to every custom task in this project.
+- `tasks`: array of objects. Each task:
+  - `label` (required, string): display name; task id is `custom:<label>`. Keep labels unique and stable.
+  - `command` (required, string): executable or shell command (e.g. `"cargo"`, `"npm"`, `"./gradlew"`, `"./mvnw"`).
+  - `args` (optional, string[]): arguments appended to the command.
+  - `cwd` (optional, string): working directory, relative to the project root or absolute; must exist.
+  - `env` (optional, object<string,string>): per-task variables; override the top-level `env`.
+- JSON is parsed with JSONC stripping, but write clean JSON with 2-space indentation.
+- `${workspaceFolder}`, `${workspaceRoot}`, `${workspaceFolderBasename}`, `${userHome}`, and `${env:NAME}` are expanded in `command`, `args`, `cwd`, and env values.
+- On macOS/Linux the client runs `sh -c "<command> <quoted args>"`; on Windows it runs `cmd /C ...`. Normal commands with arguments work directly; for shell pipelines use a shell explicitly (e.g. `command: "bash"`, `args: ["-c", "..."]`).
+- On Unix, if `./mvnw`/`./gradlew` is not executable, either run it via `command: "sh", args: ["-c", "./mvnw ..."]` or fix the executable bit. For cross-platform tasks prefer a wrapper already in the repo or a `sh`/`bash` task where appropriate.
+- Never put secrets or passwords in `.pi-rune/tasks.json`; it is a plain project file.
+
+## Workflow
+
+1. Inspect the project first (`pom.xml`/`build.gradle`/`package.json`/`Cargo.toml`/existing tasks) so commands match the project's real toolchain.
+2. Read any existing `.pi-rune/tasks.json` and **preserve** its other tasks and env entries; add or update only what the user asked for. Do not create duplicate tasks that already exist in `.zed/tasks.json`, `.vscode/tasks.json`, or the Makefile unless the user wants a custom override.
+3. Write `.pi-rune/tasks.json` (create `.pi-rune/` if needed) with valid JSON.
+4. Verify the JSON parses and referenced paths/tools exist. Tell the user to open/refresh the Run tab (right panel) and click the task; runs support parallel tasks, stop/restart, history output, and “open in terminal”.

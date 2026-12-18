@@ -1267,12 +1267,17 @@
   - `log_highlight` 仍保留 512 KiB / 12k token 上限，防止普通 `CodeEditor` 路径的自定义高亮 span 过多。
 - **验证**：新增 `log_highlight::huge_logs_are_bounded_for_parleys_style_budget` 与集成测试 `large_mixed_script_logs_open_in_the_virtualized_viewer_without_crashing`（6000 行中英日志断言使用虚拟化行视图、无 `input` 全量编辑器、有高亮色与只读 badge）；原生 Hyprland/XWayland 实测打开真实 `warn.log` 不再闪退、换行与行号对齐、高亮可见；完整 448 测试通过，clippy 0 告警。
 
+### 164. 内置两个技能：创建自定义任务与插件开发
+- **判断**：值得内置。pi 只有在系统提示里看到 skill 的 name/description 才会自动路由，用户手工写 `.pi-rune/tasks.json` 或 `plugin.json` 容易漏字段（权限、主题 token、JSONL 协议、`${workspaceFolder}` 变量等）。内置后模型能直接按正确格式生成或修改，也提供 `/skill:pi-rune-tasks`、`/skill:pi-rune-plugins` 显式入口。
+- **实现**：在 `apps/desktop/pi-skills/` 新增 `pi-rune-tasks/SKILL.md`（`.pi-rune/tasks.json` 结构、`env`/`tasks`/`label`/`command`/`args`/`cwd`、变量展开、shell 执行方式、Zed/VS Code/Makefile 来源与保留已有任务）和 `pi-rune-plugins/SKILL.md`（客户端插件 `plugin.json` 全部字段与校验规则、权限白名单、JSONL 协议、声明式 UI 节点、宿主 API、安装/启用/调试流程，以及 pi 扩展路线）；描述含中英文触发词。`guard.rs` 用 `include_str!` 编译进二进制，`ensure_installed` 原子写入 `~/.config/pi-rune/skills/<name>/SKILL.md`（内容未变不重写），`guard::launch` 给每个 pi 子进程追加 `--skill <dir>`。
+- **验证**：新增 `bundled_skills_are_valid_routable_agent_skills`、`bundled_skills_are_materialised_under_the_config_skills_directory`；用真实 `pi --mode rpc --skill ...` 查询 `get_commands` 确认返回 `skill:pi-rune-tasks` 与 `skill:pi-rune-plugins`；完整 450 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 448 个测试，上述守卫都在里面
+cargo test                      # 450 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

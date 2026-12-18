@@ -37,6 +37,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | **插件（M1/M2）** | 客户端插件放在 `~/.config/pi-rune/plugins/<id>/`：`plugin.json` 清单 + JSONL 子进程；支持声明式 JSON UI 树渲染的右侧栏页签、命令面板项、设置贡献行、可录制快捷键、文件查看器、主题与 WGSL 背景；宿主 API 包括 `notify`、`dialog.*`、`storage.*`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`open.*`、`prompt.send`；扩展页支持安装/替换/卸载与状态、权限、重启、日志；详见 [docs/plugins.zh-CN.md](docs/plugins.zh-CN.md) 与 `examples/plugins/example.todo/` |
 | **MCP / 扩展 / 技能** | 「扩展」页读取全局与项目配置（项目优先），含 **Codemode** 分区（开关 / defaultTools、on/only 模式、内联工具声明预算），支持搜索、来源筛选、带计数的可折叠分区、长描述展开，展示来源/已发现工具/使用次数/路径缺失/覆盖全局警告并遮罩敏感参数；可表单增删改 MCP 服务器（Fetch/Playwright/Filesystem 模板、全局/项目作用域、参数与环境变量），添加或移除扩展/技能路径，每行操作菜单（编辑、复制命令/名称/路径/工具、显示或打开配置、移除），带确认的全部启用/禁用，`/reload` 刷新，复制 MCP 配置到其他项目或全局，以及 JSON 快照导入/导出 |
 | **提示词文件** | 直接编辑全局 `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` 与项目 `.pi/` 同名文件，原子写入并热重载 |
+| **内置技能** | 两个内置 Agent Skill 编译进客户端，释放到 `~/.config/pi-rune/skills/`，通过 `--skill` 自动加载到每个 pi 子进程：**pi-rune-tasks**（创建/修改 `.pi-rune/tasks.json` 运行面板自定义任务、环境变量、变量展开，兼容 Zed/VS Code/Makefile 任务源）与 **pi-rune-plugins**（开发/调试 pi-rune 客户端插件——清单、JSONL 协议、声明式 UI、主题/背景/文件查看器/权限——以及 pi 扩展）；可用 `/skill:pi-rune-tasks`、`/skill:pi-rune-plugins` 或由模型按中英文描述自动选用 |
 | **安全** | 内置 `pi-rune-guard` pi 扩展（编译进客户端，释放到 `~/.config/pi-rune/extensions/`，与内置 `pi-rune-todos` 一起通过 `-e` 加载），智能/严格模式下在高风险 shell 命令、工作区外或敏感文件访问与高风险 MCP 工具前询问；可选系统沙箱运行 pi 子进程（Linux 用 bubblewrap、macOS 用 Seatbelt sandbox-exec、Windows 用 AppContainer：系统文件只读、仅工作区与 `~/.pi` 可写、临时目录私有、屏蔽凭据目录、联网开关）；客户端插件在文件、网络、剪贴板和外部打开前运行时询问，并按版本记住总是允许的授权 —— 设置 → 安全 |
 | **更新检查** | 启动时以及之后每 24 小时检查 `xiyeming/pi-rune` GitHub Releases；发现新版本时弹出应用内通知并带「打开发布页」，设置 → 关于显示状态与「立即检查」 |
 
@@ -103,7 +104,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 ## 测试
 
 ```sh
-cargo test                       # 448 个测试：协议分帧、进程监护、reducer、布局几何
+cargo test                       # 450 个测试：协议分帧、进程监护、reducer、布局几何
 cargo clippy --all-targets       # 0 warning
 ```
 
@@ -118,6 +119,7 @@ crates/pi-adapter     持久化的 pi 消息 -> opencode-kit 模型（历史页�
 crates/pi-sandbox-win Windows AppContainer 辅助模式（FFI 与 workspace forbid-unsafe 隔离）
 apps/desktop          Rune 窗口：状态、reducer、视图、对话框、命令面板、设置、背景、面板
 apps/desktop/pi-extensions  内置 pi 扩展（pi-rune-guard、pi-rune-todos，通过 -e 加载）
+apps/desktop/pi-skills      内置 Agent Skill（pi-rune-tasks、pi-rune-plugins，通过 --skill 加载）
 examples/plugins      示例 JSONL 客户端插件（Todo demo）
 scripts/              截图与 RPM 打包辅助脚本
 test/fixtures         一个可选的 pi 扩展，用来走通 UI 各条路径
