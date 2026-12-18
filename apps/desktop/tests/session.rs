@@ -953,6 +953,61 @@ fn a_permission_request_renders_as_a_structured_card_with_capped_command() {
 }
 
 #[test]
+fn multi_selected_tag_filters_require_all_tags_to_match() {
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Run;
+    let cwd = "/home/u/src/pi-rune";
+    state.cwd = Some(cwd.into());
+    state.tasks.loaded_cwd = Some(cwd.into());
+    let task = |label: &str, tags: &[&str]| pi_client_desktop::tasks::Task {
+        id: format!("zed:{label}"),
+        label: label.into(),
+        command: "true".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: Default::default(),
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        source: pi_client_desktop::tasks::TaskSource::Zed,
+    };
+    state.tasks.all = vec![
+        task("alpha", &["backend", "api"]),
+        task("beta", &["backend"]),
+        task("gamma", &["api", "frontend"]),
+        task("delta", &["backend", "api", "ci"]),
+    ];
+    state.tasks.custom.tags = vec!["api".into(), "backend".into(), "ci".into(), "frontend".into()];
+    let mut rt = runtime(state);
+    // Known tags sorted: api(0), backend(1), ci(2), frontend(3).
+    assert!(rt.presented("tasks-tag-filters").is_some());
+    rt.click("tasks-filter-tag-1"); // backend
+    for f in 0..6 {
+        rt.frame(f as f64 * 0.05);
+    }
+    let backend_only = texts(&rt);
+    assert!(backend_only.contains("alpha") && backend_only.contains("beta") && backend_only.contains("delta"), "{backend_only}");
+    assert!(!backend_only.contains("gamma"), "gamma has no backend tag: {backend_only}");
+    // Add api as a second selected tag: AND semantics → only alpha (backend+api) and delta (backend+api+ci).
+    rt.click("tasks-filter-tag-0"); // api
+    for f in 6..16 {
+        rt.frame(f as f64 * 0.05);
+    }
+    let both = texts(&rt);
+    assert!(both.contains("alpha") && both.contains("delta"), "{both}");
+    assert!(!both.contains("beta"), "beta lacks api: {both}");
+    assert!(!both.contains("gamma"), "gamma lacks backend: {both}");
+    assert!(rt.presented("tasks-filter-tags-clear").is_some());
+    rt.click("tasks-filter-tags-clear");
+    for f in 16..24 {
+        rt.frame(f as f64 * 0.05);
+    }
+    let all = texts(&rt);
+    assert!(all.contains("alpha") && all.contains("beta") && all.contains("gamma") && all.contains("delta"), "{all}");
+}
+
+#[test]
 fn task_editor_with_many_env_vars_and_tags_stays_inside_its_card_and_window() {
     let mut state = project_state();
     state.identity_loaded = true;
@@ -1049,6 +1104,87 @@ fn task_tags_are_shown_and_filter_the_run_panel() {
 }
 
 #[test]
+fn run_panel_refreshes_external_tasks_and_delete_all_confirms_them() {
+    let scratch = std::env::temp_dir().join(format!("pi-task-reload-del-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(scratch.join(".zed")).unwrap();
+    std::fs::create_dir_all(scratch.join(".vscode")).unwrap();
+    let zed_write = |labels: &[(&str, &[&str])]| {
+        let tasks: Vec<serde_json::Value> = labels
+            .iter()
+            .map(|(label, tags)| {
+                json!({
+                    "label": label,
+                    "command": "true",
+                    "tags": tags,
+                })
+            })
+            .collect();
+        std::fs::write(scratch.join(".zed/tasks.json"), serde_json::to_string_pretty(&tasks).unwrap()).unwrap();
+    };
+    zed_write(&[("alpha", &["dev"]), ("beta", &["dev"])]);
+    std::fs::write(
+        scratch.join(".vscode/tasks.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": "2.0.0",
+            "tasks": [
+                {"label": "gamma", "command": "true", "tags": ["dev"]},
+                {"label": "zeta", "command": "true", "tags": ["other"]}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Run;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.tasks.loaded_cwd = state.cwd.clone();
+    pi_client_desktop::tasks_ui::reload(&mut state);
+    let mut rt = runtime(state);
+    assert!(texts(&rt).contains("alpha"));
+    assert!(!texts(&rt).contains("delta"));
+
+    // An external edit to .zed/tasks.json appears after clicking the Run panel's refresh button.
+    zed_write(&[("alpha", &["dev"]), ("beta", &["dev"]), ("delta", &["dev"])]);
+    rt.click("tasks-reload");
+    rt.frame(0.0);
+    assert!(texts(&rt).contains("delta"), "refresh button must reload external task files");
+    assert!(texts(&rt).contains("gamma"), "vscode tasks loaded too");
+
+    // Filter by tag `dev`: alpha, beta, delta (Zed) + gamma (VS Code) are all deletable, and
+    // Delete all must ask for confirmation even though none of them are custom tasks.
+    // Click alpha's `#dev` chip to filter by that tag.
+    rt.click("task-tag-0-0");
+    for f in 0..8 {
+        rt.frame(f as f64 * 0.05);
+    }
+    let shown = texts(&rt);
+    assert!(shown.contains("alpha") && shown.contains("gamma") && !shown.contains("zeta"), "{shown}");
+    rt.click("tasks-delete-all");
+    rt.frame(0.0);
+    assert!(rt.presented("confirm-ok").is_some(), "delete-all must show a confirmation card");
+    assert!(rt.presented("confirm").is_some());
+    rt.click("confirm-ok");
+    rt.frame(0.0);
+
+    let zed_left: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(scratch.join(".zed/tasks.json")).unwrap()).unwrap();
+    assert_eq!(zed_left.as_array().map(Vec::len), Some(0), "Zed entries deleted: {zed_left}");
+    let vscode_left: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(scratch.join(".vscode/tasks.json")).unwrap()).unwrap();
+    assert_eq!(
+        vscode_left["tasks"].as_array().map(Vec::len),
+        Some(1),
+        "only non-matching VS Code task remains: {vscode_left}"
+    );
+    assert_eq!(vscode_left["tasks"][0]["label"], "zeta");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
 fn filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed() {
     let scratch = std::env::temp_dir().join(format!("pi-task-bulk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
@@ -1094,7 +1230,7 @@ fn filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed() {
     external.tags = vec!["backend".into()];
     external.source = pi_client_desktop::tasks::TaskSource::Zed;
     state.tasks.all = vec![root.tasks[0].clone(), root.tasks[1].clone(), external];
-    state.tasks.tag_filter = Some("backend".into());
+    state.tasks.tag_filters = vec!["backend".into()];
     let mut rt = runtime(state);
     assert!(rt.presented("tasks-bulk-actions").is_some(), "bulk actions bar");
     assert!(rt.presented("tasks-run-all").is_some());

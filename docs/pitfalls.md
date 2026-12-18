@@ -1302,12 +1302,21 @@
 - **修复**：移除 `tasks-manage-tags` 的 `#` 按钮；标签下拉现在始终显示（即使没有标签也能打开「标签管理…」），标签管理统一从下拉进入。
 - **验证**：`filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed` 断言 `tasks-manage-tags` 不再出现、`tasks-tag-select` 存在并可通过标签管理弹窗增删标签；完整测试通过，clippy 0 告警。
 
+### 169. 多选标签筛选（AND）与外部任务删除/确认/刷新
+- **需求**：筛选标签可多选，多选必须同时满足才命中；同时反馈刷新无效、筛选结果全部删除无效且无确认提示。
+- **原因**：此前筛选只有单个 `Option<String>`；浏览/编辑外部任务时标签写在 `.zed/tasks.json` / `.vscode/tasks.json` 的 `tags`，而 `request_delete_filtered` 只收集 `TaskSource::Custom`，用户筛选结果全是外部任务时得到空列表——直接提示无任务可删、既不弹确认也不删除。
+- **修复**：
+  - `TasksState.tag_filters: Vec<String>`，`filtered_tasks` 对每个筛选标签执行 `all(...)`（AND）；任务卡标签 chip、下拉菜单与新增的 `tasks-tag-filters` 多选 pill 行都通过 `toggle_tag_filter` 切换，`tasks-filter-tags-clear` 一键清空；`reload` 自动丢弃已不存在的筛选标签。
+  - `request_delete_filtered` 收集 Custom / Zed / VS Code 任务并始终先弹 `ConfirmAction::DeleteTasks` 确认；`tasks::delete_external_tasks` 删除 `.zed/tasks.json`（数组或 tasks 对象）与 `.vscode/tasks.json` 中对应 label 并原子写回，自定义任务仍从 `.pi-rune/tasks.json` 删除；Makefile 目标不修改并从确认范围排除。确认框文案明确说明各类文件的处理方式。
+  - 刷新按钮 `tasks-reload` 调用 `reload()` 重读 `.zed/.vscode/.pi-rune/Makefile` 全部任务源与 tags；新增 `tasks::delete_external_tasks` 单测与真实临时文件刷新/确认/删除集成测试。失败的无确认场景由 `confirm-ok`/`confirm` 断言覆盖。
+- **验证**：`external_json_tasks_support_removal_by_label`、`run_panel_refreshes_external_tasks_and_delete_all_confirms_them`、`multi_selected_tag_filters_require_all_tags_to_match`、`filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed`；完整 459 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 456 个测试，上述守卫都在里面
+cargo test                      # 459 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

@@ -353,6 +353,44 @@ pub fn load_all(root: &Path) -> (Vec<Task>, CustomTasks) {
     (all, custom)
 }
 
+/// Removes JSON tasks with the given labels from `.zed/tasks.json` or `.vscode/tasks.json`.
+/// Returns the number of entries removed; missing files are a no-op.
+pub fn delete_external_tasks(root: &Path, source: TaskSource, labels: &[String]) -> Result<usize, String> {
+    let rel = match source {
+        TaskSource::Zed => ".zed/tasks.json",
+        TaskSource::VsCode => ".vscode/tasks.json",
+        _ => return Ok(0),
+    };
+    if labels.is_empty() {
+        return Ok(0);
+    }
+    let path = root.join(rel);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Ok(0);
+    };
+    let mut json: serde_json::Value = serde_json::from_str(&strip_jsonc(&raw)).map_err(|e| e.to_string())?;
+    let list = if source == TaskSource::Zed {
+        if json.is_array() { json.as_array_mut() } else { json.get_mut("tasks").and_then(serde_json::Value::as_array_mut) }
+    } else {
+        json.get_mut("tasks").and_then(serde_json::Value::as_array_mut)
+    }
+    .ok_or("tasks array not found")?;
+    let before = list.len();
+    list.retain(|item| {
+        !item
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|label| labels.iter().any(|wanted| wanted == label))
+    });
+    let removed = before.saturating_sub(list.len());
+    if removed > 0 {
+        let tmp = path.with_extension("json.tmp");
+        let out = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, out).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string())?;
+    }
+    Ok(removed)
+}
+
 /// Updates a Zed or VS Code task in its `tasks.json` (matched by its original label).
 pub fn update_external_task(root: &Path, source: TaskSource, original_label: &str, task: &Task) -> Result<(), String> {
     let rel = match source {
@@ -463,6 +501,31 @@ pub fn env_to_lines(env: &BTreeMap<String, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_json_tasks_support_removal_by_label() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-ext-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".zed")).unwrap();
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        std::fs::write(
+            dir.join(".zed/tasks.json"),
+            r#"[{"label":"keep","command":"a","tags":["dev"]},{"label":"drop","command":"b","tags":["build"]}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".vscode/tasks.json"),
+            r#"{"version":"2.0.0","tasks":[{"label":"keep","command":"a"},{"label":"drop","command":"b"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(delete_external_tasks(&dir, TaskSource::Zed, &["drop".into()]).unwrap(), 1);
+        assert_eq!(delete_external_tasks(&dir, TaskSource::VsCode, &["drop".into()]).unwrap(), 1);
+        let zed = load_zed(&dir);
+        assert_eq!(zed.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), vec!["keep"]);
+        let vscode = load_vscode(&dir);
+        assert_eq!(vscode.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), vec!["keep"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn custom_tasks_round_trip_multiple_tags_and_normalise_input() {

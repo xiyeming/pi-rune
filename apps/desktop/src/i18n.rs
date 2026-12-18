@@ -1234,6 +1234,10 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Large file — read-only preview", "大文件只读预览"),
     ("All tags", "全部标签"),
     ("Filter by tag", "按标签筛选"),
+    ("Filter by tags", "按标签筛选（可多选）"),
+    ("Clear tag filters", "清除标签筛选"),
+    ("Clear tags", "清除标签"),
+    ("Toggle tag filter", "切换标签筛选（多选需同时满足）"),
     ("Tags (comma separated)", "标签（逗号分隔）"),
     ("Manage tags", "标签管理"),
     ("Manage tags…", "标签管理…"),
@@ -1257,8 +1261,9 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Started tasks", "已启动任务"),
     ("No tasks started", "没有启动任务"),
     ("every matching task is already running", "筛选出的任务已全部在运行"),
-    ("No custom tasks to delete", "没有可删除的自定义任务"),
-    ("external Makefile / Zed / VS Code tasks stay untouched", "Makefile / Zed / VS Code 外部任务保持不变"),
+    ("No deletable tasks in the filtered result", "筛选结果中没有可删除的任务"),
+    ("Makefile targets are edited in the Makefile directly", "Makefile 目标请直接编辑 Makefile"),
+    ("Custom tasks are removed from .pi-rune/tasks.json; Zed / VS Code tasks are removed from their tasks.json. Makefile targets stay untouched.", "自定义任务将从 .pi-rune/tasks.json 移除；Zed / VS Code 任务将从各自的 tasks.json 移除；Makefile 目标保持不变。"),
     ("the window was minimized to the taskbar instead", "窗口已改为最小化到任务栏"),
 ];
 

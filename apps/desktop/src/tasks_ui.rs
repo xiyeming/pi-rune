@@ -33,8 +33,8 @@ pub struct TasksState {
     /// Whether the active-runs strip shows its rows (header can fold it to one line).
     pub runs_collapsed: bool,
     pub source_filter: Option<tasks::TaskSource>,
-    /// Selected tag filter (case-insensitive tag name), or all tasks when `None`.
-    pub tag_filter: Option<String>,
+    /// Selected tag filters (case-insensitive, AND semantics: a task must carry every selected tag).
+    pub tag_filters: Vec<String>,
     pub sort_by_source: bool,
     /// Tag-manager modal (preset tag library) and its new-tag input.
     pub tag_editor: bool,
@@ -159,11 +159,40 @@ pub fn reload(state: &mut State) {
         state.tasks.all = all;
         state.tasks.custom = custom;
     }
-    if let Some(selected) = state.tasks.tag_filter.clone()
-        && !state.tasks.all.iter().any(|t| t.tags.iter().any(|tag| tag.eq_ignore_ascii_case(&selected)))
+    let all_tags: Vec<String> = state.tasks.all.iter().flat_map(|t| t.tags.clone()).collect();
+    state
+        .tasks
+        .tag_filters
+        .retain(|selected| all_tags.iter().any(|tag| tag.eq_ignore_ascii_case(selected)));
+}
+
+/// Whether `tag` is one of the active tag filters.
+pub fn tag_filter_selected(state: &State, tag: &str) -> bool {
+    state
+        .tasks
+        .tag_filters
+        .iter()
+        .any(|selected| selected.eq_ignore_ascii_case(tag))
+}
+
+/// Adds/removes a tag from the active multi-select filter (AND semantics).
+pub fn toggle_tag_filter(state: &mut State, tag: &str) {
+    if let Some(at) = state
+        .tasks
+        .tag_filters
+        .iter()
+        .position(|selected| selected.eq_ignore_ascii_case(tag))
     {
-        state.tasks.tag_filter = None;
+        state.tasks.tag_filters.remove(at);
+    } else {
+        state.tasks.tag_filters.push(tag.to_owned());
     }
+    state.touch_chrome();
+}
+
+pub fn clear_tag_filters(state: &mut State) {
+    state.tasks.tag_filters.clear();
+    state.touch_chrome();
 }
 
 /// All known tags for the project: preset library plus tags carried by any task, sorted
@@ -195,9 +224,10 @@ pub fn filtered_tasks(state: &State) -> Vec<Task> {
         .iter()
         .filter(|t| ts.source_filter.is_none_or(|src| t.source == src))
         .filter(|t| {
-            ts.tag_filter
-                .as_deref()
-                .is_none_or(|tag| t.tags.iter().any(|candidate| candidate.eq_ignore_ascii_case(tag)))
+            // Multi-select tags are AND: the task must contain every selected tag.
+            ts.tag_filters
+                .iter()
+                .all(|tag| t.tags.iter().any(|candidate| candidate.eq_ignore_ascii_case(tag)))
         })
         .filter(|t| {
             query.is_empty()
@@ -241,22 +271,24 @@ pub fn run_all_filtered(state: &mut State) {
     state.touch_chrome();
 }
 
-/// Asks before deleting the custom tasks in the current filtered result.
+/// Asks before deleting the current filtered result. Custom tasks are removed from
+/// `.pi-rune/tasks.json`, Zed/VS Code tasks from their own `tasks.json`; Makefile targets are
+/// derived from the Makefile and stay untouched.
 pub fn request_delete_filtered(state: &mut State) {
     let labels: Vec<String> = filtered_tasks(state)
         .into_iter()
-        .filter(|t| t.source == tasks::TaskSource::Custom)
+        .filter(|t| matches!(t.source, tasks::TaskSource::Custom | tasks::TaskSource::Zed | tasks::TaskSource::VsCode))
         .map(|t| t.label)
         .collect();
     if labels.is_empty() {
-        state.note_said("No custom tasks to delete", "external Makefile / Zed / VS Code tasks stay untouched");
+        state.note_said("No deletable tasks in the filtered result", "Makefile targets are edited in the Makefile directly");
         return;
     }
     state.confirm = Some(crate::state::Confirm {
         title: "Delete filtered tasks?".to_owned(),
         subject: format!("{} {}", labels.len(), crate::i18n::t("tasks")),
         detail: String::new(),
-        note: "The custom task definitions are removed from .pi-rune/tasks.json.".to_owned(),
+        note: "Custom tasks are removed from .pi-rune/tasks.json; Zed / VS Code tasks are removed from their tasks.json. Makefile targets stay untouched.".to_owned(),
         ok: "Delete all".to_owned(),
         danger: true,
         action: crate::state::ConfirmAction::DeleteTasks(labels),
@@ -265,6 +297,17 @@ pub fn request_delete_filtered(state: &mut State) {
 }
 
 pub fn delete_many(state: &mut State, labels: &[String]) {
+    if labels.is_empty() {
+        return;
+    }
+    let root = state.cwd.as_deref().map(std::path::PathBuf::from);
+    if let Some(root) = root.as_deref() {
+        for source in [tasks::TaskSource::Zed, tasks::TaskSource::VsCode] {
+            if let Err(err) = tasks::delete_external_tasks(root, source, labels) {
+                state.note_fault(format!("could not update tasks.json: {err}"), None);
+            }
+        }
+    }
     state.custom_tasks_mut().tasks.retain(|t| !labels.iter().any(|label| label == &t.label));
     persist_custom(state);
     state.touch_chrome();
@@ -295,14 +338,10 @@ fn remove_tag_everywhere(state: &mut State, tag: &str) {
     for task in &mut state.tasks.custom.tasks {
         task.tags.retain(|existing| !existing.eq_ignore_ascii_case(tag));
     }
-    if state
+    state
         .tasks
-        .tag_filter
-        .as_deref()
-        .is_some_and(|current| current.eq_ignore_ascii_case(tag))
-    {
-        state.tasks.tag_filter = None;
-    }
+        .tag_filters
+        .retain(|current| !current.eq_ignore_ascii_case(tag));
     persist_custom_quiet(state);
 }
 
@@ -1204,22 +1243,14 @@ pub fn panel(state: &State, p: &Pal) -> El {
             .child(text(current_label).font(UI).color(p.text))
             .child(text("▾").font(LABEL).color(p.faint)),
     );
-    // Tag filter: one selected tag (or all), populated from every task's tags.
-    let mut available_tags: Vec<String> = Vec::new();
-    for task in &ts.all {
-        for tag in &task.tags {
-            if !available_tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
-                available_tags.push(tag.clone());
-            }
-        }
-    }
-    available_tags.sort_by_key(|tag| tag.to_lowercase());
+    // Tag filters: multi-select, AND semantics. The dropdown shows a compact summary; the row
+    // below exposes every tag as a toggle pill for one-click multi-selection.
     {
-        let tag_label = ts
-            .tag_filter
-            .as_deref()
-            .map(|tag| format!("#{tag}"))
-            .unwrap_or_else(|| crate::i18n::t("All tags"));
+        let tag_label = match ts.tag_filters.as_slice() {
+            [] => crate::i18n::t("All tags"),
+            [one] => format!("#{one}"),
+            [first, rest @ ..] => format!("#{first} +{}", rest.len()),
+        };
         chips = chips.child(
             row()
                 .key("tasks-tag-select")
@@ -1232,27 +1263,14 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .hover(p.hover.alpha(0.6))
                 .hit()
                 .on_press(move |s: &mut State, tx: &mut Tx| {
-                    let mut menu = opencode_ui::popup::Menu::new(crate::i18n::t("Filter by tag"));
-                    let all = crate::i18n::t("All tags");
+                    let mut menu = opencode_ui::popup::Menu::new(crate::i18n::t("Filter by tags"));
+                    let clear = crate::i18n::t("Clear tag filters");
                     menu = menu.item(
-                        opencode_ui::popup::Item::new("__all__", all)
-                            .checked(s.tasks.tag_filter.is_none()),
+                        opencode_ui::popup::Item::new("__all__", clear)
+                            .checked(s.tasks.tag_filters.is_empty()),
                     );
-                    let mut tags: Vec<String> = Vec::new();
-                    for task in &s.tasks.all {
-                        for tag in &task.tags {
-                            if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
-                                tags.push(tag.clone());
-                            }
-                        }
-                    }
-                    tags.sort_by_key(|tag| tag.to_lowercase());
-                    for tag in tags {
-                        let checked = s
-                            .tasks
-                            .tag_filter
-                            .as_deref()
-                            .is_some_and(|current| current.eq_ignore_ascii_case(&tag));
+                    for tag in known_tags(s) {
+                        let checked = tag_filter_selected(s, &tag);
                         menu = menu.item(
                             opencode_ui::popup::Item::new(tag.clone(), format!("#{tag}")).checked(checked),
                         );
@@ -1266,17 +1284,14 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         menu,
                         opencode_ui::popup::PopupAnchor::Key("tasks-tag-select".into()),
                         tx,
-                        |s, picked, _tx| {
-                            if picked == Some("__manage__") {
+                        |s, picked, _tx| match picked {
+                            Some("__manage__") => {
                                 s.tasks.tag_editor = true;
                                 s.tasks.tag_new = TextEdit::default();
-                            } else {
-                                s.tasks.tag_filter = match picked {
-                                    Some("__all__") | None => None,
-                                    Some(tag) => Some(tag.to_owned()),
-                                };
+                                s.touch_chrome();
                             }
-                            s.touch_chrome();
+                            Some("__all__") | None => clear_tag_filters(s),
+                            Some(tag) => toggle_tag_filter(s, tag),
                         },
                     );
                 })
@@ -1365,6 +1380,53 @@ pub fn panel(state: &State, p: &Pal) -> El {
     if ts.all.is_empty() {
         list = list.child(text(crate::i18n::t("No tasks found. Add one with +, or define Makefile / .vscode / .zed tasks.")).font(UI).color(p.muted).wrap().padding(8.0));
     }
+    // Toggle pills for every known tag: multiple can be active at once (AND).
+    let tag_filter_bar = (!known_tags(state).is_empty()).then(|| {
+        let known = known_tags(state);
+        let mut row_el = row().key("tasks-tag-filters").w_full().px(12.0).pb(6.0).gap(4.0).flex_wrap();
+        for (ti, tag) in known.iter().enumerate() {
+            let selected = tag_filter_selected(state, tag);
+            let tag_for_click = tag.clone();
+            row_el = row_el.child(
+                row()
+                    .key(format!("tasks-filter-tag-{ti}"))
+                    .role("button")
+                    .label(format!("#{tag}"))
+                    .help(crate::i18n::t("Toggle tag filter"))
+                    .h(20.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(10.0)
+                    .fill(if selected { p.accent.alpha(0.16) } else { p.layer2.alpha(0.45) })
+                    .border(0.5, if selected { p.accent.alpha(0.45) } else { p.border })
+                    .hover(p.hover.alpha(0.5))
+                    .hit()
+                    .on_press(move |s: &mut State| toggle_tag_filter(s, &tag_for_click))
+                    .child(text(format!("#{tag}")).font(LABEL).color(if selected { p.accent } else { p.muted })),
+            );
+        }
+        if !state.tasks.tag_filters.is_empty() {
+            row_el = row_el.child(
+                row()
+                    .key("tasks-filter-tags-clear")
+                    .role("button")
+                    .label(crate::i18n::t("Clear tags"))
+                    .help(crate::i18n::t("Clear tag filters"))
+                    .h(20.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(10.0)
+                    .fill(p.layer2.alpha(0.45))
+                    .border(0.5, p.border)
+                    .hover(p.hover.alpha(0.5))
+                    .hit()
+                    .on_press(|s: &mut State| clear_tag_filters(s))
+                    .child(text(format!("× {}", crate::i18n::t("Clear tags"))).font(LABEL).color(p.muted)),
+            );
+        }
+        row_el
+    });
+
     let visible = filtered_tasks(state);
     for (idx, task) in visible.iter().enumerate() {
         let badge_color = match task.source {
@@ -1450,10 +1512,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 .gap(4.0)
                 .flex_wrap();
             for (tag_idx, tag) in task.tags.iter().take(8).enumerate() {
-                let selected = ts
-                    .tag_filter
-                    .as_deref()
-                    .is_some_and(|current| current.eq_ignore_ascii_case(tag));
+                let selected = tag_filter_selected(state, tag);
                 let tag_for_click = tag.clone();
                 let tag_color = if selected { p.accent } else { p.muted };
                 tags_row = tags_row.child(
@@ -1470,15 +1529,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .border(0.5, if selected { p.accent.alpha(0.45) } else { p.border })
                         .hover(p.hover.alpha(0.55))
                         .hit()
-                        .on_press(move |s: &mut State| {
-                            let same = s
-                                .tasks
-                                .tag_filter
-                                .as_deref()
-                                .is_some_and(|current| current.eq_ignore_ascii_case(&tag_for_click));
-                            s.tasks.tag_filter = if same { None } else { Some(tag_for_click.clone()) };
-                            s.touch_chrome();
-                        })
+                        .on_press(move |s: &mut State| toggle_tag_filter(s, &tag_for_click))
                         .child(text(format!("#{tag}")).font(LABEL).color(tag_color)),
                 );
             }
@@ -1660,6 +1711,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .min_h(0.0)
         .child(filter_bar)
         .child(chips)
+        .children(tag_filter_bar)
         .children(bulk_bar)
         .children((!ts.runs.is_empty()).then(|| active_runs_strip(state, p)))
         .child(
