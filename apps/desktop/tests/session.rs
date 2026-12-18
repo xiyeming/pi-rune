@@ -953,6 +953,52 @@ fn a_permission_request_renders_as_a_structured_card_with_capped_command() {
 }
 
 #[test]
+fn task_editor_with_many_env_vars_and_tags_stays_inside_its_card_and_window() {
+    let mut state = project_state();
+    state.identity_loaded = true;
+    let tags: Vec<String> = (0..18).map(|i| format!("long-preset-tag-{i}")).collect();
+    state.tasks.custom.tags = tags.clone();
+    state.tasks.editor = Some(pi_client_desktop::tasks_ui::TaskEditor {
+        editing_label: None,
+        source: pi_client_desktop::tasks::TaskSource::Custom,
+        label: rune::TextEdit::new("depot-server: bootRun"),
+        command: rune::TextEdit::new("sh"),
+        args: rune::TextEdit::new("-c ./mvnw spring-boot:run"),
+        cwd: rune::TextEdit::new("backend"),
+        tags: rune::TextEdit::new("long-preset-tag-0, long-preset-tag-1"),
+        env_rows: (0..20)
+            .map(|i| pi_client_desktop::tasks_ui::EnvRow {
+                key: rune::TextEdit::new(format!("ENV_KEY_{i}")),
+                value: rune::TextEdit::new(format!("value-{i}")),
+            })
+            .collect(),
+        error: None,
+    });
+    let mut rt = runtime_at(state, (700.0, 560.0));
+    rt.frame(0.0);
+    let (card, _) = rt.presented("task-editor-card").expect("task editor card");
+    let (save, _) = rt.presented("task-editor-save").expect("save button");
+    let (cancel, _) = rt.presented("task-editor-cancel").expect("cancel button");
+    assert!(card[0] >= -0.5 && card[1] >= -0.5, "card starts outside window: {card:?}");
+    assert!(card[0] + card[2] <= 700.5, "card exceeds window width: {card:?}");
+    assert!(card[1] + card[3] <= 560.5, "card exceeds window height: {card:?}");
+    assert!(save[0] >= card[0] && save[0] + save[2] <= card[0] + card[2], "save inside card: {save:?} {card:?}");
+    assert!(save[1] + save[3] <= card[1] + card[3] + 0.5, "save clipped below card: {save:?} {card:?}");
+    assert!(cancel[1] + cancel[3] <= card[1] + card[3] + 0.5);
+    assert!(rt.presented("task-editor-scroll").is_some(), "fields scroll inside the card");
+    // Every preset chip wraps within the modal width; none crosses the card's side borders.
+    let elements = rt.elements();
+    let mut chip_rows = std::collections::BTreeSet::new();
+    for el in elements.iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("task-tags-preset-"))) {
+        let [x, y, w, _] = el.rect;
+        assert!(x >= card[0] - 0.5, "chip left of card: {:?} {card:?} {:?}", el.key, el.rect);
+        assert!(x + w <= card[0] + card[2] + 0.5, "chip past card right: {:?} {card:?} {:?}", el.key, el.rect);
+        chip_rows.insert((y * 10.0).round() as i32);
+    }
+    assert!(chip_rows.len() >= 2, "18 preset tags should wrap onto multiple rows: {chip_rows:?}");
+}
+
+#[test]
 fn task_tags_are_shown_and_filter_the_run_panel() {
     let mut state = project_state();
     state.identity_loaded = true;

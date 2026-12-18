@@ -1289,12 +1289,20 @@
   - 筛选结果栏新增批量操作：`tasks-run-all`（`run_all_filtered` 启动当前文本/来源/标签筛选后的全部任务，跳过已在运行的任务）与 `tasks-delete-all`（`request_delete_filtered` 弹出确认，`ConfirmAction::DeleteTasks` → `delete_many` 删除匹配的自定义任务；Makefile/Zed/VS Code 外部任务不改动）。
 - **验证**：`custom_tasks_round_trip_multiple_tags_and_normalise_input`、`tag_library_add_delete_and_per_task_removal_persist`、`task_tags_are_shown_and_filter_the_run_panel`、`filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed`；完整 455 测试通过，clippy 0 告警。
 
+### 167. 任务编辑弹窗超出边框 / 标签溢出
+- **现象**：任务编辑弹窗环境变量较多时内容超出卡片底部边框，保存/取消被裁切；标签较多时横向溢出卡片。
+- **原因**：`TaskEditor` 使用 `DialogSize::Large + Fit::Content`，卡片只有 `max_h` 但内部表单列没有滚动容器，子项按自然高度直接画出卡片外；预设/任务标签 chip 用普通 `row()`（不换行）。同时卡片硬编码 `w(640)` / 环境/标签管理 `w(560)` 在窄窗口有溢出风险。
+- **修复**：
+  - 任务编辑弹窗拆成固定标题 + `task-editor-scroll`（`max_h = modal_h - 150`，内部滚动）+ 固定 footer（取消/保存，`task-editor-cancel`/`task-editor-save`），卡片用 `max_h(modal_h).clip_rounded(12)` 且去掉硬编码宽度；环境变量弹窗也加 `task-env-scroll`，标签管理/环境弹窗移除固定宽度并限制最大高度。
+  - 标签 chip 改为圆角 pill：任务卡标签行、编辑弹窗预设标签行和已选任务标签行全部加 `flex_wrap()`，超出自动换行；样式统一为 22/20 高、圆角 11/10、细边框与强调态填充，已选标签用 `#tag ×` 双文本。
+- **验证**：新增 `task_editor_with_many_env_vars_and_tags_stays_inside_its_card_and_window`（700×560 窗口、20 个环境变量、18 个长标签：断言卡片在窗口内、保存/取消在卡片底边以内、字段滚动区存在、所有标签 chip 不越过卡片左右边框且换到多行）；完整 456 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 455 个测试，上述守卫都在里面
+cargo test                      # 456 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

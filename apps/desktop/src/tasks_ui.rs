@@ -1463,7 +1463,12 @@ pub fn panel(state: &State, p: &Pal) -> El {
         );
         // Tag chips: click one to filter the Run tab by that tag (click again to clear).
         if !task.tags.is_empty() {
-            let mut tags_row = row().key(format!("task-tags-{idx}")).w_full().gap(4.0).center_y();
+            // Pills wrap onto extra lines inside the card instead of running past the right edge.
+            let mut tags_row = row()
+                .key(format!("task-tags-{idx}"))
+                .w_full()
+                .gap(4.0)
+                .flex_wrap();
             for (tag_idx, tag) in task.tags.iter().take(8).enumerate() {
                 let selected = ts
                     .tag_filter
@@ -1477,12 +1482,13 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .role("button")
                         .label(format!("#{tag}"))
                         .help(crate::i18n::t("Filter by tag"))
-                        .h(18.0)
-                        .px(6.0)
+                        .h(20.0)
+                        .px(8.0)
                         .center_y()
-                        .radius(4.0)
-                        .fill(if selected { p.accent.alpha(0.18) } else { p.layer2.alpha(0.6) })
-                        .hover(p.hover.alpha(0.5))
+                        .radius(10.0)
+                        .fill(if selected { p.accent.alpha(0.16) } else { p.layer2.alpha(0.65) })
+                        .border(0.5, if selected { p.accent.alpha(0.45) } else { p.border })
+                        .hover(p.hover.alpha(0.55))
                         .hit()
                         .on_press(move |s: &mut State| {
                             let same = s
@@ -1498,7 +1504,10 @@ pub fn panel(state: &State, p: &Pal) -> El {
             }
             if task.tags.len() > 8 {
                 tags_row = tags_row.child(
-                    text(format!("+{}", task.tags.len() - 8)).font(LABEL).color(p.faint),
+                    text(format!("+{}", task.tags.len() - 8))
+                        .font(LABEL)
+                        .color(p.faint)
+                        .h(20.0),
                 );
             }
             card = card.child(tags_row);
@@ -1869,109 +1878,146 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 .child(text(label.to_owned()).font(LABEL).color(p.muted))
                 .child(boxed_field(edit, &format!("{key}-box"), hint, p, f))
         };
+        // Keep the dialog inside the window: header and footer stay fixed, while the fields
+        // scroll in a bounded region instead of painting past the card's border.
+        let modal_h = (win[1] - 96.0).clamp(220.0, 600.0);
+        let fields_max_h = (modal_h - 150.0).max(100.0);
+        let fields = col()
+            .key("task-editor-fields")
+            .w_full()
+            .shrink()
+            .min_w(0.0)
+            .gap(10.0)
+            .child(input("task-label", &crate::i18n::t("Name"), &editor.label, "build", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.label)))
+            .child(input("task-cmd", &crate::i18n::t("Command"), &editor.command, "cargo / npm / make", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.command)))
+            .child(
+                col().key("task-args").w_full().shrink().min_w(0.0).gap(3.0)
+                    .child(text(crate::i18n::t("Arguments")).font(LABEL).color(p.muted))
+                    .child(
+                        col()
+                            .key("task-args-box")
+                            .w_full()
+                            .shrink()
+                            .min_w(0.0)
+                            .radius(6.0)
+                            .fill(p.layer1)
+                            .border(1.0, p.border)
+                            .px(8.0)
+                            .py(6.0)
+                            .child(
+                                opencode_ui::style::field(&editor.args, BODY)
+                                    .key("task-args-in")
+                                    .w_full()
+                                    .min_h(48.0)
+                                    .return_inserts_newline(true)
+                                    .wrap_anywhere()
+                                    .color(p.text)
+                                    .caret(p.text, p.selection)
+                                    .placeholder("build --release", p.faint)
+                                    .on_edit_opt(|s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.args)),
+                            ),
+                    ),
+            )
+            .child(input("task-cwd", &crate::i18n::t("Working directory (optional)"), &editor.cwd, "crates/core", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.cwd)))
+            .child(input("task-tags", &crate::i18n::t("Tags (comma separated)"), &editor.tags, "backend, test", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.tags)))
+            .child({
+                let selected = editor_tag_list(editor);
+                let known = known_tags(state);
+                // Chips are pills that wrap onto new lines inside the modal.
+                let mut preset_row = row().key("task-tags-presets").w_full().gap(6.0).flex_wrap();
+                if known.is_empty() {
+                    preset_row = preset_row.child(text(crate::i18n::t("No preset tags yet — type one above or manage tags.")).font(LABEL).color(p.faint));
+                }
+                for (ti, tag) in known.iter().enumerate() {
+                    let chosen = selected.iter().any(|s| s.eq_ignore_ascii_case(tag));
+                    let tag_for_click = tag.clone();
+                    preset_row = preset_row.child(
+                        row()
+                            .key(format!("task-tags-preset-{ti}"))
+                            .role("button")
+                            .label(format!("#{tag}"))
+                            .help(crate::i18n::t("Toggle tag"))
+                            .h(22.0)
+                            .px(8.0)
+                            .center_y()
+                            .radius(11.0)
+                            .fill(if chosen { p.accent.alpha(0.16) } else { p.layer2.alpha(0.65) })
+                            .border(1.0, if chosen { p.accent.alpha(0.45) } else { p.border })
+                            .hover(p.hover.alpha(0.5))
+                            .hit()
+                            .on_press(move |s: &mut State| toggle_editor_tag(s, &tag_for_click))
+                            .child(text(format!("#{tag}")).font(LABEL).color(if chosen { p.accent } else { p.muted })),
+                    );
+                }
+                let mut selected_row = row().key("task-tags-selected").w_full().gap(6.0).flex_wrap();
+                for (si, tag) in selected.iter().enumerate() {
+                    let tag_for_click = tag.clone();
+                    selected_row = selected_row.child(
+                        row()
+                            .key(format!("task-tags-remove-{si}"))
+                            .role("button")
+                            .label(format!("#{tag}"))
+                            .help(crate::i18n::t("Remove tag"))
+                            .h(22.0)
+                            .px(8.0)
+                            .gap(4.0)
+                            .center_y()
+                            .radius(11.0)
+                            .fill(p.accent.alpha(0.14))
+                            .border(1.0, p.accent.alpha(0.35))
+                            .hover(p.danger.alpha(0.16))
+                            .hit()
+                            .on_press(move |s: &mut State| remove_editor_tag(s, &tag_for_click))
+                            .child(text(format!("#{tag}")).font(LABEL).color(p.text))
+                            .child(text("×").font(LABEL).color(p.muted)),
+                    );
+                }
+                col().key("task-tags-picker").w_full().gap(6.0)
+                    .child(text(crate::i18n::t("Preset tags")).font(LABEL).color(p.muted))
+                    .child(preset_row)
+                    .children((!selected.is_empty()).then(|| {
+                        col().key("task-tags-selected-wrap").w_full().gap(6.0)
+                            .child(text(crate::i18n::t("Task tags")).font(LABEL).color(p.muted))
+                            .child(selected_row)
+                    }))
+            })
+            .child(env_rows_editor(&editor.env_rows, p, true));
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
             .key("task-editor-card")
-            .w(640.0)
+            .max_h(modal_h)
+            .clip_rounded(12.0)
             .border(1.0, p.border)
             .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.editor = None; s.touch_chrome(); })
             .child(
                 col().key("task-editor-body").w_full().padding(16.0).gap(10.0)
                     .child(text(title).font(opencode_ui::dialog::TITLE).color(p.text))
-                    .child(input("task-label", &crate::i18n::t("Name"), &editor.label, "build", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.label)))
-                    .child(input("task-cmd", &crate::i18n::t("Command"), &editor.command, "cargo / npm / make", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.command)))
                     .child(
-                        col().key("task-args").w_full().shrink().min_w(0.0).gap(3.0)
-                            .child(text(crate::i18n::t("Arguments")).font(LABEL).color(p.muted))
-                            .child(
-                                col()
-                                    .key("task-args-box")
-                                    .w_full()
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .radius(6.0)
-                                    .fill(p.layer1)
-                                    .border(1.0, p.border)
-                                    .px(8.0)
-                                    .py(6.0)
-                                    .child(
-                                        opencode_ui::style::field(&editor.args, BODY)
-                                            .key("task-args-in")
-                                            .w_full()
-                                            .min_h(48.0)
-                                            .return_inserts_newline(true)
-                                            .wrap_anywhere()
-                                            .color(p.text)
-                                            .caret(p.text, p.selection)
-                                            .placeholder("build --release", p.faint)
-                                            .on_edit_opt(|s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.args)),
-                                    ),
-                            ),
+                        col()
+                            .key("task-editor-scroll")
+                            .w_full()
+                            .shrink()
+                            .min_h(0.0)
+                            .max_h(fields_max_h)
+                            .scroll(rune::ScrollSpec { stick_bottom: false })
+                            .child(fields),
                     )
-                    .child(input("task-cwd", &crate::i18n::t("Working directory (optional)"), &editor.cwd, "crates/core", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.cwd)))
-                    .child(input("task-tags", &crate::i18n::t("Tags (comma separated)"), &editor.tags, "backend, test", |s: &mut State| s.tasks.editor.as_mut().map(|e| &mut e.tags)))
-                    .child({
-                        let selected = editor_tag_list(editor);
-                        let known = known_tags(state);
-                        let mut preset_row = row().key("task-tags-presets").w_full().gap(4.0).center_y();
-                        if known.is_empty() {
-                            preset_row = preset_row.child(text(crate::i18n::t("No preset tags yet — type one above or manage tags.")).font(LABEL).color(p.faint));
-                        }
-                        for (ti, tag) in known.iter().enumerate() {
-                            let chosen = selected.iter().any(|s| s.eq_ignore_ascii_case(tag));
-                            let tag_for_click = tag.clone();
-                            preset_row = preset_row.child(
-                                row()
-                                    .key(format!("task-tags-preset-{ti}"))
-                                    .role("button")
-                                    .label(format!("#{tag}"))
-                                    .help(crate::i18n::t("Toggle tag"))
-                                    .h(22.0)
-                                    .px(7.0)
-                                    .center_y()
-                                    .radius(5.0)
-                                    .fill(if chosen { p.accent.alpha(0.18) } else { p.layer2.alpha(0.6) })
-                                    .border(1.0, if chosen { p.accent.alpha(0.45) } else { p.border })
-                                    .hover(p.hover.alpha(0.5))
-                                    .hit()
-                                    .on_press(move |s: &mut State| toggle_editor_tag(s, &tag_for_click))
-                                    .child(text(format!("#{tag}")).font(LABEL).color(if chosen { p.accent } else { p.muted })),
-                            );
-                        }
-                        let mut selected_row = row().key("task-tags-selected").w_full().gap(4.0).center_y();
-                        for (si, tag) in selected.iter().enumerate() {
-                            let tag_for_click = tag.clone();
-                            selected_row = selected_row.child(
-                                row()
-                                    .key(format!("task-tags-remove-{si}"))
-                                    .role("button")
-                                    .label(format!("#{tag} ×"))
-                                    .help(crate::i18n::t("Remove tag"))
-                                    .h(22.0)
-                                    .px(7.0)
-                                    .center_y()
-                                    .radius(5.0)
-                                    .fill(p.accent.alpha(0.14))
-                                    .hover(p.danger.alpha(0.16))
-                                    .hit()
-                                    .on_press(move |s: &mut State| remove_editor_tag(s, &tag_for_click))
-                                    .child(text(format!("#{tag} ×")).font(LABEL).color(p.text)),
-                            );
-                        }
-                        col().key("task-tags-picker").w_full().gap(5.0)
-                            .child(text(crate::i18n::t("Preset tags")).font(LABEL).color(p.muted))
-                            .child(preset_row)
-                            .children((!selected.is_empty()).then(|| {
-                                col().key("task-tags-selected-wrap").w_full().gap(4.0)
-                                    .child(text(crate::i18n::t("Task tags")).font(LABEL).color(p.muted))
-                                    .child(selected_row)
-                            }))
-                    })
-                    .child(env_rows_editor(&editor.env_rows, p, true))
-                    .children(editor.error.as_ref().map(|e| text(e.clone()).font(UI).color(p.danger)))
+                    .children(editor.error.as_ref().map(|e| {
+                        text(e.clone()).font(UI).color(p.danger).wrap()
+                    }))
                     .child(
                         row().key("task-editor-foot").w_full().gap(8.0).justify_end()
-                            .child(button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost).on_press(|s: &mut State| { s.tasks.editor = None; s.touch_chrome(); }).build(&opencode_ui::palette::kit(p)))
-                            .child(button(crate::i18n::t("Save"), rune_kit::ButtonVariant::Contrast).on_press(|s: &mut State| save_editor(s)).build(&opencode_ui::palette::kit(p))),
+                            .child(
+                                button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost)
+                                    .on_press(|s: &mut State| { s.tasks.editor = None; s.touch_chrome(); })
+                                    .build(&opencode_ui::palette::kit(p))
+                                    .key("task-editor-cancel"),
+                            )
+                            .child(
+                                button(crate::i18n::t("Save"), rune_kit::ButtonVariant::Contrast)
+                                    .on_press(|s: &mut State| save_editor(s))
+                                    .build(&opencode_ui::palette::kit(p))
+                                    .key("task-editor-save"),
+                            ),
                     ),
             );
         let children = sized_modal("task-editor-modal", p, DialogSize::Large, Fit::Content, win, card);
@@ -2031,7 +2077,8 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         }
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
             .key("task-tags-card")
-            .w(560.0)
+            .max_h((win[1] - 32.0).max(220.0))
+            .clip_rounded(12.0)
             .border(1.0, p.border)
             .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.tag_editor = false; s.touch_chrome(); })
             .child(
@@ -2067,16 +2114,27 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         return Some(col().key("task-tags-overlay").absolute(0.0, 0.0).w_full().h_full().children(children));
     }
     if state.tasks.env_editor {
+        let env_fields_max_h = ((win[1] - 32.0).clamp(220.0, 680.0) - 160.0).max(100.0);
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
             .key("task-env-card")
-            .w(560.0)
+            .max_h((win[1] - 32.0).max(220.0))
+            .clip_rounded(12.0)
             .border(1.0, p.border)
             .modal_tx(true, |s: &mut State, _tx: &mut Tx| { s.tasks.env_editor = false; s.touch_chrome(); })
             .child(
                 col().key("task-env-body").w_full().padding(16.0).gap(10.0)
                     .child(text(crate::i18n::t("Project environment variables")).font(opencode_ui::dialog::TITLE).color(p.text))
                     .child(text(crate::i18n::t("Applied to every task; per-task variables override these.")).font(UI).color(p.muted))
-                    .child(env_rows_editor(&state.tasks.env_rows, p, false))
+                    .child(
+                        col()
+                            .key("task-env-scroll")
+                            .w_full()
+                            .shrink()
+                            .min_h(0.0)
+                            .max_h(env_fields_max_h)
+                            .scroll(rune::ScrollSpec { stick_bottom: false })
+                            .child(env_rows_editor(&state.tasks.env_rows, p, false)),
+                    )
                     .child(
                         row().key("task-env-foot").w_full().gap(8.0).justify_end()
                             .child(button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost).on_press(|s: &mut State| { s.tasks.env_editor = false; s.touch_chrome(); }).build(&opencode_ui::palette::kit(p)))
