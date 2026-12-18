@@ -1384,6 +1384,14 @@
   - 新增 `mcp_bridge.rs`：`pi-client --mcp-sse-bridge <url>` 作为 stdio MCP 服务器运行，GET SSE 流等待 `endpoint` 事件，把 stdin 的每一行 JSON-RPC POST 到该 endpoint，把 SSE `message` 事件压成单行 JSON-RPC 写回 stdout；支持相对 endpoint 解析、`${VAR}` 请求头展开、流断开重连、POST 失败返回 JSON-RPC error。
 - **验证**：单元测试覆盖解析/往返/三方式保存/SSE parser/URL 解析/header 展开/mock SSE 端到端；UI 测试覆盖三方式切换并落盘；真实用 `pi mcp list --json` 连接本地 mock SSE MCP 服务器返回 `state: connected`、`tools: ["echo"]`。全量测试 471 通过，clippy 0 告警。
 
+### 180. 补上内置 `/reload` 命令
+- **问题**：`/` 菜单和 ⌘K 只有合成的 `/compact`，缺少 `/reload`；并且 pi 的内置 TUI `/reload` 走 RPC `prompt` 不会执行（实测被当成普通用户消息，在无模型时报 `No API key found`）。因此原先 `toggle::reload_pi` 发送 `/reload` 也是无效的。
+- **修复**：
+  - 新增内置扩展 `pi-extensions/pi-rune-reload.js`，注册隐藏命令 `/pi-rune-reload`，调用 `await ctx.reload()`，与 TUI `/reload` 走同一套资源重载流程；由 `guard::ensure_installed` 释放到 `~/.config/pi-rune/extensions/pi-rune-reload/index.js` 并通过 `-e` 加载。
+  - `/` 菜单、⌘K 面板合成 `/reload` 内置行（本地化说明）；`apply` 的 `get_commands` 过滤掉内部命令 `pi-rune-todo` 与 `pi-rune-reload`。
+  - `pi::command_for` 将 `/reload` 映射为发送 `/pi-rune-reload` 扩展命令；`submit` 拦截 `reload`：运行中提示等待，空闲时触发重载并提示「已重新加载 / 资源已刷新」，无 child 时只提示不启动 pi。`toggle::reload_pi` 改发 `/pi-rune-reload`，并在 600ms 后重新拉取 commands/models/state。
+- **验证**：新增菜单/面板/command_for/guard 测试；真实 pi RPC `-e pi-rune-reload.js` 发送 `/pi-rune-reload` 返回 `success:true, disposition:"handled"`；注意 `get_commands` 不再暴露隐藏命令由过滤保证。全量测试 474 通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

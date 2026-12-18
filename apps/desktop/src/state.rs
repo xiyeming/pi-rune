@@ -310,6 +310,9 @@ pub struct State {
     pub file_refresh_at: Option<std::time::Instant>,
     /// Whether the `@` menu was open on the last poll, for edge-triggered refreshes.
     pub mention_was_open: bool,
+    /// Set after asking pi to reload resources; a short timer re-fetches commands/models once
+    /// the reload flow has had time to finish.
+    pub reload_refresh_at: Option<std::time::Instant>,
     /// The highlighted row in whichever composer menu is open.
     pub menu_index: usize,
     /// ⌘K's box (client actions and pi's commands), when it is open.
@@ -497,6 +500,7 @@ impl Default for State {
             files_refreshed_at: None,
             file_refresh_at: None,
             mention_was_open: false,
+            reload_refresh_at: None,
             menu_index: 0,
             add_menu_open: false,
             disabled_skills: std::collections::HashSet::new(),

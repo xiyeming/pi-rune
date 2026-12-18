@@ -463,6 +463,21 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    // After `/reload`, wait briefly for pi's resource reload to finish, then re-fetch the lists
+    // that can change (commands, models, state).
+    if let Some(at) = state.reload_refresh_at {
+        if at.elapsed() >= std::time::Duration::from_millis(600) {
+            state.reload_refresh_at = None;
+            if let Some(supervisor) = state.supervisor.as_mut() {
+                supervisor.send("commands", &Command::GetCommands);
+                supervisor.send("models", &Command::GetAvailableModels);
+                supervisor.send("state", &Command::GetState);
+            }
+            changed = true;
+        } else {
+            tx.wake_after(std::time::Duration::from_millis(100));
+        }
+    }
     // Client-side auto-compaction threshold watcher (idle only, latched once per session).
     if state.prefs.auto_compact && state.identity_loaded {
         let pct = state
@@ -820,6 +835,24 @@ pub fn submit(state: &mut State) {
     let Some((tag, command)) = command_for(state) else {
         return;
     };
+    if tag == "reload" {
+        if state.streaming {
+            state.note_fault("Wait for the current run to finish before reloading.", None);
+            state.touch_chrome();
+            return;
+        }
+        let running = state.supervisor.is_some();
+        if running {
+            crate::toggle::reload_pi(state);
+            state.note_said("Reloaded", "Resources refreshed.");
+        } else {
+            state.note_said("Reloaded", "No session running.");
+        }
+        state.composer = rune::TextEdit::default();
+        state.clear_attachments();
+        state.touch_chrome();
+        return;
+    }
     if state.supervisor.is_none() {
         let Some(project) = crate::runtime::active_project(state) else {
             state.note_fault("cannot send: no project open", None);
@@ -916,6 +949,19 @@ pub fn command_for(state: &State) -> Option<(&'static str, Command)> {
                 Command::Bash { command: command.to_owned(), exclude_from_context: None },
             )
         });
+    }
+    // pi's built-in `/reload` is interactive-only and is not executable as a prompt in RPC
+    // mode, so the client maps it to the bundled `/pi-rune-reload` extension command, which
+    // runs the same `ctx.reload()` flow.
+    if raw == "/reload" && !state.commands.iter().any(|command| command.name == "reload") {
+        return Some((
+            "reload",
+            Command::Prompt {
+                message: "/pi-rune-reload".to_owned(),
+                images: None,
+                streaming_behavior: None,
+            },
+        ));
     }
     // pi's built-in `/compact` is not in `get_commands` (RPC mode only documents it as a
     // command), so the client maps it to the RPC `compact` command itself. Optional trailing
@@ -1558,6 +1604,26 @@ mod tests {
         }
         // A longer command name that merely starts the same way is still a prompt.
         let (tag, _) = command_for(&with_text("/compactor run")).expect("a prompt");
+        assert_eq!(tag, "prompt");
+    }
+
+    #[test]
+    fn a_reload_command_targets_the_bundled_reload_extension() {
+        let (tag, command) = command_for(&with_text("/reload")).expect("a reload command");
+        assert_eq!(tag, "reload");
+        match command {
+            Command::Prompt { message, .. } => assert_eq!(message, "/pi-rune-reload"),
+            other => panic!("expected prompt, got {other:?}"),
+        }
+        // An extension-defined `/reload` keeps its own meaning.
+        let mut state = with_text("/reload");
+        state.commands.push(pi_protocol::response::CommandInfo {
+            name: "reload".into(),
+            description: Some("custom reload".into()),
+            source: Some("extension".into()),
+            source_info: None,
+        });
+        let (tag, _) = command_for(&state).expect("extension command");
         assert_eq!(tag, "prompt");
     }
 

@@ -1,5 +1,6 @@
 //! Enables/disables pi MCP servers, extensions and skills by editing pi's own JSON files,
-//! then asks the running pi session to `/reload` so the change takes effect immediately.
+//! then asks the running pi session to reload resources through the bundled `/pi-rune-reload`
+//! extension command (built-in TUI `/reload` is not executable via RPC prompts).
 
 use std::path::{Path, PathBuf};
 
@@ -305,16 +306,20 @@ pub fn set_codemode_inline_budget(budget: u64) -> Result<(), String> {
 
 /// Reloads pi's resources in place (`session_shutdown(reason: "reload")` -> `session_start`),
 /// keeping the conversation history intact.
+/// Ask pi to run its reload flow through the bundled `/pi-rune-reload` extension command.
+/// Built-in TUI `/reload` is not executable through RPC prompts; sending it as a prompt reaches
+/// the model instead. The extension calls `ctx.reload()`, the same flow as the TUI `/reload`.
 pub fn reload_pi(state: &mut crate::state::State) {
     if let Some(supervisor) = state.supervisor.as_mut() {
         supervisor.send(
             "reload",
             &Command::Prompt {
-                message: "/reload".to_owned(),
+                message: "/pi-rune-reload".to_owned(),
                 images: None,
                 streaming_behavior: None,
             },
         );
+        state.reload_refresh_at = Some(std::time::Instant::now());
     }
     state.touch_chrome();
 }

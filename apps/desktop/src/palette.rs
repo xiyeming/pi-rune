@@ -141,6 +141,14 @@ pub fn items(state: &State) -> Vec<Item> {
             action: Action::Command("compact".into()),
         });
     }
+    if !state.commands.iter().any(|command| command.name == "reload") {
+        out.push(Item {
+            title: "/reload".into(),
+            note: crate::i18n::t("Reload pi resources"),
+            keywords: "reload resources refresh extensions skills prompts themes context 重新加载 刷新 资源".into(),
+            action: Action::Command("reload".into()),
+        });
+    }
 
     // pi's commands, in the order pi reports them (its own ordering: built-ins, then prompts,
     // skills, extensions).
@@ -551,6 +559,7 @@ mod tests {
                 "Import session…",
                 "Export session…",
                 "Attach folder…",
+                "/reload",
                 "/compact",
                 "/review"
             ]
@@ -684,5 +693,12 @@ mod tests {
         let state = state_with("compact", &[]);
         let rows = filtered(&state);
         assert!(rows.iter().any(|item| item.title == "/compact"), "{rows:?}");
+    }
+
+    #[test]
+    fn builtin_reload_is_available_when_pi_returns_no_reload_command() {
+        let state = state_with("reload", &[]);
+        let rows = filtered(&state);
+        assert!(rows.iter().any(|item| item.title == "/reload"), "{rows:?}");
     }
 }

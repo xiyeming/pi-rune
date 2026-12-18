@@ -260,7 +260,7 @@ fn apply_response(state: &mut State, response: Response) -> bool {
                 return false;
             };
             let mut commands = parsed.commands;
-            commands.retain(|command| command.name != "pi-rune-todo");
+            commands.retain(|command| command.name != "pi-rune-todo" && command.name != "pi-rune-reload");
             state.commands = commands;
             state.touch_chrome();
             true

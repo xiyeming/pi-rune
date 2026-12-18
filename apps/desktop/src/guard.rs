@@ -13,6 +13,7 @@ use crate::settings::{ApprovalMode, Prefs};
 /// `contributes`-style plain JS extension; pi loads it via `-e` with no npm dependencies.
 const EXTENSION: &str = include_str!("../pi-extensions/pi-rune-guard.js");
 const TODOS_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-todos.js");
+const RELOAD_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-reload.js");
 const TASKS_SKILL: &str = include_str!("../pi-skills/pi-rune-tasks/SKILL.md");
 const PLUGINS_SKILL: &str = include_str!("../pi-skills/pi-rune-plugins/SKILL.md");
 
@@ -31,6 +32,13 @@ pub fn todos_extension_path() -> PathBuf {
     crate::projects::config_dir()
         .join("extensions")
         .join("pi-rune-todos")
+        .join("index.js")
+}
+
+pub fn reload_extension_path() -> PathBuf {
+    crate::projects::config_dir()
+        .join("extensions")
+        .join("pi-rune-reload")
         .join("index.js")
 }
 
@@ -72,6 +80,11 @@ pub fn ensure_installed() -> Result<(), String> {
     let current_todos = std::fs::read_to_string(&todos_path).ok();
     if current_todos.as_deref() != Some(TODOS_EXTENSION) {
         write_atomic(&todos_path, TODOS_EXTENSION)?;
+    }
+    let reload_path = reload_extension_path();
+    let current_reload = std::fs::read_to_string(&reload_path).ok();
+    if current_reload.as_deref() != Some(RELOAD_EXTENSION) {
+        write_atomic(&reload_path, RELOAD_EXTENSION)?;
     }
     for (dir, text) in [(tasks_skill_dir(), TASKS_SKILL), (plugins_skill_dir(), PLUGINS_SKILL)] {
         let path = dir.join("SKILL.md");
@@ -122,6 +135,8 @@ pub fn launch(prefs: &Prefs) -> GuardLaunch {
                 extension_path().to_string_lossy().into_owned(),
                 "-e".to_owned(),
                 todos_extension_path().to_string_lossy().into_owned(),
+                "-e".to_owned(),
+                reload_extension_path().to_string_lossy().into_owned(),
                 "--skill".to_owned(),
                 tasks_skill_dir().to_string_lossy().into_owned(),
                 "--skill".to_owned(),
@@ -162,6 +177,9 @@ mod tests {
         assert!(TODOS_EXTENSION.contains("todowrite"));
         assert!(TODOS_EXTENSION.contains("pi.appendEntry"));
         assert!(TODOS_EXTENSION.contains("pi-rune-todo"));
+        assert!(RELOAD_EXTENSION.contains("pi.registerCommand(\"pi-rune-reload\""));
+        assert!(RELOAD_EXTENSION.contains("await ctx.reload()"));
+        assert!(!RELOAD_EXTENSION.contains("@earendil-works/pi-coding-agent"));
     }
 
     #[test]
@@ -187,8 +205,11 @@ mod tests {
         let launch = launch(&Prefs::default());
         let tasks = tasks_skill_dir();
         let plugins = plugins_skill_dir();
+        let reload = reload_extension_path();
         assert!(tasks.join("SKILL.md").is_file());
         assert!(plugins.join("SKILL.md").is_file());
+        assert!(reload.is_file(), "reload extension materialised");
+        assert!(launch.args.windows(2).any(|pair| pair[0] == "-e" && pair[1] == reload.to_string_lossy()));
         assert!(launch.args.windows(2).any(|pair| pair[0] == "--skill" && pair[1] == tasks.to_string_lossy()));
         assert!(launch.args.windows(2).any(|pair| pair[0] == "--skill" && pair[1] == plugins.to_string_lossy()));
         assert!(tasks.starts_with(&dir) && plugins.starts_with(&dir));

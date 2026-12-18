@@ -160,21 +160,24 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
         ],
         Open::Slash { query } => {
             let needle = query.to_ascii_lowercase();
-            let builtin_note = crate::i18n::t("Compact the current context");
-            let builtin_matches = needle.is_empty()
-                || "compact".contains(&needle)
-                || builtin_note.to_ascii_lowercase().contains(&needle);
-            let has_pi_compact = state.commands.iter().any(|command| command.name == "compact");
-            let mut out: Vec<Item> = if builtin_matches && !has_pi_compact {
-                vec![Item {
-                    value: "/compact".into(),
-                    label: "/compact".into(),
-                    note: builtin_note,
-                    group: "builtin".into(),
-                }]
-            } else {
-                Vec::new()
-            };
+            let mut out: Vec<Item> = Vec::new();
+            for (name, note) in [
+                ("compact", crate::i18n::t("Compact the current context")),
+                ("reload", crate::i18n::t("Reload pi resources")),
+            ] {
+                let builtin_matches = needle.is_empty()
+                    || name.contains(&needle)
+                    || note.to_ascii_lowercase().contains(&needle);
+                let has_pi_command = state.commands.iter().any(|command| command.name == name);
+                if builtin_matches && !has_pi_command {
+                    out.push(Item {
+                        value: format!("/{name}"),
+                        label: format!("/{name}"),
+                        note,
+                        group: "builtin".into(),
+                    });
+                }
+            }
             out.extend(state
                 .commands
                 .iter()
@@ -638,7 +641,7 @@ mod tests {
         ];
         let menu = open(&state).unwrap();
         let groups: Vec<String> = items(&state, &menu).into_iter().map(|i| i.group).collect();
-        assert_eq!(groups, vec!["builtin", "extension", "prompt", "skill"]);
+        assert_eq!(groups, vec!["builtin", "builtin", "extension", "prompt", "skill"]);
     }
 
     #[test]
@@ -740,5 +743,16 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].value, "/compact");
         assert_eq!(rows[0].group, "builtin");
+    }
+
+    #[test]
+    fn reload_is_offered_as_a_builtin_even_when_pi_omits_it() {
+        let mut state = State::default();
+        state.composer = rune::TextEdit::new("/rel");
+        let rows = items(&state, &open(&state).expect("slash menu"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "/reload");
+        assert_eq!(rows[0].group, "builtin");
+        assert!(rows[0].note.contains("Reload"), "{:?}", rows[0]);
     }
 }
