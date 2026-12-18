@@ -303,6 +303,8 @@ pub struct State {
     pub files_refresh: Option<(std::path::PathBuf, std::sync::mpsc::Receiver<Vec<String>>)>,
     /// When the mention index was last (re)built, for throttled periodic refreshes.
     pub files_refreshed_at: Option<std::time::Instant>,
+    /// When open file views last checked disk metadata for live reload (modal or tabs).
+    pub file_refresh_at: Option<std::time::Instant>,
     /// Whether the `@` menu was open on the last poll, for edge-triggered refreshes.
     pub mention_was_open: bool,
     /// The highlighted row in whichever composer menu is open.
@@ -490,6 +492,7 @@ impl Default for State {
             files: Vec::new(),
             files_refresh: None,
             files_refreshed_at: None,
+            file_refresh_at: None,
             mention_was_open: false,
             menu_index: 0,
             add_menu_open: false,

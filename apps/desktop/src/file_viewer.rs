@@ -11,6 +11,19 @@ use rune::{El, SurfaceFit, TextEdit, Tx, col, el, row, text};
 
 use crate::state::State;
 
+/// File metadata captured when a view last read or wrote the file; used to reload unmodified
+/// views when an external editor or the agent changes the file on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+fn disk_stamp(path: &Path) -> Option<DiskStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(DiskStamp { modified: meta.modified().ok(), len: meta.len() })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Markdown,
@@ -41,6 +54,8 @@ pub struct FileView {
     pub scroll_hit_needs_correction: bool,
     /// Multi-click run for the scrolled editor (claimed presses bypass Rune's click run).
     pub click_run: Option<(std::time::Instant, [f32; 2], u32)>,
+    /// Last observed on-disk metadata, for auto-reloading an unmodified open view.
+    pub disk_stamp: Option<DiskStamp>,
 }
 
 impl FileView {
@@ -50,6 +65,7 @@ impl FileView {
 
     pub fn load(cwd: &Path, rel: &str, cache: &rune::ImageCache) -> Result<Self, String> {
         let abs = cwd.join(rel);
+        let stamp = disk_stamp(&abs);
         let bytes = std::fs::read(&abs).map_err(|e| format!("{rel}: {e}"))?;
         let text = std::str::from_utf8(&bytes).ok();
         let kind = classify(&abs, text.is_some());
@@ -70,6 +86,7 @@ impl FileView {
             drag_anchor: None,
             scroll_hit_needs_correction: false,
             click_run: None,
+            disk_stamp: stamp,
         })
     }
 }
@@ -117,7 +134,72 @@ fn write_back(view: &mut FileView) -> Result<(), String> {
         .and_then(|()| std::fs::rename(&tmp, &view.abs))
         .map_err(|e| format!("save: {e}"))?;
     view.saved_text = view.edit.text.clone();
+    view.disk_stamp = disk_stamp(&view.abs);
     Ok(())
+}
+
+/// Reloads `view` from disk when the file changed externally and the user has not edited it.
+/// Preserves caret/selection/focus and keeps the user's dirty buffer untouched.
+fn refresh_from_disk(view: &mut FileView) -> bool {
+    if matches!(view.kind, Kind::Image | Kind::Binary) {
+        return false;
+    }
+    let Some(stamp) = disk_stamp(&view.abs) else { return false };
+    if view.disk_stamp.as_ref() == Some(&stamp) {
+        return false;
+    }
+    if view.is_dirty() {
+        // Never clobber edits in progress; keep the old stamp so a later revert/reload can still
+        // pick up the external change once the buffer is clean again.
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&view.abs) else { return false };
+    let Ok(text) = String::from_utf8(bytes) else {
+        view.disk_stamp = Some(stamp);
+        return false;
+    };
+    let changed = text != view.edit.text;
+    view.bytes = text.len();
+    view.disk_stamp = Some(stamp);
+    if !changed {
+        return false;
+    }
+    let (anchor, focus, focused) = (view.edit.anchor, view.edit.focus, view.edit.focused);
+    let mut edit = TextEdit::new(text.clone());
+    edit.set_selection(anchor, focus);
+    edit.focused = focused;
+    view.edit = edit;
+    view.saved_text = text;
+    crate::file_find::refresh(view);
+    true
+}
+
+/// Polls open file views (modal and tabs) for external disk changes. One metadata check every
+/// ~400ms while at least one file is open keeps the UI cheap and lets the agent's edits appear live.
+pub fn poll(state: &mut State) -> bool {
+    if state.file_view.is_none() && state.open_files.is_empty() {
+        state.file_refresh_at = None;
+        return false;
+    }
+    let now = std::time::Instant::now();
+    if state
+        .file_refresh_at
+        .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(400))
+    {
+        return false;
+    }
+    state.file_refresh_at = Some(now);
+    let mut changed = false;
+    if let Some(view) = state.file_view.as_mut() {
+        changed |= refresh_from_disk(view);
+    }
+    for view in &mut state.open_files {
+        changed |= refresh_from_disk(view);
+    }
+    if changed {
+        state.touch_chrome();
+    }
+    changed
 }
 
 pub fn save(state: &mut State) {
@@ -270,7 +352,9 @@ pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) 
                 .h_full()
                 .shrink()
                 .min_h(0.0)
-                .padding(6.0)
+                .pl(16.0)
+                .pr(16.0)
+                .py(6.0)
                 .on_pointer_move_local(|s: &mut State, p: rune::PointerEvent, tx: &mut Tx| {
                     if let Some(view) = crate::file_find::active_view_mut(s) {
                         if !p.pressing {
@@ -300,7 +384,12 @@ pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) 
                             // scrolling, so clicking line 48 after scrolling otherwise placed the
                             // caret on line 28.
                             .internal_scroll(false)
+                            // Horizontal padding lives on the outer container: Rune's wrapped
+                            // continuation rows ignore the code pane's own px padding and would
+                            // start left of the first line (pitfalls).
+                            .padding(0.0, 8.0)
                             .wrap(true)
+                            .wrap_anywhere(true)
                             .tab_width(4)
                             .indent_with_tab(true)
                             .highlight_active_line(true)
@@ -374,7 +463,9 @@ pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) 
                                 });
                                 true
                             });
-                        if let Some(lang) = rune_kit::syntax::lang_for_path(&view.rel) {
+                        if crate::log_highlight::is_log_path(&view.rel) {
+                            editor = editor.highlight_with(|_, code| crate::log_highlight::highlights(code));
+                        } else if let Some(lang) = rune_kit::syntax::lang_for_path(&view.rel) {
                             editor = editor.language(lang);
                         }
                         col()

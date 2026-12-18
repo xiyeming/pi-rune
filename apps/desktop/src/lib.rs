@@ -28,6 +28,7 @@ pub mod git_panel;
 pub mod host;
 pub mod i18n;
 pub mod keys;
+pub mod log_highlight;
 pub mod mcp;
 pub mod menu;
 pub mod notify;

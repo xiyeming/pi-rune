@@ -442,6 +442,136 @@ fn markdown_preview_keeps_code_fence_syntax_highlighting() {
 }
 
 #[test]
+fn wrapped_log_lines_stay_inside_the_code_padding_and_wrap_long_tokens() {
+    let scratch = std::env::temp_dir().join(format!("pi-log-wrap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let log = "2026-12-18 11:14:50.024 [msg-dispatch-2] INFO railway.report.rywz - RYWZ 上报接收: payload=[{\"device_id\":\"SH001001A0001\",\"person_id\":null,\"track_id\":2,\"track_length\":\"1000,250\",\"locate_coordinate\":\"41.660810,46\",\"track_segment\":null,\"alarm_status\":1}]
+";
+    std::fs::write(scratch.join("rywz.log"), log).expect("log");
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.projects.active = Some(scratch.clone());
+    let cache = state.view.media.image_cache();
+    state.file_view = Some(FileView::load(&scratch, "rywz.log", &cache).expect("load log"));
+    let rt = runtime_at(state, (600.0, 500.0));
+    let elements = rt.elements();
+    let input = elements.iter().find(|e| e.key.as_deref() == Some("input")).expect("code input");
+    let gutter = elements.iter().find(|e| e.key.as_deref() == Some("gutter")).expect("gutter");
+    let gutter_right = gutter.rect[0] + gutter.rect[2];
+    let input_x = input.rect[0];
+    assert!(input.rect[3] > 40.0, "the long log line should wrap over several rows: {:?}", input.rect);
+    // Rune paints wrapped continuation rows at the code pane origin (not the text padding).
+    // A glyph between the gutter's right edge and the input's left edge is a wrapped row that
+    // leaked left — the visual "left side missing" / incomplete selection highlight.
+    let leaked: Vec<_> = rt
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == rune::render::KIND_GLYPH)
+        .filter(|i| {
+            let cx = (i.rect[0] + i.rect[2] / 2.0) / 2.0;
+            let cy = (i.rect[1] + i.rect[3] / 2.0) / 2.0;
+            cx >= gutter_right - 1.0
+                && cx < input_x - 0.5
+                && cy >= input.rect[1]
+                && cy <= input.rect[1] + input.rect[3]
+        })
+        .collect();
+    assert!(leaked.is_empty(), "wrapped glyphs left of the input padding: {leaked:?}, gutter_right={gutter_right}, input={:?}", input.rect);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn log_files_get_log_syntax_highlighting() {
+    let scratch = std::env::temp_dir().join(format!("pi-log-hl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let log = "2026-12-18 11:14:50.024 [msg-dispatch-2] INFO railway.report - payload=[{\"device_id\":\"SH001\",\"enabled\":true,\"n\":12}]\n";
+    std::fs::write(scratch.join("rywz.log"), log).expect("log");
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.projects.active = Some(scratch.clone());
+    let cache = state.view.media.image_cache();
+    state.file_view = Some(FileView::load(&scratch, "rywz.log", &cache).expect("load log"));
+    let rt = runtime_at(state, (900.0, 720.0));
+    let input = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("input"))
+        .expect("code input");
+    let [x, y, w, h] = input.rect;
+    let colors: std::collections::HashSet<[u32; 4]> = rt
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == rune::render::KIND_GLYPH)
+        .filter(|i| {
+            let cx = (i.rect[0] + i.rect[2] / 2.0) / 2.0;
+            let cy = (i.rect[1] + i.rect[3] / 2.0) / 2.0;
+            cx >= x - 2.0 && cx <= x + w + 2.0 && cy >= y - 2.0 && cy <= y + h + 2.0
+        })
+        .map(|i| i.fill.map(f32::to_bits))
+        .collect();
+    assert!(
+        colors.len() >= 3,
+        "expected log syntax colours (timestamp / level / keys / strings), found {}",
+        colors.len()
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn unmodified_open_files_refresh_when_the_agent_changes_them_on_disk() {
+    let scratch = std::env::temp_dir().join(format!("pi-file-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let path = scratch.join("live.rs");
+    std::fs::write(&path, "fn old() {}\n").expect("seed");
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.projects.active = Some(scratch.clone());
+    let cache = state.view.media.image_cache();
+    state.file_view = Some(FileView::load(&scratch, "live.rs", &cache).expect("load"));
+    state.file_refresh_at = None;
+
+    // An external edit (the agent writing the file) reloads an unmodified view.
+    std::fs::write(&path, "fn fresh_from_agent_longer() {}\n").expect("external write");
+    assert!(pi_client_desktop::file_viewer::poll(&mut state), "poll must notice the change");
+    let view = state.file_view.as_ref().unwrap();
+    assert_eq!(view.edit.text, "fn fresh_from_agent_longer() {}\n");
+    assert_eq!(view.saved_text, "fn fresh_from_agent_longer() {}\n");
+    assert!(!view.is_dirty());
+
+    // A view with user edits is never clobbered by an external write.
+    state.file_view.as_mut().unwrap().edit.insert("// local\n");
+    assert!(state.file_view.as_ref().unwrap().is_dirty());
+    std::fs::write(&path, "external while dirty\n").expect("second external write");
+    state.file_refresh_at = None;
+    assert!(!pi_client_desktop::file_viewer::poll(&mut state));
+    let view = state.file_view.as_ref().unwrap();
+    assert!(view.edit.text.contains("// local"), "dirty buffer kept: {:?}", view.edit.text);
+    assert_ne!(view.edit.text, "external while dirty\n");
+
+    // Open tabs refresh the same way.
+    state.file_view = None;
+    let mut state = State::default();
+    state.identity_loaded = true;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.projects.active = Some(scratch.clone());
+    let cache = state.view.media.image_cache();
+    state.open_files.push(FileView::load(&scratch, "live.rs", &cache).expect("load tab"));
+    state.active_file = Some(0);
+    state.file_refresh_at = None;
+    std::fs::write(&path, "fn tab_fresh_from_agent() {}\n").expect("third external write");
+    assert!(pi_client_desktop::file_viewer::poll(&mut state));
+    assert_eq!(state.open_files[0].edit.text, "fn tab_fresh_from_agent() {}\n");
+    assert_eq!(state.open_files[0].saved_text, "fn tab_fresh_from_agent() {}\n");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
 fn an_empty_composer_draws_no_attachment_strip() {
     let state = state_with(Vec::new());
     let rt = runtime(state);
@@ -578,6 +708,7 @@ fn file_view_modal_keeps_its_border_visible_around_the_body() {
         drag_anchor: None,
         scroll_hit_needs_correction: false,
         click_run: None,
+        disk_stamp: None,
     });
     let mut rt = runtime_at(state, (900.0, 720.0));
     rt.frame(0.0);
@@ -608,6 +739,7 @@ fn open_file_tabs_do_not_push_the_composer_past_the_panel() {
         drag_anchor: None,
         scroll_hit_needs_correction: false,
         click_run: None,
+        disk_stamp: None,
     });
     let mut rt = runtime_at(state, (900.0, 720.0));
     rt.frame(0.0);

@@ -372,8 +372,14 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if state.project_search.needs_timer() {
         tx.wake_after(std::time::Duration::from_millis(50));
     }
+    // Open file views poll disk metadata; keep a light timer alive only while one is open so an
+    // external edit (the agent's save) appears without waiting for another input event.
+    if state.file_view.is_some() || !state.open_files.is_empty() {
+        tx.wake_after(std::time::Duration::from_millis(250));
+    }
     let mut changed = crate::tray::poll(state, tx);
     changed |= crate::files::poll(state);
+    changed |= crate::file_viewer::poll(state);
     changed |= session_view::poll(state, seconds, tx);
     changed |= crate::project_search::poll(state, seconds);
     if crate::file_find::take_refocus(state) {

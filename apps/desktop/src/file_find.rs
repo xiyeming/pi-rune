@@ -610,6 +610,7 @@ mod tests {
             drag_anchor: None,
             scroll_hit_needs_correction: false,
             click_run: None,
+            disk_stamp: None,
         };
         v.find = FileFindState { open: true, query: TextEdit::new("match"), replacement: TextEdit::new("done"), ..Default::default() };
         refresh(&mut v);

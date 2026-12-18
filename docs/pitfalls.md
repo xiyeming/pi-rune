@@ -1252,12 +1252,18 @@
 - **修复**：左侧栏（`view.rs::sidebar`）、右侧面板（`git_panel::panel`）与设置页左栏（`settings::rail`）统一先调用 `settings::session_base` 再 `panel_look`，这样主题模式仍跟随主题，纯色模式左/中/右三块同时使用 `session_hex` 与相同的面板透明度/毛玻璃；同步更新设置页说明与中英文文案。
 - **验证**：新增 `a_solid_session_surface_colours_the_left_and_right_panels_too`，断言 `sidebar`、`panel-frame`、`git-panel` 与设置页 `settings-rail` 的填充色都是 `#123456`；完整 439 测试通过，clippy 0 告警。
 
+### 162. 日志/文件查看器换行续行左移、日志无高亮、打开文件不跟随磁盘变化
+- **换行与选区左侧缺失**：`file_viewer` 使用 `CodeEditor` 的 `padding(pad_x, pad_y)`，`code_editor` 把 `px(10)` 加在 `code-pane` 上；Rune 的软换行续行（以及对应的选区高亮）按 pane 原点绘制，忽略了 pane 的 `pad_x`，于是续行比首行左移 10pt，选区高亮左侧缺一块。绕开方式：`CodeEditor::padding(0.0, 8.0)` 关闭内层水平 padding，把等量（甚至略宽）水平内边距放到外层 `file-code-editor` 容器（`pl/pr(16)` + `py(6)`），保持首行 x 与可用宽度基本不变；同时启用 `wrap_anywhere(true)`，长日志/JSON/URL 无空格也不会被横向裁掉。
+- **日志高亮**：`rune-kit` 的 `lang_for_path` 明确把 `.log` 映射为 plain，因此 `.log` 没有任何颜色。新增 `log_highlight` 模块，扫描日志行的时间戳、级别（INFO/WARN/ERROR/DEBUG/...）、`[thread-tag]`、JSON 字符串/key、数字、布尔值与 `key=value` key，返回 `rune_kit::syntax::Highlight`；文件查看器对 `.log`/`.logs`/`app.log.1` 使用 `.highlight_with(...)` 自定义高亮器，其余扩展名继续走内置 lexer。
+- **实时刷新**：`state.files`/文件视图只在打开时读一次，AI 改动文件后已打开的标签/弹窗不会更新。`FileView` 记录 `DiskStamp`（mtime + len），`file_viewer::poll` 在 `pi::poll` 中每 ~400ms 检查一次所有打开视图（弹窗和标签页）；文件变化且视图**未编辑**（`edit.text == saved_text`）时重读并保留光标/焦点，同步 `saved_text`、`find` 匹配与大小；有未保存编辑则绝不覆盖；保存自身写盘后刷新 stamp。通过 `tx.wake_after(250ms)` 仅在存在打开文件时驱动定时轮询。
+- **验证**：新增 `log_highlight::tests`（路径识别/字段高亮/大小写与边界/范围合法）；集成测试 `wrapped_log_lines_stay_inside_the_code_padding_and_wrap_long_tokens`（断言续行 glyph 不落在 gutter 与 input 之间且长行确实折行）、`log_files_get_log_syntax_highlighting`（渲染出 ≥3 种颜色）、`unmodified_open_files_refresh_when_the_agent_changes_them_on_disk`（弹窗与标签页自动刷新，脏缓冲不覆盖）；完整 446 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 439 个测试，上述守卫都在里面
+cargo test                      # 446 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
