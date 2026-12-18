@@ -1337,12 +1337,20 @@
 - **修复**：`log-modal-lines`（展开的日志弹窗）与 `task-inline-log-{idx}`（任务卡内联日志）都加上 `.selection_group(true)`，拖拽/Shift 点击/Cmd+A 会按树顺序跨全部行选择，复制时以换行连接。
 - **验证**：新增 `task_log_modal_allows_dragging_a_selection_across_many_lines`（8 行日志，鼠标从第 0 行拖到第 7 行，断言选中文本包含所有 8 行；并校验 I-beam 光标）；完整 463 测试通过，clippy 0 告警。
 
+### 174. 文件列表不支持显示隐藏文件
+- **需求**：文件列表需要支持显示隐藏文件，并提供按钮控制。
+- **修复**：
+  - `GitPanel` 新增 `show_hidden`（默认关闭）与隐藏文件索引 `hidden_files`；Files 标签页头新增眼睛按钮 `git-files-show-hidden`（高亮/斜线图标切换，tooltip「显示隐藏文件 / 不显示隐藏文件」）。
+  - `git_panel::walk` 仅在关闭时跳过 `name.starts_with('.')`，打开后显示 `.env`、`.github/`、`.vscode/` 等；`SKIP_DIRS`（`.git`、`node_modules`、`target`、`.venv`、`venv`、`dist`、`.next`、`__pycache__`）始终跳过，避免展开噪声目录。
+  - 新增 `files::index_with_hidden`，平铺列表和过滤搜索在 `show_hidden` 时使用包含根级隐藏文件的索引；切换树/列表时重新构建；项目切换清理缓存索引。
+- **验证**：`index_with_hidden_keeps_dotfiles_but_skips_noise_dirs` 与 `files_panel_button_shows_and_hides_dotfiles_in_tree_and_flat_list`（默认隐藏、打开按钮显示 `.env`/`.github`、`.git`/`node_modules` 仍隐藏、平铺列表包含 `.github/workflows/ci.yml` 与 `src/.hidden.rs`、再次关闭恢复隐藏）；完整 465 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 463 个测试，上述守卫都在里面
+cargo test                      # 465 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo

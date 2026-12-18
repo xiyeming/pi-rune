@@ -35,7 +35,18 @@ pub fn index(root: &Path) -> Vec<String> {
     index_with_limits(root, DIR_LIMIT, FILE_LIMIT)
 }
 
+/// Like [`index`], but keeps dotfiles/dot-directories at the workspace root as well (the Files
+/// tab's "show hidden files" view). Noise directories (`.git`, `node_modules`, `target`, …)
+/// remain excluded either way.
+pub fn index_with_hidden(root: &Path) -> Vec<String> {
+    index_with_limits_and_hidden(root, DIR_LIMIT, FILE_LIMIT, true)
+}
+
 fn index_with_limits(root: &Path, dir_limit: usize, file_limit: usize) -> Vec<String> {
+    index_with_limits_and_hidden(root, dir_limit, file_limit, false)
+}
+
+fn index_with_limits_and_hidden(root: &Path, dir_limit: usize, file_limit: usize, include_hidden: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut dirs = 0usize;
     let mut files = 0usize;
@@ -55,7 +66,7 @@ fn index_with_limits(root: &Path, dir_limit: usize, file_limit: usize) -> Vec<St
                 break;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if name.starts_with('.') && depth == 0 {
+            if !include_hidden && name.starts_with('.') && depth == 0 {
                 continue;
             }
             if let Ok(rest) = path.strip_prefix(root)
@@ -261,6 +272,28 @@ mod tests {
         ];
         let ranked = rank("scripts", &paths, 3);
         assert_eq!(ranked.first().map(String::as_str), Some("scripts/"), "{ranked:?}");
+    }
+
+    #[test]
+    fn index_with_hidden_keeps_dotfiles_but_skips_noise_dirs() {
+        let root = std::env::temp_dir().join(format!("pi-index-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join(".env"), "A=1").unwrap();
+        std::fs::write(root.join("visible.txt"), "ok").unwrap();
+        let normal = index(&root);
+        assert!(!normal.iter().any(|p| p == ".env" || p.starts_with(".github/")), "{normal:?}");
+        let hidden = index_with_hidden(&root);
+        assert!(hidden.iter().any(|p| p == ".env"), "{hidden:?}");
+        assert!(hidden.iter().any(|p| p == ".github/"), "{hidden:?}");
+        assert!(hidden.iter().any(|p| p == ".github/workflows/"), "{hidden:?}");
+        assert!(
+            !hidden.iter().any(|p| p == ".git" || p.starts_with(".git/") || p.starts_with("node_modules")),
+            "{hidden:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

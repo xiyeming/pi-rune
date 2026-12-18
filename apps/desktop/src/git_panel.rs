@@ -22,6 +22,18 @@ static HISTORY: rune::Icon = rune::Icon {
     body: r#"<path d="M3 8a5 5 0 1 0 1.5-3.55M3 3.2v2.3h2.3M8 5.2v3.1l2 1.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// Eye glyph for the Files tab hidden-files toggle.
+static EYE: rune::Icon = rune::Icon {
+    name: "files-show-hidden",
+    view: 16.0,
+    body: r#"<path d="M1.7 8s2.4-4.2 6.3-4.2S14.3 8 14.3 8s-2.4 4.2-6.3 4.2S1.7 8 1.7 8Z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.8" fill="none" stroke="currentColor" stroke-width="1.3"/>"#,
+};
+static EYE_OFF: rune::Icon = rune::Icon {
+    name: "files-hide-hidden",
+    view: 16.0,
+    body: r#"<path d="M1.7 8s2.4-4.2 6.3-4.2S14.3 8 14.3 8s-2.4 4.2-6.3 4.2S1.7 8 1.7 8Z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.8" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M2.5 2.5l11 11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "venv", "dist", ".next", "__pycache__"];
 const MAX_TREE_ROWS: usize = 1500;
 const MAX_FILTER_ROWS: usize = 200;
@@ -139,6 +151,11 @@ pub struct GitPanel {
     pub changes_collapsed: HashSet<String>,
     /// Files tab display: tree (default) or flat list.
     pub files_list: bool,
+    /// Whether the Files tree/list shows dotfiles and hidden directories (except noise dirs).
+    pub show_hidden: bool,
+    /// Index used by the flat list / filtered view when `show_hidden` is on.
+    pub hidden_files: Vec<String>,
+    pub(crate) hidden_files_for: Option<String>,
     pub is_repo: bool,
     pub filter: TextEdit,
     pub expanded: HashSet<String>,
@@ -175,6 +192,9 @@ impl Default for GitPanel {
             changes_tree: false,
             changes_collapsed: HashSet::new(),
             files_list: false,
+            show_hidden: false,
+            hidden_files: Vec::new(),
+            hidden_files_for: None,
             is_repo: true,
             filter: TextEdit::default(),
             expanded: HashSet::new(),
@@ -364,13 +384,31 @@ pub fn refresh(state: &mut State) {
 
 pub fn rebuild_tree(state: &mut State) {
     let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
+    let show_hidden = state.git_panel.show_hidden;
     let expanded = &state.git_panel.expanded;
     let mut rows = Vec::new();
-    walk(&cwd, &cwd, expanded, 0, &mut rows);
+    walk(&cwd, &cwd, expanded, 0, show_hidden, &mut rows);
     state.git_panel.rows = rows;
+    let cwd_key = cwd.to_string_lossy().into_owned();
+    if show_hidden {
+        if state.git_panel.hidden_files_for.as_deref() != Some(cwd_key.as_str()) {
+            state.git_panel.hidden_files = crate::files::index_with_hidden(&cwd);
+            state.git_panel.hidden_files_for = Some(cwd_key);
+        }
+    } else {
+        state.git_panel.hidden_files.clear();
+        state.git_panel.hidden_files_for = None;
+    }
 }
 
-fn walk(root: &Path, dir: &Path, expanded: &HashSet<String>, depth: usize, out: &mut Vec<TreeRow>) {
+fn walk(
+    root: &Path,
+    dir: &Path,
+    expanded: &HashSet<String>,
+    depth: usize,
+    show_hidden: bool,
+    out: &mut Vec<TreeRow>,
+) {
     if out.len() >= MAX_TREE_ROWS || depth > 24 {
         return;
     }
@@ -388,14 +426,14 @@ fn walk(root: &Path, dir: &Path, expanded: &HashSet<String>, depth: usize, out: 
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(ft) = entry.file_type() else { continue };
         let is_dir = ft.is_dir();
-        if (is_dir && SKIP_DIRS.contains(&name.as_str())) || name.starts_with('.') {
+        if (is_dir && SKIP_DIRS.contains(&name.as_str())) || (!show_hidden && name.starts_with('.')) {
             continue;
         }
         let path = entry.path();
         let key = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
         out.push(TreeRow { path: path.clone(), name, is_dir, depth });
         if is_dir && expanded.contains(&key) {
-            walk(root, &path, expanded, depth + 1, out);
+            walk(root, &path, expanded, depth + 1, show_hidden, out);
         }
     }
 }
@@ -875,9 +913,9 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         }
     } else {
         let query = gp.filter.text.trim().to_lowercase();
+        let files: &[String] = if gp.show_hidden { &gp.hidden_files } else { &state.files };
         if gp.files_list {
-            for (idx, path) in state
-                .files
+            for (idx, path) in files
                 .iter()
                 .filter(|f| query.is_empty() || f.to_lowercase().contains(&query))
                 .take(MAX_TREE_ROWS)
@@ -906,8 +944,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
             }
         } else if !query.is_empty() {
             let mut hits = 0usize;
-            for path in state
-                .files
+            for path in files
                 .iter()
                 .filter(|f| !f.ends_with('/') && f.to_lowercase().contains(&query))
                 .take(MAX_FILTER_ROWS)
@@ -1147,6 +1184,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                         .hit()
                         .on_press(|s: &mut State| {
                             s.git_panel.files_list = !s.git_panel.files_list;
+                            rebuild_tree(s);
                             s.touch_chrome();
                         })
                         .child(rune::icon(
@@ -1158,6 +1196,30 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                             15.0,
                         ).color(p.icon_muted))
                 }))
+        }))
+        .children((!has_plugin && gp.tab == Tab::Files).then(|| {
+            let show = gp.show_hidden;
+            row()
+                .key("git-files-show-hidden")
+                .role("button")
+                .label(crate::i18n::t(if show { "Hide hidden files" } else { "Show hidden files" }))
+                .help(crate::i18n::t(if show { "Hide hidden files" } else { "Show hidden files" }))
+                .w(26.0)
+                .h(24.0)
+                .justify_center()
+                .center_y()
+                .radius(5.0)
+                .hover(p.hover)
+                .hit()
+                .on_press(|s: &mut State| {
+                    s.git_panel.show_hidden = !s.git_panel.show_hidden;
+                    rebuild_tree(s);
+                    s.touch_chrome();
+                })
+                .child(
+                    rune::icon(if show { &EYE_OFF } else { &EYE }, 15.0)
+                        .color(if show { p.accent } else { p.icon_muted }),
+                )
         }))
         .children((!has_plugin && gp.tab == Tab::Files).then(|| {
             row().key("git-filter-bar").w_full().px(12.0).pb(6.0).child(

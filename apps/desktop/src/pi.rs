@@ -419,6 +419,8 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         state.git_panel.diff = None;
         state.git_panel.source = None;
         state.git_panel.loaded_cwd = state.cwd.clone();
+        state.git_panel.hidden_files.clear();
+        state.git_panel.hidden_files_for = None;
         state.file_view = None;
         state.file_prompt = None;
         state.open_files.clear();

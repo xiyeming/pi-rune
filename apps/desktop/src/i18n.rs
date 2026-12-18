@@ -1265,6 +1265,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Task deleted", "任务已删除"),
     ("Tasks deleted", "已删除任务"),
     ("Tasks refreshed", "任务已刷新"),
+    ("Show hidden files", "显示隐藏文件"),
+    ("Hide hidden files", "不显示隐藏文件"),
     ("Environment variables saved", "环境变量已保存"),
     ("project environment updated", "项目环境已更新"),
     ("The custom task definitions are removed from .pi-rune/tasks.json.", "自定义任务定义将从 .pi-rune/tasks.json 中移除。"),

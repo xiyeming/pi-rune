@@ -1094,6 +1094,63 @@ fn task_editor_with_many_env_vars_and_tags_stays_inside_its_card_and_window() {
 }
 
 #[test]
+fn files_panel_button_shows_and_hides_dotfiles_in_tree_and_flat_list() {
+    let scratch = std::env::temp_dir().join(format!("pi-files-hidden-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(scratch.join(".github/workflows")).unwrap();
+    std::fs::create_dir_all(scratch.join(".git")).unwrap();
+    std::fs::create_dir_all(scratch.join("node_modules/pkg")).unwrap();
+    std::fs::create_dir_all(scratch.join("src")).unwrap();
+    std::fs::write(scratch.join("visible.txt"), "ok").unwrap();
+    std::fs::write(scratch.join(".env"), "A=1").unwrap();
+    std::fs::write(scratch.join(".github/workflows/ci.yml"), "on: push").unwrap();
+    std::fs::write(scratch.join("src/.hidden.rs"), "fn x() {}").unwrap();
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Files;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.git_panel.loaded_cwd = state.cwd.clone();
+    state.files = pi_client_desktop::files::index(&scratch);
+    pi_client_desktop::git_panel::rebuild_tree(&mut state);
+    let mut rt = runtime(state);
+    assert!(rt.presented("git-files-show-hidden").is_some(), "hidden files toggle button");
+    let before = texts(&rt);
+    assert!(before.contains("visible.txt"), "{before}");
+    assert!(!before.contains(".env"), "hidden file hidden by default: {before}");
+    assert!(!before.contains(".github"), "hidden directory hidden by default: {before}");
+
+    // Toggle on: tree shows root dotfiles/dot-directories (but noise `.git` / `node_modules` stay hidden).
+    rt.click("git-files-show-hidden");
+    rt.frame(0.0);
+    let shown = texts(&rt);
+    assert!(shown.contains(".env"), "hidden file shown: {shown}");
+    assert!(shown.contains(".github"), "hidden directory shown: {shown}");
+    assert!(!shown.lines().any(|line| line.trim() == ".git"), "noise hidden directory stays skipped: {shown}");
+    assert!(!shown.contains("node_modules"), "noise dir stays skipped: {shown}");
+
+    // Flat list uses the hidden-aware index too.
+    rt.click("git-files-view-mode");
+    rt.frame(0.0);
+    let flat = texts(&rt);
+    assert!(flat.contains(".env"), "{flat}");
+    assert!(flat.contains(".github/workflows/ci.yml"), "{flat}");
+    assert!(flat.contains("src/.hidden.rs"), "{flat}");
+    assert!(!flat.contains("node_modules"), "{flat}");
+    assert!(!flat.lines().any(|line| line.trim() == ".git"), "{flat}");
+
+    // Toggle off again: hidden entries disappear.
+    rt.click("git-files-show-hidden");
+    rt.frame(0.0);
+    let hidden_again = texts(&rt);
+    assert!(!hidden_again.contains(".env"), "{hidden_again}");
+    assert!(!hidden_again.lines().any(|line| line.trim() == ".github"), "{hidden_again}");
+    assert!(hidden_again.contains("visible.txt"), "{hidden_again}");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
 fn task_log_modal_allows_dragging_a_selection_across_many_lines() {
     use std::sync::{Arc, Mutex};
     let lines: Vec<String> = (0..8).map(|i| format!("log line number {i} with some words")).collect();
