@@ -97,8 +97,9 @@ pub enum ConfirmAction {
     DeleteSession(std::path::PathBuf),
     /// Move a workspace file or folder to the OS trash.
     TrashFile(std::path::PathBuf),
-    /// Remove a custom task from .pi-rune/tasks.json.
-    DeleteTask(String),
+    /// Remove a task from its definition file (custom `.pi-rune/tasks.json`, `.zed/tasks.json`,
+    /// `.vscode/tasks.json`).
+    DeleteTask { label: String, source: crate::tasks::TaskSource },
     /// Remove several custom tasks (the current filtered Run-panel results).
     DeleteTasks(Vec<String>),
     /// Remove an environment-variable row (task editor or project env editor).

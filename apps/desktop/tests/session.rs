@@ -953,6 +953,46 @@ fn a_permission_request_renders_as_a_structured_card_with_capped_command() {
 }
 
 #[test]
+fn single_external_task_delete_confirms_removes_entry_and_toasts_deleted() {
+    let scratch = std::env::temp_dir().join(format!("pi-task-del-one-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(scratch.join(".zed")).unwrap();
+    let tasks = json!([
+        {"label": "alpha", "command": "true", "tags": ["dev"]},
+        {"label": "beta", "command": "true", "tags": ["dev"]}
+    ]);
+    std::fs::write(scratch.join(".zed/tasks.json"), serde_json::to_string_pretty(&tasks).unwrap()).unwrap();
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Run;
+    state.cwd = Some(scratch.to_string_lossy().into_owned());
+    state.tasks.loaded_cwd = state.cwd.clone();
+    pi_client_desktop::tasks_ui::reload(&mut state);
+    let mut rt = runtime(state);
+    // Zed tasks get a visible Delete action; pressing it asks for confirmation first.
+    let (del, _) = rt.presented("task-del-0").expect("delete button");
+    assert!(del[2] > 10.0, "delete action has a label: {del:?}");
+    rt.click("task-del-0");
+    rt.frame(0.0);
+    assert!(rt.presented("confirm-ok").is_some(), "single delete must confirm");
+    let card_text = texts(&rt);
+    assert!(card_text.contains("Delete this task?"), "{card_text}");
+    assert!(card_text.contains(".zed/tasks.json"), "{card_text}");
+    rt.click("confirm-ok");
+    rt.frame(0.0);
+    let left: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(scratch.join(".zed/tasks.json")).unwrap()).unwrap();
+    assert_eq!(left.as_array().map(Vec::len), Some(1));
+    assert_eq!(left[0]["label"], "beta");
+    let shown = texts(&rt);
+    assert!(shown.contains("Task deleted"), "deletion toast shown: {shown}");
+    assert!(!shown.contains("custom tasks updated"), "no stale saved toast: {shown}");
+    assert!(!shown.contains("Task saved"), "no saved toast after delete: {shown}");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
 fn multi_selected_tag_filters_require_all_tags_to_match() {
     let mut state = project_state();
     state.identity_loaded = true;

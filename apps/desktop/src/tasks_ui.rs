@@ -300,28 +300,46 @@ pub fn delete_many(state: &mut State, labels: &[String]) {
     if labels.is_empty() {
         return;
     }
+    let mut removed = 0usize;
     let root = state.cwd.as_deref().map(std::path::PathBuf::from);
     if let Some(root) = root.as_deref() {
         for source in [tasks::TaskSource::Zed, tasks::TaskSource::VsCode] {
-            if let Err(err) = tasks::delete_external_tasks(root, source, labels) {
-                state.note_fault(format!("could not update tasks.json: {err}"), None);
+            match tasks::delete_external_tasks(root, source, labels) {
+                Ok(count) => removed += count,
+                Err(err) => state.note_fault(format!("could not update tasks.json: {err}"), None),
             }
         }
     }
+    let before = state.tasks.custom.tasks.len();
     state.custom_tasks_mut().tasks.retain(|t| !labels.iter().any(|label| label == &t.label));
-    persist_custom(state);
+    removed += before.saturating_sub(state.tasks.custom.tasks.len());
+    if save_custom_tasks(state) || removed > 0 {
+        reload(state);
+    }
+    if removed > 0 {
+        state.note_said("Tasks deleted", removed.to_string());
+    }
     state.touch_chrome();
 }
 
-fn persist_custom_quiet(state: &mut State) {
-    if let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) {
-        if let Err(err) = tasks::save_custom(&root, &state.tasks.custom) {
-            state.note_fault(err, None);
-        } else {
+/// Saves `.pi-rune/tasks.json` and reloads all task sources without showing a toast.
+fn save_custom_tasks(state: &mut State) -> bool {
+    let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) else {
+        state.touch_chrome();
+        return false;
+    };
+    match tasks::save_custom(&root, &state.tasks.custom) {
+        Ok(()) => {
             reload(state);
+            state.touch_chrome();
+            true
+        }
+        Err(err) => {
+            state.note_fault(err, None);
+            state.touch_chrome();
+            false
         }
     }
-    state.touch_chrome();
 }
 
 fn add_preset_tags(state: &mut State, new_tags: Vec<String>) {
@@ -330,7 +348,7 @@ fn add_preset_tags(state: &mut State, new_tags: Vec<String>) {
         return;
     }
     state.tasks.custom.tags = merged;
-    persist_custom_quiet(state);
+    save_custom_tasks(state);
 }
 
 fn remove_tag_everywhere(state: &mut State, tag: &str) {
@@ -342,7 +360,7 @@ fn remove_tag_everywhere(state: &mut State, tag: &str) {
         .tasks
         .tag_filters
         .retain(|current| !current.eq_ignore_ascii_case(tag));
-    persist_custom_quiet(state);
+    save_custom_tasks(state);
 }
 
 fn editor_tag_list(editor: &TaskEditor) -> Vec<String> {
@@ -848,26 +866,46 @@ fn save_editor(state: &mut State) {
     );
     state.custom_tasks_mut().tags = preset;
     state.custom_tasks_mut().tasks.retain(|t| t.label != label && editor.editing_label.as_deref() != Some(t.label.as_str()));
+    let saved_label = task.label.clone();
     state.custom_tasks_mut().tasks.push(task);
-    persist_custom(state);
-    state.touch_chrome();
-}
-
-fn persist_custom(state: &mut State) {
-    if let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) {
-        match tasks::save_custom(&root, &state.tasks.custom) {
-            Ok(()) => {
-                reload(state);
-                state.note_said("Task saved", "custom tasks updated");
-            }
-            Err(err) => state.note_fault(err, None),
-        }
+    if save_custom_tasks(state) {
+        state.note_said("Task saved", saved_label);
     }
 }
 
-pub fn delete(state: &mut State, label: &str) {
-    state.custom_tasks_mut().tasks.retain(|t| t.label != label);
-    persist_custom(state);
+/// Deletes one task from the file that defines it. External JSON tasks are removed from
+/// `.zed/tasks.json` / `.vscode/tasks.json`; custom tasks from `.pi-rune/tasks.json`.
+pub fn delete(state: &mut State, label: &str, source: tasks::TaskSource) {
+    let mut removed = false;
+    match source {
+        tasks::TaskSource::Custom => {
+            let before = state.tasks.custom.tasks.len();
+            state.custom_tasks_mut().tasks.retain(|t| t.label != label);
+            removed = state.tasks.custom.tasks.len() < before;
+            if removed || !label.is_empty() {
+                save_custom_tasks(state);
+            }
+        }
+        tasks::TaskSource::Zed | tasks::TaskSource::VsCode => {
+            if let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) {
+                match tasks::delete_external_tasks(&root, source, &[label.to_owned()]) {
+                    Ok(count) => {
+                        removed = count > 0;
+                        reload(state);
+                        state.touch_chrome();
+                    }
+                    Err(err) => state.note_fault(err, None),
+                }
+            }
+        }
+        tasks::TaskSource::Makefile => {
+            state.note_said("No deletable tasks in the filtered result", "Makefile targets are edited in the Makefile directly");
+            return;
+        }
+    }
+    if removed {
+        state.note_said("Task deleted", label.to_owned());
+    }
     state.touch_chrome();
 }
 
@@ -1443,7 +1481,6 @@ pub fn panel(state: &State, p: &Pal) -> El {
         let task_for_run = (*task).clone();
         let task_for_edit = (*task).clone();
         let label = task.label.clone();
-        let custom = task.source == tasks::TaskSource::Custom;
         let (status_text, status_color) = match status {
             Some(RunStatus::Running) => (crate::i18n::t("Running"), p.accent),
             Some(RunStatus::Succeeded) => (crate::i18n::t("Succeeded"), p.success),
@@ -1586,22 +1623,36 @@ pub fn panel(state: &State, p: &Pal) -> El {
                         .on_press(move |s: &mut State| open_editor(s, Some(&t)))
                         .child(text(crate::i18n::t("Edit")).font(LABEL).color(p.muted))
                 })
-                .children(custom.then(|| {
+                .children(matches!(task.source, tasks::TaskSource::Custom | tasks::TaskSource::Zed | tasks::TaskSource::VsCode).then(|| {
                     let l = label.clone();
-                    row().key(format!("task-del-{idx}")).px(4.0).radius(4.0).hover(p.hover).hit()
+                    let source = task.source;
+                    row()
+                        .key(format!("task-del-{idx}"))
+                        .role("button")
+                        .label(crate::i18n::t("Delete task"))
+                        .help(crate::i18n::t("Delete task"))
+                        .px(4.0)
+                        .radius(4.0)
+                        .hover(p.danger.alpha(0.16))
+                        .hit()
                         .on_press(move |s: &mut State| {
+                            let note = match source {
+                                tasks::TaskSource::Custom => "The custom task is removed from .pi-rune/tasks.json.",
+                                tasks::TaskSource::Zed => "The task entry is removed from .zed/tasks.json. Project files are untouched.",
+                                _ => "The task entry is removed from .vscode/tasks.json. Project files are untouched.",
+                            };
                             s.confirm = Some(crate::state::Confirm {
                                 title: "Delete this task?".to_owned(),
                                 subject: l.clone(),
                                 detail: String::new(),
-                                note: "The custom task is removed from .pi-rune/tasks.json.".to_owned(),
+                                note: note.to_owned(),
                                 ok: "Delete".to_owned(),
                                 danger: true,
-                                action: crate::state::ConfirmAction::DeleteTask(l.clone()),
+                                action: crate::state::ConfirmAction::DeleteTask { label: l.clone(), source },
                             });
                             s.touch_chrome();
                         })
-                        .child(text("×").font(UI).color(p.faint))
+                        .child(text(crate::i18n::t("Delete")).font(LABEL).color(p.danger))
                 })),
         );
         // Inline collapsible log under the task row: wrapped, selectable lines + actions.
@@ -2172,7 +2223,13 @@ pub fn editor_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                             .child(button(crate::i18n::t("Cancel"), rune_kit::ButtonVariant::Ghost).on_press(|s: &mut State| { s.tasks.env_editor = false; s.touch_chrome(); }).build(&opencode_ui::palette::kit(p)))
                             .child(button(crate::i18n::t("Save"), rune_kit::ButtonVariant::Contrast).on_press(|s: &mut State| {
                                 match rows_to_env(&s.tasks.env_rows) {
-                                    Ok(env) => { s.tasks.custom.env = env; s.tasks.env_editor = false; persist_custom(s); }
+                                    Ok(env) => {
+                                        s.tasks.custom.env = env;
+                                        s.tasks.env_editor = false;
+                                        if save_custom_tasks(s) {
+                                            s.note_said("Environment variables saved", "project environment updated");
+                                        }
+                                    }
                                     Err(err) => s.note_fault(err, None),
                                 }
                                 s.touch_chrome();

@@ -386,7 +386,7 @@ pub fn confirm(state: &mut State) {
         crate::state::ConfirmAction::DeleteSession(path) => crate::pi::delete_session(state, &path),
         crate::state::ConfirmAction::DeleteSessions(paths) => crate::pi::delete_sessions(state, &paths),
         crate::state::ConfirmAction::TrashFile(path) => crate::file_ops::trash(state, &path),
-        crate::state::ConfirmAction::DeleteTask(label) => crate::tasks_ui::delete(state, &label),
+        crate::state::ConfirmAction::DeleteTask { label, source } => crate::tasks_ui::delete(state, &label, source),
         crate::state::ConfirmAction::DeleteTasks(labels) => crate::tasks_ui::delete_many(state, &labels),
         crate::state::ConfirmAction::DeleteEnvVar { in_task, index } => {
             if in_task {

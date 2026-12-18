@@ -1311,12 +1311,20 @@
   - 刷新按钮 `tasks-reload` 调用 `reload()` 重读 `.zed/.vscode/.pi-rune/Makefile` 全部任务源与 tags；新增 `tasks::delete_external_tasks` 单测与真实临时文件刷新/确认/删除集成测试。失败的无确认场景由 `confirm-ok`/`confirm` 断言覆盖。
 - **验证**：`external_json_tasks_support_removal_by_label`、`run_panel_refreshes_external_tasks_and_delete_all_confirms_them`、`multi_selected_tag_filters_require_all_tags_to_match`、`filtered_tasks_can_start_and_delete_all_and_preset_tags_are_managed`；完整 459 测试通过，clippy 0 告警。
 
+### 170. 任务列表缺少单个删除按钮 / 删除后提示「任务已保存」
+- **现象**：外部（Zed / VS Code）任务行只有「终端」「编辑」，没有删除按钮；即使是自定义任务删除后，toast 仍显示「任务已保存 / custom tasks updated」。
+- **原因**：删除入口仅对 `TaskSource::Custom` 渲染，且 `ConfirmAction::DeleteTask` 只带 label、`tasks_ui::delete` 只从 `.pi-rune/tasks.json` 移除；同时 `persist_custom` 无论保存、删除还是标签/环境修改都固定 `note_said("Task saved", "custom tasks updated")`。
+- **修复**：
+  - `ConfirmAction::DeleteTask { label, source }`；Custom / Zed / VS Code 任务行都显示带文字的「删除」动作，点击弹出对应来源的确认卡片（说明会从 `.pi-rune/tasks.json` / `.zed/tasks.json` / `.vscode/tasks.json` 删除、项目文件不受影响），确认后从对应文件原子移除，提示「任务已删除 / Task deleted」。Makefile 目标不显示删除（派生自 Makefile）。
+  - 拆分 `save_custom_tasks()` 为静默保存/重载：保存任务提示 `Task saved` 带任务名，环境变量保存提示 `Environment variables saved`，单个删除提示 `Task deleted`，批量删除提示 `Tasks deleted`（带数量），不再复用错误的“已保存”文案；补全中英文条目。
+- **验证**：新增 `single_external_task_delete_confirms_removes_entry_and_toasts_deleted`（断言删除按钮有宽度、确认弹窗出现并提及 `.zed/tasks.json`、确认后文件只剩 beta、toast 为 Task deleted 且不包含 Task saved / custom tasks updated）；完整 460 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
 
 ```sh
-cargo test                      # 459 个测试，上述守卫都在里面
+cargo test                      # 460 个测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
