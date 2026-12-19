@@ -169,6 +169,9 @@ pub struct GitPanel {
     pub needs_refresh: bool,
     pub last_poll: Option<std::time::Instant>,
     pub loaded_cwd: Option<String>,
+    /// Fingerprint of `.git/HEAD` (branch ref + commit) from the last refresh, for live branch
+    /// switch detection without polling `git status` every frame.
+    pub head_stamp: Option<String>,
     pub open_diff_request: Option<String>,
     pub commit_msg: TextEdit,
     /// Whether the commit message editor is expanded to its taller height.
@@ -208,6 +211,7 @@ impl Default for GitPanel {
             needs_refresh: false,
             last_poll: None,
             loaded_cwd: None,
+            head_stamp: None,
             open_diff_request: None,
             commit_msg: TextEdit::default(),
             commit_expanded: false,
@@ -348,6 +352,85 @@ pub fn parse_numstat(raw: &str) -> HashMap<String, (usize, usize)> {
     map
 }
 
+/// Local branch names, read fresh from git whenever a branch list is opened.
+pub fn branch_names(root: &Path) -> Vec<String> {
+    git(root, &["branch", "--format=%(refname:short)"])
+        .map(|raw| raw.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// The checked-out branch from git itself (`HEAD` detached reports `HEAD`).
+pub fn current_branch(root: &Path) -> Option<String> {
+    git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|raw| raw.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let raw = std::fs::read_to_string(&dot).ok()?;
+    let line = raw.trim().strip_prefix("gitdir:")?.trim();
+    let path = PathBuf::from(line);
+    Some(if path.is_absolute() { path } else { root.join(path) })
+}
+
+/// `.git/HEAD` + the current branch ref's commit. Changes when a branch is switched, including
+/// from an external terminal or a worktree.
+fn head_fingerprint(root: &Path) -> Option<String> {
+    let dir = git_dir(root)?;
+    let head = std::fs::read_to_string(dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(reference) = head.strip_prefix("ref: ") {
+        let loose = std::fs::read_to_string(dir.join(reference)).ok();
+        let packed = loose.or_else(|| {
+            std::fs::read_to_string(dir.join("packed-refs"))
+                .ok()
+                .and_then(|raw| {
+                    raw.lines()
+                        .find_map(|line| line.split_once(' ').filter(|(_, name)| *name == reference).map(|(sha, _)| sha.to_owned()))
+                })
+        });
+        Some(format!("{head}|{}", packed.unwrap_or_default().trim()))
+    } else {
+        Some(head.to_owned())
+    }
+}
+
+/// Whether `.git/HEAD` moved since the last `refresh` (branch switch, checkout, detached HEAD).
+pub fn head_changed(state: &State) -> bool {
+    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return false };
+    let current = head_fingerprint(&cwd);
+    current != state.git_panel.head_stamp
+}
+
+/// Refreshes everything a branch switch can change: status/branch, file tree, open history and
+/// stale diffs. Called immediately after `git switch` and when live HEAD detection fires.
+pub fn after_branch_change(state: &mut State) {
+    refresh(state);
+    rebuild_tree(state);
+    state.git_panel.last_poll = Some(std::time::Instant::now());
+    state.git_panel.needs_refresh = false;
+    state.git_panel.diff = None;
+    if state.history.open {
+        let filter = state.history.file_filter.clone();
+        crate::git_history::open(state, filter);
+    }
+    state.touch_chrome();
+}
+
+/// Switches the current project to `branch` and refreshes all branch-dependent panels right away.
+pub fn switch_branch(state: &mut State, branch: &str) -> Result<(), String> {
+    let cwd = state.cwd.as_deref().map(PathBuf::from).ok_or_else(|| "no project open".to_owned())?;
+    crate::git_ops::run_git(&cwd, &["switch", branch])?;
+    after_branch_change(state);
+    state.note_said("Switched branch", branch.to_owned());
+    state.touch_chrome();
+    Ok(())
+}
+
 pub fn refresh(state: &mut State) {
     let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
     let raw = git(&cwd, &["status", "--porcelain=v1", "-b", "--untracked-files=normal"]);
@@ -380,6 +463,7 @@ pub fn refresh(state: &mut State) {
     panel.is_repo = is_repo;
     panel.changes = changes;
     panel.needs_refresh = false;
+    panel.head_stamp = head_fingerprint(&cwd);
 }
 
 pub fn rebuild_tree(state: &mut State) {
@@ -501,27 +585,23 @@ pub fn open_diff(state: &mut State, path: &str) {
 
 pub fn switch_branch_menu(state: &mut State, tx: &mut Tx) {
     let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
-    let Some(out) = git(&cwd, &["branch", "--format=%(refname:short)"]) else { return };
-    let current = state.git_panel.branch.clone();
+    // Read the branch list and the current branch fresh on every open; a stale panel or an
+    // external `git switch` must not leave the checked row behind.
+    let names = branch_names(&cwd);
+    let current = current_branch(&cwd).unwrap_or_else(|| state.git_panel.branch.clone());
+    if current != state.git_panel.branch && !current.is_empty() {
+        refresh(state);
+    }
     let mut menu = Menu::new(crate::i18n::t("Switch branch"));
-    for name in out.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        menu = menu.item(Item::new(name.to_owned(), name.to_owned()).checked(name == current));
+    for name in names {
+        menu = menu.item(Item::new(name.clone(), name.clone()).checked(name == current));
     }
     popup::open_drawn(state, menu, PopupAnchor::Key("git-branch-button".into()), tx, move |s, picked, _tx| {
         if let Some(branch) = picked {
-            let Some(cwd) = s.cwd.as_deref().map(PathBuf::from) else { return };
-            let ok = std::process::Command::new("git").arg("-C").arg(&cwd).args(["switch", branch]).output();
-            match ok {
-                Ok(out) if out.status.success() => {
-                    refresh(s);
-                    s.note_said("Switched branch", branch);
-                }
-                Ok(out) => {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                    s.note_fault(format!("git switch: {err}"), None);
-                }
-                Err(err) => s.note_fault(err.to_string(), None),
+            if let Err(err) = switch_branch(s, branch) {
+                s.note_fault(format!("git switch: {err}"), None);
             }
+            s.touch_chrome();
         }
     });
 }

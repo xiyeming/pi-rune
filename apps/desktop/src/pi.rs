@@ -552,12 +552,28 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
 
     // Auto-refresh the Git panel on turn end and every 2 s while open (no manual button needed).
+    // A cheap `.git/HEAD` fingerprint catches branch switches immediately — including external
+    // `git switch` and while a turn streams — and refreshes the tree and open history too.
+    let mut head_changed = false;
+    if state.git_panel.open {
+        tx.wake_after(std::time::Duration::from_millis(500));
+        if crate::git_panel::head_changed(state) {
+            head_changed = true;
+            state.git_panel.needs_refresh = true;
+        }
+    }
     let git_poll_due = state
         .git_panel
         .last_poll
         .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2));
-    if state.git_panel.open && !state.streaming && (state.git_panel.needs_refresh || git_poll_due) {
-        crate::git_panel::refresh(state);
+    if state.git_panel.open
+        && (state.git_panel.needs_refresh || (git_poll_due && !state.streaming))
+    {
+        if head_changed {
+            crate::git_panel::after_branch_change(state);
+        } else {
+            crate::git_panel::refresh(state);
+        }
         state.git_panel.last_poll = Some(std::time::Instant::now());
         changed = true;
     }

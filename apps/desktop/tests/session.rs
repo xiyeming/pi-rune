@@ -1939,6 +1939,61 @@ fn notices_expire_after_the_configured_duration() {
 }
 
 #[test]
+fn branch_list_and_panel_refresh_immediately_on_switch_and_external_head_changes() {
+    let dir = std::env::temp_dir().join(format!("pi-git-branch-fresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("tracked.txt"), "hello\n").unwrap();
+    git(&["add", "tracked.txt"]);
+    git(&["commit", "-q", "-m", "initial"]);
+    git(&["switch", "-q", "-c", "feature"]);
+
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.cwd = Some(dir.to_string_lossy().into_owned());
+    state.prefs.notices = true;
+    state.prefs.desktop_notifications = false;
+    state.prefs.notification_sound = false;
+    pi_client_desktop::git_panel::refresh(&mut state);
+    assert_eq!(state.git_panel.branch, "feature");
+    assert!(!pi_client_desktop::git_panel::head_changed(&state));
+    let names = pi_client_desktop::git_panel::branch_names(&dir);
+    assert!(names.iter().any(|b| b == "feature") && names.iter().any(|b| b == "main"), "{names:?}");
+
+    // An external branch switch is detected without waiting for the 2 s status poll.
+    git(&["switch", "-q", "main"]);
+    assert!(pi_client_desktop::git_panel::head_changed(&state));
+    pi_client_desktop::git_panel::after_branch_change(&mut state);
+    assert_eq!(state.git_panel.branch, "main");
+    assert!(!pi_client_desktop::git_panel::head_changed(&state));
+    assert!(state.git_panel.last_poll.is_some());
+
+    // Switching through the panel's helper refreshes branch, tree and branch list at once.
+    git(&["branch", "extra"]);
+    assert!(pi_client_desktop::git_panel::branch_names(&dir).iter().any(|b| b == "extra"));
+    pi_client_desktop::git_panel::switch_branch(&mut state, "extra").unwrap();
+    assert_eq!(state.git_panel.branch, "extra");
+    assert!(!state.git_panel.rows.is_empty(), "file tree refreshed after switch");
+    assert!(!pi_client_desktop::git_panel::head_changed(&state));
+    assert!(state.toasts.current().is_some());
+    assert!(pi_client_desktop::git_panel::switch_branch(&mut state, "does-not-exist").is_err());
+    assert_eq!(state.git_panel.branch, "extra");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_notice_sits_above_the_composer_rather_than_over_it() {
     // A notice that covers the input box hides the thing the user is about to do; the reference's
     // stack lifts clear of `composer-dock`, and so must ours.

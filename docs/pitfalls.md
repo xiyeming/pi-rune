@@ -1419,6 +1419,18 @@
   - **任务完成/失败**：`sync_history` 检测 Running→Succeeded/Failed 通知一次；失败卡为「任务失败」，成功仅在窗口失焦/隐藏时通知；用户手动停止（`TaskHistory.stopped`）不报失败；`stop_all`/关闭窗口同样标记停止。
 - **验证**：`active_completion_notifies_only_for_finished_or_failed_turns`、`exceptions_and_permission_dialogs_produce_notifications`、`notification_scenarios_follow_focus_categories_and_permission_kind`、`task_completion_and_failure_notify_once_and_stopped_runs_stay_quiet`，以及设置页开关断言；全量测试 481 通过，clippy 0 告警。
 
+### 183. 分支列表与切换后的实时刷新
+- **问题**：分支列表/面板不会实时刷新，切换分支后文件树、历史或分支状态仍可能停留在旧值；外部 `git switch` 要等 2 秒自动轮询（且 turn streaming 时甚至暂停）。
+- **原因**：
+  - `switch_branch_menu` 只在打开时执行一次 `git branch`，当前分支取 `state.git_panel.branch`；切换成功后只调用 `refresh`（仅 `git status`），没有重建文件树、清空旧 diff、刷新已打开的 Git 历史，也没有在 notices 关闭时 `touch_chrome`。
+  - `pi::poll` 的 Git 自动刷新固定 2 秒一次，并且 `!state.streaming` 才刷新；没有监听 `.git/HEAD`，外部切换分支无法立即触发更新。
+- **修复**：
+  - `git_panel` 新增 `branch_names` / `current_branch`（每次打开菜单实时执行 git）、`head_fingerprint`（读取 `.git/HEAD` 与当前 ref/packed-refs 的 commit）、`head_changed`；`refresh` 记录 `head_stamp`。
+  - 新增 `switch_branch` + `after_branch_change`：`git switch` 成功后立即刷新 status/branch、重建文件树、清空旧 diff、重载已打开的 Git 历史、记录 `last_poll` 并 `touch_chrome`；失败保留原分支并提示。
+  - `switch_branch_menu` 打开时重新读取分支列表和当前分支（外部切换过则同步刷新），选中后走 `switch_branch`。
+  - `pi::poll` 在 Git 面板打开时每 500ms 检查一次 `head_changed`（包括 streaming 期间或外部终端切换）；检测到 HEAD 变化立即 `after_branch_change`，不等待 2 秒轮询。
+- **验证**：新增 `branch_list_and_panel_refresh_immediately_on_switch_and_external_head_changes`（临时 git 仓库：实时菜单分支、外部切换 HEAD 检测、`switch_branch` 更新树/清空 stale 状态、失败保留分支）；全量 482 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
