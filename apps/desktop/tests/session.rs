@@ -1994,6 +1994,51 @@ fn branch_list_and_panel_refresh_immediately_on_switch_and_external_head_changes
 }
 
 #[test]
+fn branch_switch_menu_lists_and_switches_all_local_branches() {
+    let dir = std::env::temp_dir().join(format!("pi-git-ui-branch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "first"]);
+    git(&["branch", "feature"]);
+    git(&["branch", "other"]);
+
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.cwd = Some(dir.to_string_lossy().into_owned());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Files;
+    pi_client_desktop::git_panel::refresh(&mut state);
+    let mut rt = runtime(state);
+    rt.click("git-branch-button");
+    rt.frame(0.0);
+    assert!(rt.presented("popup-item-switch").is_some(), "git menu missing Switch branch row");
+    rt.click("popup-item-switch");
+    for f in 0..8 {
+        rt.frame(f as f64 * 0.05);
+    }
+    let shown = texts(&rt);
+    assert!(shown.contains("feature") && shown.contains("other"), "branch submenu only shows: {shown}");
+    rt.click("popup-item-feature");
+    for f in 0..8 {
+        rt.frame(f as f64 * 0.05);
+    }
+    rt.update(|s, _| {
+        assert_eq!(s.git_panel.branch, "feature", "branch did not switch in panel");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_notice_sits_above_the_composer_rather_than_over_it() {
     // A notice that covers the input box hides the thing the user is about to do; the reference's
     // stack lifts clear of `composer-dock`, and so must ours.
