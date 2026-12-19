@@ -305,6 +305,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Working tree clean", "工作区干净，没有未提交的变更"),
     ("Esc close", "Esc 关闭"),
     ("Switch branch", "切换分支"),
+    ("Remote branch", "远程分支"),
     ("Switched branch", "已切换分支"),
     ("Filter files…", "筛选文件…"),
     ("No matching files", "没有匹配的文件"),

@@ -1431,6 +1431,15 @@
   - `pi::poll` 在 Git 面板打开时每 500ms 检查一次 `head_changed`（包括 streaming 期间或外部终端切换）；检测到 HEAD 变化立即 `after_branch_change`，不等待 2 秒轮询。
 - **验证**：新增 `branch_list_and_panel_refresh_immediately_on_switch_and_external_head_changes`（临时 git 仓库：实时菜单分支、外部切换 HEAD 检测、`switch_branch` 更新树/清空 stale 状态、失败保留分支）；全量 482 测试通过，clippy 0 告警。
 
+### 184. 新拉取仓库只看到 main（远程分支未列出）
+- **问题**：railway 重新拉取/新克隆后切换分支菜单只有 `main`；`git branch` 只显示本地分支，远程分支如 `origin/feature/...` 不出现在列表中。
+- **原因**：`switch_branch_menu` 只调用 `git branch --format=%(refname:short)`；新克隆仓库通常只有本地 `main`，其余分支都停留在 `refs/remotes/origin/*`。
+- **修复**：
+  - `git_panel::branch_choices` 用 `git for-each-ref --format=%(refname)%09%(symref) refs/heads refs/remotes` 同时列出本地分支和「尚无本地同名分支」的远程分支（跳过 `origin/HEAD` 等符号引用），远程分支标注「远程分支」。
+  - 选择远程分支走 `git switch --track <remote_ref>` 创建本地跟踪分支并切换，然后立即 `after_branch_change`（刷新状态/文件树/历史/diff、更新 HEAD 指纹并 touch）。
+  - 保留选择本地分支的即时刷新；`switch_branch_menu` 每次打开实时查询本地与远程分支。
+- **验证**：新增 `fresh_clone_lists_and_switches_remote_only_branches`（本地 clone 仅 `main` + `origin/feature/remote-only`，UI 点击远程分支后本地分支创建、HEAD 与面板更新）和既有本地分支菜单测试；全量测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

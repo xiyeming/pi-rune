@@ -2039,6 +2039,74 @@ fn branch_switch_menu_lists_and_switches_all_local_branches() {
 }
 
 #[test]
+fn fresh_clone_lists_and_switches_remote_only_branches() {
+    let base = std::env::temp_dir().join(format!("pi-git-remote-branch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let source = base.join("source");
+    let clone = base.join("clone");
+    std::fs::create_dir_all(&source).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&source, &["init", "-q", "-b", "main"]);
+    git(&source, &["config", "user.email", "test@example.com"]);
+    git(&source, &["config", "user.name", "Test"]);
+    std::fs::write(source.join("a.txt"), "one\n").unwrap();
+    git(&source, &["add", "a.txt"]);
+    git(&source, &["commit", "-q", "-m", "first"]);
+    git(&source, &["switch", "-q", "-c", "feature/remote-only"]);
+    std::fs::write(source.join("b.txt"), "two\n").unwrap();
+    git(&source, &["add", "b.txt"]);
+    git(&source, &["commit", "-q", "-m", "second"]);
+    git(&source, &["switch", "-q", "main"]);
+    let out = std::process::Command::new("git")
+        .args(["clone", "-q"])
+        .arg(&source)
+        .arg(&clone)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Fresh clone: local branches contain only main; remote branch must still be offered.
+    assert_eq!(pi_client_desktop::git_panel::branch_names(&clone), vec!["main".to_owned()]);
+    let choices = pi_client_desktop::git_panel::branch_choices(&clone);
+    assert!(choices.iter().any(|c| !c.remote && c.name == "main"), "{choices:?}");
+    assert!(choices.iter().any(|c| c.remote && c.name == "origin/feature/remote-only"), "{choices:?}");
+
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.cwd = Some(clone.to_string_lossy().into_owned());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Files;
+    pi_client_desktop::git_panel::refresh(&mut state);
+    let mut rt = runtime(state);
+    rt.click("git-branch-button");
+    rt.frame(0.0);
+    rt.click("popup-item-switch");
+    for f in 0..8 {
+        rt.frame(f as f64 * 0.05);
+    }
+    let shown = texts(&rt);
+    assert!(shown.contains("origin/feature/remote-only"), "remote branch missing from menu: {shown}");
+    rt.click("popup-item-remote:origin/feature/remote-only");
+    for f in 0..8 {
+        rt.frame(f as f64 * 0.05);
+    }
+    rt.update(|s, _| assert_eq!(s.git_panel.branch, "feature/remote-only"));
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&clone)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "feature/remote-only");
+    assert!(pi_client_desktop::git_panel::branch_names(&clone).iter().any(|b| b == "feature/remote-only"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn a_notice_sits_above_the_composer_rather_than_over_it() {
     // A notice that covers the input box hides the thing the user is about to do; the reference's
     // stack lifts clear of `composer-dock`, and so must ours.

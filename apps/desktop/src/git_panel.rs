@@ -352,11 +352,58 @@ pub fn parse_numstat(raw: &str) -> HashMap<String, (usize, usize)> {
     map
 }
 
+/// One selectable branch in the switch menu. Local branches carry their short name; remote-only
+/// branches (fresh clone/pull without a local tracking branch yet) are offered as well and switch
+/// through `git switch --track`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchChoice {
+    /// Local branch name, or the remote ref (`origin/feature/x`) for remote-only branches.
+    pub name: String,
+    pub remote: bool,
+}
+
 /// Local branch names, read fresh from git whenever a branch list is opened.
 pub fn branch_names(root: &Path) -> Vec<String> {
     git(root, &["branch", "--format=%(refname:short)"])
         .map(|raw| raw.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect())
         .unwrap_or_default()
+}
+
+/// Every branch the switch menu should offer: local branches plus remote branches that do not
+/// have a local counterpart yet (so a fresh clone shows `origin/feature` too, not only `main`).
+pub fn branch_choices(root: &Path) -> Vec<BranchChoice> {
+    let Some(raw) = git(root, &["for-each-ref", "--format=%(refname)%09%(symref)", "refs/heads", "refs/remotes"]) else {
+        return Vec::new();
+    };
+    let mut locals: Vec<String> = Vec::new();
+    let mut remotes: Vec<(String, String)> = Vec::new();
+    for line in raw.lines() {
+        let mut cols = line.splitn(2, '\t');
+        let full = cols.next().unwrap_or("").trim();
+        let symref = cols.next().unwrap_or("").trim();
+        if !symref.is_empty() || full.is_empty() {
+            continue;
+        }
+        if let Some(name) = full.strip_prefix("refs/heads/") {
+            locals.push(name.to_owned());
+        } else if let Some(rest) = full.strip_prefix("refs/remotes/") {
+            let Some((remote, branch)) = rest.split_once('/') else { continue };
+            if branch == "HEAD" {
+                continue;
+            }
+            if !locals.iter().any(|local| local == branch) && !remotes.iter().any(|(name, _)| name == rest) {
+                remotes.push((rest.to_owned(), remote.to_owned()));
+            }
+        }
+    }
+    locals.sort();
+    remotes.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<BranchChoice> = locals
+        .into_iter()
+        .map(|name| BranchChoice { name, remote: false })
+        .collect();
+    out.extend(remotes.into_iter().map(|(name, _)| BranchChoice { name, remote: true }));
+    out
 }
 
 /// The checked-out branch from git itself (`HEAD` detached reports `HEAD`).
@@ -427,6 +474,18 @@ pub fn switch_branch(state: &mut State, branch: &str) -> Result<(), String> {
     crate::git_ops::run_git(&cwd, &["switch", branch])?;
     after_branch_change(state);
     state.note_said("Switched branch", branch.to_owned());
+    state.touch_chrome();
+    Ok(())
+}
+
+/// Checks out a remote-only branch (`origin/feature/x`) as a new local tracking branch and
+/// refreshes the panel immediately, just like a local switch.
+pub fn switch_remote_branch(state: &mut State, remote_ref: &str) -> Result<(), String> {
+    let cwd = state.cwd.as_deref().map(PathBuf::from).ok_or_else(|| "no project open".to_owned())?;
+    crate::git_ops::run_git(&cwd, &["switch", "--track", remote_ref])?;
+    after_branch_change(state);
+    let shown = current_branch(&cwd).unwrap_or_else(|| remote_ref.to_owned());
+    state.note_said("Switched branch", shown);
     state.touch_chrome();
     Ok(())
 }
@@ -587,18 +646,31 @@ pub fn switch_branch_menu(state: &mut State, tx: &mut Tx) {
     let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
     // Read the branch list and the current branch fresh on every open; a stale panel or an
     // external `git switch` must not leave the checked row behind.
-    let names = branch_names(&cwd);
+    let choices = branch_choices(&cwd);
     let current = current_branch(&cwd).unwrap_or_else(|| state.git_panel.branch.clone());
     if current != state.git_panel.branch && !current.is_empty() {
         refresh(state);
     }
+    if choices.is_empty() {
+        return;
+    }
     let mut menu = Menu::new(crate::i18n::t("Switch branch"));
-    for name in names {
-        menu = menu.item(Item::new(name.clone(), name.clone()).checked(name == current));
+    for choice in choices {
+        if choice.remote {
+            let id = format!("remote:{}", choice.name);
+            menu = menu.item(Item::new(id, choice.name).note(crate::i18n::t("Remote branch")).checked(false));
+        } else {
+            menu = menu.item(Item::new(choice.name.clone(), choice.name.clone()).checked(choice.name == current));
+        }
     }
     popup::open_drawn(state, menu, PopupAnchor::Key("git-branch-button".into()), tx, move |s, picked, _tx| {
-        if let Some(branch) = picked {
-            if let Err(err) = switch_branch(s, branch) {
+        if let Some(picked) = picked {
+            let outcome = if let Some(remote_ref) = picked.strip_prefix("remote:") {
+                switch_remote_branch(s, remote_ref)
+            } else {
+                switch_branch(s, picked)
+            };
+            if let Err(err) = outcome {
                 s.note_fault(format!("git switch: {err}"), None);
             }
             s.touch_chrome();
