@@ -916,6 +916,7 @@ fn tasks_running_scene(state: &mut State) {
             child: Arc::new(Mutex::new(None)),
             done: Arc::new(AtomicBool::new(failed)),
             ok: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
         });
     }
 }

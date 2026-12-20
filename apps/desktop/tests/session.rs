@@ -1170,7 +1170,6 @@ fn task_log_modal_allows_dragging_a_selection_across_many_lines() {
             last_line: lines.last().unwrap().clone(),
             output: Arc::new(Mutex::new(lines)),
             command_line: "demo".into(),
-            stopped: false,
         },
     );
     state.tasks.log_modal = Some("demo task".into());
@@ -1481,6 +1480,7 @@ fn many_running_tasks_stay_inside_the_active_runs_strip() {
             child: Arc::new(Mutex::new(None)),
             done: Arc::new(AtomicBool::new(false)),
             ok: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
         });
     }
     let mut rt = runtime(state);

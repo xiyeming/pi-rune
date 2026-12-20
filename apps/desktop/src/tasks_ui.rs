@@ -41,6 +41,9 @@ pub struct TasksState {
     pub tag_new: TextEdit,
     /// Start instant of the refresh-button spin/toast feedback while a reload is animating.
     pub reload_spin_start: Option<std::time::Instant>,
+    /// Run ids whose finished transition already produced a notification (once per run, never
+    /// again on later polls even if another run with the same label is still listed).
+    pub notified_runs: std::collections::HashSet<u64>,
 }
 
 #[derive(Clone)]
@@ -49,8 +52,6 @@ pub struct TaskHistory {
     pub last_line: String,
     pub output: Arc<Mutex<Vec<String>>>,
     pub command_line: String,
-    /// Set when the user explicitly stopped the run, so the completion isn't reported as a failure.
-    pub stopped: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +139,8 @@ pub struct RunningTask {
     pub child: Arc<Mutex<Option<std::process::Child>>>,
     pub done: Arc<AtomicBool>,
     pub ok: Arc<AtomicBool>,
+    /// Set when the user explicitly stopped this run (not a task failure).
+    pub stopped: Arc<AtomicBool>,
 }
 
 impl TasksState {
@@ -521,7 +524,6 @@ fn spawn_task(state: &mut State, task: &Task, announce: bool) {
                 last_line: "Starting…".into(),
                 output: output.clone(),
                 command_line: cmd_line.clone(),
-                stopped: false,
             });
             let run_id = state.tasks.next_run_id;
             state.tasks.next_run_id += 1;
@@ -534,6 +536,7 @@ fn spawn_task(state: &mut State, task: &Task, announce: bool) {
                 child: handle,
                 done,
                 ok,
+                stopped: Arc::new(AtomicBool::new(false)),
             });
             if announce {
                 state.note_said("Task started", task.label.clone());
@@ -615,8 +618,9 @@ pub fn stop(state: &mut State, run_id: u64) {
         .runs
         .iter()
         .find(|r| r.run_id == run_id)
-        .map(|r| (r.child.clone(), r.ok.clone(), r.done.clone(), r.label.clone()));
-    if let Some((cell, ok, done, label)) = handle {
+        .map(|r| (r.child.clone(), r.ok.clone(), r.done.clone(), r.stopped.clone(), r.label.clone()));
+    if let Some((cell, ok, done, stopped, label)) = handle {
+        stopped.store(true, Ordering::Relaxed);
         let child = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut child) = child {
             let pid = child.id();
@@ -632,9 +636,6 @@ pub fn stop(state: &mut State, run_id: u64) {
         } else {
             ok.store(false, Ordering::Relaxed);
             done.store(true, Ordering::Relaxed);
-        }
-        if let Some(history) = state.tasks.history.get_mut(&label) {
-            history.stopped = true;
         }
         state.note_said("Task stopped", label);
     }
@@ -680,12 +681,6 @@ pub fn restart(state: &mut State, run_id: u64) {
 /// Terminates every running task tree when the window closes. Runs synchronously (in parallel
 /// threads joined here) so the process exit cannot orphan Gradle/Java/Node children.
 pub fn shutdown(state: &mut State) {
-    let labels: Vec<String> = state.tasks.runs.iter().map(|run| run.label.clone()).collect();
-    for label in &labels {
-        if let Some(history) = state.tasks.history.get_mut(label) {
-            history.stopped = true;
-        }
-    }
     let mut workers = Vec::new();
     for run in state.tasks.runs.iter() {
         if run.done.load(Ordering::Relaxed) {
@@ -700,6 +695,7 @@ pub fn shutdown(state: &mut State) {
                 let _ = child.wait();
             }));
         }
+        run.stopped.store(true, Ordering::Relaxed);
         run.ok.store(false, Ordering::Relaxed);
         run.done.store(true, Ordering::Relaxed);
     }
@@ -726,23 +722,12 @@ pub fn request_stop_all(state: &mut State) {
 }
 
 pub fn stop_all(state: &mut State) {
-    let labels: Vec<String> = state
-        .tasks
-        .runs
-        .iter()
-        .filter(|run| !run.done.load(Ordering::Relaxed))
-        .map(|run| run.label.clone())
-        .collect();
-    for label in &labels {
-        if let Some(history) = state.tasks.history.get_mut(label) {
-            history.stopped = true;
-        }
-    }
     let mut stopped = 0usize;
     for run in state.tasks.runs.iter() {
         if run.done.load(Ordering::Relaxed) {
             continue;
         }
+        run.stopped.store(true, Ordering::Relaxed);
         let child = run.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut child) = child {
             let pid = child.id();
@@ -974,26 +959,40 @@ pub fn keys(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 
 
 pub fn sync_history(state: &mut State) {
-    let mut finished: Vec<(String, bool)> = Vec::new();
+    // Group by label and let the newest run drive the displayed status. Iterating every run and
+    // overwriting history in place made two runs with the same label (old done + new running, or
+    // duplicate Zed/custom task definitions) flap between Running/Failed/Succeeded every frame,
+    // firing a notification each time and eventually hanging the UI.
+    let mut latest: std::collections::BTreeMap<String, (RunStatus, String)> =
+        std::collections::BTreeMap::new();
+    let mut newly_finished: Vec<(u64, String, Option<bool>)> = Vec::new();
     for running in &state.tasks.runs {
         let done = running.done.load(Ordering::Relaxed);
         let ok = running.ok.load(Ordering::Relaxed);
+        let stopped = running.stopped.load(Ordering::Relaxed);
         let status = if !done { RunStatus::Running } else if ok { RunStatus::Succeeded } else { RunStatus::Failed };
         let lines = running.output.lock().unwrap_or_else(|e| e.into_inner());
         let last = lines.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
-        if let Some(h) = state.tasks.history.get_mut(&running.label) {
-            let was = h.status;
-            h.status = status;
-            if !last.is_empty() {
-                h.last_line = last;
-            }
-            if was == RunStatus::Running && status != RunStatus::Running && !h.stopped {
-                finished.push((running.label.clone(), status == RunStatus::Succeeded));
-            }
+        // Runs are appended in start order, so later entries are the newest attempt and win.
+        latest.insert(running.label.clone(), (status, last));
+        if done && !state.tasks.notified_runs.contains(&running.run_id) {
+            // A stopped run still consumes its id so it is never reported as a failure later.
+            newly_finished.push((running.run_id, running.label.clone(), (!stopped).then_some(ok)));
         }
     }
-    for (label, ok) in finished {
-        state.note_task_finished(&label, ok);
+    for (run_id, label, outcome) in &newly_finished {
+        state.tasks.notified_runs.insert(*run_id);
+        if let Some(ok) = outcome {
+            state.note_task_finished(label, *ok);
+        }
+    }
+    for (label, (status, last)) in latest {
+        if let Some(history) = state.tasks.history.get_mut(&label) {
+            history.status = status;
+            if !last.is_empty() {
+                history.last_line = last;
+            }
+        }
     }
 }
 
@@ -2575,7 +2574,6 @@ mod tests {
                     last_line: "Starting…".into(),
                     output: Arc::new(Mutex::new(Vec::new())),
                     command_line: "cmd".into(),
-                    stopped,
                 },
             );
             state.tasks.runs.push(RunningTask {
@@ -2587,6 +2585,7 @@ mod tests {
                 child: Arc::new(Mutex::new(None)),
                 done: Arc::new(AtomicBool::new(true)),
                 ok: Arc::new(AtomicBool::new(ok)),
+                stopped: Arc::new(AtomicBool::new(stopped)),
             });
             state
         };
@@ -2603,6 +2602,60 @@ mod tests {
         let mut state = make("build", false, true);
         sync_history(&mut state);
         assert!(state.toasts.current().is_none(), "user-stopped task is not a failure");
+    }
+
+    #[test]
+    fn duplicate_or_previous_runs_with_the_same_label_do_not_loop_notifications() {
+        use std::sync::atomic::AtomicBool;
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.desktop_notifications = false;
+        state.prefs.notification_sound = false;
+        state.window_focused = false;
+        state.tasks.history.insert(
+            "shared".to_owned(),
+            TaskHistory {
+                status: RunStatus::Running,
+                last_line: "Starting…".into(),
+                output: Arc::new(Mutex::new(Vec::new())),
+                command_line: "cmd".into(),
+            },
+        );
+        // An old finished failed/stopped run remains in the run list while a new run is active.
+        state.tasks.runs.push(RunningTask {
+            run_id: 1,
+            id: "custom:shared".into(),
+            label: "shared".into(),
+            command_line: "cmd".into(),
+            output: Arc::new(Mutex::new(Vec::new())),
+            child: Arc::new(Mutex::new(None)),
+            done: Arc::new(AtomicBool::new(true)),
+            ok: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
+        });
+        state.tasks.runs.push(RunningTask {
+            run_id: 2,
+            id: "zed:shared".into(),
+            label: "shared".into(),
+            command_line: "cmd".into(),
+            output: Arc::new(Mutex::new(Vec::new())),
+            child: Arc::new(Mutex::new(None)),
+            done: Arc::new(AtomicBool::new(false)),
+            ok: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
+        });
+        for _ in 0..10 {
+            sync_history(&mut state);
+        }
+        assert_eq!(state.toasts.stack.entries().len(), 1, "old failed run notifies at most once");
+        assert_eq!(state.tasks.history.get("shared").map(|h| h.status), Some(RunStatus::Running));
+        state.tasks.runs[1].done.store(true, Ordering::Relaxed);
+        state.tasks.runs[1].ok.store(true, Ordering::Relaxed);
+        for _ in 0..10 {
+            sync_history(&mut state);
+        }
+        assert_eq!(state.toasts.stack.entries().len(), 2, "new run adds one success, no loop");
+        assert_eq!(state.tasks.history.get("shared").map(|h| h.status), Some(RunStatus::Succeeded));
     }
 
     #[test]

@@ -1440,6 +1440,15 @@
   - 保留选择本地分支的即时刷新；`switch_branch_menu` 每次打开实时查询本地与远程分支。
 - **验证**：新增 `fresh_clone_lists_and_switches_remote_only_branches`（本地 clone 仅 `main` + `origin/feature/remote-only`，UI 点击远程分支后本地分支创建、HEAD 与面板更新）和既有本地分支菜单测试；全量测试通过，clippy 0 告警。
 
+### 185. 任务通知死循环 / 成功却报失败
+- **现象**：任务实际运行成功，却不停弹「任务失败」通知，通知仿佛死循环，界面卡顿甚至退出。
+- **原因**：`tasks_ui::sync_history` 每一帧遍历所有 `RunningTask`，用相同 `label` 直接覆盖 `TaskHistory.status`，并在 `was == Running && status != Running` 时发通知。只要 `state.tasks.runs` 里同时存在同名的旧已完成 run 和新 run（或 Zed / `.pi-rune/tasks.json` 中同名任务同时运行），状态就会在 Failed ↔ Running ↔ Succeeded 间每帧翻转；每帧都调用 `note_task_finished`，失败栈持续触发系统通知/音效并 `touch_chrome`，造成死循环与卡死。旧 run 的失败还会覆盖成功状态，出现「明明成功却提示失败」。
+- **修复**：
+  - 通知改为按 **run_id** 一次性去重：`TasksState.notified_runs: HashSet<u64>`；某个 run 的 done 首次出现才处理，之后即便 runs 里仍有同名旧 run 也不再重复通知。
+  - `sync_history` 先按 label 汇总所有 run，**只采用最新启动的 run**（runs 追加顺序）决定显示状态与最后一行，不再被旧 run 覆盖。
+  - 用户手动停止改为 per-run `RunningTask.stopped: Arc<AtomicBool>`（替代按 label 共享的 `TaskHistory.stopped`），停止的 run 只消耗 notified id，不会误报失败；`stop_all` / `shutdown` 同样标记。
+- **验证**：新增 `duplicate_or_previous_runs_with_the_same_label_do_not_loop_notifications`（旧失败 run + 新运行中 run 同时存在，连续 10 次 `sync_history` 只通知一次且状态保持 Running；新 run 成功后只多一条成功通知、最终状态 Succeeded）；全量测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口
