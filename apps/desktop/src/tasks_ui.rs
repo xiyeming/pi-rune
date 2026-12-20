@@ -1310,6 +1310,72 @@ fn active_runs_strip(state: &State, p: &Pal) -> El {
     col_el.child(list)
 }
 
+/// How much of a failed task's output is sent to the model for analysis. Keeps the prompt
+/// bounded even for chatty builds while preserving the newest (most relevant) lines.
+const ANALYSIS_LOG_LINES: usize = 160;
+const ANALYSIS_LOG_CHARS: usize = 24_000;
+
+/// Builds the conversation prompt for a failed task: masked command, the newest log tail, and a
+/// note when earlier lines were omitted.
+pub fn failed_task_analysis_prompt(state: &State, label: &str) -> Option<String> {
+    let history = state.tasks.history.get(label)?;
+    if history.status != RunStatus::Failed {
+        return None;
+    }
+    let lines = history.output.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tail: Vec<&str> = Vec::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for line in lines.iter().rev() {
+        let line_chars = line.chars().count();
+        if tail.len() >= ANALYSIS_LOG_LINES || chars + line_chars + 1 > ANALYSIS_LOG_CHARS {
+            truncated = true;
+            break;
+        }
+        chars += line_chars + 1;
+        tail.push(line.as_str());
+    }
+    if tail.is_empty() && !history.last_line.trim().is_empty() {
+        tail.push(history.last_line.trim());
+    }
+    tail.reverse();
+    let log = tail.join("\n");
+    let command = crate::mcp::mask_secrets(&history.command_line);
+    let zh = state.prefs.language == crate::i18n::Language::SimplifiedChinese;
+    let omitted = if truncated {
+        if zh {
+            format!("（日志较长，仅包含最后 {} 行 / 约 {} 字符）\n", tail.len(), ANALYSIS_LOG_CHARS)
+        } else {
+            format!("(Log was long; only the last {} lines / ~{} chars are included.)\n", tail.len(), ANALYSIS_LOG_CHARS)
+        }
+    } else {
+        String::new()
+    };
+    Some(if zh {
+        format!(
+            "任务「{label}」运行失败，请分析下面的日志，找出失败原因并给出修复建议。\n\n命令：{command}\n\n{omitted}日志：\n~~~\n{log}\n~~~"
+        )
+    } else {
+        format!(
+            "Task \"{label}\" failed. Please analyze the log below, identify the failure cause, and suggest a fix.\n\nCommand: {command}\n\n{omitted}Log:\n~~~\n{log}\n~~~"
+        )
+    })
+}
+
+/// One-click failed-task action: send its recent log to the active session for AI analysis.
+pub fn ask_ai_about_failed_task(state: &mut State, label: &str) {
+    let Some(prompt) = failed_task_analysis_prompt(state, label) else {
+        state.note_fault(format!("No failed task log found for: {label}"), None);
+        return;
+    };
+    if crate::pi::send_prompt_text(state, prompt) {
+        state.note_said("Sent task logs to AI", label.to_owned());
+    } else {
+        state.note_fault("could not send task logs to AI", None);
+    }
+    state.touch_chrome();
+}
+
 fn copy_log(state: &mut State, label: &str, tx: &mut Tx) {
     let text = state.tasks.history.get(label).map(|h| h.output.lock().unwrap_or_else(|e| e.into_inner()).join("\n")).unwrap_or_default();
     let count = text.lines().count();
@@ -1736,53 +1802,72 @@ pub fn panel(state: &State, p: &Pal) -> El {
             meta_row = meta_row.child(el().grow(1.0));
         }
         let l_term = label.clone();
-        meta_row = meta_row.child(
-            row().gap(2.0).center_y().shrink()
-                .child(
-                    row().key(format!("task-term-{idx}")).h(20.0).px(5.0).center_y().radius(5.0).hover(p.hover).hit()
-                        .on_press(move |s: &mut State| open_in_terminal(s, &l_term))
-                        .child(text(crate::i18n::t("Terminal")).font(LABEL).color(p.muted)),
-                )
-                .child({
-                    let t = task_for_edit.clone();
-                    row().key(format!("task-edit-{idx}")).h(20.0).px(5.0).center_y().radius(5.0).hover(p.hover).hit()
-                        .on_press(move |s: &mut State| open_editor(s, Some(&t)))
-                        .child(text(crate::i18n::t("Edit")).font(LABEL).color(p.muted))
-                })
-                .children(matches!(task.source, tasks::TaskSource::Custom | tasks::TaskSource::Zed | tasks::TaskSource::VsCode).then(|| {
-                    let l = label.clone();
-                    let source = task.source;
-                    row()
-                        .key(format!("task-del-{idx}"))
-                        .role("button")
-                        .label(crate::i18n::t("Delete task"))
-                        .help(crate::i18n::t("Delete task"))
-                        .h(20.0)
-                        .px(5.0)
-                        .center_y()
-                        .radius(5.0)
-                        .hover(p.danger.alpha(0.16))
-                        .hit()
-                        .on_press(move |s: &mut State| {
-                            let note = match source {
-                                tasks::TaskSource::Custom => "The custom task is removed from .pi-rune/tasks.json.",
-                                tasks::TaskSource::Zed => "The task entry is removed from .zed/tasks.json. Project files are untouched.",
-                                _ => "The task entry is removed from .vscode/tasks.json. Project files are untouched.",
-                            };
-                            s.confirm = Some(crate::state::Confirm {
-                                title: "Delete this task?".to_owned(),
-                                subject: l.clone(),
-                                detail: String::new(),
-                                note: note.to_owned(),
-                                ok: "Delete".to_owned(),
-                                danger: true,
-                                action: crate::state::ConfirmAction::DeleteTask { label: l.clone(), source },
-                            });
-                            s.touch_chrome();
-                        })
-                        .child(text(crate::i18n::t("Delete")).font(LABEL).color(p.muted))
-                })),
-        );
+        let mut actions = row().gap(2.0).center_y().shrink();
+        if status == Some(RunStatus::Failed) {
+            let l = label.clone();
+            actions = actions.child(
+                row()
+                    .key(format!("task-ask-ai-{idx}"))
+                    .role("button")
+                    .label(crate::i18n::t("Ask AI"))
+                    .help(crate::i18n::t("Send task logs to AI for analysis"))
+                    .h(20.0)
+                    .px(6.0)
+                    .center_y()
+                    .radius(5.0)
+                    .fill(p.accent.alpha(0.14))
+                    .hover(p.accent.alpha(0.24))
+                    .hit()
+                    .on_press(move |s: &mut State| ask_ai_about_failed_task(s, &l))
+                    .child(text(crate::i18n::t("Ask AI")).font(LABEL).color(p.accent)),
+            );
+        }
+        actions = actions
+            .child(
+                row().key(format!("task-term-{idx}")).h(20.0).px(5.0).center_y().radius(5.0).hover(p.hover).hit()
+                    .on_press(move |s: &mut State| open_in_terminal(s, &l_term))
+                    .child(text(crate::i18n::t("Terminal")).font(LABEL).color(p.muted)),
+            )
+            .child({
+                let t = task_for_edit.clone();
+                row().key(format!("task-edit-{idx}")).h(20.0).px(5.0).center_y().radius(5.0).hover(p.hover).hit()
+                    .on_press(move |s: &mut State| open_editor(s, Some(&t)))
+                    .child(text(crate::i18n::t("Edit")).font(LABEL).color(p.muted))
+            })
+            .children(matches!(task.source, tasks::TaskSource::Custom | tasks::TaskSource::Zed | tasks::TaskSource::VsCode).then(|| {
+                let l = label.clone();
+                let source = task.source;
+                row()
+                    .key(format!("task-del-{idx}"))
+                    .role("button")
+                    .label(crate::i18n::t("Delete task"))
+                    .help(crate::i18n::t("Delete task"))
+                    .h(20.0)
+                    .px(5.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover(p.danger.alpha(0.16))
+                    .hit()
+                    .on_press(move |s: &mut State| {
+                        let note = match source {
+                            tasks::TaskSource::Custom => "The custom task is removed from .pi-rune/tasks.json.",
+                            tasks::TaskSource::Zed => "The task entry is removed from .zed/tasks.json. Project files are untouched.",
+                            _ => "The task entry is removed from .vscode/tasks.json. Project files are untouched.",
+                        };
+                        s.confirm = Some(crate::state::Confirm {
+                            title: "Delete this task?".to_owned(),
+                            subject: l.clone(),
+                            detail: String::new(),
+                            note: note.to_owned(),
+                            ok: "Delete".to_owned(),
+                            danger: true,
+                            action: crate::state::ConfirmAction::DeleteTask { label: l.clone(), source },
+                        });
+                        s.touch_chrome();
+                    })
+                    .child(text(crate::i18n::t("Delete")).font(LABEL).color(p.muted))
+            }));
+        meta_row = meta_row.child(actions);
         card = card.child(meta_row);
 
         // Subtitle: latest log line only (never the raw command).
@@ -2681,6 +2766,37 @@ mod tests {
         assert!(done.load(Ordering::Relaxed), "shutdown must end running tasks");
         assert!(state.tasks.runs[0].child.lock().unwrap().is_none(), "child handle was not taken");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_task_prompt_masks_secrets_and_keeps_the_newest_log_tail() {
+        use std::sync::Mutex;
+        let mut state = State::default();
+        state.prefs.language = crate::i18n::Language::SimplifiedChinese;
+        let lines: Vec<String> = (0..220)
+            .map(|i| if i == 219 { "ERROR: port 8080 already in use".to_owned() } else { format!("line {i}") })
+            .collect();
+        state.tasks.history.insert(
+            "build".into(),
+            TaskHistory {
+                status: RunStatus::Failed,
+                last_line: "ERROR: port 8080 already in use".into(),
+                output: Arc::new(Mutex::new(lines)),
+                command_line: "npm run build --token supersecret".into(),
+            },
+        );
+        let prompt = failed_task_analysis_prompt(&state, "build").expect("failed task prompt");
+        assert!(prompt.contains("任务「build」运行失败"), "{prompt}");
+        assert!(prompt.contains("--token ••••"), "secret masked: {prompt}");
+        assert!(!prompt.contains("supersecret"), "{prompt}");
+        assert!(prompt.contains("ERROR: port 8080 already in use"), "{prompt}");
+        assert!(prompt.contains("仅包含最后 160 行"), "bounded tail note: {prompt}");
+        assert!(!prompt.contains("line 0\n"), "oldest line omitted: {prompt}");
+        assert!(prompt.contains("line 219") || prompt.contains("ERROR: port 8080"));
+
+        // Succeeded tasks do not offer the failed-log prompt.
+        state.tasks.history.get_mut("build").expect("history").status = RunStatus::Succeeded;
+        assert!(failed_task_analysis_prompt(&state, "build").is_none());
     }
 
     #[test]

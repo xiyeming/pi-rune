@@ -1455,6 +1455,14 @@
 - **修复**：将 transcript 保留上限提高到 `MAX_MESSAGES = 20_000`（当前大型真实会话 4,817 行完整保留；仍对病态会话有界），并在 `docs`/注释中如实说明当前没有 older 分页路径。新增 `history_keeps_user_messages_beyond_the_old_two_thousand_row_cap`：1,200 轮（2,400 行）历史加载后不裁剪、所有用户提示保留；以及复制按钮回归测试。
 - **验证**：全量 487 测试通过，clippy 0 告警；railway 会话 8,878 条消息中映射出的 4,817 行与 503 条用户消息均可保留。
 
+### 187. 失败任务一键发送日志给 AI 分析
+- **需求**：任务运行失败时，能一键把相关日志发到对话让 AI 分析原因并给修复建议。
+- **实现**：
+  - Run 面板失败任务卡片（`history.status == RunStatus::Failed`）的元信息操作行新增强调色「AI 分析」按钮（`task-ask-ai-{idx}`），成功/运行中任务不显示。
+  - `tasks_ui::failed_task_analysis_prompt`：汇总任务标签、经 `mcp::mask_secrets` 脱敏的命令行、最近最多 160 行 / 24,000 字符日志尾部（0 行时退回 last_line），日志被截断时在 prompt 中注明；按 `prefs.language` 生成中/英文分析提示，使用 `~~~` 围栏避免日志里的 ``` 破坏格式。成功任务返回 None。
+  - `pi::send_prompt_text` 新入口：复用 `ensure_started`（懒启动 pi 子进程、等待 waker）与 `flush_pending_todos`；不触碰 composer 草稿与附件，流式中使用 `StreamingBehavior::Steer`，否则普通 Prompt；发送后 toast「已发送任务日志给 AI」，失败提示。重构 `submit` 使用同一 `ensure_started`/`flush_pending_todos`。
+- **验证**：`failed_task_prompt_masks_secrets_and_keeps_the_newest_log_tail`（秘密脱敏、只保留最新 160 行、截断提示、成功任务无 prompt）、`failed_task_card_offers_ask_ai_without_touching_the_composer_draft`（仅失败卡显示按钮、点击不清空草稿、无 waker 记录启动失败）；全量 489 测试通过，clippy 0 告警。
+
 ---
 
 ## 复查入口

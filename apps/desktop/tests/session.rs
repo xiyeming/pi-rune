@@ -1246,6 +1246,61 @@ fn task_tags_are_shown_and_filter_the_run_panel() {
 }
 
 #[test]
+fn failed_task_card_offers_ask_ai_without_touching_the_composer_draft() {
+    use std::sync::{Arc, Mutex};
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.git_panel.open = true;
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Run;
+    let cwd = "/home/u/src/pi-rune";
+    state.cwd = Some(cwd.into());
+    state.tasks.loaded_cwd = Some(cwd.into());
+    let task = |label: &str| pi_client_desktop::tasks::Task {
+        id: format!("custom:{label}"),
+        label: label.into(),
+        command: "npm".into(),
+        args: vec!["run".into(), "build".into()],
+        cwd: None,
+        env: Default::default(),
+        tags: Vec::new(),
+        source: pi_client_desktop::tasks::TaskSource::Custom,
+    };
+    state.tasks.all = vec![task("failed-build"), task("ok-build")];
+    state.tasks.history.insert(
+        "failed-build".into(),
+        pi_client_desktop::tasks_ui::TaskHistory {
+            status: pi_client_desktop::tasks_ui::RunStatus::Failed,
+            last_line: "ERROR: boom".into(),
+            output: Arc::new(Mutex::new(vec!["ERROR: boom".into()])),
+            command_line: "npm run build".into(),
+        },
+    );
+    state.tasks.history.insert(
+        "ok-build".into(),
+        pi_client_desktop::tasks_ui::TaskHistory {
+            status: pi_client_desktop::tasks_ui::RunStatus::Succeeded,
+            last_line: "done".into(),
+            output: Arc::new(Mutex::new(vec!["done".into()])),
+            command_line: "npm run build".into(),
+        },
+    );
+    state.composer = rune::TextEdit::new("keep my draft");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.presented("task-ask-ai-0").is_some(), "failed task has Ask AI");
+    assert!(rt.presented("task-ask-ai-1").is_none(), "succeeded task has no Ask AI");
+    let shown = texts(&rt);
+    assert!(shown.contains("AI 分析") || shown.contains("Ask AI"), "{shown}");
+    rt.click("task-ask-ai-0");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert_eq!(s.composer.text.as_str(), "keep my draft", "ask AI must not clear the composer");
+        assert!(s.faults.iter().any(|f| f.message.contains("cannot start pi")), "no-waker test records the start failure");
+    });
+}
+
+#[test]
 fn run_panel_refreshes_external_tasks_and_delete_all_confirms_them() {
     let scratch = std::env::temp_dir().join(format!("pi-task-reload-del-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);

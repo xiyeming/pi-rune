@@ -996,25 +996,10 @@ pub fn submit(state: &mut State) {
         state.touch_chrome();
         return;
     }
-    if state.supervisor.is_none() {
-        let Some(project) = crate::runtime::active_project(state) else {
-            state.note_fault("cannot send: no project open", None);
-            return;
-        };
-        let Some(waker) = state.pi_waker.clone() else {
-            state.note_fault("cannot start pi: no frame waker", None);
-            return;
-        };
-        let resume = state
-            .active_session
-            .as_ref()
-            .and_then(|key| key.path().map(std::path::Path::to_path_buf));
-        spawn_child(state, &project, waker, resume.as_deref());
+    if !ensure_started(state) {
+        return;
     }
-    let pending_todos = std::mem::take(&mut state.pending_todo_ops);
-    for op in pending_todos {
-        send_todo_op(state, op);
-    }
+    flush_pending_todos(state);
     let bash_command = match &command {
         Command::Bash { command, .. } if tag == "bash" => Some(command.clone()),
         _ => None,
@@ -1032,6 +1017,62 @@ pub fn submit(state: &mut State) {
     // The bytes are on their way to pi; holding them here would only grow the window.
     state.clear_attachments();
     state.touch_chrome();
+}
+
+/// Starts the active session's lazy pi child when needed. Returns false after recording the
+/// reason when no project or frame waker is available.
+fn ensure_started(state: &mut State) -> bool {
+    if state.supervisor.is_some() {
+        return true;
+    }
+    let Some(project) = crate::runtime::active_project(state) else {
+        state.note_fault("cannot send: no project open", None);
+        return false;
+    };
+    let Some(waker) = state.pi_waker.clone() else {
+        state.note_fault("cannot start pi: no frame waker", None);
+        return false;
+    };
+    let resume = state
+        .active_session
+        .as_ref()
+        .and_then(|key| key.path().map(std::path::Path::to_path_buf));
+    spawn_child(state, &project, waker, resume.as_deref());
+    true
+}
+
+fn flush_pending_todos(state: &mut State) {
+    let pending_todos = std::mem::take(&mut state.pending_todo_ops);
+    for op in pending_todos {
+        send_todo_op(state, op);
+    }
+}
+
+/// Sends a client-generated prompt (for example a failed task's log for AI analysis) as if the
+/// user sent it, without clearing the composer draft or its attachments. Starts pi lazily when
+/// the draft has no child yet; while a turn streams it steers, matching the composer.
+pub fn send_prompt_text(state: &mut State, message: String) -> bool {
+    if !ensure_started(state) {
+        return false;
+    }
+    flush_pending_todos(state);
+    let behavior = if state.streaming {
+        Some(pi_protocol::prelude::StreamingBehavior::Steer)
+    } else {
+        None
+    };
+    let sent = state
+        .supervisor
+        .as_mut()
+        .and_then(|supervisor| {
+            supervisor.send(
+                "prompt_action",
+                &Command::Prompt { message, images: None, streaming_behavior: behavior },
+            )
+        })
+        .is_some();
+    state.touch_chrome();
+    sent
 }
 
 /// Sends a todo panel operation to the bundled `pi-rune-todos` extension through its hidden
