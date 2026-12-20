@@ -25,9 +25,11 @@ use session_view::pickers::Pickers;
 
 /// How many transcript rows the window keeps.
 ///
-/// A session can run for days, and every row holds its text and its parts. pi can re-read older
-/// entries, so holding them all buys nothing a scroll cannot re-fetch.
-pub const MAX_MESSAGES: usize = 2_000;
+/// A session can run for days, and every row holds its text and its parts. pi's `get_messages`
+/// returns the whole session at once and this client has no "load older page" path, so a small
+/// cap silently dropped old user prompts from the timeline with no way to scroll them back. Keep
+/// a generous bound so long real sessions stay complete while pathological ones are still bounded.
+pub const MAX_MESSAGES: usize = 20_000;
 
 /// Rows are dropped in batches rather than one per push: draining a `Vec` from the front is O(n),
 /// and doing it on every message would be quadratic over a long session.

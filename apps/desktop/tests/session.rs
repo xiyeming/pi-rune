@@ -2107,6 +2107,30 @@ fn fresh_clone_lists_and_switches_remote_only_branches() {
 }
 
 #[test]
+fn user_prompt_bubbles_keep_their_copy_button() {
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.model = Some("a model".into());
+    state.transcript.messages.push(Message::User {
+        id: "user-copy-1".into(),
+        text: ProseText::settled("把我发的这条消息复制下来"),
+    });
+    state.touch_rows();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let copy = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("copy-user-copy-1"))
+        .expect("user prompt copy button");
+    assert_eq!(copy.role, "button");
+    let (rect, _) = rt.presented("copy-user-copy-1").expect("copy button laid out");
+    assert!(rect[2] > 0.0 && rect[3] > 0.0, "copy button is sized");
+    // The hover corner menu sits inside the prompt's own row.
+    assert!(elements.iter().any(|e| e.role == "button" && e.label.as_deref().is_some_and(|label| label.to_lowercase().contains("copy"))));
+}
+
+#[test]
 fn a_notice_sits_above_the_composer_rather_than_over_it() {
     // A notice that covers the input box hides the thing the user is about to do; the reference's
     // stack lifts clear of `composer-dock`, and so must ours.

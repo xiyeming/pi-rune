@@ -2018,6 +2018,36 @@ mod tests {
     }
 
     #[test]
+    fn history_keeps_user_messages_beyond_the_old_two_thousand_row_cap() {
+        let mut messages = Vec::new();
+        for i in 0..1_200 {
+            messages.push(json!({
+                "role": "user",
+                "content": format!("prompt {i}"),
+                "timestamp": i * 2
+            }));
+            messages.push(json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": format!("reply {i}")}],
+                "timestamp": i * 2 + 1
+            }));
+        }
+        let mut state = State::default();
+        assert!(crate::apply::history(&mut state, &messages));
+        assert_eq!(state.transcript.messages.len(), 2_400, "long history must not drop old rows");
+        assert_eq!(state.evicted, 0);
+        let first_user = state.transcript.messages.first().expect("first row");
+        assert!(matches!(first_user, Message::User { text, .. } if text.with_str(|s| s == "prompt 0")));
+        let prompt_count = state
+            .transcript
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::User { .. }))
+            .count();
+        assert_eq!(prompt_count, 1_200, "every user prompt is kept");
+    }
+
+    #[test]
     fn a_failed_command_becomes_a_fault() {
         let mut state = State::default();
         let response = serde_json::from_value::<Response>(json!({

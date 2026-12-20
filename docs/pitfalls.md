@@ -1449,6 +1449,12 @@
   - 用户手动停止改为 per-run `RunningTask.stopped: Arc<AtomicBool>`（替代按 label 共享的 `TaskHistory.stopped`），停止的 run 只消耗 notified id，不会误报失败；`stop_all` / `shutdown` 同样标记。
 - **验证**：新增 `duplicate_or_previous_runs_with_the_same_label_do_not_loop_notifications`（旧失败 run + 新运行中 run 同时存在，连续 10 次 `sync_history` 只通知一次且状态保持 Running；新 run 成功后只多一条成功通知、最终状态 Succeeded）；全量测试通过，clippy 0 告警。
 
+### 186. 超长会话裁掉旧消息导致用户消息「丢失」
+- **现象**：长会话（例如 railway 会话 8878 条 message、52 MB）里用户之前发送的消息在界面中消失，顶部只显示「N older hidden」，且无法再滚动/复制；重启加载后更明显。
+- **原因**：`State::MAX_MESSAGES = 2_000` 并在每帧 `enforce_budget` 裁剪最旧行。注释假设 pi 可重新读取旧条目，但客户端**没有实现加载更早消息的分页/回读**；railway 会话映射后有 4,817 行（503 条用户消息），加载即丢弃 2,817 行（其中 276 条是用户发送的提示），且没有任何恢复入口。用户消息上的复制按钮本身仍在（新增测试 `user_prompt_bubbles_keep_their_copy_button` 守卫），但被裁掉的行无法再复制。
+- **修复**：将 transcript 保留上限提高到 `MAX_MESSAGES = 20_000`（当前大型真实会话 4,817 行完整保留；仍对病态会话有界），并在 `docs`/注释中如实说明当前没有 older 分页路径。新增 `history_keeps_user_messages_beyond_the_old_two_thousand_row_cap`：1,200 轮（2,400 行）历史加载后不裁剪、所有用户提示保留；以及复制按钮回归测试。
+- **验证**：全量 487 测试通过，clippy 0 告警；railway 会话 8,878 条消息中映射出的 4,817 行与 503 条用户消息均可保留。
+
 ---
 
 ## 复查入口
