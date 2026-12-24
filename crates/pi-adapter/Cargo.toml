@@ -11,12 +11,12 @@ base64 = { workspace = true }
 pi-protocol = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-# Sibling checkout of opencode-rune at the commit CI pins (see docs/reuse.md). Path dependencies
-# outside our workspace resolve *their* `workspace = true` fields against their own root, so no
-# vendoring is needed.
-opencode-kit = { path = "../../../opencode-rune/crates/opencode-kit" }
+# Sibling checkout of anomalyco/opencode at the commit CI pins; the Rune desktop crates live in
+# `packages/desktop/crates` (see docs/reuse.md). Path dependencies outside our workspace resolve
+# `workspace = true` against `packages/desktop/Cargo.toml`, so no vendoring is needed.
+opencode-kit = { path = "../../../opencode/packages/desktop/crates/opencode-kit" }
 # Feature shim (see the workspace manifest): `net-trust`, reached through `opencode-kit`, wants
-# `rustls/ring`, which opencode-rune's own lockfile happened to unify. Naming it here does that.
+# `rustls/ring`, which upstream's own lockfile unified. Naming it here does that.
 rustls = { workspace = true }
 
 [lints]

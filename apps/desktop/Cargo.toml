@@ -16,21 +16,22 @@ path = "src/main.rs"
 
 [dependencies]
 rune = { workspace = true }
-rune-kit = { workspace = true, features = ["code-editor", "syntax"] }
+rune-kit = { workspace = true, features = ["code-editor", "syntax", "extra-widgets"] }
 rune-theme-opencode = { workspace = true }
-# OpenCode's own design system and dialog code (MIT, sibling checkout): the dialog is not
-# re-implemented here, it is their `dialog_card`/`sized_modal` with pi's content in it.
-opencode-ui = { path = "../../../opencode-rune/crates/opencode-ui" }
-opencode-i18n = { path = "../../../opencode-rune/crates/opencode-i18n" }
-terminal = { path = "../../../opencode-rune/crates/terminal" }
-opencode-code-view = { path = "../../../opencode-rune/crates/opencode-code-view" }
+# OpenCode's Rune design system and dialog code (MIT, sibling checkout of anomalyco/opencode,
+# `packages/desktop/crates`): reused rather than re-implemented with pi's content.
+opencode-ui = { path = "../../../opencode/packages/desktop/crates/opencode-ui" }
+opencode-i18n = { path = "../../../opencode/packages/desktop/crates/opencode-i18n" }
+terminal = { path = "../../../opencode/packages/desktop/crates/terminal" }
+opencode-code-view = { path = "../../../opencode/packages/desktop/crates/opencode-code-view" }
 # The timeline itself, unpatched: `TimelineHost` is the whole seam (docs/reuse.md).
-session-view = { path = "../../../opencode-rune/crates/session-view" }
-opencode-kit = { path = "../../../opencode-rune/crates/opencode-kit" }
+session-view = { path = "../../../opencode/packages/desktop/crates/session-view" }
+opencode-kit = { path = "../../../opencode/packages/desktop/crates/opencode-kit" }
+opencode-pickers = { path = "../../../opencode/packages/desktop/crates/opencode-pickers" }
 # `panel`: knobs read their *set* value instead of their default. The timeline's composer fade is
 # a knob (`COMPOSER_FADE`), and a glass panel cannot blend into it (a translucent panel has no one
 # colour to fade into), so this client sets it to zero while the panels are translucent.
-rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", features = ["panel"] }
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec", features = ["panel"] }
 # Feature shim, see the workspace manifest.
 fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 rustls = { workspace = true }
@@ -43,9 +44,9 @@ base64 = { workspace = true }
 regex = { workspace = true }
 ignore = { workspace = true }
 portable-pty = "0.9.0"
-# GitHub release check: shared rustls/net-trust agent stack with opencode-rune.
+# GitHub release check: shared rustls/net-trust agent stack with OpenCode (Rune).
 ureq = { version = "3", default-features = false }
-net-trust = { path = "../../../opencode-rune/crates/net-trust" }
+net-trust = { path = "../../../opencode/packages/desktop/crates/net-trust" }
 
 [lints]
 workspace = true

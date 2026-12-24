@@ -20,6 +20,7 @@ pub mod dialog;
 pub mod file_ops;
 pub mod file_viewer;
 pub mod file_find;
+pub mod file_links;
 pub mod files;
 pub mod font_picker;
 pub mod git_history;
@@ -50,6 +51,7 @@ pub mod updates;
 pub mod term;
 pub mod toggle;
 pub mod todos;
+pub mod trust;
 pub mod tray;
 pub mod project_ui;
 pub mod projects;
@@ -629,6 +631,7 @@ fn demo_scene(state: &mut State) {
         thinking: Some("high".into()),
         context_percent: Some(31.0),
         cost: Some(0.42),
+        ..Identity::default()
     };
     state.identity_loaded = true;
     state.settled = true;

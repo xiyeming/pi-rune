@@ -407,7 +407,7 @@ pub fn run_for_call(
                 .map(|c| c.label.clone())
                 .unwrap_or_else(|| "subagent failed".into())
         });
-        return session_view::subagent_card::Run { state: run_state, steps, taken: 0, ms, result: None, error };
+        return session_view::subagent_card::Run { state: run_state, steps, taken: 0, ms, live_time: None, live_time_id: 0, result: None, error };
     }
     session_view::subagent_card::Run::from_status(status)
 }
@@ -569,13 +569,14 @@ pub fn notices_from_custom(base_id: &str, message: &Value) -> Vec<Message> {
                     out.push(Message::Notice(Notice {
                         id: format!("{base_id}-{index}"),
                         kind: NoticeKind::Finished(Finished {
-                            agent,
+                            agent: agent.map(String::into_boxed_str),
                             subagent: true,
                             outcome,
                             data,
                             required: outcome == Outcome::Error,
                             shell: None,
                             child,
+                            shell_result: None,
                         }),
                     }));
                 }
@@ -601,6 +602,7 @@ pub fn notices_from_custom(base_id: &str, message: &Value) -> Vec<Message> {
                     required: outcome == Outcome::Error,
                     shell: None,
                     child: None,
+                    shell_result: None,
                 }),
             })]
         }
@@ -760,7 +762,7 @@ pub fn layers(state: &State, p: &Pal) -> Vec<El> {
             .child(text(shown).font(UI).color(p.muted).truncate_fade().grow(1.0).shrink().min_w(0.0))
             .child(
                 session_view::subagent_card::run_time(
-                    format!("subagent-time-{}-{}", leaf.run_id, leaf.id),
+                    format!("subagent-time-{}-{}", leaf.run_id, leaf.id).as_str(),
                     ms,
                     UI_SMALL.features("\"tnum\""),
                     p.faint,

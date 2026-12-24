@@ -547,7 +547,16 @@ pub fn view(state: &State, p: &Pal) -> El {
     let usage = command_usage(state);
     let used_servers: Vec<String> = mcp_tools.keys().cloned().collect();
     let servers = crate::mcp::load(cwd, &used_servers);
-    let warnings = crate::mcp::config_warnings(cwd);
+    let mut warnings = crate::mcp::config_warnings(cwd);
+    let mut untrusted_trust_notice = false;
+    if let Some(cwd_str) = cwd {
+        let project_dir = std::path::Path::new(cwd_str);
+        let st = crate::trust::status_for_project(project_dir, &state.trust_overrides);
+        if !st.resources.is_empty() && !st.effective_trusted() {
+            untrusted_trust_notice = true;
+            warnings.push(crate::i18n::t("Project trust not granted: pi skipped this folder's local settings, MCP servers, extensions or skills.").to_owned());
+        }
+    }
 
     // ----- toolbar -----
     let mut toolbar = col().key("ext-toolbar").w_full().gap(8.0);
@@ -635,6 +644,22 @@ pub fn view(state: &State, p: &Pal) -> El {
                 .child(text(warning.clone()).font(LABEL).color(p.warning).grow(1.0).shrink().min_w(0.0).wrap()),
         );
     }
+    if untrusted_trust_notice {
+        let kit = opencode_ui::palette::kit(p);
+        mcp_rows.push(
+            row()
+                .key("ext-mcp-trust-review")
+                .w_full()
+                .py(4.0)
+                .center_y()
+                .child(rune::el().grow(1.0))
+                .child(
+                    opencode_ui::widgets::button(t("Review project trust…"), rune_kit::ButtonVariant::Contrast)
+                        .on_press(|s: &mut State| crate::trust::open_prompt_for_current_project(s))
+                        .build(&kit),
+                ),
+        );
+    }
     let mut visible_mcp = 0usize;
     for (index, server) in servers.iter().enumerate() {
         let origin = match server.origin {
@@ -672,6 +697,14 @@ pub fn view(state: &State, p: &Pal) -> El {
                 crate::mcp::Transport::Sse => p.accent,
             },
         ));
+        if server.override_only {
+            tags.push(tag(
+                p,
+                &format!("ext-mcp-ov-{index}"),
+                t("Project enable override"),
+                p.info,
+            ));
+        }
         if server.shadowed_global {
             tags.push(tag(
                 p,

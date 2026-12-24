@@ -32,22 +32,100 @@ pub(crate) fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// Toggles an MCP server in the file that defines it: project `.pi/mcp.json` when present there,
-/// otherwise the global `~/.pi/agent/mcp.json`.
+/// Toggles an MCP server with project-scoped semantics matching Pi's `/mcp`:
+/// with an active project, global servers get an `{"enabled": ...}` override in `.pi/mcp.json`
+/// (the global file is never modified), while project entries are edited in place. Without a
+/// project open, toggles the global `mcp.json` directly.
 pub fn set_mcp_enabled(cwd: Option<&str>, name: &str, enabled: bool) -> Result<(), String> {
+    let global = crate::mcp::global_path();
     let project = crate::mcp::project_path(cwd);
-    let target = match &project {
-        Some(path) if path.exists() => {
-            let value = read_json(path)?;
-            if value.get("mcpServers").and_then(|m| m.get(name)).is_some() {
-                path.clone()
-            } else {
-                crate::mcp::global_path()
+    set_mcp_enabled_at(&global, project.as_deref(), name, enabled)
+}
+
+fn ensure_schema(value: &mut Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.entry("$schema").or_insert_with(|| {
+            json!("https://pi.dev/schemas/mcp.schema.json")
+        });
+    }
+}
+
+/// Path-explicit implementation so tests never touch the user's real HOME.
+pub(crate) fn set_mcp_enabled_at(
+    global: &Path,
+    project: Option<&Path>,
+    name: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let global_root = read_json(global)?;
+    let global_server = global_root.get("mcpServers").and_then(|m| m.get(name));
+    let global_has = global_server.is_some();
+    let global_enabled = global_server
+        .and_then(|s| s.get("enabled"))
+        .and_then(Value::as_bool);
+
+    if let Some(project_path) = project {
+        let mut project_root = read_json(project_path)?;
+        let has_project_entry = project_root.get("mcpServers").and_then(|m| m.get(name)).is_some();
+        if has_project_entry {
+            ensure_schema(&mut project_root);
+            let servers = project_root
+                .get_mut("mcpServers")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| format!("{}: mcpServers is not an object", project_path.display()))?;
+            let is_override_only = servers
+                .get(name)
+                .map(|e| e.get("command").is_none() && e.get("url").is_none())
+                .unwrap_or(false);
+            {
+                let entry = servers
+                    .get_mut(name)
+                    .and_then(Value::as_object_mut)
+                    .ok_or("MCP server entry must be an object")?;
+                if !enabled {
+                    entry.insert("enabled".into(), json!(false));
+                } else if is_override_only && global_enabled == Some(false) {
+                    // Global is disabled; `true` is an explicit override (Pi supports both directions).
+                    entry.insert("enabled".into(), json!(true));
+                } else {
+                    entry.remove("enabled");
+                }
             }
+            if is_override_only
+                && servers.get(name).and_then(Value::as_object).is_some_and(|o| o.is_empty())
+            {
+                servers.remove(name);
+            }
+            return write_json(project_path, &project_root);
         }
-        _ => crate::mcp::global_path(),
-    };
-    let mut value = read_json(&target)?;
+
+        if !global_has {
+            return Err(format!("MCP server \"{name}\" is not in global or project mcp.json"));
+        }
+        if enabled && global_enabled != Some(false) {
+            // Enabled from global config with no override: already enabled, no file write needed.
+            return Ok(());
+        }
+        ensure_schema(&mut project_root);
+        let root_obj = project_root
+            .as_object_mut()
+            .ok_or("project mcp.json root is not an object")?;
+        let servers = root_obj.entry("mcpServers").or_insert_with(|| json!({}));
+        if !servers.is_object() {
+            return Err(format!("{}: mcpServers is not an object", project_path.display()));
+        }
+        if let Some(map) = servers.as_object_mut() {
+            map.insert(name.to_owned(), json!({ "enabled": enabled }));
+        }
+        return write_json(project_path, &project_root);
+    }
+
+    // No project context: edit global `mcp.json`.
+    if !global_has {
+        return Err(format!("unknown MCP server: {name}"));
+    }
+    let mut value = global_root;
+    ensure_schema(&mut value);
     let server = value
         .get_mut("mcpServers")
         .and_then(|m| m.get_mut(name))
@@ -57,7 +135,7 @@ pub fn set_mcp_enabled(cwd: Option<&str>, name: &str, enabled: bool) -> Result<(
     } else {
         server["enabled"] = json!(false);
     }
-    write_json(&target, &value)
+    write_json(global, &value)
 }
 
 /// Adds or removes `-<target>` in the user `settings.json`'s `extensions` or `skills` array
@@ -326,6 +404,80 @@ pub fn reload_pi(state: &mut crate::state::State) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn mcp_toggles_in_a_project_write_overrides_never_the_global_file() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-mcp-toggle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".pi")).unwrap();
+        let global = dir.join("global-mcp.json");
+        let project = dir.join(".pi/mcp.json");
+        std::fs::write(&global, r#"{"customRoot":1,"mcpServers":{"foo":{"command":"ga","args":["--keep"],"enabled":true},"offg":{"command":"gb","enabled":false}}}"#).unwrap();
+        let global_before = std::fs::read_to_string(&global).unwrap();
+
+        let read_loaded = || {
+            let g = super::super::mcp::read_file(&global, super::super::mcp::Origin::Global);
+            let p = super::super::mcp::read_file(&project, super::super::mcp::Origin::Project);
+            super::super::mcp::merge_servers(g, p, &[])
+        };
+
+        // Disable global `foo` from project context -> override-only in project, global untouched.
+        super::set_mcp_enabled_at(&global, Some(&project), "foo", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&global).unwrap(), global_before);
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        assert_eq!(raw["mcpServers"]["foo"], serde_json::json!({"enabled": false}));
+        let loaded = read_loaded();
+        let foo = loaded.iter().find(|s| s.name == "foo").unwrap();
+        assert!(!foo.enabled);
+        assert_eq!(foo.command.as_deref(), Some("ga"), "override-only keeps global command");
+        assert_eq!(foo.args, vec!["--keep".to_owned()]);
+        assert!(foo.project_override && foo.override_only);
+
+        // Re-enable `foo` -> override-only becomes empty and is removed cleanly.
+        super::set_mcp_enabled_at(&global, Some(&project), "foo", true).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        assert!(raw["mcpServers"].get("foo").is_none(), "empty override removed: {raw}");
+        assert!(read_loaded().iter().find(|s| s.name == "foo").unwrap().enabled);
+
+        // Enable globally-disabled `offg` in this project -> explicit `enabled: true` override.
+        super::set_mcp_enabled_at(&global, Some(&project), "offg", true).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        assert_eq!(raw["mcpServers"]["offg"], serde_json::json!({"enabled": true}));
+        assert!(read_loaded().iter().find(|s| s.name == "offg").unwrap().enabled);
+        assert_eq!(std::fs::read_to_string(&global).unwrap(), global_before);
+
+        // Unknown (tool-only/session) name writes nothing and returns Err.
+        assert!(super::set_mcp_enabled_at(&global, Some(&project), "not-configured", false).is_err());
+        assert_eq!(std::fs::read_to_string(&global).unwrap(), global_before);
+
+        // Invalid project JSON is never overwritten.
+        std::fs::write(&project, "{broken").unwrap();
+        assert!(super::set_mcp_enabled_at(&global, Some(&project), "foo", false).is_err());
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), "{broken");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn project_full_mcp_entry_toggles_in_place_preserving_fields() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-mcp-toggle-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".pi")).unwrap();
+        let global = dir.join("global.json");
+        let project = dir.join(".pi/mcp.json");
+        std::fs::write(&global, "{}").unwrap();
+        std::fs::write(&project, r#"{"mcpServers":{"p":{"command":"py","args":["-m","srv"],"exposure":"direct","description":"keep"}}}"#).unwrap();
+        super::set_mcp_enabled_at(&global, Some(&project), "p", false).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        assert_eq!(raw["mcpServers"]["p"]["enabled"], false);
+        assert_eq!(raw["mcpServers"]["p"]["exposure"], "direct");
+        assert_eq!(raw["mcpServers"]["p"]["description"], "keep");
+        super::set_mcp_enabled_at(&global, Some(&project), "p", true).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        assert!(raw["mcpServers"]["p"].get("enabled").is_none());
+        assert_eq!(raw["mcpServers"]["p"]["command"], "py");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn exclusion_entries_round_trip() {
         let value = serde_json::json!({ "extensions": ["-builtin:mcp", "/p/ext.ts"] });

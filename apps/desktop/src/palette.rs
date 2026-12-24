@@ -331,8 +331,8 @@ pub fn run(state: &mut State, tx: &mut Tx) {
         }
         Action::NewSession => crate::pi::new_session(state),
         Action::Model => {
-            state.pickers.menu = session_view::pickers::menu::State::Model;
-            state.pickers.search = TextEdit::new("");
+            state.pickers.menu = opencode_pickers::menu::State::Model;
+            rune::Tracked::set(&mut state.pickers.search, TextEdit::new(""));
             state.touch_chrome();
         }
         Action::Thinking => {

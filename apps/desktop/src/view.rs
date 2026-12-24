@@ -73,6 +73,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         eprintln!("pi-client: window {:.0}×{:.0} pt, narrow={narrow}", win[0], win[1]);
     }
     DARK.with(|slot| slot.set(dark));
+    state.reduced_motion.set(cx.is_reduced_motion());
     // Every string built this frame goes through the catalog in the chosen language.
     crate::i18n::apply(&state.prefs);
     let base_pal = pal(dark);
@@ -156,7 +157,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .px(12.0)
         .pb(12.0)
         .gap(8.0)
-        .child(col().key("queue-room").w_full().center().child(queue_strip(state, p)))
+        .child(
+            col()
+                .key("queue-room")
+                .w_full()
+                .center()
+                .child(queue_strip(state, p))
+                .child(follow_up_bar(state, p)),
+        )
         .children(widget_block(state, p, pi_protocol::ui::WidgetPlacement::AboveEditor))
         .child(
             col()
@@ -301,8 +309,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         root = root.children(crate::background::element(state));
         let root = root.child(home);
-        let root = opencode_ui::toast::view(state, p).into_iter().fold(root, El::child);
+        let root = toast_layer(state, p).into_iter().fold(root, El::child);
         let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
+        let root = crate::trust::layer(state, cx).into_iter().fold(root, El::child);
         return opencode_ui::popup::view(state, p).into_iter().fold(root, El::child);
     }
 
@@ -487,7 +496,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::subagents::layers(state, p).into_iter().fold(root, El::child);
     // Overlays, in the desktop's order: timeline-owned modals, then the picker, then pi's dialog.
     let root = session_view::overlays(state, p, cx).into_iter().fold(root, El::child);
-    let root = session_view::pickers::view::layer(state, p).into_iter().fold(root, El::child);
+    let root = opencode_pickers::view::layer(state, p).into_iter().fold(root, El::child);
     // ⌘K's box sits under pi's own requests: a request is the task, the palette is a detour.
     let root = crate::palette::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::font_picker::layer(state, cx).into_iter().fold(root, El::child);
@@ -505,10 +514,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::usage::layer(state, cx).into_iter().fold(root, El::child);
     // The client's own confirmation card, over everything but the notices.
     let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::trust::layer(state, cx).into_iter().fold(root, El::child);
     // The narrow drawer, over the session column and under the menus.
     let root = crate::view::drawer(state, p, !aside).into_iter().fold(root, El::child);
     // Notices: the reference's bottom-right toast stack, last so it sits over everything.
-    let root = opencode_ui::toast::view(state, p).into_iter().fold(root, El::child);
+    let root = toast_layer(state, p).into_iter().fold(root, El::child);
     // Context menus are popup surfaces, drawn above the window by the reference's own system.
     let root = opencode_ui::popup::view(state, p).into_iter().fold(root, El::child);
     let root = crate::session_menu::rename_layer(state, cx).into_iter().fold(root, El::child);
@@ -2437,9 +2447,40 @@ fn context_meter(state: &State, p: &Pal) -> El {
 
 /// Prompts pi has queued behind the running turn.
 ///
-/// pi exposes no per-item removal, so the strip is read-only with one action: Clear, which asks pi
-/// to drop them and restores their text into the composer. Rows follow the queue panel's metrics
-/// (`32 pt`, `6 pt` corners, `2 pt` apart).
+/// pi exposes no per-item removal, so the strip keeps Clear (returns text to the composer) and
+/// adds two compact mode chips for Pi's `steeringMode` / `followUpMode` (`one-at-a-time` vs `all`).
+/// While a turn is running, offer explicit Follow-up queueing above the composer. Enter keeps
+/// steering immediately; this button (or Ctrl/Cmd+Enter) delivers the draft once the turn stops.
+/// Rendered directly in the dock (outside upstream's toolbar memo) so visibility tracks `streaming`.
+fn follow_up_bar(state: &State, p: &Pal) -> El {
+    if !state.streaming {
+        return el().h(0.0);
+    }
+    let k = kit(p);
+    row()
+        .key("follow-up-bar")
+        .w_full()
+        .py(2.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(crate::i18n::t("Enter steers now; queue a follow-up for after this turn:"))
+                .font(LABEL)
+                .color(p.faint)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(el().grow(1.0))
+        .child(
+            button(crate::i18n::t("Queue follow-up"), ButtonVariant::Ghost)
+                .on_press(|s: &mut State| crate::pi::submit_follow_up(s))
+                .build(&k)
+                .help(crate::i18n::t("Queue after current turn (Ctrl/Cmd+Enter)"))
+                .key("composer-follow-up"),
+        )
+}
+
 fn queue_strip(state: &State, p: &Pal) -> El {
     if state.queue.is_empty() {
         return el().h(0.0);
@@ -2460,6 +2501,22 @@ fn queue_strip(state: &State, p: &Pal) -> El {
             .center_y()
             .child(text(counts).font(LABEL).color(p.muted))
             .child(el().grow(1.0))
+            .child({
+                let raw = if state.identity.steering_mode.is_empty() { "one-at-a-time" } else { &state.identity.steering_mode };
+                button(format!("steer: {}", crate::i18n::t(raw)), ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| crate::pi::cycle_steering_mode(s))
+                    .build(&k)
+                    .help(crate::i18n::t("Cycle steering delivery mode (one-at-a-time vs all)"))
+                    .key("queue-mode-steer")
+            })
+            .child({
+                let raw = if state.identity.follow_up_mode.is_empty() { "one-at-a-time" } else { &state.identity.follow_up_mode };
+                button(format!("follow-up: {}", crate::i18n::t(raw)), ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| crate::pi::cycle_follow_up_mode(s))
+                    .build(&k)
+                    .help(crate::i18n::t("Cycle follow-up delivery mode (one-at-a-time vs all)"))
+                    .key("queue-mode-follow")
+            })
             .child(
                 button("Clear", ButtonVariant::Ghost)
                     .on_press(|s: &mut State| pi::clear_queue(s))
@@ -2491,6 +2548,29 @@ fn queue_row(p: &Pal, key: String, tag: &'static str, text_of_item: &str) -> El 
         .child(text(tag).font(LABEL).color(p.faint))
 }
 
+
+/// Upstream's wide-screen toast stack pins to the window bottom (`bottom = 48.0`) and only
+/// computes composer clearance in narrow windows. pi-rune keeps its non-overlap guarantee by
+/// re-pinning above `composer-dock` (unless a bottom terminal occupies that edge).
+fn toast_layer(state: &State, p: &opencode_ui::palette::Pal) -> Option<El> {
+    opencode_ui::toast::view(state, p).map(|stack| {
+        fn rect(r: [f32; 4]) -> [f32; 4] {
+            r
+        }
+        let window = rune::memo::layout_with("window", rect);
+        let dock_top = rune::memo::layout_with("composer-dock", |r| r[1])
+            .or_else(|| rune::memo::layout_with("dock", |r| r[1]));
+        let bottom = match (window, dock_top) {
+            (Some([_, wy, _, wh]), Some(top))
+                if !(state.terminal_open && state.prefs.terminal == crate::settings::TerminalPlacement::Bottom) =>
+            {
+                (wy + wh - top + 8.0).max(16.0)
+            }
+            _ => 48.0,
+        };
+        stack.pin(None, None, Some(32.0), Some(bottom))
+    })
+}
 
 #[cfg(test)]
 mod relative_time_tests {

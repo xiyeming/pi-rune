@@ -14,10 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Keep in sync with the local ../opencode-rune checkout and with release.yml. An unpinned
-  # sibling checkout made every run fetch a new upstream commit, invalidating build caches and
-  # occasionally breaking the client against a changed API.
-  OPENCODE_RUNE_REF: 015fd9139798e77a7f8a1de9cf5e7d4be256acb8
+  # anomalyco/opencode commit whose `packages/desktop/Cargo.toml` Rune pin matches our Cargo.toml.
+  # Keep in sync with the local ../opencode checkout and release.yml; scripts/check-pins.py guards it.
+  OPENCODE_REF: e654298e91eaaa9c7f85722807dbd5a3b9f2ac2d
 
 jobs:
   test:
@@ -28,9 +27,10 @@ jobs:
           path: ToolsProjects/pi-rune/pi-client
       - uses: actions/checkout@v5
         with:
-          repository: anomalyco/opencode-rune
-          ref: ${{ env.OPENCODE_RUNE_REF }}
-          path: ToolsProjects/pi-rune/opencode-rune
+          repository: anomalyco/opencode
+          ref: ${ env.OPENCODE_REF }
+          path: ToolsProjects/pi-rune/opencode
+          sparse-checkout: packages/desktop
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -48,6 +48,9 @@ jobs:
           # PR runs restore the main cache read-only; only main pushes update it. PR-scoped
           # caches were ~1.9 GB each and evicted the release build caches.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Verify Rune pins
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: python scripts/check-pins.py --opencode-rev "$OPENCODE_REF"
       - name: Test
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo test

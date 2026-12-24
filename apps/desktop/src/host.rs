@@ -9,7 +9,7 @@ use opencode_ui::palette::Pal;
 use pi_protocol::Command;
 use rune::{El, Tx};
 use session_view::composer::ComposerHost;
-use session_view::pickers::{Effort, PickerHost, Selection};
+use opencode_pickers::{Effort, PickerHost, Selection};
 
 use crate::state::State;
 
@@ -93,6 +93,17 @@ impl ComposerHost for State {
             self.terminal_focused = false;
             self.touch_chrome();
         }
+        // Ctrl/Cmd+Enter while running queues a follow-up (after the turn stops) instead of steering;
+        // returning true swallows the key before TextEdit's `.on_submit` fires a steer.
+        if self.streaming
+            && crate::menu::open(self).is_none()
+            && ev.key == rune::Key::Enter
+            && (ev.mods.ctrl || ev.mods.cmd)
+            && !ev.mods.alt
+        {
+            crate::pi::submit_follow_up(self);
+            return true;
+        }
         crate::menu::on_key(self, ev, tx)
     }
 
@@ -100,7 +111,7 @@ impl ComposerHost for State {
     /// (`shell/view/composer/toolbar.rs`: the add menu's trigger first, then the picker triggers).
     fn composer_toolbar_items(&self, p: &Pal, _scope: &str, _queues: bool) -> Vec<El> {
         let mut out = vec![attach_button(p)];
-        out.extend(session_view::pickers::view::triggers(self, p));
+        out.extend(opencode_pickers::view::triggers(self, p));
         // The toolbar is `items ++ trailing`, so a growing spacer here is what puts Send/Stop on
         // the right edge (`shell/view/composer/toolbar.rs` ends its list the same way).
         out.push(level_chip(self, p));
@@ -267,11 +278,23 @@ pub fn open_folder(tx: &mut Tx) {
 }
 
 impl PickerHost for State {
-    fn pickers(&self) -> &session_view::pickers::Pickers {
+    fn knobs(&self) -> &rune_knobs::Knobs {
+        &self.knobs
+    }
+
+    fn composer_edit_mut(&mut self) -> &mut rune::TextEdit {
+        &mut self.composer
+    }
+
+    fn picker_agent_enabled(&self) -> bool {
+        false
+    }
+
+    fn pickers(&self) -> &opencode_pickers::Pickers {
         &self.pickers
     }
 
-    fn pickers_mut(&mut self) -> &mut session_view::pickers::Pickers {
+    fn pickers_mut(&mut self) -> &mut opencode_pickers::Pickers {
         &mut self.pickers
     }
 

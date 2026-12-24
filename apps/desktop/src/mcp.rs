@@ -77,9 +77,14 @@ pub struct McpServer {
     pub headers: std::collections::BTreeMap<String, String>,
     /// True when the project config overrides a global server of the same name.
     pub shadowed_global: bool,
+    /// True when `.pi/mcp.json` contains an entry for this server name (full definition or override).
+    pub project_override: bool,
+    /// True when the project entry is a settings-only override (no `command` or `url`), which Pi
+    /// merges onto the global server definition (verified against `pi mcp list --json`).
+    pub override_only: bool,
 }
 
-fn read_file(path: &Path, origin: Origin) -> Vec<McpServer> {
+pub(crate) fn read_file(path: &Path, origin: Origin) -> Vec<McpServer> {
     let Ok(raw) = std::fs::read_to_string(path) else { return Vec::new() };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else { return Vec::new() };
     let Some(map) = parsed.get("mcpServers").and_then(serde_json::Value::as_object) else {
@@ -141,6 +146,7 @@ fn read_file(path: &Path, origin: Origin) -> Vec<McpServer> {
                 Transport::Http | Transport::Sse => url.clone().unwrap_or_else(|| origin.label().to_owned()),
             };
             let enabled = shape.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(true);
+            let override_only = origin == Origin::Project && command.is_none() && url.is_none();
             McpServer {
                 name: name.clone(),
                 summary,
@@ -153,6 +159,8 @@ fn read_file(path: &Path, origin: Origin) -> Vec<McpServer> {
                 env,
                 headers,
                 shadowed_global: false,
+                project_override: origin == Origin::Project,
+                override_only,
             }
         })
         .collect()
@@ -172,20 +180,45 @@ pub fn project_path(cwd: Option<&str>) -> Option<PathBuf> {
 /// Merges global then project (and any extra servers pi actually used in this session), with
 /// later sources replacing earlier ones of the same name; sorted by name.
 pub fn load(cwd: Option<&str>, used: &[String]) -> Vec<McpServer> {
+    let globals = read_file(&global_path(), Origin::Global);
+    let projects = project_path(cwd)
+        .map(|path| read_file(&path, Origin::Project))
+        .unwrap_or_default();
+    merge_servers(globals, projects, used)
+}
+
+/// Pure merge of global and project entries. Project entries without `command`/`url` are
+/// settings-only overrides (`{"enabled": false}` or `{"enabled": true}`) that Pi layers onto
+/// the global definition; full project entries replace the global one. `override_only` rows
+/// keep their global `origin` and connection fields so editing still edits the global definition.
+pub fn merge_servers(
+    globals: Vec<McpServer>,
+    projects: Vec<McpServer>,
+    used: &[String],
+) -> Vec<McpServer> {
     let mut merged: std::collections::BTreeMap<String, McpServer> = std::collections::BTreeMap::new();
-    for server in read_file(&global_path(), Origin::Global) {
+    for server in globals {
         merged.insert(server.name.clone(), server);
     }
-    if let Some(path) = project_path(cwd) {
-        for mut server in read_file(&path, Origin::Project) {
-            if let Some(global) = merged.get(&server.name) {
-                server.shadowed_global = true;
-                if server.summary == Origin::Project.label() {
-                    server.summary = global.summary.clone();
-                }
-            }
-            merged.insert(server.name.clone(), server);
+    for mut server in projects {
+        if server.override_only
+            && let Some(global) = merged.get(&server.name).cloned()
+        {
+            let mut effective = global;
+            effective.enabled = server.enabled;
+            effective.shadowed_global = true;
+            effective.project_override = true;
+            effective.override_only = true;
+            merged.insert(server.name.clone(), effective);
+            continue;
         }
+        if let Some(global) = merged.get(&server.name) {
+            server.shadowed_global = true;
+            if server.summary == Origin::Project.label() {
+                server.summary = global.summary.clone();
+            }
+        }
+        merged.insert(server.name.clone(), server);
     }
     for name in used {
         merged.entry(name.clone()).or_insert_with(|| McpServer {
@@ -200,6 +233,8 @@ pub fn load(cwd: Option<&str>, used: &[String]) -> Vec<McpServer> {
             env: std::collections::BTreeMap::new(),
             headers: std::collections::BTreeMap::new(),
             shadowed_global: false,
+            project_override: false,
+            override_only: false,
         });
     }
     merged.into_values().collect()
@@ -276,11 +311,30 @@ pub fn config_warnings(cwd: Option<&str>) -> Vec<String> {
     warnings
 }
 
-fn read_root(path: &Path) -> serde_json::Value {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+/// Strict root read for file-mutating operations: an invalid existing JSON file returns `Err`
+/// instead of being silently replaced with `{}` (which used to wipe every other server on save).
+fn read_root_strict(path: &Path) -> Result<serde_json::Value, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let value: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| format!("{}: invalid JSON: {e}", path.display()))?;
+            if value.is_object() {
+                Ok(value)
+            } else {
+                Err(format!("{}: config root is not a JSON object", path.display()))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn ensure_schema(value: &mut serde_json::Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.entry("$schema").or_insert_with(|| {
+            serde_json::json!("https://pi.dev/schemas/mcp.schema.json")
+        });
+    }
 }
 
 fn write_root(path: &Path, value: &serde_json::Value) -> Result<(), String> {
@@ -318,61 +372,101 @@ pub fn save_server(
     } else {
         global_path()
     };
-    let mut value = read_root(&path);
-    if !value.is_object() {
-        value = serde_json::json!({});
-    }
+    save_server_at(&path, original, name, entry)
+}
+
+/// Writes one server into `path` by merging over its previous entry: unedited fields such as
+/// `oauth`, `auth`, `protocol`, `exposure`, `toolExposure`, `cwd`, `timeout`, `description`,
+/// `enabled` and `$schema` survive form edits; only mutually exclusive transport keys and
+/// explicitly emptied `args`/`env`/`headers` are removed. `original` renames cleanly.
+pub fn save_server_at(
+    path: &Path,
+    original: Option<&str>,
+    name: &str,
+    entry: &ServerEntry,
+) -> Result<(), String> {
+    let mut value = read_root_strict(path)?;
+    ensure_schema(&mut value);
     let object = value.as_object_mut().ok_or("config root is not an object")?;
     let servers = object
         .entry("mcpServers")
         .or_insert_with(|| serde_json::json!({}));
     if !servers.is_object() {
-        *servers = serde_json::json!({});
+        return Err(format!("{}: mcpServers is not an object", path.display()));
     }
     let map = servers.as_object_mut().ok_or("mcpServers is not an object")?;
     let previous = original.and_then(|old| map.remove(old));
-    let mut shape = serde_json::Map::new();
+    let mut shape = previous
+        .as_ref()
+        .and_then(|p| p.as_object())
+        .cloned()
+        .unwrap_or_default();
     let endpoint = entry.endpoint.trim();
     match entry.transport {
         Transport::Command => {
+            for key in ["url", "type", "headers", "oauth", "auth"] {
+                shape.remove(key);
+            }
             shape.insert("command".into(), serde_json::json!(endpoint));
-            if !entry.args.is_empty() {
+            if entry.args.is_empty() {
+                shape.remove("args");
+            } else {
                 shape.insert("args".into(), serde_json::json!(&entry.args));
             }
-            if !entry.env.is_empty() {
+            if entry.env.is_empty() {
+                shape.remove("env");
+            } else {
                 shape.insert("env".into(), serde_json::json!(&entry.env));
             }
         }
         Transport::Http => {
+            for key in ["command", "args", "env"] {
+                shape.remove(key);
+            }
             shape.insert("type".into(), serde_json::json!("http"));
             shape.insert("url".into(), serde_json::json!(endpoint));
-            if !entry.headers.is_empty() {
+            if entry.headers.is_empty() {
+                shape.remove("headers");
+            } else {
                 shape.insert("headers".into(), serde_json::json!(&entry.headers));
             }
         }
         Transport::Sse => {
+            for key in ["url", "type", "oauth", "auth"] {
+                shape.remove(key);
+            }
             shape.insert("command".into(), serde_json::json!(sse_bridge_command()));
             shape.insert(
                 "args".into(),
                 serde_json::json!([SSE_BRIDGE_FLAG, endpoint]),
             );
-            let mut bridge_env = std::collections::BTreeMap::new();
+            // Preserve unrelated env entries the user may have added to the bridge command, but
+            // drop a stale serialized-headers value when headers were cleared in the form.
+            let mut bridge_env: std::collections::BTreeMap<String, String> = shape
+                .get("env")
+                .and_then(serde_json::Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            bridge_env.remove(SSE_HEADERS_ENV);
             if !entry.headers.is_empty() {
                 bridge_env.insert(
                     SSE_HEADERS_ENV.to_owned(),
                     serde_json::to_string(&entry.headers).map_err(|e| e.to_string())?,
                 );
             }
-            if !bridge_env.is_empty() {
+            if bridge_env.is_empty() {
+                shape.remove("env");
+            } else {
                 shape.insert("env".into(), serde_json::json!(bridge_env));
             }
         }
     }
-    if let Some(enabled) = previous.as_ref().and_then(|p| p.get("enabled")).cloned() {
-        shape.insert("enabled".into(), enabled);
-    }
     map.insert(name.to_owned(), serde_json::Value::Object(shape));
-    write_root(&path, &value)
+    write_root(path, &value)
 }
 
 /// Removes a server from one scope file.
@@ -382,7 +476,7 @@ pub fn remove_server(cwd: Option<&str>, project: bool, name: &str) -> Result<(),
     } else {
         global_path()
     };
-    let mut value = read_root(&path);
+    let mut value = read_root_strict(&path)?;
     if let Some(map) = value.get_mut("mcpServers").and_then(serde_json::Value::as_object_mut) {
         map.remove(name);
     }
@@ -394,14 +488,14 @@ pub fn remove_server(cwd: Option<&str>, project: bool, name: &str) -> Result<(),
 pub fn copy_servers_to(cwd: Option<&str>, target: &Path) -> Result<usize, String> {
     let mut merged = serde_json::Map::new();
     for path in [Some(global_path()), project_path(cwd)].into_iter().flatten() {
-        if let Some(servers) = read_root(&path).get("mcpServers").and_then(serde_json::Value::as_object) {
+        if let Some(servers) = read_root_strict(&path)?.get("mcpServers").and_then(serde_json::Value::as_object) {
             for (name, shape) in servers {
                 merged.insert(name.clone(), shape.clone());
             }
         }
     }
     let count = merged.len();
-    let mut value = read_root(target);
+    let mut value = read_root_strict(target)?;
     if !value.is_object() {
         value = serde_json::json!({});
     }
@@ -421,7 +515,8 @@ pub fn copy_servers_to(cwd: Option<&str>, target: &Path) -> Result<usize, String
 
 /// Raw MCP config shapes (for export/import snapshots).
 pub fn raw_servers(path: &Path) -> serde_json::Value {
-    read_root(path)
+    read_root_strict(path)
+        .unwrap_or_else(|_| serde_json::json!({}))
         .get("mcpServers")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}))
@@ -430,7 +525,7 @@ pub fn raw_servers(path: &Path) -> serde_json::Value {
 /// Writes a snapshot's servers into a scope file, merging over existing entries.
 pub fn merge_raw_servers(path: &Path, servers: &serde_json::Value) -> Result<(), String> {
     let Some(incoming) = servers.as_object() else { return Ok(()) };
-    let mut value = read_root(path);
+    let mut value = read_root_strict(path)?;
     if !value.is_object() {
         value = serde_json::json!({});
     }
@@ -583,6 +678,95 @@ mod tests {
         assert_eq!(merged["a"].origin, Origin::Project);
         assert_eq!(merged["a"].summary, "pa --x");
         assert_eq!(merged["b"].origin, Origin::Global);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn override_only_project_entries_merge_with_global_and_keep_connection_fields() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-mcp-ovmerge-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".pi")).unwrap();
+        std::fs::write(dir.join("global.json"), r#"{"mcpServers":{"a":{"command":"ga","args":["-x"]},"b":{"command":"gb","enabled":false}}}"#).unwrap();
+        std::fs::write(dir.join(".pi/mcp.json"), r#"{"mcpServers":{"a":{"enabled":false}}}"#).unwrap();
+        let g = read_file(&dir.join("global.json"), Origin::Global);
+        let p = read_file(&dir.join(".pi/mcp.json"), Origin::Project);
+        let merged = merge_servers(g, p, &[]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].command.as_deref(), Some("ga"));
+        assert_eq!(merged[0].args, vec!["-x".to_owned()]);
+        assert!(!merged[0].enabled);
+        assert_eq!(merged[0].origin, Origin::Global);
+        assert!(merged[0].project_override && merged[0].override_only && merged[0].shadowed_global);
+        // Reverse direction: global disabled + project enabled:true turns it on in Pi too.
+        std::fs::write(dir.join(".pi/mcp.json"), r#"{"mcpServers":{"b":{"enabled":true}}}"#).unwrap();
+        let p2 = read_file(&dir.join(".pi/mcp.json"), Origin::Project);
+        let g2 = read_file(&dir.join("global.json"), Origin::Global);
+        let merged2 = merge_servers(g2, p2, &[]);
+        assert_eq!(merged2.len(), 2);
+        let b = merged2.iter().find(|s| s.name == "b").unwrap();
+        assert!(b.enabled);
+        assert_eq!(b.command.as_deref(), Some("gb"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn save_server_preserves_unmanaged_fields_clears_empties_and_renames() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-mcp-lossless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcp.json");
+        std::fs::write(&path, r#"{"$schema":"https://pi.dev/schemas/mcp.schema.json","customRoot":{"a":1},"mcpServers":{"other":{"command":"keep-me"},"s1":{"type":"http","url":"https://old/mcp","headers":{"Authorization":"Bearer a","X-Old":"1"},"oauth":{"clientId":"cid","clientRegistration":"dcr"},"protocol":"2026-07-28","exposure":"deferred","description":"desc","timeout":120,"toolExposure":{"extra":"only"},"cwd":"/tmp","enabled":false}}}"#).unwrap();
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("Authorization".to_owned(), "Bearer b".to_owned());
+        save_server_at(&path, Some("s1"), "s1", &ServerEntry {
+            transport: Transport::Http,
+            endpoint: "https://new/mcp".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            headers: headers.clone(),
+        }).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let s1 = &v["mcpServers"]["s1"];
+        assert_eq!(s1["url"], "https://new/mcp");
+        assert_eq!(s1["headers"], serde_json::json!({"Authorization":"Bearer b"}));
+        assert_eq!(s1["oauth"]["clientId"], "cid");
+        assert_eq!(s1["protocol"], "2026-07-28");
+        assert_eq!(s1["exposure"], "deferred");
+        assert_eq!(s1["description"], "desc");
+        assert_eq!(s1["timeout"], 120);
+        assert_eq!(s1["toolExposure"]["extra"], "only");
+        assert_eq!(s1["enabled"], false);
+        assert_eq!(v["customRoot"]["a"], 1);
+        assert_eq!(v["mcpServers"]["other"]["command"], "keep-me");
+
+        // Clearing headers removes the key rather than leaving the old map; switch transport to
+        // stdio drops HTTP-only fields (url/type/headers/oauth) while keeping protocol/exposure.
+        save_server_at(&path, Some("s1"), "s2", &ServerEntry {
+            transport: Transport::Command,
+            endpoint: "uvx".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+        }).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v["mcpServers"].get("s1").is_none());
+        let s2 = &v["mcpServers"]["s2"];
+        assert_eq!(s2["command"], "uvx");
+        for absent in ["url", "type", "headers", "oauth", "auth", "args", "env"] {
+            assert!(s2.get(absent).is_none(), "{absent} should be absent: {s2}");
+        }
+        assert_eq!(s2["exposure"], "deferred");
+        assert_eq!(s2["timeout"], 120);
+
+        // Invalid existing JSON refuses to save and never overwrites the broken file.
+        std::fs::write(&path, "{not valid json").unwrap();
+        assert!(save_server_at(&path, None, "x", &ServerEntry {
+            transport: Transport::Command,
+            endpoint: "x".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+        }).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
         std::fs::remove_dir_all(dir).ok();
     }
 }

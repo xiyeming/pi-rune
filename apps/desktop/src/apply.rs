@@ -62,6 +62,7 @@ fn apply_response(state: &mut State, response: Response) -> bool {
         // `export_html` answers with the path it wrote. The client has no toast surface of its
         // own, so the notice rides the fault strip — it is one line, above the composer, and it
         // clears itself.
+        Some("fork_msg") => crate::session_tree::apply_fork_messages(state, &response),
         Some("get_tree" | "fork" | "clone") => crate::session_tree::apply_response(state, &response),
         Some("export") => {
             let path = response
@@ -114,6 +115,14 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             }
             state.identity.session_name = parsed.session_name;
             state.identity.thinking = parsed.thinking_level.clone();
+            state.identity.steering_mode = parsed
+                .steering_mode
+                .clone()
+                .unwrap_or_else(|| "one-at-a-time".into());
+            state.identity.follow_up_mode = parsed
+                .follow_up_mode
+                .clone()
+                .unwrap_or_else(|| "one-at-a-time".into());
             state.identity.model = parsed.model.as_ref().map(|m| m.label().to_owned());
             let level = parsed.thinking_level.unwrap_or_default();
             state.current_model = parsed.model.map(|m| opencode_kit::model::ModelRef {
@@ -269,6 +278,34 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             state.compact_requested = false;
             request_stats(state);
             true
+        }
+        Some("steer_mode" | "follow_mode") => {
+            if let Some(supervisor) = state.supervisor.as_mut() {
+                supervisor.send("state", &pi_protocol::Command::GetState);
+            }
+            true
+        }
+        Some("prompt" | "steer" | "follow_up") => {
+            // Pi 1.11 `disposition`: "handled" means an extension command or input handler
+            // consumed the prompt immediately and NO `agent_settled` will follow for it.
+            let disposition = response
+                .data
+                .as_ref()
+                .and_then(|d| d.get("disposition"))
+                .and_then(Value::as_str);
+            if disposition == Some("handled") {
+                state.history_pending = true;
+                if let Some(supervisor) = state.supervisor.as_mut() {
+                    supervisor.send("state", &pi_protocol::Command::GetState);
+                    if !state.streaming {
+                        supervisor.send("messages", &pi_protocol::Command::GetMessages);
+                    }
+                }
+                state.touch_chrome();
+                true
+            } else {
+                false
+            }
         }
         Some("stats") => {
             let Some(parsed) = response.clone().into_parsed::<response::SessionStats>() else {
@@ -2058,4 +2095,38 @@ mod tests {
         assert!(apply(&mut state, Record::Response(response)));
         assert!(state.faults[0].message.contains("Model not found"));
     }
+    #[test]
+    fn prompt_disposition_handled_refreshes_instead_of_waiting_for_agent_settled() {
+        let mut state = State::default();
+        assert!(!state.history_pending);
+        let handled = serde_json::from_value::<Response>(json!({
+            "type":"response","id":"prompt-1","command":"prompt","success":true,
+            "data":{"disposition":"handled"}
+        })).unwrap();
+        assert!(apply_response(&mut state, handled));
+        assert!(state.history_pending, "handled prompt triggers transcript refresh");
+
+        state.history_pending = false;
+        let started = serde_json::from_value::<Response>(json!({
+            "type":"response","id":"prompt-2","command":"prompt","success":true,
+            "data":{"disposition":"started"}
+        })).unwrap();
+        assert!(!apply_response(&mut state, started));
+        assert!(!state.history_pending);
+
+        let queued_mode = serde_json::from_value::<Response>(json!({
+            "type":"response","id":"steer_mode-1","command":"set_steering_mode","success":true
+        })).unwrap();
+        assert!(apply_response(&mut state, queued_mode));
+
+        // get_state carries steeringMode / followUpMode into identity.
+        let st = serde_json::from_value::<Response>(json!({
+            "type":"response","id":"state-9","command":"get_state","success":true,
+            "data":{"steeringMode":"all","followUpMode":"one-at-a-time","isStreaming":false,"isCompacting":false}
+        })).unwrap();
+        apply_response(&mut state, st);
+        assert_eq!(state.identity.steering_mode, "all");
+        assert_eq!(state.identity.follow_up_mode, "one-at-a-time");
+    }
+
 }

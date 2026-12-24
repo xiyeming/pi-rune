@@ -143,7 +143,23 @@ pub fn remove_path(state: &mut State, path: &str) {
     }
 }
 
-/// The path references the next prompt carries, as `@path` lines.
+/// Wire form of a path reference in a prompt. Pi 1.11's own `@` completion inserts plain paths
+/// without a leading `@` (file tools now keep a literal leading `@` for real files such as
+/// `@types/global.d.ts`). Paths containing whitespace — including Unicode spaces like U+3000 —
+/// are wrapped in backticks so the boundary is unambiguous to the model; inner codepoints are
+/// never rewritten.
+pub fn format_path_reference(path: &str) -> String {
+    if !path.is_empty() && !path.chars().any(char::is_whitespace) {
+        return path.to_owned();
+    }
+    if path.contains('`') {
+        format!("\"{}\"", path.replace('"', "\\\""))
+    } else {
+        format!("`{path}`")
+    }
+}
+
+/// The path references the next prompt carries, one per line as plain (or backticked) paths.
 ///
 /// `covered` holds the paths already written into the prompt by a composer pill: a path picked
 /// from the `@` menu is already in the text as an atom, and naming it twice would send it twice.
@@ -152,7 +168,7 @@ pub fn path_mentions(state: &State, covered: &std::collections::HashSet<String>)
         .path_attachments
         .iter()
         .filter(|att| !covered.contains(&att.path))
-        .map(|att| format!("@{}", att.path))
+        .map(|att| format_path_reference(&att.path))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -228,5 +244,42 @@ mod tests {
         assert!(!push_files(&mut state, std::slice::from_ref(&path)));
         assert!(state.attachments.is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn path_references_match_pi_1_11_plain_path_rules() {
+        assert_eq!(format_path_reference("src/main.rs"), "src/main.rs");
+        assert_eq!(format_path_reference("executor_lib/"), "executor_lib/");
+        assert_eq!(format_path_reference("@types/global.d.ts"), "@types/global.d.ts");
+        assert_eq!(format_path_reference("src/my file.rs"), "`src/my file.rs`");
+        assert_eq!(format_path_reference("会議　メモ.md"), "`会議　メモ.md`");
+        assert_eq!(format_path_reference("dir `tick`/a b.txt"), "\"dir `tick`/a b.txt\"");
+    }
+
+    #[test]
+    fn path_mentions_emit_plain_paths_and_skip_pill_covered_ones() {
+        let mut state = State::default();
+        state.cwd = Some("/work".into());
+        let dir = std::env::temp_dir().join(format!("pi-rune-attach-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // push_path checks is_dir on disk for mime; non-existing paths under temp are files (plain text).
+        push_path(&mut state, &dir.join("a.rs"));
+        state.path_attachments.clear();
+        // Use direct relative paths via state fixture: test dedupe against pill `path:` ids.
+        state.path_attachments.push(opencode_kit::prompt::PathAttachment {
+            name: "a.rs".into(),
+            mime: "text/plain".into(),
+            path: "src/a.rs".into(),
+            mentions: Vec::new(),
+        });
+        state.path_attachments.push(opencode_kit::prompt::PathAttachment {
+            name: "b file.rs".into(),
+            mime: "text/plain".into(),
+            path: "src/b file.rs".into(),
+            mentions: Vec::new(),
+        });
+        let covered = ["src/a.rs".to_owned()].into_iter().collect();
+        assert_eq!(path_mentions(&state, &covered), "`src/b file.rs`");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

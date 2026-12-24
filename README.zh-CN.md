@@ -6,7 +6,7 @@
 
 pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，stdio 上的 JSONL）；窗口是一块 Rune 的 GPU 表面。这样 UI 帧时间与代理解耦，扩展或工具崩溃也不会把窗口带下去。
 
-界面基于 OpenCode Desktop 的 Rune 参考实现构建：`session-view`（会话时间线、输入框、模型选择器）、`opencode-ui`（调色板、对话框、弹层、通知、控件）、`opencode-kit`（模型类型）与 `rune-theme-opencode`（图标）都以 **path 依赖**复用，而不是重写一份。
+界面复用 OpenCode 官方 Rune 桌面组件（现已合入 `anomalyco/opencode` 主仓的 `packages/desktop`）：`session-view`（会话时间线与输入框）、`opencode-pickers`（模型与思考档选择器）、`opencode-ui`（调色板、对话框、弹层、通知、控件）、`opencode-kit`（模型类型）与 `rune-theme-opencode`（图标）都以 **path 依赖**复用，而不是重写一份。
 
 ![pi-rune 主界面](docs/screenshots/main.png)
 
@@ -15,7 +15,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | | |
 |---|---|
 | **会话时间线** | 复用 OpenCode 自己的 `session-view`：流式排字、折叠、工具行、压缩/重试/中断行、用量脚注、跳到底部 |
-| **输入框** | 参考实现的 composer：附件 chip、路径 pill、`/` `@` `+` 菜单、`!` shell 模式、模型与推理档选择器；`@` 同时引用工作区文件与目录（目录以 `@folder/` 发送），支持多行草稿中按光标位置触发、中文/标点或 pill 后直接输入，并在打开时及保持打开期间后台重新索引工作区，新复制的文件会及时出现；思考等级已汉化，切换模型后按模型能力重新刷新（并跟随 pi 的 clamp） |
+| **输入框** | 参考实现的 composer：附件 chip、路径 pill、`/` `@` `+` 菜单、`!` shell 模式、模型与推理档选择器；`@` 同时引用工作区文件与目录（按 Pi 1.11 约定发送普通路径，含空格/U+3000 等空白时加反引号），支持多行草稿中按光标位置触发、中文/标点或 pill 后直接输入，并在打开时及保持打开期间后台重新索引工作区，新复制的文件会及时出现；思考等级已汉化，切换模型后按模型能力重新刷新（并跟随 pi 的 clamp）；流式运行中 Enter 立即 steer，Ctrl/Cmd+Enter 或上方「排队追问」按钮排队为 Pi `follow_up`（轮次结束后发送），队列条带上有 `steeringMode`/`followUpMode`（`逐条` / `全部`）切换 chip，并处理 `prompt`/`steer` 的 `Disposition: handled` 即时刷新 |
 | **待办 Todo** | 内置 `pi-rune-todos` 扩展，提供兼容 OpenCode 的 `todowrite` 工具；会话待办以 `pi-rune-todos` custom entry 持久化（压缩不丢、fork/分支各自独立、每轮自动注入系统提示词）；右侧 Todo 面板支持进度、追加/完成/编辑/删除/清除/筛选，并通过隐藏命令与扩展实时同步 |
 | **会话列表** | 侧栏项目树：项目可展开/折叠，下挂会话列表并聚合活动状态；多项目多会话各自独立后台运行（首次发送消息才懒启动，最多 6 个 live 进程，空闲休眠），行内动态显示工作中 spinner / 等待输入脉冲 / 未读 / 错误状态点，后台完成有 toast、系统桌面通知与可配置音效（预设或自定义音频文件）；筛选、排序、项目内拖动、右键菜单新增**关闭会话**（停止并卸载后台会话，或把空闲的活动会话切到新草稿）、批量「列表删除/永久删除」（确认；空闲的后台会话会先自动关闭再删除）、隐藏 Undo、中文相对时间与会话提示 |
 | **项目** | 所有项目都在侧栏项目树中（展开/折叠状态持久化）；列表存 `~/.config/pi-rune/projects.json`；没有项目时是欢迎页并列出最近项目；每个项目独立工作区（文件、Git、任务、终端），会话各自独立运行时；新会话首次发送消息才懒启动，空闲 10 分钟自动休眠 |
@@ -29,16 +29,16 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | **运行面板** | 任务运行器，读取 `.zed/tasks.json`、`.vscode/tasks.json`（JSONC）、`Makefile` 目标与自定义 `.pi-rune/tasks.json`：文本搜索（同时匹配标签）、来源下拉、标签筛选下拉与多选标签筛选 pill（可同时选多个标签，**AND 语义：任务必须同时具备全部所选标签**，清除标签一键清空），每个任务下方可点击的 `#标签` chip（点击切换该标签是否参与筛选），编辑弹窗与 `.pi-rune/tasks.json` 支持每任务多个标签（逗号/空格分隔、自动去重），预设标签库（`.pi-rune/tasks.json` 的 `tags`）与标签下拉里的「标签管理…」弹窗（可创建/删除标签，删除同时从自定义任务移除该标签），任务编辑弹窗可勾选预设标签或直接输入新标签并单独移除任务上的标签（标签 pill 自动换行、字段区在弹窗内滚动且底部按钮固定在卡片内不溢出），每个自定义 / Zed / VS Code 任务行都有**删除**按钮（单独删除，弹出确认；从 `.pi-rune/tasks.json`、`.zed/tasks.json` 或 `.vscode/tasks.json` 移除对应条目，成功后提示「任务已删除」），失败任务提供**AI 分析**按钮，一键把脱敏后的命令与最新日志尾部（最多 160 行 / 2.4 万字符）发送到当前对话让 AI 分析，不覆盖输入框草稿，筛选结果栏提供**全部启动**与**全部删除**（删除前始终确认；同时删除匹配的自定义任务与 Zed/VS Code 条目，Makefile 目标保持不变；↻ 刷新会重新读取磁盘上的全部任务文件、标签与 `.env` 值，带旋转动画与「任务已刷新」toast），按名称/来源排序、并行运行、项目级与任务级环境变量支持 `${workspaceFolder}` / `${env:NAME}` 递归展开（读取项目根 `.env` 作为默认值，项目 env 覆盖 `.env`，任务 env 覆盖项目 env；删除非空变量会确认）、可折叠日志（内联日志与展开的日志弹窗均支持鼠标跨多行连续选择）、任务编辑弹窗、在终端打开 |
 | **文件查看器与标签** | 文件可在弹窗或主窗口标签页打开：下划线标签条 + 固定「会话」标签、hover 显示关闭按钮、溢出渐隐 + 横向滚动 + 已打开文件下拉、右键关闭当前/其他/左边/右边/全部；Markdown 与 CSV 预览、图片/SVG 查看、语法高亮可编辑代码（`Ctrl+S`）、已保存徽标、面板可调宽；Markdown 阅读模式支持选中复制、恢复代码块语法高亮，并阻止鼠标指针穿透到弹窗后的面板；代码编辑器滚动后点击落点准确（含双击选词、三击选行与拖拽选区）；自动换行与代码内边距对齐（修复换行续行左移/选区左侧缺失），超长无空格 token 也会在视口内折行；`.log` 日志支持时间戳、日志级别、线程标签、JSON 与 `key=value` 语法高亮；超过 512 KiB / 5000 行的大文件自动进入只读虚拟化行视图（保留自动换行与高亮，数 MB 中英混合日志也不会闪退）；未编辑的已打开文件在磁盘变化时自动刷新（AI 改动可实时看到，有未保存编辑时不会覆盖）；`Ctrl+F` / `Ctrl+H` 打开文件内查找/替换浮层（普通/正则、`Aa`、`Ab`、匹配高亮、上一个/下一个、替换当前/全部替换并确认） |
 | **终端** | 真实 PTY + Ghostty VT 表面，侧边或底部放置：多标签智能标题（目录名或 shell 名，重名自动编号，支持重命名弹窗）、后台输出未读圆点、下划线标签 + hover 关闭按钮 + 右键菜单（重命名、关闭当前/其他/左边/右边/全部）、标签下拉、滚轮回滚与滚动条、拖选/双击选词/三击选行、复制粘贴、逐格颜色与光标、带调整光标的拖拽边框 |
-| **会话树与分叉** | 表头「会话树」按钮查看 `get_tree` 分支结构与活跃路径；可从任意用户消息 `fork`（原文回到输入框）或 `clone` 克隆分支 |
+| **会话树与分叉** | 表头「会话树」按钮查看 `get_tree` 分支结构与活跃路径；可从任意用户消息 `fork`（原文回到输入框）或 **用户气泡上的行内「分叉」按钮**，或 `clone` 克隆分支；回复内链接/相对文件链接在内建查看器打开并跳行，`read`/`edit`/`write` 工具行悬停按钮可直接在内建页打开目标文件 |
 | **上下文与费用弹窗** | 表头上下文条打开弹窗：上下文 Treemap、缓存命中行、「Added over time」柱状图，以及 Session / Setup & rules 账本（移植自 `opencode-rune/plugins/context`） |
 | **系统托盘与关闭** | 托盘图标（Linux 走 StatusNotifierItem/dbusmenu，macOS 走 `NSStatusBar`，Windows 走通知区域），菜单含本地化的「显示窗口 / 退出 pi-rune」，左键点击恢复窗口（支持 Wayland activation token）；窗口关闭按钮弹出「最小化 / 关闭」确认卡并带「不再提示」勾选项，也可在 设置 → 通用 中选择 每次询问 / 最小化到托盘 / 直接退出；最小化隐藏到托盘，在无托盘宿主的 Linux 桌面（未装 AppIndicator 扩展的 GNOME 等）自动回退为普通最小化到任务栏/程序坞，避免窗口失联；退出会干净停止 pi 与任务子进程 |
 | **自动压缩** | 开关 + 50%–95% 阈值滑块；空闲会话上下文达到阈值时自动触发一次 `pi compact`，回落后解锁；`/` 菜单与命令面板也提供手动 `/compact [说明]`，直接发送 pi RPC 的 `compact` 命令，可附带自定义压缩说明 |
 | **诊断** | 面板列出 pi stderr 尾部与客户端故障（含坏协议记录），支持一键复制全部 |
 | **插件（M1/M2）** | 客户端插件放在 `~/.config/pi-rune/plugins/<id>/`：`plugin.json` 清单 + JSONL 子进程；支持声明式 JSON UI 树渲染的右侧栏页签、命令面板项、设置贡献行、可录制快捷键、文件查看器、主题与 WGSL 背景；宿主 API 包括 `notify`、`dialog.*`、`storage.*`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`open.*`、`prompt.send`；扩展页支持安装/替换/卸载与状态、权限、重启、日志；详见 [docs/plugins.zh-CN.md](docs/plugins.zh-CN.md) 与 `examples/plugins/example.todo/` |
-| **MCP / 扩展 / 技能** | 「扩展」页读取全局与项目配置（项目优先），含 **Codemode** 分区（开关 / defaultTools、on/only 模式、内联工具声明预算），支持搜索、来源筛选、带计数的可折叠分区、长描述展开，展示来源/已发现工具/使用次数/路径缺失/覆盖全局警告并遮罩敏感参数；可表单增删改 MCP 服务器（Fetch/Playwright/Filesystem 模板、全局/项目作用域、参数与环境变量），添加或移除扩展/技能路径，每行操作菜单（编辑、复制命令/名称/路径/工具、显示或打开配置、移除），带确认的全部启用/禁用，`/reload` 刷新，复制 MCP 配置到其他项目或全局，以及 JSON 快照导入/导出；MCP 增改支持 **命令（stdio）**、**HTTP（streamable HTTP + 请求头）** 与 **SSE**（因 pi 拒绝旧版 `type: "sse"`，由内置本地 stdio 桥接进程接入） |
+| **MCP / 扩展 / 技能** | 「扩展」页读取全局与项目配置（项目优先），含 **Codemode** 分区（开关 / defaultTools、on/only 模式、内联工具声明预算），支持搜索、来源筛选、带计数的可折叠分区、长描述展开，展示来源/已发现工具/使用次数/路径缺失/覆盖全局警告并遮罩敏感参数；可表单增删改 MCP 服务器（Fetch/Playwright/Filesystem 模板、全局/项目作用域、参数与环境变量），添加或移除扩展/技能路径，每行操作菜单（编辑、复制命令/名称/路径/工具、显示或打开配置、移除），带确认的全部启用/禁用，`/reload` 刷新，复制 MCP 配置到其他项目或全局，以及 JSON 快照导入/导出；MCP 表单合并且保留未编辑字段（`oauth`、`protocol`、`exposure` 等），项目内开关写项目覆盖而不动全局文件；MCP 增改支持 **命令（stdio）**、**HTTP（streamable HTTP + 请求头）** 与 **SSE**（因 pi 拒绝旧版 `type: "sse"`，由内置本地 stdio 桥接进程接入） |
 | **提示词文件** | 直接编辑全局 `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` 与项目 `.pi/` 同名文件，原子写入并热重载 |
 | **内置技能** | 两个内置 Agent Skill 编译进客户端，释放到 `~/.config/pi-rune/skills/`，通过 `--skill` 自动加载到每个 pi 子进程：**pi-rune-tasks**（创建/修改 `.pi-rune/tasks.json` 运行面板自定义任务、环境变量、变量展开，兼容 Zed/VS Code/Makefile 任务源）与 **pi-rune-plugins**（开发/调试 pi-rune 客户端插件——清单、JSONL 协议、声明式 UI、主题/背景/文件查看器/权限——以及 pi 扩展）；可用 `/skill:pi-rune-tasks`、`/skill:pi-rune-plugins` 或由模型按中英文描述自动选用 |
-| **安全** | 内置 `pi-rune-guard` pi 扩展（编译进客户端，释放到 `~/.config/pi-rune/extensions/`，与内置 `pi-rune-todos` 一起通过 `-e` 加载），智能/严格模式下在高风险 shell 命令、工作区外或敏感文件访问与高风险 MCP 工具前询问；可选系统沙箱运行 pi 子进程（Linux 用 bubblewrap、macOS 用 Seatbelt sandbox-exec、Windows 用 AppContainer：系统文件只读、仅工作区与 `~/.pi` 可写、临时目录私有、屏蔽凭据目录、联网开关）；客户端插件在文件、网络、剪贴板和外部打开前运行时询问，并按版本记住总是允许的授权 —— 设置 → 安全 |
+| **安全** | 项目信任确认弹窗（`--approve` / `trust.json`、保留会话重启加载；扩展页提示未信任跳过）+ 内置 `pi-rune-guard` pi 扩展（编译进客户端，释放到 `~/.config/pi-rune/extensions/`，与内置 `pi-rune-todos` 一起通过 `-e` 加载），智能/严格模式下在高风险 shell 命令、工作区外或敏感文件访问与高风险 MCP 工具前询问；可选系统沙箱运行 pi 子进程（Linux 用 bubblewrap、macOS 用 Seatbelt sandbox-exec、Windows 用 AppContainer：系统文件只读、仅工作区与 `~/.pi` 可写、临时目录私有、屏蔽凭据目录、联网开关）；客户端插件在文件、网络、剪贴板和外部打开前运行时询问，并按版本记住总是允许的授权 —— 设置 → 安全 |
 | **更新检查** | 启动时以及之后每 24 小时检查 `xiyeming/pi-rune` GitHub Releases；发现新版本时弹出应用内通知并带「打开发布页」，设置 → 关于显示状态与「立即检查」 |
 
 ### 截图
@@ -66,7 +66,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 
 - **Rust 1.99**（`rust-toolchain.toml` 已钉住；更老的工具链会把 `image` 解析到 `rune-image` 编译不过的版本）
 - `PATH` 上有 **pi**（`pi --mode rpc` 说的就是这个客户端消费的协议）
-- 在 `../opencode-rune` 有一份 [opencode-rune](https://github.com/anomalyco/opencode-rune) 的同级 checkout —— 桌面 crate 以 path 依赖它的 UI crate；CI 与 Release 固定到 `015fd9139798e77a7f8a1de9cf5e7d4be256acb8`，升级时同步修改本地 checkout 与 workflow
+- 在 `../opencode` 有一份 [anomalyco/opencode](https://github.com/anomalyco/opencode) 的同级 checkout —— 其 Rust 桌面工作区在 `packages/desktop/`，桌面 crate 以 path 依赖它的 `packages/desktop/crates`。CI 与 Release 用 `sparse-checkout: packages/desktop` 固定 `OPENCODE_REF`（`e654298e91eaaa9c7f85722807dbd5a3b9f2ac2d`）。Rune rev 必须与 `packages/desktop/Cargo.toml` 一致（`python3 scripts/check-pins.py` 强制检查）；升级时拉取 `../opencode`、同步所有 `rune*` rev 后跑该脚本和 `cargo test`。
 - 在 Linux（Wayland/X11）测过；macOS/Windows 跟随 Rune 本身
 
 ## 下载
@@ -104,7 +104,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 ## 测试
 
 ```sh
-cargo test                       # 465 个测试：协议分帧、进程监护、reducer、布局几何
+cargo test                       # 单元与集成测试：协议分帧、进程监护、reducer、布局几何
 cargo clippy --all-targets       # 0 warning
 ```
 
@@ -157,7 +157,7 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 - **背景与阅读器打磨**：流体噪声 / 波浪 / 赛博网格主色/辅色自定义与着色器底色；Markdown 阅读模式可选中复制并保留代码高亮；修复代码编辑器滚动后点击偏移。
 - **系统托盘与关闭行为**：托盘恢复/退出、最小化/关闭确认与记住选择、Linux 无托盘回退、`@` 菜单后台实时刷新文件索引。
 - **会话生命周期与多语言**：切换走的空闲后台会话自动关闭后再删除，右键增加「关闭会话」；补齐会话提示/按钮翻译，修复 `Open` 在待办与会话菜单间的翻译冲突。
-- **CI 与发布**：固定 `opencode-rune` 提交、main 预热 release 缓存供 tag 复用、修复偶发附件测试、发布工作流并发分组。
+- **CI 与发布**：固定 `anomalyco/opencode`（`packages/desktop`）稀疏检出提交、main 预热 release 缓存供 tag 复用、修复偶发附件测试、发布工作流并发分组。
 
 接下来：
 
@@ -169,7 +169,7 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 ## 文档
 
 - [docs/pitfalls.md](docs/pitfalls.md) —— 每个值得记住的 bug，连同它的守卫测试（100+ 条）
-- [docs/reuse.md](docs/reuse.md) · [中文](docs/reuse.zh-CN.md) —— 复用 opencode-rune 的哪些部分，为什么
+- [docs/reuse.md](docs/reuse.md) · [中文](docs/reuse.zh-CN.md) —— 复用 OpenCode (Rune) 的哪些部分，为什么
 - [docs/dialog.md](docs/dialog.md) · [中文](docs/dialog.zh-CN.md) —— dock 与对话框的设计
 - [docs/memory.md](docs/memory.md) —— 有界容器与它们的守卫
 - [docs/plugins.md](docs/plugins.md) · [中文](docs/plugins.zh-CN.md) —— 插件系统设计、能力清单与开发指南
@@ -177,4 +177,4 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 
 ## License / 许可证
 
-[MIT](LICENSE) © 2026 xiyeming. Reused `opencode-rune` crates are MIT licensed.
+[MIT](LICENSE) © 2026 xiyeming. Reused OpenCode (Rune) crates are MIT licensed.

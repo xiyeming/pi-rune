@@ -674,7 +674,7 @@ fn markdown_image_path(base: &Path, src: &str) -> Option<PathBuf> {
     abs.is_file().then_some(abs)
 }
 
-fn percent_decode(src: &str) -> Option<String> {
+pub(crate) fn percent_decode(src: &str) -> Option<String> {
     if !src.contains('%') {
         return Some(src.to_owned());
     }

@@ -215,8 +215,9 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
         Open::Mention { query, .. } => crate::files::rank(query, &state.files, MENTION_LIMIT)
             .into_iter()
             .map(|path| Item {
-                value: format!("@{path}"),
-                label: path.clone(),
+                // Plain path (no synthetic leading `@`): a real filename starting with `@` keeps it.
+                value: path.clone(),
+                label: path,
                 note: String::new(),
                 group: String::new(),
             })
@@ -297,9 +298,9 @@ pub fn accept_text(state: &mut State, index: usize) {
         }
         Open::Mention { at, .. } => {
             // A pick from `@` is the pill alone: the reference shows mentions as atoms in the
-            // editor, and only `+` attachments get a card in the chip row. The path still reaches
-            // pi, because the pill expands to `@<path>` on the wire.
-            let path = item.value.trim_start_matches('@').to_owned();
+            // editor, and only `+` attachments get a card in the chip row. The pill expands to
+            // a plain path (Pi 1.11 style) on the wire.
+            let path = item.value.clone();
             let (_, end) = state.composer.range();
             // Image files go in as real image attachments (thumbnail in the composer + an image
             // block on the wire), not a text pill that pi only sees as a path string.
@@ -320,7 +321,10 @@ pub fn accept_text(state: &mut State, index: usize) {
                 return;
             }
             state.composer.replace_with_pill(*at..end, format!("path:{path}"), &path);
-            state.pill_values.insert(format!("path:{path}"), item.value.clone());
+            state.pill_values.insert(
+                format!("path:{path}"),
+                crate::attach::format_path_reference(&path),
+            );
             // Keep one separating space without doubling it when the mention was inserted before
             // existing whitespace in the middle of a draft.
             let (_, caret) = state.composer.range();
@@ -716,7 +720,7 @@ mod tests {
         let pills: Vec<(std::ops::Range<usize>, &str)> = state.composer.pills().collect();
         assert_eq!(pills.len(), 1);
         assert_eq!(pills[0].1, "path:executor_lib/");
-        assert_eq!(state.pill_values.get("path:executor_lib/").map(String::as_str), Some("@executor_lib/"));
+        assert_eq!(state.pill_values.get("path:executor_lib/").map(String::as_str), Some("executor_lib/"));
     }
 
     #[test]

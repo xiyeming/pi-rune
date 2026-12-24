@@ -21,7 +21,7 @@ use opencode_kit::model::{
 };
 use pi_supervisor::Supervisor;
 use rune::TextEdit;
-use session_view::pickers::Pickers;
+use opencode_pickers::Pickers;
 
 /// How many transcript rows the window keeps.
 ///
@@ -166,6 +166,9 @@ pub struct Identity {
     pub context_percent: Option<f64>,
     /// The session's running cost in US dollars (`get_session_stats`).
     pub cost: Option<f64>,
+    /// `steeringMode` / `followUpMode` from `get_state` (`all` or `one-at-a-time`).
+    pub steering_mode: String,
+    pub follow_up_mode: String,
 }
 
 /// An extension dialog waiting on the user. pi blocks that extension until it is answered.
@@ -215,7 +218,7 @@ pub struct State {
     /// `session_view`'s composer draws its chips from the host's slice.
     pub attachments: Vec<Attachment>,
     /// Files and folders attached by path: pi carries no path channel, so these ride the prompt as
-    /// `@path` lines (`attach::path_mentions`).
+    /// plain path lines (`attach::path_mentions`, Pi 1.11 convention).
     pub path_attachments: Vec<opencode_kit::prompt::PathAttachment>,
     /// The composer's model and agent pickers — OpenCode's, holding a catalog we fill from pi.
     pub pickers: Pickers,
@@ -278,6 +281,16 @@ pub struct State {
     pub sessions_dirty: bool,
     /// The workspace pi runs in, for file links and the session list.
     pub cwd: Option<String>,
+    /// Modal project-trust prompt shown when a project's trust decision is unresolved.
+    pub trust_prompt: Option<crate::trust::TrustPrompt>,
+    /// In-memory per-project `--approve`/`--no-approve` override for this app run (never persisted).
+    pub trust_overrides: std::collections::BTreeMap<String, bool>,
+    /// Pending inline user-bubble fork request: `(user message ordinal, expected text)`.
+    pub inline_fork: Option<(usize, String)>,
+    /// OS Reduce Motion mirror written from `Cx::is_reduced_motion()` during `view`.
+    pub reduced_motion: std::cell::Cell<bool>,
+    /// Canonical project keys already prompted this app run (dismissed or answered).
+    pub trust_prompt_seen: std::collections::BTreeSet<String>,
     /// The workspace's sessions, newest first (`sessions::scan`).
     pub sessions: Vec<crate::sessions::Session>,
     /// The id of the compaction pi is running, so its end lands on the same message.
@@ -468,6 +481,11 @@ impl Default for State {
             knobs: rune_knobs::Knobs::default(),
             clock: 0.0,
             cwd: None,
+            trust_prompt: None,
+            trust_overrides: std::collections::BTreeMap::new(),
+            inline_fork: None,
+            reduced_motion: std::cell::Cell::new(false),
+            trust_prompt_seen: std::collections::BTreeSet::new(),
             prompts: crate::prompts::Drafts::default(),
             prefs: crate::settings::Prefs::default(),
             background_media: None,
@@ -1282,8 +1300,8 @@ impl session_view::TimelineHost for State {
         self.streaming || self.subagents.is_busy()
     }
 
-    fn subagents_awaited(&self, _session: &str) -> usize {
-        self.subagents.active_count(&self.transcript)
+    fn has_running_subagent(&self, _session: &str) -> bool {
+        self.subagents.active_count(&self.transcript) > 0
     }
 
     fn subagent_run(
@@ -1294,6 +1312,85 @@ impl session_view::TimelineHost for State {
         status: &opencode_kit::model::ToolStatus,
     ) -> session_view::subagent_card::Run {
         crate::subagents::run_for_call(&self.transcript, &self.subagents, call, status, State::now_ms(self))
+    }
+
+    /// Links inside replies/tool rows: default is a no-op, so route them to web or our viewer.
+    fn open_link(&mut self, url: &str, tx: &mut rune::Tx) {
+        crate::file_links::open_link(self, url, tx);
+    }
+
+    /// File/image open presses: prefer the internal file viewer over launching an external app.
+    fn open_file(&mut self, path: std::path::PathBuf) {
+        let cwd = self.cwd.as_deref().map(std::path::PathBuf::from);
+        if let Some(cwd) = cwd.as_deref()
+            && let Ok(rel) = path.strip_prefix(cwd)
+        {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if let Err(error) = crate::file_links::open_rel_in_viewer(self, &rel, None, &mut rune::Tx::default()) {
+                self.note_fault(format!("could not open {}: {error}", path.display()), None);
+            }
+            return;
+        }
+        session_view::images::menu::open_with_system(&path);
+    }
+
+    fn is_timeline_visible(&self) -> bool {
+        self.settings_page.is_none()
+            && !self.active_file.is_some_and(|i| i < self.open_files.len())
+    }
+
+    fn reduced_motion(&self) -> bool {
+        self.reduced_motion.get()
+    }
+
+    fn session_waiting(&self, _session: &str) -> Option<session_view::working::Waiting> {
+        self.dialog.as_ref().map(|dialog| {
+            if crate::dialog::PermissionAsk::parse(&dialog.request).is_some() {
+                session_view::working::Waiting::Approval
+            } else {
+                session_view::working::Waiting::Answer
+            }
+        })
+    }
+
+    /// Hover action on tool rows: open the `read`/`edit`/`write` target file (and line) in our viewer.
+    fn tool_row_action(
+        &self,
+        p: &opencode_ui::palette::Pal,
+        _session: &str,
+        call: &session_view::tools::Call<'_>,
+    ) -> Option<rune::El> {
+        let input = call.payload.input();
+        let (path, line) = crate::file_links::tool_file_target(call.name, &input)?;
+        let kit = opencode_ui::palette::kit(p);
+        Some(
+            opencode_ui::widgets::button("↗", rune_kit::ButtonVariant::Ghost)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    crate::file_links::open_tool_file(s, &path, line, tx)
+                })
+                .build(&kit)
+                .help(crate::i18n::t("Open file in pi-rune"))
+                .key(format!("tool-open-file-{}", call.id)),
+        )
+    }
+
+    /// Inline action on user bubbles: fork from this message (resolved to its session entryId).
+    fn user_actions(
+        &self,
+        p: &opencode_ui::palette::Pal,
+        _session: &str,
+        id: &str,
+    ) -> Option<rune::El> {
+        let kit = opencode_ui::palette::kit(p);
+        let msg_id = id.to_owned();
+        Some(
+            opencode_ui::widgets::button(crate::i18n::t("Fork"), rune_kit::ButtonVariant::Ghost)
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    crate::session_tree::fork_from_user_message(s, &msg_id);
+                })
+                .build(&kit)
+                .key(format!("user-fork-{id}")),
+        )
     }
 
     session_view::delegate_view_state!(view);

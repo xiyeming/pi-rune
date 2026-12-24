@@ -205,9 +205,12 @@ fn a_long_transcript_only_mounts_a_window_of_rows() {
     messages.push(user("last", "the newest row, at the sticky bottom"));
 
     let rt = runtime(state_with(messages));
+    // Upstream's current overscan window mounts ~36 rows at 900x720 (~33 nodes/row with actions/footer);
+    // the invariant is windowing (hundreds, never thousands of rows), not an exact DOM node budget.
     let elements = rt.elements().len();
-    // A mounted-everything tree would be tens of thousands of elements.
-    assert!(elements < 600, "{elements} elements mounted for 5 001 messages");
+    let mounted_bubbles = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("bubble"))).count();
+    assert!(mounted_bubbles > 0 && mounted_bubbles < 80, "{mounted_bubbles} message bubbles mounted for 5 001 messages");
+    assert!(elements < 1_600, "{elements} elements mounted for 5 001 messages");
     assert!(
         texts(&rt).contains("the newest row"),
         "the newest row must be mounted at the bottom"
@@ -2182,7 +2185,11 @@ fn user_prompt_bubbles_keep_their_copy_button() {
     let (rect, _) = rt.presented("copy-user-copy-1").expect("copy button laid out");
     assert!(rect[2] > 0.0 && rect[3] > 0.0, "copy button is sized");
     // The hover corner menu sits inside the prompt's own row.
-    assert!(elements.iter().any(|e| e.role == "button" && e.label.as_deref().is_some_and(|label| label.to_lowercase().contains("copy"))));
+    // `opencode_i18n::I18N` is process-global: a concurrent test rendering Chinese labels can flip
+    // the shared locale mid-test, so accept either supported locale's Copy label here.
+    assert!(elements.iter().any(|e| e.role == "button" && e.label.as_deref().is_some_and(|label| {
+        label.to_lowercase().contains("copy") || label.contains("复制")
+    })));
 }
 
 #[test]
@@ -4354,4 +4361,71 @@ fn code_editor_click_after_scroll_lands_on_the_clicked_line_and_focuses() {
     let selected = &edit.text[a..b.min(edit.text.len())];
     assert!(selected.contains(&format!("{line}\nline ")), "drag selected {selected:?}");
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+
+#[test]
+fn project_trust_modal_fits_the_window_and_keeps_all_buttons_inside_the_card() {
+    let mut state = State::default();
+    state.cwd = Some("/work".into());
+    state.trust_prompt = Some(pi_client_desktop::trust::TrustPrompt {
+        project_key: "/work".into(),
+        resources: vec![".pi/mcp.json".into(), ".pi/settings.json".into()],
+    });
+    let rt = runtime(state);
+    let (card, _) = rt.presented("trust-dialog").expect("trust modal card mounted");
+    assert!(card[0] >= 0.0 && card[1] >= 0.0, "card starts inside window: {card:?}");
+    assert!(
+        card[0] + card[2] <= 901.0 && card[1] + card[3] <= 721.0,
+        "card fits inside the 900x720 window: {card:?}"
+    );
+    for key in ["trust-remember", "trust-once", "trust-deny-remember", "trust-dismiss"] {
+        let (b, _) = rt.presented(key).unwrap_or_else(|| panic!("button {key} laid out"));
+        assert!(
+            b[0] >= card[0] - 1.0 && b[0] + b[2] <= card[0] + card[2] + 1.0,
+            "{key} within card x range: {b:?} vs {card:?}"
+        );
+        assert!(
+            b[1] + b[3] <= card[1] + card[3] + 1.0,
+            "{key} above card bottom: {b:?} vs {card:?}"
+        );
+    }
+}
+
+
+#[test]
+fn user_bubble_has_an_inline_fork_button_inside_its_card() {
+    let mut state = State::default();
+    state.transcript.messages.push(Message::User {
+        id: "user-inline-fork".into(),
+        text: ProseText::settled("branch from here"),
+    });
+    state.touch_rows();
+    let rt = runtime(state);
+    let (btn, _) = rt.presented("user-fork-user-inline-fork").expect("inline fork button laid out");
+    assert!(btn[2] > 0.0 && btn[3] > 0.0, "fork button sized: {btn:?}");
+    assert!(btn[1] >= 0.0 && btn[1] + btn[3] <= 720.0, "inside window: {btn:?}");
+}
+
+#[test]
+fn queue_strip_shows_mode_chips_and_composer_shows_follow_up_only_while_running() {
+    let mut state = State::default();
+    state.streaming = true;
+    state.identity.steering_mode = "one-at-a-time".into();
+    state.identity.follow_up_mode = "all".into();
+    state.set_queue(pi_protocol::event::QueueUpdate {
+        steering: vec!["steer now".into()],
+        follow_up: vec!["do later".into()],
+    });
+    let mut rt = runtime(state);
+    for key in ["queue-mode-steer", "queue-mode-follow", "composer-follow-up"] {
+        let (b, _) = rt.presented(key).unwrap_or_else(|| panic!("{key} laid out"));
+        assert!(b[2] > 0.0 && b[3] > 0.0, "{key} sized: {b:?}");
+        assert!(b[1] >= 0.0 && b[1] + b[3] <= 720.0, "{key} inside window: {b:?}");
+    }
+    // Once settled, the transient Follow-up toolbar chip disappears while queue mode chips stay.
+    rt.update(|s, _| s.streaming = false);
+    rt.frame(0.5);
+    assert!(rt.presented("composer-follow-up").is_none(), "hidden when idle");
+    assert!(rt.presented("queue-mode-steer").is_some(), "queue mode still available");
 }

@@ -1,4 +1,4 @@
-# 复用 opencode-rune 的时间线（M0.5 结论）
+# 复用 OpenCode (Rune) 的时间线（最初 M0.5 基于 `opencode-rune`，现迁至 `anomalyco/opencode` 的 `packages/desktop`）
 
 [English](reuse.md) | **简体中文**
 
@@ -15,17 +15,19 @@ rune: … instances 234, glyphs 215
 
 ```toml
 # apps/desktop/Cargo.toml（任何需要时间线的 crate）
-session-view = { path = "../../../opencode-rune/crates/session-view" }
-opencode-ui  = { path = "../../../opencode-rune/crates/opencode-ui" }
-opencode-kit = { path = "../../../opencode-rune/crates/opencode-kit" }
+session-view     = { path = "../../../opencode/packages/desktop/crates/session-view" }
+opencode-pickers = { path = "../../../opencode/packages/desktop/crates/opencode-pickers" }
+opencode-ui      = { path = "../../../opencode/packages/desktop/crates/opencode-ui" }
+opencode-kit     = { path = "../../../opencode/packages/desktop/crates/opencode-kit" }
 ```
 
-工作区**之外**的 path 依赖，它的 `workspace = true` 字段（version、edition、`rune` rev、features）会对着**它自己的**工作区根解析。所以不用改写 manifest，`rune` 的 rev 对我们也强制成 `d1bc8097…`：`opencode-rune` 已经钉住了它。
+工作区**之外**的 path 依赖，它的 `workspace = true` 字段（version、edition、`rune` rev、features）会对着**它自己的**工作区根解析。所以不用改写 manifest，`rune` 的 rev 对我们也强制成上游 pin：`anomalyco/opencode` 内的 `packages/desktop/Cargo.toml`（嵌套工作区根）钉住了它。
 
 两个必须说清的后果：
 
-* 同级 checkout 是**硬性构建输入**，不是便利。CI 必须检出于钉住的 commit（该 commit 上的 git submodule 是最干净的做法；本地直接 clone 在同级也行）。
-* 我们**拿不到** `opencode-rune/Cargo.lock`。它们 lockfile 隐式统一的任何 feature，现在都得我们自己写出来。目前恰好只有一个 crate（见下面的 shim）。
+* 同级 `opencode` checkout 是**硬性构建输入**。CI 用 `OPENCODE_REF` 配合 `sparse-checkout: packages/desktop` 稀疏检出（已核实 `packages/desktop` 内 manifest 与 build.rs 无逃逸到目录外的引用）。
+* 我们**拿不到** `packages/desktop/Cargo.lock`。它们 lockfile 隐式统一的 feature 要我们自己写出来。目前仍是 `rustls/ring` shim（上游 lock 仍为 `0.23.46`）。
+* 模型/思考档选择器已拆到独立 crate `opencode-pickers`（不再是 `session_view::pickers`），`ColorPicker`/`Hsv` 需要 `rune-kit` 的 `extra-widgets` feature；Rune `591bc516` 起窗口/GPU/布局/文本均为第一方 crate，**不再需要 git `[patch.crates-io]`**。
 
 ## 摩擦点，实测
 
@@ -54,9 +56,10 @@ opencode-kit = { path = "../../../opencode-rune/crates/opencode-kit" }
 
 ## 升级策略
 
-* 同时升 checkout 与 Rune rev；`opencode-rune` 钉着 Rune，所以我们的 `[patch.crates-io]` 必须**完全一致**（Cargo 不继承 patch）。
-* 升级后：`cargo test`，再 `cargo run -p pi-client-desktop -- --snap --scene timeline`，比对图片。升错了的表现是视觉上的，不是编译错误。
-* 如果需要的改动在 `opencode-rune` 里，优先在我们本地 adapter 上改。改它们的 crate 就等于维护一个 fork，而那正是这套做法要避免的成本。
+* 同时升 `opencode` checkout 与 Rune rev，Rune rev 以 `packages/desktop/Cargo.toml` 为准（不要直接拿 Rune `dev` HEAD——上游曾当天回退 pin，如 pre-EG2）。
+* 每次升级后运行 `python3 scripts/check-pins.py`（CI 也会以 `--opencode-rev` 严格模式检查）。
+* 升级后：`cargo test`，再 `cargo run -p pi-client-desktop -- --snap --scene timeline` 比对图片。升错的表现可能是视觉或行为上的，不只是编译错误（例如上游把宽屏 toast 改为固定贴底，pi-client 用 `toast_layer` 包装修正避让）。
+* 小步高频升级（每周或跟随已验证的上游提交）远便宜于跨几千个提交跳版；改动优先在本仓库 adapter/包装层做，不改上游 crate。
 
 ## 不该复用的部分
 

@@ -217,6 +217,9 @@ pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if let Some(handled) = crate::session_menu::rename_keys(state, ev, _tx) {
         return handled;
     }
+    if let Some(handled) = crate::trust::keys(state, ev, _tx) {
+        return handled;
+    }
     // The settings screen is a whole-window layer: Escape leaves it before anything underneath.
     // A confirm card over it (Close project, Remove) answers Escape itself, below.
     if ev.key == Key::Escape && state.settings_page.is_some() && state.confirm.is_none() {

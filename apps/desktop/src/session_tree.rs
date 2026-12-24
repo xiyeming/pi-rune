@@ -80,6 +80,96 @@ pub fn apply_response(state: &mut State, response: &Response) -> bool {
     }
 }
 
+/// Index of the user bubble `msg_id` among user messages on the displayed transcript (0-based).
+pub fn user_message_ordinal(messages: &[opencode_kit::model::Message], msg_id: &str) -> Option<usize> {
+    let mut ordinal = 0usize;
+    for message in messages {
+        if let opencode_kit::model::Message::User { id, .. } = message {
+            if id == msg_id {
+                return Some(ordinal);
+            }
+            ordinal += 1;
+        }
+    }
+    None
+}
+
+/// Picks the `entryId` from `get_fork_messages` for `(ordinal, expected_text)`: ordinal with
+/// matching text first (handles edits), then unique text match, then raw ordinal.
+pub fn pick_fork_entry_id(
+    entries: &[pi_protocol::response::ForkMessage],
+    ordinal: usize,
+    expected_text: &str,
+) -> Option<String> {
+    let want = expected_text.trim();
+    if let Some(at) = entries.get(ordinal)
+        && (want.is_empty() || at.text.trim() == want)
+    {
+        return Some(at.entry_id.clone());
+    }
+    if !want.is_empty()
+        && let Some(found) = entries.iter().find(|m| m.text.trim() == want)
+    {
+        return Some(found.entry_id.clone());
+    }
+    entries.get(ordinal).map(|m| m.entry_id.clone())
+}
+
+fn user_expected_text(message: &opencode_kit::model::Message) -> String {
+    match message {
+        opencode_kit::model::Message::User { text, .. } => text.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Inline user-bubble Fork button: `fork` needs a session entryId (pi-rune transcript ids are
+/// local row ids), so resolve via `get_fork_messages` and then run the normal `fork` command.
+pub fn fork_from_user_message(state: &mut State, msg_id: &str) {
+    if state.streaming {
+        state.note_said("Stop the current turn before forking", "");
+        return;
+    }
+    if state.supervisor.is_none() {
+        state.note_fault("cannot fork: pi is not running", None);
+        return;
+    }
+    let Some(ordinal) = user_message_ordinal(&state.transcript.messages, msg_id) else {
+        state.note_fault("fork point message not found", None);
+        return;
+    };
+    let expected = state
+        .transcript
+        .messages
+        .iter()
+        .find(|m| matches!(m, opencode_kit::model::Message::User { id, .. } if id == msg_id))
+        .map(user_expected_text)
+        .unwrap_or_default();
+    state.inline_fork = Some((ordinal, expected));
+    if let Some(supervisor) = state.supervisor.as_mut() {
+        supervisor.send("fork_msg", &pi_protocol::Command::GetForkMessages);
+    }
+    state.touch_chrome();
+}
+
+/// `fork_msg` response: turn the resolved entryId into a `fork` command handled by `apply_response`.
+pub fn apply_fork_messages(state: &mut State, response: &pi_protocol::Response) -> bool {
+    let Some(data) = response.data.as_ref() else { return false };
+    let Ok(parsed) = serde_json::from_value::<pi_protocol::response::ForkMessages>(data.clone()) else {
+        return false;
+    };
+    let Some((ordinal, expected)) = state.inline_fork.take() else { return false };
+    let Some(entry_id) = pick_fork_entry_id(&parsed.messages, ordinal, &expected) else {
+        state.note_fault("no fork point found for this message", None);
+        state.touch_chrome();
+        return true;
+    };
+    if let Some(supervisor) = state.supervisor.as_mut() {
+        supervisor.send("fork", &pi_protocol::Command::fork(&entry_id));
+        return true;
+    }
+    false
+}
+
 fn active_path(node: &TreeNode, leaf: Option<&str>, out: &mut std::collections::HashSet<String>) -> bool {
     let here = node.entry.id == leaf.unwrap_or("");
     let mut child_active = false;
@@ -340,3 +430,30 @@ mod tests {
         assert!(set.contains("a") && set.contains("c") && !set.contains("b"));
     }
 }
+    #[test]
+    fn user_ordinal_and_fork_entry_resolution_handle_duplicates_and_shift() {
+        use opencode_kit::model::{Message, ProseText};
+        let msgs = vec![
+            Message::User { id: "h0".into(), text: ProseText::settled("first") },
+            Message::Assistant(opencode_kit::model::Assistant::default()),
+            Message::User { id: "h2".into(), text: ProseText::settled("dup") },
+            Message::User { id: "h3".into(), text: ProseText::settled("last") },
+        ];
+        assert_eq!(user_message_ordinal(&msgs, "h0"), Some(0));
+        assert_eq!(user_message_ordinal(&msgs, "h2"), Some(1));
+        assert_eq!(user_message_ordinal(&msgs, "missing"), None);
+
+        let entries = vec![
+            pi_protocol::response::ForkMessage { entry_id: "e1".into(), text: "first".into() },
+            pi_protocol::response::ForkMessage { entry_id: "e2".into(), text: "dup".into() },
+            pi_protocol::response::ForkMessage { entry_id: "e3".into(), text: "last".into() },
+        ];
+        assert_eq!(pick_fork_entry_id(&entries, 1, "dup").as_deref(), Some("e2"));
+        // Ordinal drifted but text matches uniquely -> text wins.
+        assert_eq!(pick_fork_entry_id(&entries, 0, "last").as_deref(), Some("e3"));
+        // Text mismatch (e.g. image placeholder stripped locally) falls back to ordinal.
+        assert_eq!(pick_fork_entry_id(&entries, 0, "different").as_deref(), Some("e1"));
+        assert_eq!(pick_fork_entry_id(&entries, 99, "missing"), None);
+    }
+
+

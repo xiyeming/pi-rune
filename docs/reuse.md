@@ -1,4 +1,4 @@
-# Reusing opencode-rune's timeline (M0.5 result)
+# Reusing OpenCode (Rune)'s timeline (originally M0.5 with `opencode-rune`, now on `anomalyco/opencode` `packages/desktop`)
 
 **English** | [简体中文](reuse.zh-CN.md)
 
@@ -18,21 +18,26 @@ rune: … instances 234, glyphs 215
 
 ```toml
 # apps/desktop/Cargo.toml (or any crate that needs the timeline)
-session-view = { path = "../../../opencode-rune/crates/session-view" }
-opencode-ui  = { path = "../../../opencode-rune/crates/opencode-ui" }
-opencode-kit = { path = "../../../opencode-rune/crates/opencode-kit" }
+session-view    = { path = "../../../opencode/packages/desktop/crates/session-view" }
+opencode-pickers = { path = "../../../opencode/packages/desktop/crates/opencode-pickers" }
+opencode-ui     = { path = "../../../opencode/packages/desktop/crates/opencode-ui" }
+opencode-kit    = { path = "../../../opencode/packages/desktop/crates/opencode-kit" }
 ```
 
 A path dependency **outside** our workspace resolves its own `workspace = true` fields — version,
 edition, `rune` rev, features — against *its* workspace root. That is why no manifest rewriting is
-needed, and why the `rune` rev is forced to `d1bc8097…` for us too: `opencode-rune` already pins it.
+needed, and why the `rune` rev is forced for us too: `packages/desktop/Cargo.toml` (the nested workspace root inside `anomalyco/opencode`) pins it.
 
 Two consequences worth stating plainly:
 
-* The sibling checkout is a **hard build input**, not a convenience. CI must have it at the pinned
-  commit (a git submodule at that commit is the clean way; a plain sibling clone works locally).
-* We do **not** get `opencode-rune/Cargo.lock`. Any feature their lockfile unified implicitly is now
-  ours to name. Today that is exactly one crate (see the shim below).
+* The sibling `opencode` checkout is a **hard build input**, not a convenience. CI pins
+  `OPENCODE_REF` with `sparse-checkout: packages/desktop` (nothing in `packages/desktop` manifests or
+  build scripts reaches outside `packages/desktop`).
+* We do **not** get `packages/desktop/Cargo.lock`. Any feature their lockfile unified implicitly is now
+  ours to name. Today that is the `rustls/ring` shim (see below), still locked by upstream at `0.23.46`.
+* Model/thinking pickers now live in `opencode-pickers` (not `session_view::pickers`), `ColorPicker`/`Hsv`
+  need `rune-kit` feature `extra-widgets`, and Rune `591bc516` uses first-party window/GPU/layout/text
+  crates so **no git `[patch.crates-io]` entries** are needed.
 
 ## The friction, measured
 
@@ -73,12 +78,14 @@ transcript was built for `"pi-session"`. `TimelineHost::transcript(session)` and
 
 ## Upgrade policy
 
-* Bump the checkout and the Rune rev **together**; `opencode-rune` pins Rune, so our `[patch.crates-io]`
-  block has to match it exactly (Cargo does not inherit patches).
+* Bump the `anomalyco/opencode` checkout and the Rune rev **together**, following the rev in
+  `packages/desktop/Cargo.toml` (not Rune `dev` HEAD — upstream occasionally reverts Rune pins, e.g. pre-EG2).
+* Run `python3 scripts/check-pins.py` after every bump (CI runs it in strict `--opencode-rev` mode too).
 * After a bump: `cargo test`, then `cargo run -p pi-client-desktop -- --snap --scene timeline`, and
-  compare the image. The failure mode of a bad bump is visual, not a compile error.
-* If a needed change lives in `opencode-rune`, prefer a local adapter change. Patching their crates
-  means maintaining a fork, which is the cost this approach exists to avoid.
+  compare the image. The failure mode of a bad bump is visual or behavioral, not just a compile error
+  (upstream moved wide-screen toasts to a fixed bottom pin; pi-client wraps `toast_layer` to keep clearing composer).
+* Small, frequent bumps (weekly or on verified OpenCode commits) are cheaper than multi-thousand-commit jumps.
+  Prefer a local adapter change over patching upstream crates.
 
 ## What not to reuse
 

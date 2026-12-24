@@ -43,20 +43,91 @@ pub fn start(state: &mut State, waker: Waker, dir: Option<PathBuf>) {
     spawn_child(state, &canonical, waker, None);
 }
 
+/// Splits `PI_CLIENT_PI_ARGS` like a shell's command line without invoking a shell: single and
+/// double quotes group spaces, backslash escapes the next character (with POSIX `"`/`\` rules
+/// inside double quotes), and token separation uses ASCII whitespace only so a U+3000 ideographic
+/// space in a filename is never treated as a separator (Pi 1.11 keeps Unicode spaces verbatim).
+pub(crate) fn split_launch_args(input: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        Single,
+        Double,
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<Quote> = None;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(Quote::Single) => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            Some(Quote::Double) => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    match chars.next() {
+                        Some(next @ ('"' | '\\' | '$' | '`')) => current.push(next),
+                        Some(next) => {
+                            current.push('\\');
+                            current.push(next);
+                        }
+                        None => current.push('\\'),
+                    }
+                } else {
+                    current.push(c);
+                }
+            }
+            None => {
+                if c.is_ascii_whitespace() {
+                    if started {
+                        out.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                } else {
+                    started = true;
+                    match c {
+                        '\'' => quote = Some(Quote::Single),
+                        '"' => quote = Some(Quote::Double),
+                        '\\' => {
+                            if let Some(next) = chars.next() {
+                                current.push(next);
+                            }
+                        }
+                        other => current.push(other),
+                    }
+                }
+            }
+        }
+    }
+    if started {
+        out.push(current);
+    }
+    out
+}
+
 /// Spawns a pi child in `project`, optionally resuming `resume` before asking for its state.
-fn spawn_child(state: &mut State, project: &std::path::Path, waker: Waker, resume: Option<&std::path::Path>) {
+pub(crate) fn spawn_child(state: &mut State, project: &std::path::Path, waker: Waker, resume: Option<&std::path::Path>) {
     let wake = {
         let waker = waker.clone();
         move || waker()
     };
     state.pi_waker = Some(waker);
     let extra: Vec<String> = std::env::var("PI_CLIENT_PI_ARGS")
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
+        .ok()
+        .map(|raw| split_launch_args(&raw))
+        .unwrap_or_default();
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
     args.extend(extra);
+    crate::trust::apply_launch_override(
+        &mut args,
+        state.trust_overrides.get(&crate::trust::path_key(project)).copied(),
+    );
     if let Some(file) = resume {
         // Resume directly at process start: one fewer RPC round-trip than spawning a fresh
         // session and sending switch_session, and history is loaded before the first state query.
@@ -380,6 +451,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(250));
     }
     let mut changed = toast_changed;
+    changed |= crate::trust::maybe_prompt_on_startup(state);
     changed |= crate::tray::poll(state, tx);
     changed |= crate::files::poll(state);
     changed |= crate::file_viewer::poll(state);
@@ -1162,13 +1234,20 @@ pub fn command_for(state: &State) -> Option<(&'static str, Command)> {
         ));
     }
 
+    let (message, images) = prompt_body_and_images(state);
+    if state.streaming {
+        Some(("steer", Command::Steer { message, images }))
+    } else {
+        Some(("prompt", Command::Prompt { message, images, streaming_behavior: None }))
+    }
+}
+
+/// Shared prompt body assembly for `prompt`/`steer` and explicit `follow_up`: expands pills and
+/// appends path attachment references (deduplicated against pill-carried paths).
+fn prompt_body_and_images(state: &State) -> (String, Option<Vec<pi_protocol::command::ImageContent>>) {
+    let raw = state.composer.text.trim();
     let images = crate::attach::images(state);
-    // Pills are atoms in the editor and text on the wire: expand each to what pi should read
-    // (`@path` for an attached path, `/name` for a command), falling back to its label.
     let mut message = expand_pills(state, raw);
-    // Attached paths ride the prompt as `@path` lines: pi has no path channel, and the agent reads
-    // what the prompt names. A path already carried by a pill is skipped — the pill's expansion is
-    // that same reference.
     let covered: std::collections::HashSet<String> = state
         .composer
         .pills()
@@ -1181,16 +1260,70 @@ pub fn command_for(state: &State) -> Option<(&'static str, Command)> {
         }
         message.push_str(&mentions);
     }
-    // An image on its own is a prompt too: pi reads it and answers.
-    if message.is_empty() && images.is_empty() {
+    let images = (!images.is_empty()).then_some(images);
+    (message, images)
+}
+
+/// Command for explicitly queueing a follow-up prompt (delivered once the agent stops).
+pub(crate) fn follow_up_command(state: &State) -> Option<Command> {
+    let (message, images) = prompt_body_and_images(state);
+    if message.is_empty() && images.is_none() {
         return None;
     }
-    let images = (!images.is_empty()).then_some(images);
-    if state.streaming {
-        Some(("steer", Command::Steer { message, images }))
-    } else {
-        Some(("prompt", Command::Prompt { message, images, streaming_behavior: None }))
+    Some(Command::FollowUp { message, images })
+}
+
+/// Queues the composer draft as a Pi `follow_up` while a turn runs; falls back to normal send
+/// when idle. Only clears the draft once the child accepted the command into its stdin queue.
+pub fn submit_follow_up(state: &mut State) {
+    if !state.streaming {
+        submit(state);
+        return;
     }
+    let Some(command) = follow_up_command(state) else { return };
+    if !ensure_started(state) {
+        return;
+    }
+    flush_pending_todos(state);
+    let sent = state
+        .supervisor
+        .as_mut()
+        .and_then(|supervisor| supervisor.send("follow_up", &command));
+    if sent.is_some() {
+        state.composer = rune::TextEdit::default();
+        state.clear_attachments();
+        state.touch_chrome();
+    } else {
+        state.note_fault("could not queue follow-up: pi is busy", None);
+    }
+}
+
+fn next_queue_mode(mode: &str) -> pi_protocol::command::QueueMode {
+    if mode == "all" {
+        pi_protocol::command::QueueMode::OneAtATime
+    } else {
+        pi_protocol::command::QueueMode::All
+    }
+}
+
+pub fn cycle_steering_mode(state: &mut State) {
+    let current = if state.identity.steering_mode.is_empty() { "one-at-a-time" } else { &state.identity.steering_mode };
+    let next = next_queue_mode(current);
+    state.identity.steering_mode = next.as_str().to_owned();
+    if let Some(supervisor) = state.supervisor.as_mut() {
+        supervisor.send("steer_mode", &Command::SetSteeringMode { mode: next });
+    }
+    state.touch_chrome();
+}
+
+pub fn cycle_follow_up_mode(state: &mut State) {
+    let current = if state.identity.follow_up_mode.is_empty() { "one-at-a-time" } else { &state.identity.follow_up_mode };
+    let next = next_queue_mode(current);
+    state.identity.follow_up_mode = next.as_str().to_owned();
+    if let Some(supervisor) = state.supervisor.as_mut() {
+        supervisor.send("follow_mode", &Command::SetFollowUpMode { mode: next });
+    }
+    state.touch_chrome();
 }
 
 /// Stops the child when the window closes.
@@ -1884,7 +2017,7 @@ mod tests {
             Command::Prompt { message, .. } => {
                 // Exactly once: the pill expands to the reference, and the attachment it created
                 // is not named again.
-                assert_eq!(message, "@src/main.rs");
+                assert_eq!(message, "src/main.rs");
             }
             other => panic!("expected a prompt, got {other:?}"),
         }
@@ -1899,10 +2032,51 @@ mod tests {
         assert_eq!(tag, "prompt");
         match command {
             Command::Prompt { message, .. } => {
-                assert_eq!(message, "look at these\n@src/main.rs");
+                assert_eq!(message, "look at these\nsrc/main.rs");
             }
             other => panic!("expected a prompt, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pi_client_pi_args_split_quoted_paths_and_keep_unicode_spaces() {
+        assert_eq!(
+            split_launch_args(r#"--offline -e "/tmp/my ext/a.ts" --skill '/tmp/会議　メモ/skill'"#),
+            vec!["--offline", "-e", "/tmp/my ext/a.ts", "--skill", "/tmp/会議　メモ/skill"]
+        );
+        // Unquoted U+3000 is NOT a separator, whereas unquoted ASCII space is.
+        assert_eq!(
+            split_launch_args("-e /tmp/会議　メモ.ts --model a\\ b"),
+            vec!["-e", "/tmp/会議　メモ.ts", "--model", "a b"]
+        );
+        // Empty quoted argument and an unclosed quote still produce tokens rather than dropping args.
+        assert_eq!(split_launch_args("--name \"\" 'unclosed path"), vec!["--name", "", "unclosed path"]);
+        assert!(split_launch_args("  \t\n ").is_empty());
+    }
+
+    #[test]
+    fn prompt_with_a_space_path_wraps_it_in_backticks_once() {
+        let mut state = with_text("check");
+        state.cwd = Some("/work".into());
+        state.files = vec!["src/my file.rs".into()];
+        state.composer = rune::TextEdit::new("@src");
+        crate::menu::accept_text(&mut state, 0);
+        let (_, command) = command_for(&state).expect("a command");
+        match command {
+            Command::Prompt { message, .. } => assert_eq!(message, "`src/my file.rs`"),
+            other => panic!("expected a prompt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn follow_up_command_wraps_prompt_and_images_and_cycles_modes() {
+        let mut state = with_text("later task");
+        let cmd = follow_up_command(&state).expect("non-empty command");
+        assert!(matches!(cmd, Command::FollowUp { ref message, .. } if message == "later task"));
+        assert_eq!(next_queue_mode("one-at-a-time"), pi_protocol::command::QueueMode::All);
+        assert_eq!(next_queue_mode("all"), pi_protocol::command::QueueMode::OneAtATime);
+        state.composer = rune::TextEdit::default();
+        assert!(follow_up_command(&state).is_none());
     }
 }
 

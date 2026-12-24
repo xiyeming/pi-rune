@@ -19,6 +19,7 @@
 - **现象**：`rune` 编译时 `winit`/`naga`/`wgpu-hal`/`parley_engine`/`sctk-adwaita` 与 Rune 期望的 rev 不一致。
 - **根因**：Cargo 的 patch 只在**自己的**根 `Cargo.toml` 生效，不会从 git 依赖继承。
 - **修法**：五个 fork 全部写进本仓库根 `Cargo.toml`，**URL 与 rev 与 `rune` 完全一致**。
+- **后续（Rune `591bc516` 起）**：Rune 改用第一方 `rune-window`/`rune-gpu`/`rune-layout`/`rune-text` 后端，`winit`/`wgpu` 等 fork 退出依赖图，这五个 git patch **已全部删除**；改由 `scripts/check-pins.py` 守护单一 `rune` rev 并拒绝残留的旧 Rune patch。
 
 ### 3. 默认 debug profile 把磁盘吃穿
 - **现象**：接入 `session-view` 后 `target/` 到 **36 GB**，一次测试链接超过 15 分钟，磁盘从 99G 空闲掉到 50G。
@@ -1468,8 +1469,69 @@
 ## 复查入口
 
 ```sh
-cargo test                      # 465 个测试，上述守卫都在里面
+cargo test                      # 全部单元与集成测试，上述守卫都在里面
 cargo clippy --all-targets      # 本仓库零告警
 cargo run -p pi-client-desktop -- --selftest
 cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 ```
+
+---
+
+### 188. 迁入 `anomalyco/opencode` monorepo 时的 4 处编译断点
+- **现象**：把 path 依赖从 `../../../opencode-rune/crates` 切到 `../../../opencode/packages/desktop/crates`、Rune 升到 `591bc516` 后，首轮 12 个 import/impl 错误，解开后又冒 7 个类型错误。
+- **根因与修法**：
+  1. `session_view::pickers` 拆成独立 crate `opencode-pickers`；`PickerHost` 不再继承 `TimelineHost`/`ComposerHost`，需自己实现 `knobs` 与 `composer_edit_mut`；`Pickers.search` 变为 `Tracked<TextEdit>`，赋值写 `rune::Tracked::set(&mut state.pickers.search, ...)`。
+  2. `rune-kit-core` 的 `default` 只有 `syntax`，`ColorPicker`/`Hsv` 需显式加 `rune-kit` feature `extra-widgets`。
+  3. `TimelineHost::subagents_awaited` 删除，改用 `has_running_subagent`（`is_session_live` 已含 `subagents.is_busy()`）。
+  4. `subagent_card::Run` 增 `live_time`/`live_time_id`，`opencode_kit::model::Finished` 增 `shell_result`（子代理通知填 `None`）且 `agent` 改 `Option<Box<str>>`，`run_time` 首参改 `&str`。
+- **守卫**：迁移在隔离 worktree 实测 `cargo check --all-targets` 0 错误、474 个测试全过；`scripts/check-pins.py` 入 CI。
+
+### 189. 上游宽屏 toast 固定贴底，与输入框重叠
+- **现象**：升级后 `a_notice_sits_above_the_composer_rather_than_over_it` 失败：通知占 `y 568..672`，输入框从 `y=603` 开始。
+- **根因**：`opencode-ui::toast::view` 的 `finish_toast_stack` 只在 `narrow == true` 时计算 composer 避让，宽屏固定 `bottom = 48.0`（上游有意的桌面行为变更，多帧刷新也不会变）。
+- **修法**：在 `view.rs` 包一层 `toast_layer`，对返回 stack 再调 `.pin(None, None, Some(32.0), Some(bottom))` 覆盖位置；`bottom = window_bottom - min(composer-dock/dock_top) + 8.0`（底部终端打开时回退 48）。上游未改一行代码。
+- **守卫**：`a_notice_sits_above_the_composer_rather_than_over_it`。
+
+### 190. 虚拟化测试阈值要断言行数，不要锁死每行 DOM 节点数
+- **现象**：`a_long_transcript_only_mounts_a_window_of_rows` 在 5,001 条消息下挂载 1,192 个元素，超过旧的 `< 600` 断言，但底部吸附与最新行都在。
+- **根因**：新版 overscan 窗口在 900×720 下挂载约 36 个气泡行，且每行含 actions/footer/meta 约 33 个节点。虚拟化本身没坏。
+- **修法**：断言改为挂载的 `bubble` 行数在 `1..80` 且总节点 `< 1_600`，并保留“最新行在底部”断言。
+- **守卫**：`a_long_transcript_only_mounts_a_window_of_rows`。
+
+### 191. dev profile 依赖 `-O1` 在 AArch64 触发 rustc 1.99.1 误编译
+- **根因**：上游 `packages/desktop` 的 profile 注释与 `docs/fast-builds.md` 实测记录：rustc 1.99.1 在 AArch64（Apple Silicon / arm64 Linux）以 `opt-level = 1` 编译安全的 `#[derive(PartialEq)]` 比较会出错（`0` 和 `2` 正常）；（后续接入 Psychoscript 插件宿主时，若引入 `psychoscript` crate，也需按其上游建议配 `debug-assertions = false`；当前 pi-client 桌面图尚未链接 `psychoscript`/`rune-psychoscript`，提前写 profile 会触发 Cargo 的 `did not match any packages` 警告，故不写。）
+- **修法**：根 `Cargo.toml` 的 `[profile.dev.package."*"]` 改 `opt-level = 2`，并加 `[profile.dev.package.psychoscript] debug-assertions = false`。
+- **守卫**：CI / Release 的 macOS-arm64、Linux-arm64 与 Windows-arm64 构建。
+
+### 192. RPC 模式下 `project_trust` 钩子里 `ctx.hasUI == false`，且 `ctx.reload()` 不重新裁决信任
+- **现象**：想在 `pi-rune-guard.js` 的 `pi.on("project_trust", ...)` 里用 `ctx.ui.select` 弹窗，或外部写好 `trust.json` 后调用 `ctx.reload()` 让项目 `.pi` 资源生效。
+- **实测（Pi 1.11，`PI_CODING_AGENT_DIR` 隔离环境）**：
+  1. `project_trust` 在 RPC 模式触发时 `ctx.hasUI === false`，其 `ctx.ui.notify` 直接写到 stderr；`select` 弹窗不可用。
+  2. 进程以未信任状态启动后，外部写入 `trust.json` `{path: true}` 再执行 `ctx.reload()`，`APPEND_SYSTEM.md` 标记与受信任设置仍不加载——进程内信任结论在启动时已缓存。
+  3. 启动时传 `--approve` 则立即信任并加载；`trust.json` 值支持 `true` 与 `false` 布尔值（`false` 时 `pi mcp list --json` 返回 `note` 说明项目未受信任）。
+- **修法**：Rust 侧 `trust.rs` 在启动阶段检测未裁决的受保护资源并弹原生 `trust-dialog`；用户选择后写 `trust.json` 或记内存 `trust_overrides`（对应 `--approve`/`--no-approve` 子进程参数），需要生效时关闭并重启子进程且通过 `--session <file>` 恢复当前会话（恢复前先 `dialog::answer(Cancelled)` 回答未决 UI 请求，防 pi 挂住退出）。绝不默认全局 `--approve`。
+- **守卫**：`trust.rs` 的优先级/最近祖先目录/合并写回测试与 `project_trust_modal_fits_the_window_and_keeps_all_buttons_inside_the_card`。
+
+### 193. MCP 的「项目覆盖」是纯 `enabled` 条目，且编辑表单不能重建 JSON 丢字段
+- **现象**：在 `.pi/mcp.json` 只写 `{"mcpServers":{"foo":{"enabled":false}}}` 后，`mcp::load` 原先是“项目同名项整体替换全局项”，导致 `foo` 的 `command`/`args` 在 pi-rune UI 里消失、编辑表单空白。另外在 `mcp.rs` 表单里改一个 URL，`save_server` 重建 `shape` 只保留 `enabled`，把 `oauth`/`exposure` 等抹掉；若文件原本 JSON 损坏，`read_root` 静默返回 `{}` 会覆盖掉全部服务器。
+- **实测**：用隔离 `PI_CODING_AGENT_DIR` 跑 `pi mcp list --json`：无 `command`/`url` 的项目条目是覆盖项，会与全局定义合并（保留全局 `command`/`args`，输出带 `override` 路径），且全局 `enabled:false` + 项目 `enabled:true` 也能反向开启。
+- **修法**：`mcp::merge_servers` 区分 `override_only`（合并到全局定义上）与完整项目条目（整体替换）；`save_server_at` 在旧对象上合并非互斥字段，传输方式切换时删除互斥键、空 `args`/`env`/`headers` 显式删除旧键；`read_root_strict` 遇坏 JSON 直接报错绝不覆盖；`toggle::set_mcp_enabled_at` 在项目上下文中只写项目覆盖文件（保留全局文件不动），未知（仅工具调用见过的）服务器返回 Err 不写幽灵条目。
+- **守卫**：`mcp::tests::save_server_preserves_unmanaged_fields_clears_empties_and_renames`、`override_only_project_entries_merge_with_global_and_keep_connection_fields`、`toggle::tests::mcp_toggles_in_a_project_write_overrides_never_the_global_file`。
+
+### 194. Pi 1.11 起 prompt 里不要人为给路径加前缀 `@`
+- **现象**：附件与 pill 展开后 prompt 里出现 `@src/main.rs`、`@dir/` 文本行，模型把 `@src/main.rs` 原样传给 `read`。
+- **根因**：Pi 1.11 官方 TUI 的 `@` 补全已改为插入不带 `@` 的普通路径，同时文件工具修复为**不再剥离开头的 `@`**（为了支持真实文件名以 `@` 开头的文件）；模型照抄带 `@` 文本当路径用就会去找字面量 `@src/...`。
+- **修法**：`attach::format_path_reference` 统一输出普通相对路径；含空格或 U+3000 等空白时用反引号包裹（保留原始 codepoint），文件名字面以 `@` 开头时原样保留不重复加 `@`。菜单 `Item.value` 直接存不带 `@` 的路径，`trim_start_matches('@')` 不再误剥字面 `@` 文件名。`PI_CLIENT_PI_ARGS` 用 `split_launch_args`（引号/反斜杠解析，仅按 ASCII 空白分隔）替代 `split_whitespace`，保留含空格路径与 U+3000。
+- **守卫**：`path_references_match_pi_1_11_plain_path_rules`、`pi_client_pi_args_split_quoted_paths_and_keep_unicode_spaces`、`prompt_with_a_space_path_wraps_it_in_backticks_once`。
+
+### 195. 并行无头测试里按钮 label 偶发变成另一种语言（`opencode_i18n` locale 是进程全局）
+- **现象**：`user_prompt_bubbles_keep_their_copy_button` 单跑永远过、多二进制全量并行 `cargo test` 偶尔失败；失败行显示按钮元素存在、role 是 button、rect 非零，但 `label.to_lowercase().contains("copy")` 为假。
+- **根因**：pi-client 自己的 `i18n::ACTIVE` 是 thread_local，但时间线内部按钮文案来自上游 `opencode_i18n::I18N`（进程级静态 locale 索引）。同一测试二进制内多个测试线程并发跑，设置 `prefs.language = SimplifiedChinese` 的测试在帧里把全局 `opencode_i18n` locale 切成 `zh-CN` 时，另一个测试的时间线按钮 label 恰好用全局 locale 渲染成了「复制」。
+- **修法**：对该类“查找本地化按钮 label”的断言接受当前支持的两种语言文本（`copy` 或 `复制`），不靠生产代码加全局锁（测试并行性不为此牺牲）；新增含 label 文案断言的测试优先按稳定 `key` 或 `role` 断言。生产窗口是单 UI 线程，无此问题。
+- **守卫**：修复后连续 10 轮全量并行 `cargo test` 全绿。
+
+### 196. 时间线链接、工具条 memo 与行内 fork 的三个坑
+- **链接点了没反应**：`TimelineHost::open_link` 默认实现是空函数（`open_external` 默认委托它）。须由宿主实现 `open_link`（外部 http(s)/mailto 走 `tx.open_url`，工作区相对/绝对路径与 `file://` 解析 `:line`/`:line:col`/`#L` 行号后进内建查看器并复用已开 tab/modal 以免丢未保存修改；工作区外走 `tx.open_path`；`javascript:`/`data:` 等未知 scheme 直接忽略）。注意渲染期（`tool_row_action`/`user_actions`）**不做磁盘 stat**（上游视图零磁盘 I/O 守则），检查留到点击回调里。
+- **`composer_toolbar_items` 的第三个参数不是 queues**：上游 `session-view` 传的是 `busy && ready(self)`（内部还拿作 toolbar 的 memo 键），在其内部塞自定义按钮按 `self.streaming` 判断会出现 memo 不刷新。运行时专用的临时动作条（如「排队追问」）放在 dock 自己的流式布局区（如 `queue-room`），不经该 memo。测试里直接改普通字段（非 `Tracked`）后只调 `rt.frame` 也可能不触发 commit（`poll` 返回 false 时不重提交），测试须用 `rt.update(|s, _| ...)` 标脏。
+- **行内分叉不能把本地气泡 id 传给 `fork`**：pi-rune 历史行 id 是本地拼的 `h{index}`，实时行是 `pi-{n}`，而 RPC `fork(entryId)` 要 session entry id。通过 `user_message_ordinal` 算出该用户消息在全部 user 消息里的序号，先 `get_fork_messages`（tag `fork_msg`）拿到真实 `entryId` 列表（`{entryId, text}`），按序号+文本匹配后转调普通 `Command::fork`（tag `fork`，复用原有 composer 回填逻辑）。另外 `queue_strip` 的 `steeringMode`/`followUpMode` 写 `set_steering_mode`/`set_follow_up_mode` 后靠 `GetState` 回读确认（已用真实 Pi 1.11 实测 `steeringMode`/`followUpMode` 字段与 `disposition` 字段一致）。
+- **守卫**：`file_links.rs` 解析/跳行/内建 tab 选择测试、`user_ordinal_and_fork_entry_resolution_handle_duplicates_and_shift`、`prompt_disposition_handled_refreshes_instead_of_waiting_for_agent_settled`、`user_bubble_has_an_inline_fork_button_inside_its_card`、`queue_strip_shows_mode_chips_and_composer_shows_follow_up_only_while_running`。
