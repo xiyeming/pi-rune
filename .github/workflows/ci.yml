@@ -51,9 +51,18 @@ jobs:
       - name: Verify Rune pins
         working-directory: ToolsProjects/pi-rune/pi-client
         run: python scripts/check-pins.py --opencode-rev "$OPENCODE_REF"
-      - name: Test
+      - name: Test (lib unit tests)
         working-directory: ToolsProjects/pi-rune/pi-client
-        run: cargo test
+        timeout-minutes: 25
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: timeout -k 30 1500 cargo test --workspace --lib -j 2
+      - name: Test (session integration tests)
+        working-directory: ToolsProjects/pi-rune/pi-client
+        timeout-minutes: 25
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: timeout -k 30 1500 cargo test -p pi-client-desktop --test session -j 2 -- --test-threads=2
       - name: Clippy
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo clippy --all-targets
