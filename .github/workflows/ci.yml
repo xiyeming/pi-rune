@@ -60,12 +60,12 @@ jobs:
         run: python scripts/check-pins.py --opencode-rev "$OPENCODE_REF"
       - name: Build tests
         working-directory: ToolsProjects/pi-rune/pi-client
-        timeout-minutes: 30
-        run: cargo test --workspace --no-run
+        run: timeout --kill-after=30s 25m cargo test --workspace --no-run
       - name: Test (unit + integration)
         working-directory: ToolsProjects/pi-rune/pi-client
-        timeout-minutes: 15
-        run: cargo test --workspace
+        # Step-level `timeout-minutes` is not part of the GitHub Actions step schema and is
+        # ignored; coreutils `timeout` runs inside the VM and kills the process group reliably.
+        run: timeout --kill-after=20s 10m cargo test --workspace --no-fail-fast
       - name: Clippy
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo clippy --all-targets
