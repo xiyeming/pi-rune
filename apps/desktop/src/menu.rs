@@ -156,7 +156,7 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
             Item { value: "project".into(), label: "Add project…".into(), note: "Ctrl+O".into(), group: String::new() },
             Item { value: "import".into(), label: "Import session…".into(), note: ".jsonl".into(), group: String::new() },
             // The palette needs a path that does not depend on a chord no OS owns.
-            Item { value: "palette".into(), label: "Command palette…".into(), note: if cfg!(target_os = "macos") { "⇧⌘P".into() } else { "Ctrl+Shift+P".into() }, group: String::new() },
+            Item { value: "palette".into(), label: "Command palette…".into(), note: crate::shortcuts::display(&crate::shortcuts::binding(&state.prefs, "palette")), group: String::new() },
         ],
         Open::Slash { query } => {
             let needle = query.to_ascii_lowercase();

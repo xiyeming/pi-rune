@@ -207,6 +207,10 @@ impl FileOpenMode {
     }
 }
 
+/// Right-hand Files/Git/plugin panel width bounds (shared by load clamp, drag clamp and layout).
+pub const SIDE_PANEL_MIN_W: f32 = 240.0;
+pub const SIDE_PANEL_MAX_W: f32 = 1200.0;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
     pub theme: Theme,
@@ -1065,7 +1069,7 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         side_panel_width: value
             .get("side_panel_width")
             .and_then(serde_json::Value::as_f64)
-            .map(|w| (w as f32).clamp(240.0, 520.0))
+            .map(|w| (w as f32).clamp(SIDE_PANEL_MIN_W, SIDE_PANEL_MAX_W))
             .unwrap_or(300.0),
         system_prompt_override: value.get("system_prompt_override").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         system_prompt_append: value.get("system_prompt_append").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),

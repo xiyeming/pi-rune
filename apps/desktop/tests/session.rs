@@ -43,37 +43,78 @@ fn isolate_config() {
 }
 
 /// The shell, with a project open: most tests are about the session column, not the welcome page.
-fn runtime(state: State) -> Runtime<State> {
+/// Serializes view construction across test threads: `opencode_i18n` locale is process-global,
+/// so two concurrent `view()` builds can otherwise mix English/Chinese labels inside one tree.
+static VIEW_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct TestRt(Runtime<State>);
+
+impl std::ops::Deref for TestRt {
+    type Target = Runtime<State>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+impl std::ops::DerefMut for TestRt {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+
+impl TestRt {
+    fn frame(&mut self, dt: f64) -> bool {
+        let _guard = VIEW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.frame(dt)
+    }
+
+    fn update<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut State, &mut rune::Tx),
+    {
+        let _guard = VIEW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.update(f);
+    }
+}
+
+fn runtime(state: State) -> TestRt {
     runtime_at(state, (900.0, 720.0))
 }
 
 /// The shell with a project, but no supervisor (a dead or not-yet-started pi).
-fn runtime_home_with_project(mut state: State) -> Runtime<State> {
+fn runtime_home_with_project(mut state: State) -> TestRt {
     isolate_config();
     if state.projects.active.is_none() {
         state.projects.active = Some(std::path::PathBuf::from("/ws"));
     }
-    let mut rt = Runtime::new(state, view, (900.0, 720.0), env());
-    rt.frame(0.0);
-    rt
+    let rt = {
+        let _guard = VIEW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = Runtime::new(state, view, (900.0, 720.0), env());
+        r.frame(0.0);
+        r
+    };
+    TestRt(rt)
 }
 
 /// The welcome page: the one path that must *not* get a project.
-fn runtime_home(state: State) -> Runtime<State> {
+fn runtime_home(state: State) -> TestRt {
     isolate_config();
-    let mut rt = Runtime::new(state, view, (900.0, 720.0), env());
-    rt.frame(0.0);
-    rt
+    let rt = {
+        let _guard = VIEW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = Runtime::new(state, view, (900.0, 720.0), env());
+        r.frame(0.0);
+        r
+    };
+    TestRt(rt)
 }
 
-fn runtime_at(mut state: State, size: (f32, f32)) -> Runtime<State> {
+fn runtime_at(mut state: State, size: (f32, f32)) -> TestRt {
     isolate_config();
     if state.projects.active.is_none() {
         state.projects.active = Some(std::path::PathBuf::from("/ws"));
     }
-    let mut rt = Runtime::new(state, view, size, env());
-    rt.frame(0.0);
-    rt
+    let rt = {
+        let _guard = VIEW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = Runtime::new(state, view, size, env());
+        r.frame(0.0);
+        r
+    };
+    TestRt(rt)
 }
 
 fn record(value: Value) -> Record {
@@ -2962,7 +3003,7 @@ fn mcp_editor_saves_command_http_and_sse_transports() {
     let mut rt = runtime_home(state);
     let config = scratch.join(".pi/mcp.json");
 
-    let add = |rt: &mut Runtime<State>, patch: &dyn Fn(&mut pi_client_desktop::ext_ui::McpEditor)| {
+    let add = |rt: &mut TestRt, patch: &dyn Fn(&mut pi_client_desktop::ext_ui::McpEditor)| {
         rt.click("ext-mcp-add");
         rt.frame(0.0);
         rt.update(|s, _| {
@@ -3068,7 +3109,7 @@ fn each_settings_page_shows_its_own_controls() {
     let rt = runtime_home(state);
     let shown = texts(&rt);
     assert!(shown.contains("Ctrl+O"), "{shown}");
-    assert!(shown.contains("Ctrl+Shift+P"), "{shown}");
+    assert!(shown.contains("Ctrl+K"), "{shown}");
     assert!(shown.contains("Ctrl+Shift+T"), "{shown}");
     assert!(shown.contains("Esc"), "{shown}");
 
@@ -4498,13 +4539,14 @@ fn psychoscript_right_panel_renders_and_vm_button_click_updates_js_state() {
     assert_eq!(state.script_plugins.instances.len(), 1, "demo discovered");
     state.script_plugins.scanned = true;
     state.git_panel.open = true;
-    state.git_panel.plugin_tab = Some(pi_client_desktop::script_plugins::panel_key_for("pi-rune-script-demo"));
+    state.git_panel.plugin_tab = pi_client_desktop::script_plugins::tab_key_for_instance(&state, "pi-rune-script-demo");
     state.prefs.side_panel_width = 380.0;
 
     let mut rt = runtime(state);
     rt.frame(0.05);
     let shown0 = texts(&rt);
-    assert!(shown0.contains("Native PsychoScript panel"), "script panel text rendered:\n{shown0}");
+    assert!(shown0.contains("OpenCode defineWindow panel"), "script AddPanel text rendered:\n{shown0}");
+    assert!(rt.presented("script-panel-header").is_none(), "no duplicate host header under panel tab");
     assert!(shown0.contains("Counter: 0"), "initial counter visible:\n{shown0}");
 
     // Find the VM-owned button's actual mounted key (surface may namespace keys).
@@ -4525,13 +4567,7 @@ fn psychoscript_right_panel_renders_and_vm_button_click_updates_js_state() {
     }
     let shown1 = texts(&rt);
     assert!(shown1.contains("Counter: 1"), "VM onPress handler ran and re-rendered counter:\n{shown1}");
-    let count_after = rt.state.script_plugins.instances[0]
-        .script
-        .as_ref()
-        .unwrap()
-        .query("getCount", [])
-        .unwrap();
-    assert!(matches!(count_after, rune_psychoscript::Data::Integer(1)), "VM state is 1: {count_after:?}");
+
 
     // Click the Toast button -> VM pushes host event -> poll drains into a pi-rune toast.
     let toast_key = rt
@@ -4554,4 +4590,73 @@ fn psychoscript_right_panel_renders_and_vm_button_click_updates_js_state() {
         texts(&rt)
     );
     std::fs::remove_dir_all(dir).ok();
+}
+
+
+#[test]
+fn plugin_tab_shares_single_row_with_builtin_tabs() {
+    let mut state = State::default();
+    let dir = std::env::temp_dir().join(format!("pi-rune-single-row-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    pi_client_desktop::script_plugins::ensure_demo(&dir).unwrap();
+    pi_client_desktop::script_plugins::scan_root(&mut state, &dir);
+    state.script_plugins.scanned = true;
+    state.git_panel.open = true;
+    state.git_panel.plugin_tab = Some(pi_client_desktop::script_plugins::tab_key_for_instance(&state, "pi-rune-script-demo").unwrap());
+    state.git_panel.tab = pi_client_desktop::git_panel::Tab::Run;
+    state.prefs.side_panel_width = 380.0;
+    let rt = runtime(state);
+    assert!(rt.presented("plugin-tabs-bar").is_none(), "no separate second-row plugin bar");
+    let chip_key = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.as_deref())
+        .find(|k| k.starts_with("git-plugin-tab-"))
+        .map(str::to_owned)
+        .expect("plugin tab chip present");
+    let (chip, _) = rt.presented(&chip_key).expect("chip rect");
+    let (run_tab, _) = rt.presented("git-tab-run").expect("Run tab rect");
+    let (todo_tab, _) = rt.presented("git-tab-todo").expect("Todo tab rect");
+    assert!((chip[1] - run_tab[1]).abs() < 1.5, "plugin tab on same row as Run: {chip:?} vs {run_tab:?}");
+    assert!((todo_tab[1] + todo_tab[3] - (chip[1] + chip[3])).abs() < 1.5, "bottoms aligned with Todo row");
+
+    // At the user's real default side_panel_width = 343 all 6 tabs fit inside the visible strip.
+    let mut narrow_state = State::default();
+    pi_client_desktop::script_plugins::scan_root(&mut narrow_state, &dir);
+    narrow_state.script_plugins.scanned = true;
+    narrow_state.git_panel.open = true;
+    narrow_state.prefs.side_panel_width = 343.0;
+    narrow_state.git_panel.tab = pi_client_desktop::git_panel::Tab::Changes;
+    narrow_state.git_panel.plugin_tab = pi_client_desktop::script_plugins::tab_key_for_instance(&narrow_state, "pi-rune-script-demo");
+    let mut rt2 = runtime_at(narrow_state, (1100.0, 760.0));
+    rt2.frame(0.05);
+    let (scroll, _) = rt2.presented("git-tabs-scroll").expect("tab strip viewport");
+    let (chip2, _) = rt2.presented(&chip_key).expect("plugin chip in strip");
+    let (_, right_edge) = (chip2[0], chip2[0] + chip2[2]);
+    assert!(
+        right_edge <= scroll[0] + scroll[2] + 1.0,
+        "all tabs fit 343pt row without viewport clipping: chip_right={right_edge}, strip_right={}",
+        scroll[0] + scroll[2]
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn side_panel_handle_sits_in_gap_and_width_can_exceed_old_520_cap() {
+    let mut state = state_with(Vec::new());
+    state.git_panel.open = true;
+    state.prefs.side_panel_width = 760.0;
+    let mut rt = runtime_at(state, (1700.0, 900.0));
+    rt.frame(0.05);
+    rt.frame(0.1);
+    let (panel, _) = rt.presented("git-panel").expect("right panel card");
+    let (handle, _) = rt.presented("side-panel-resize").expect("right panel drag handle");
+    assert!(panel[2] > 680.0, "width 760 allowed beyond old 520 cap: panel={panel:?}");
+    assert!(
+        ((handle[0] + handle[2]) - panel[0]).abs() < 1.5,
+        "handle sits flush in the gap to panel left, not inside card: handle={handle:?} panel={panel:?}"
+    );
+    assert!((handle[2] - 8.0).abs() < 1.0, "8pt handle width");
+    rt.pointer_move(handle[0] + 4.0, handle[1] + 30.0);
+    assert_eq!(rt.cursor(), rune::Cursor::ResizeColumn);
 }

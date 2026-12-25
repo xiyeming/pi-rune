@@ -1538,11 +1538,24 @@ pub fn view(state: &State, p: &Pal) -> El {
                 opencode_plugin_spec::Compat::NewerMinor => t("newer minor"),
                 opencode_plugin_spec::Compat::Unsupported => t("unsupported"),
             };
-            let status_line = if let Some(err) = inst.error_message() {
+            let n_panels = inst.panels.borrow().len();
+            let n_cmds = inst.commands.borrow().len();
+            let psbc_tag = if inst.used_psbc { " · .psbc" } else { "" };
+            let mut status_line = if let Some(err) = inst.error_message() {
                 err
             } else {
-                format!("contract {} · {} · {} {} KiB", inst.contract, compat_label, inst.memory_kb(), t("VM mem"))
+                format!(
+                    "contract {} · {} · {} {} KiB · {n_panels}P/{n_cmds}C{psbc_tag}",
+                    inst.contract,
+                    compat_label,
+                    inst.memory_kb(),
+                    t("VM mem")
+                )
             };
+            let unimpl = inst.unsupported.borrow();
+            if !unimpl.is_empty() {
+                status_line = format!("{} · 未桥接: {}", status_line, unimpl.iter().take(4).cloned().collect::<Vec<_>>().join(", "));
+            }
             let logs_tip = inst.logs.borrow().iter().rev().take(5).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             let sub = col().w_full().child(text(status_line).font(CODE).color(if inst.error_message().is_some() { p.danger } else { p.muted }).wrap());
             let sub = if logs_tip.is_empty() { sub } else { sub.help(logs_tip) };
@@ -1550,8 +1563,11 @@ pub fn view(state: &State, p: &Pal) -> El {
                 let kit = opencode_ui::palette::kit(p);
                 opencode_ui::widgets::button(t("Open panel"), rune_kit::ButtonVariant::Ghost)
                     .on_press(move |s: &mut State| {
+                        // Open in the main session view's right rail (leave Settings so user isn't left on settings page).
+                        s.settings_page = None;
+                        s.active_file = None;
                         s.git_panel.open = true;
-                        s.git_panel.plugin_tab = Some(crate::script_plugins::panel_key_for(&id_open));
+                        s.git_panel.plugin_tab = crate::script_plugins::tab_key_for_instance(s, &id_open);
                         s.touch_chrome();
                     })
                     .build(&kit)
@@ -1572,6 +1588,15 @@ pub fn view(state: &State, p: &Pal) -> El {
                 .center_y()
                 .child(text(inst.title.clone()).font(LABEL).color(p.text).shrink().min_w(0.0).w(160.0).truncate())
                 .child(sub.grow(1.0).min_w(0.0))
+                .child({
+                    let id_pc = inst.id.clone();
+                    let kit = opencode_ui::palette::kit(p);
+                    opencode_ui::widgets::button(t(".psbc"), rune_kit::ButtonVariant::Ghost)
+                        .on_press(move |s: &mut State| crate::script_plugins::start_precompile(s, &id_pc))
+                        .build(&kit)
+                        .help(t("Precompile .psbc bytecode cache in background"))
+                        .key(format!("script-precompile-{index}"))
+                })
                 .child(open_btn)
                 .child(reload_btn)
         }).collect()

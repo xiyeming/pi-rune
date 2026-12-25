@@ -923,20 +923,22 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
     }
     // Plugin tabs get their own second-row strip so 6+ plugin titles never squeeze or clip the
     // five built-in tabs; horizontal scrolling applies only inside this strip.
-    let mut plugin_tabs_row = row().key("plugin-tabs-strip").gap(4.0).padding(2.0);
+    // Plugin tabs share the SAME row as 变更/文件/搜索/运行/待办 (inside git-tabs-scroll, horizontally
+    // scrollable when many plugins are installed). Long titles truncate and keep a full tooltip.
     for (key, title) in &plugin_tabs {
         let active = active_plugin.as_deref() == Some(key.as_str());
         let key_for_press = key.clone();
-        plugin_tabs_row = plugin_tabs_row.child(
+        tabs = tabs.child(
             row()
                 .key(format!("git-plugin-tab-{}", key.replace(['/', '.'], "-")))
                 .role("button")
                 .label(title.clone())
-                .h(22.0)
-                .px(7.0)
+                .h(24.0)
+                .px(tab_px)
                 .center_y()
                 .radius(5.0)
                 .shrink()
+                .max_w(140.0)
                 .fill(if active { p.row_active.alpha(0.4) } else { rune::Color::TRANSPARENT })
                 .hover(p.hover.alpha(0.5))
                 .hit()
@@ -948,26 +950,16 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 })
                 .child(
                     text(title.clone())
+                        .max_w(104.0)
                         .font(if active { UI_MED } else { UI_SMALL })
-                        .color(if active { p.text } else { p.muted }),
-                ),
+                        .color(if active { p.text } else { p.muted })
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .help(title.clone()),
         );
     }
-    let plugin_tabs_bar = col()
-        .key("plugin-tabs-bar")
-        .w_full()
-        .h(28.0)
-        .pl(8.0)
-        .pr(8.0)
-        .center_y()
-        .child(
-            col()
-                .key("plugin-tabs-scroll")
-                .w_full()
-                .h(24.0)
-                .scroll_xy()
-                .child(plugin_tabs_row),
-        );
 
     let mut list = col().key("git-list").w_full().gap(1.0).padding(8.0);
     if gp.tab == Tab::Todo {
@@ -1198,7 +1190,9 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
     let (surface, blur) = crate::settings::panel_look(&state.prefs, base);
     let mut frame = col()
         .key("git-panel")
-        .live_width(&state.side_panel_w_live)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .h_full()
         .radius(10.0)
         .fill(surface)
@@ -1207,33 +1201,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
     if blur > 0.0 {
         frame = frame.backdrop_blur(blur);
     }
-    // Left-edge drag handle: dragging left widens the panel (`-dx`), with a resize cursor and no
-    // hover highlight, matching the shell's left sidebar handle.
-    frame = frame.child(
-        rune::el()
-            .key("side-panel-resize")
-            .pin(Some(0.0), Some(0.0), None, Some(0.0))
-            .w(8.0)
-            .h_full()
-            .cursor(rune::Cursor::ResizeColumn)
-            .hit()
-            .on_drag(move |s: &mut State, drag, tx: &mut Tx| match drag.phase {
-                rune::Phase::Down => s.side_panel_drag_start = Some(s.side_panel_w_live.get()),
-                rune::Phase::Move => {
-                    if let Some(start) = s.side_panel_drag_start {
-                        let w = (start - drag.dx).round().clamp(240.0, side_max);
-                        s.side_panel_w_live.set(w);
-                        tx.live_only();
-                    }
-                }
-                rune::Phase::Up => {
-                    s.side_panel_drag_start = None;
-                    s.prefs.side_panel_width = s.side_panel_w_live.get();
-                    crate::settings::save_prefs(s);
-                    s.touch_chrome();
-                }
-            }),
-    );
+
     // The 24 pt viewport is centered by the 40 pt header: a 34 pt scroll box aligned its child at
     // the top, leaving the tab row ~5 pt higher than the history button on the right.
     let tabs_scroll = col()
@@ -1244,7 +1212,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         .h(24.0)
         .scroll_xy()
         .child(tabs);
-    frame
+    let card = frame
         .child(
             row()
                 .key("git-head")
@@ -1287,7 +1255,6 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 }))
 
         )
-        .children((!plugin_tabs.is_empty()).then_some(plugin_tabs_bar))
         .children((!has_plugin && !matches!(gp.tab, Tab::Run | Tab::Todo | Tab::Search)).then(|| {
             row()
                 .key("git-branch-bar")
@@ -1436,7 +1403,41 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 .shrink()
                 .min_h(0.0)
                 .child(crate::plugins::panel(state, p, &key))
-        }))
+        }));
+
+    // Unclipped outer slot holds the card plus a handle that overlaps the 8 pt shell gap to its
+    // left (same `.w(8).ml(-8)` geometry as `terminal-splitter`): handle spans [card_left-8, card_left]
+    // instead of covering the card's first 8 pt of tabs.
+    row()
+        .key("side-panel-slot")
+        .live_width(&state.side_panel_w_live)
+        .h_full()
+        .child(
+            rune::el()
+                .key("side-panel-resize")
+                .w(8.0)
+                .ml(-8.0)
+                .h_full()
+                .cursor(rune::Cursor::ResizeColumn)
+                .hit()
+                .on_drag(move |s: &mut State, drag, tx: &mut Tx| match drag.phase {
+                    rune::Phase::Down => s.side_panel_drag_start = Some(s.side_panel_w_live.get()),
+                    rune::Phase::Move => {
+                        if let Some(start) = s.side_panel_drag_start {
+                            let w = (start - drag.dx).round().clamp(crate::settings::SIDE_PANEL_MIN_W, side_max);
+                            s.side_panel_w_live.set(w);
+                            tx.live_only();
+                        }
+                    }
+                    rune::Phase::Up => {
+                        s.side_panel_drag_start = None;
+                        s.prefs.side_panel_width = s.side_panel_w_live.get();
+                        crate::settings::save_prefs(s);
+                        s.touch_chrome();
+                    }
+                }),
+        )
+        .child(card)
 }
 
 fn viewer_modal(

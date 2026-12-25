@@ -1527,7 +1527,7 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 ### 195. 并行无头测试里按钮 label 偶发变成另一种语言（`opencode_i18n` locale 是进程全局）
 - **现象**：`user_prompt_bubbles_keep_their_copy_button` 单跑永远过、多二进制全量并行 `cargo test` 偶尔失败；失败行显示按钮元素存在、role 是 button、rect 非零，但 `label.to_lowercase().contains("copy")` 为假。
 - **根因**：pi-client 自己的 `i18n::ACTIVE` 是 thread_local，但时间线内部按钮文案来自上游 `opencode_i18n::I18N`（进程级静态 locale 索引）。同一测试二进制内多个测试线程并发跑，设置 `prefs.language = SimplifiedChinese` 的测试在帧里把全局 `opencode_i18n` locale 切成 `zh-CN` 时，另一个测试的时间线按钮 label 恰好用全局 locale 渲染成了「复制」。
-- **修法**：对该类“查找本地化按钮 label”的断言接受当前支持的两种语言文本（`copy` 或 `复制`），不靠生产代码加全局锁（测试并行性不为此牺牲）；新增含 label 文案断言的测试优先按稳定 `key` 或 `role` 断言。生产窗口是单 UI 线程，无此问题。
+- **修法**：对该类“查找本地化按钮 label”的断言接受当前支持的两种语言文本（`copy` 或 `复制`），不靠生产代码加全局锁（测试并行性不为此牺牲）；随后进一步在 `tests/session.rs` 给 `Runtime` 包了带进程级 `VIEW_BUILD_LOCK` 的 `TestRt`（`frame`/`update`/构造都串行执行 `view()`），因为每次构建结束后的文本字符串已定型，后续 locale 切换不会影响已生成树——根治同一帧中英文混排导致的 `remove`/`copy` 断言抖动。生产窗口是单 UI 线程，无此问题。
 - **守卫**：修复后连续 10 轮全量并行 `cargo test` 全绿。
 
 ### 196. 时间线链接、工具条 memo 与行内 fork 的三个坑
@@ -1550,3 +1550,31 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **UI 回调晚于 `poll` 执行**：Rune 一帧顺序是先 `poll` 后执行输入动作，按钮 `onPress` 里调 `@pi-rune/host.notify` 产生的事件是在 `poll` 之后入队的。用 `ScriptOptions.around` 包裹 UI entry 后 `tx.wake_after(0)` 保证下帧运行；另外无头 `Runtime` 测试本来就不自动跑 AppSpec 的 `poll`（见 #10），测试须 `rt.update(|s, tx| { pi::poll(s, t, tx); })` 手动泵。VM 内不能直接拿 `&mut State`，桥接闭包只往 `Rc<RefCell<Vec<HostEvent>>>` 推事件，由 `poll` 在 UI 线程 drain，并给 `sendPrompt` 做 `capabilities` 含 `server-write` 的 default-deny 检查（未声明返回 `Val::num(0.0)`）。渲染缓存键用 `(script.version(), dark)`，非 VM 变更不重进 VM。
 - **自动发现防写用户目录**：单测 `State::default()` 的 `pi_waker` 是 `None`，自动扫描/释放 demo 只在 `pi_waker.is_some()`（真实窗口运行）时执行；测试一律用显式临时 root 调 `scan_root`。
 - **守卫**：能力 default-deny 单测、watchdog 死循环超时保护测试、契约 2.0 拒绝显示测试、以及 `psychoscript_right_panel_renders_and_vm_button_click_updates_js_state`（右栏渲染 → 真点击 `demo-inc` → `Counter: 1` → 点击 `demo-toast` → pi-rune 原生 toast）。截图 `--scene script-plugin` 肉眼核对通过。
+
+### 199. `HostCtx::eval_module` 不接受 `module.exports`，`defineWindow` 的 `__setup` 在 `start` 钩子里跑
+- **现象**：注册 `@opencode/plugin` 时先用 `ctx.eval_module("module.exports = ...")` 构建模块对象，结果 `eval_module` 返回的 `Val` 不是导出的对象（取 `exports` 属性也没有），`require("@opencode/plugin")` 报 `module not found`。
+- **根因与修法**：上游 `contribs::register_modules` 用的是内部 `chunk::eval_call`（`return (function(){...})()` 形式），不适合当公共 API 猜返回值；小模块直接**在 Rust 里用 `ctx.new_object` + `ctx.new_local_fn` 构造**再 `host.register_module` 最稳（`@opencode/plugin` 的 `defineWindow/defineApp` 就两个函数，产出 `{__half, __setup}` 描述符）。`@opencode/ui` 则直接 `if let Some(ui) = host.get_module("@rune/ui")` 在 `setup` 里别名——上游就是这么做的，且 `@rune/ui` 在 `setup` 时已存在。
+- **`defineWindow` 生命周期**：`plugin.defineWindow(fn)` 导出的只是 `{__half, __setup}`，**没有顶层 `render`**。宿主要在 `ScriptOptions.start` 钩子里识别 `__setup` 并调用 `__setup(ctxBridge)`（返回 Err 要 `map_err(|e| JsError::runtime(ctx.format_val(e)))`）；普通 `render` 模块与 `defineWindow` 模块在实例上标记 `is_define_window` 分开渲染，避免对描述符调用 `render_uncached("render")` 报错。面板 render 用 `JsFn::pin` 保存 `render` 函数句柄，调用 `script.render_fn::<State>(id, version, dark, &f, &[props_data])`（上游同款渲染方式），`props` 用 `Data::Map` 传。
+- **Reload 句柄与预编译缓存**：`start` 在新 VM 装载后同步触发，里面先 `clear()` 旧的 `JsPanel`/`JsCommand` `Vec`（替换上一代的 `JsFn` pin 句柄）再收集。`.psbc` 用 `rune_psychoscript::precompile_module(rel, &src)` 预编译写入 `<plugin>/.psbc/<rel>.psbc` 加 `meta.json` 的 FNV 源指纹；加载时**先比指纹全量匹配**再 `sources.insert_psbc(rel, bytes)`（避免源码改了还跑旧字节码）。已用“只给 `.psbc` 不附任何源码文本的 `Sources`”单测证明纯字节码可独立执行。
+- **守卫**：`define_window_collects_add_panel_and_add_command_and_runs_with_opencode_tokens`、`psbc_cache_precompiles_loads_from_pure_bytecode_and_invalidates_on_edit`（含 `used_psbc` 端到端断言）、CLI `--precompile-script-plugins` 实测生成 `.psbc` 与 `meta.json` 退出码 0。
+
+### 200. Ctrl+K 命令面板在真机上打不开的三重原因，以及 `{}` 占位符未替换
+- **现象**：桌面实测按 Ctrl+K 没反应；`palette` 的文案写 ⌘K/Ctrl+K，设置页显示 `Ctrl+Shift+P`，`+` 菜单写死 `Ctrl+Shift+P`；命令面板底部还显示字面量 `{} 条命令 · 客户端操作 56`。
+- **根因**：
+  1. `shortcuts.rs` 默认绑定是 `ctrl+shift+p`（早年把 Super 键的 `⌘K` 让给桌面时改的），而用户按物理 Ctrl+K；`Ctrl+K` 在编辑器里又是删到行尾的编辑键。
+  2. `keys::on_capture` 虽然末尾调了 `palette::on_key_capture`，但它排在 `term::keys` 与「终端拿键盘则吞掉其余按键」块之后——终端或插件快捷键先吃掉 chord 时根本到不了 palette。
+  3. `i18n::tf` 写的是 `format!("{} {value}", t(template))`，对不含 `{}` 的模板（`Matches`）是追加数值，对 `palette` 传入的 `"{} commands…"` 模板不会替换 `{}`，于是原样输出 `{}` 再拼一个数字。
+- **修法**：默认绑定改为 `ctrl+k`（`binding_matches` 里 `ev.mods.ctrl || ev.mods.cmd` 使 Linux/Win 物理 Ctrl+K 与 macOS Cmd+K 都匹配，绝不用被 Hyprland 占用的 Super+K）；新增 `shortcuts::palette_matches` 在未自定义时兼容旧 `Ctrl+Shift+P` 别名；把 `palette::on_key_capture` 提到 `on_capture` 内 `shortcut_recording` 之后、终端和所有插件快捷键之前（弹 pi 对话框/信任弹窗/确认卡时让位）。`+` 菜单的 palette note 改为 `shortcuts::display(shortcuts::binding(...))` 实时显示当前绑定，README 同步。`tf` 改成模板含 `{}` 时 `replace("{}", value)`、否则沿用追加格式；底部文案统一为 `"{} commands"` / `"{} 条命令"`。
+- **同时修位置/重复标题**：`AddPanel` 按契约属于“会话右侧栏 tab”，但从设置点「打开面板」原先不关设置页导致面板出现在设置页右侧，且 `script_plugins::panel` 内部又画了一遍与 tab 同名的标题+Reload 头。现移除面板内重复的宿主标题行，设置卡「打开面板」先 `settings_page = None`、`active_file = None` 回到主会话视图再开右栏插件 tab。
+- **守卫**：`palette_ctrl_k_toggles_even_with_terminal_focused_and_supports_alias`（终端持键盘时 Ctrl+K 开关面板 + 兼容别名）、`tf_replaces_brace_placeholder_when_present_and_appends_otherwise`；桌面 `wtype -M ctrl -k k -m ctrl` 实测真实窗口弹出命令面板并截图核对。
+
+### 201. 次级插件 tab 未选中时透明底，看起来像挂在其他面板上的散行文字
+- **现象**：内置「待办」选中、插件未选中时，插件 tab 栏仍显示第二行，但未选中胶囊 `fill(TRANSPARENT)`，看起来像一行裸文字压在 Todo 内容上方，用户以为“插件位置错了”。
+- **判断**：选中时插件内容渲染正常（`AddPanel` 契约就是会话右侧栏 tab）；问题只在**未选中态视觉语言不是 tab**。修复不是把插件挪位置，而是让未选中状态也明确长成 tab：第二行用浅底色槽（`bg_deep` 低 alpha）+ 未选中胶囊（`layer2.alpha(0.75)`）+ 底部 `rule(0.5, border)` 分隔线，左缘 `pl(12)` 与第一行严格对齐，并附切换提示 tooltip。这样选中时切插件、点上面内置 tab 回到待办/变更，切换关系一目了然。
+- **后续**：该行式次级栏随后按用户要求改为单行合并（见 #202）。
+
+### 202. 右栏插件 tab 挤进单行、拖拽把手压卡片内边、最大宽度三处卡死 520
+- **同一行可装下的细节**：把插件 tab 放回内置 5 tab 的 `tabs` 行时，`tabs` 位于 `git-tabs-scroll` 横向滚动视口里。小面板（英文标签在 240pt 宽下）对 `tab_px` 很敏感：把紧凑阈值放宽到 `<420` 并加大 `tab_px=3` 会导致英文 `Todo` 溢出压到历史按钮、320pt 宽下 `tab_gap=1` 间距过小；所以**恢复原紧凑规则 `<280` 时 `(1.0, 1.5)`、否则 `(2.0, 6.0)`**，只把示例 `AddPanel.title` 精简为 `"Script"`（短标签适合 tab，`plugin.toml` 的 `name` 保留完整描述给设置卡），插件文字加 `.max_w(104.0).truncate()` 让第三方超长标题在胶囊内出省略号而非被视口硬切。中文 `变更/文件/搜索/运行/待办` 本身窄，343pt 默认宽度下 6 个 tab 全部落在可视区内。
+- **拖拽分割条偏移**：原先 `side-panel-resize` 是圆角裁剪卡片 `frame` 的子元素并 `.pin(Some(0), ...)`，落在卡片内部左侧 8px（既偏离两卡之间的 8pt 缝隙，又遮挡第一排 tab 点击）。现参照同文件 `terminal-splitter` 的成熟模式：外层未裁剪 `side-panel-slot` 用 `live_width` 控总宽，内部放 `.w(8).ml(-8)` 的把手（外边距 -8 让其外边盒宽为 0，不挤占卡片宽度，视觉 rect 恰好是 `[card_left-8, card_left]` 整条缝隙）+ 内层卡片 `grow(1)`。
+- **最大宽度写死三处**：`view.rs` 的 `side_max` 和 `side_panel_w_live` else 分支、`settings.rs` 读盘 `side_panel_width` 的 `.clamp(240, 520)` 都把上限写死 520——即使拖动允许更宽，重启读盘也会被夹回 520。现统一抽 `settings::SIDE_PANEL_MIN_W=240` / `SIDE_PANEL_MAX_W=1200`，并保留 `MIN_SESSION_W` 会话最小宽保护，`side_max` 也按实际左栏宽度预留。
+- **守卫**：`plugin_tab_shares_single_row_with_builtin_tabs`（插件 chip 与 Run/Todo 同行，且 343pt 宽下 chip 右缘 `<= git-tabs-scroll` 右缘）；`side_panel_handle_sits_in_gap_and_width_can_exceed_old_520_cap`（1700 窗口设 760 宽不被压回 520、把手右缘贴合卡片左缘、把手内光标为 `ResizeColumn`）。

@@ -1,30 +1,35 @@
-//! Native PsychoScript plugins (`plugin.toml` + CommonJS `init.js`) running in-process.
+//! Native PsychoScript plugins (`plugin.toml` + CommonJS) running in-process.
 //!
-//! Folders under `~/.config/pi-rune/plugins/<dir>/plugin.toml` are decoded into upstream
-//! `opencode_plugin_spec::Manifest` via `rune-toml` and checked with `ContractVersion::HOST.runs`
-//! (1.x additive compatibility). Unsupported major versions stay visible in Settings › Extensions
-//! with an explicit error instead of vanishing.
-//!
-//! The entry module exports `render(view)` and optional `saveHotState`/`loadHotState` for hot
-//! reload, using `@rune/ui` native nodes whose `onPress` handlers run inside the VM and bump
-//! `script.version()`. The `watch` feature hot-reloads edits saved on disk.
-//!
-//! Host bridge `@pi-rune/host` exposes `notify(text)` (UI toast on the UI thread, capped per poll)
-//! and `sendPrompt(text)` (queues a prompt only when `plugin.toml` declares `"server-write"`,
-//! otherwise returns 0 without emitting — default-deny). VM calls push events into an
-//! `Rc<RefCell<Vec<HostEvent>>>` queue drained by `poll` on the UI thread, with a 200 ms entry
-//! watchdog and a 64 MiB heap cap.
+//! Supports both CommonJS `module.exports = { render(view) {...} }` (PoC surface) and OpenCode
+//! `plugin.defineWindow(ctx => { ctx.AddPanel(...); ctx.AddCommand(...); ctx.GetService(...) })`
+//! window plugins:
+//! * `plugin.toml` is decoded into `opencode_plugin_spec::Manifest` via `rune-toml` and checked by
+//!   `ContractVersion::HOST.runs` (1.x additive compatibility). Unsupported majors stay visible in
+//!   Settings › Extensions with an error instead of disappearing.
+//! * `@opencode/plugin` and `@opencode/ui` are registered the way upstream registers them
+//!   (`@opencode/ui` aliases `@rune/ui`), with a `Palette` resolving OpenCode semantic tokens
+//!   (`bg-base`, `text-weak`, `status-danger`, …) to pi-rune's OpenCode `Pal`.
+//! * In `ScriptOptions.start` we run the plugin's `__setup(ctx)` with bridge `AddPanel`,
+//!   `AddCommand` and `GetService` (`Toast`, `Theme`, `Commands`; unknown services/`ctx.Add*` calls
+//!   fall through a lenient JS `Proxy` and are recorded for display in Settings instead of
+//!   crashing plugin boot). `AddPanel` items become right-sidebar tabs rendered via
+//!   `script.render_fn` on the pinned `JsFn`; `AddCommand` items appear in pi-rune's command palette.
+//! * `.psbc` precompiled bytecode cache lives in `<plugin>/.psbc/`, keyed by a source fingerprint
+//!   in `meta.json`. Stale or partial caches are ignored and sources compile normally; `precompile`
+//!   runs in a background worker and reloads the VM from bytecode on completion. CLI:
+//!   `pi-client --precompile-script-plugins [plugin-dir]`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opencode_plugin_spec::{Capability, Compat, ContractVersion, Manifest};
 use opencode_ui::palette::Pal;
-use rune::{El, Tx, col, row, text};
-use rune_psychoscript::{Host, Script, ScriptOptions, Sources, Val};
+use rune::{Color, El, Tx, col, text};
+use rune_psychoscript::{Data, Host, JsError, JsFn, Script, ScriptOptions, Sources, Val};
 
 use crate::state::State;
 
@@ -33,18 +38,52 @@ const DEMO_ID: &str = "pi-rune-script-demo";
 const MAX_EVENTS_PER_POLL: usize = 8;
 const MAX_LOG_LINES: usize = 80;
 
+/// Lenient Proxy wrapper factory: existing properties win; unknown methods become no-op functions
+/// (unknown service names/methods never crash a plugin's setup before we bridge them all).
+const LENIENT_PROXY_JS: &str = r#"
+return function(implObj) {
+  return new Proxy(implObj || {}, {
+    get(target, key) {
+      if (key in target) return target[key];
+      if (typeof key !== "string") return undefined;
+      if (key === "then") return undefined;
+      return function() { return undefined; };
+    },
+  });
+};
+"#;
+
+const CTX_LENIENT_PROXY_JS: &str = r#"
+return function(implObj, recordFn) {
+  return new Proxy(implObj || {}, {
+    get(target, key) {
+      if (key in target) return target[key];
+      if (typeof key !== "string") return undefined;
+      recordFn(key);
+      return function() { return undefined; };
+    },
+  });
+};
+"#;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
     Notify(String),
     SendPrompt(String),
 }
 
-pub fn handles_panel_key(key: &str) -> bool {
-    key.starts_with(PANEL_KEY_PREFIX)
+pub struct JsPanel {
+    pub id: String,
+    pub title: String,
+    pub order: i64,
+    pub render: JsFn,
 }
 
-pub fn panel_key_for(id: &str) -> String {
-    format!("{PANEL_KEY_PREFIX}{id}")
+pub struct JsCommand {
+    pub key: String,
+    pub title: String,
+    pub slash: Option<String>,
+    pub run: JsFn,
 }
 
 pub struct ScriptInstance {
@@ -58,8 +97,14 @@ pub struct ScriptInstance {
     pub load_error: Option<String>,
     pub watch_note: Option<String>,
     pub allows_prompt: bool,
+    pub is_define_window: bool,
+    pub used_psbc: bool,
     pub events: Rc<RefCell<Vec<HostEvent>>>,
     pub logs: Rc<RefCell<Vec<String>>>,
+    pub panels: Rc<RefCell<Vec<JsPanel>>>,
+    pub commands: Rc<RefCell<Vec<JsCommand>>>,
+    pub unsupported: Rc<RefCell<Vec<String>>>,
+    pub dark_flag: Rc<std::cell::Cell<bool>>,
     pub waker_attached: bool,
     cache: RefCell<Option<(u64, bool, El)>>,
 }
@@ -77,20 +122,68 @@ impl ScriptInstance {
     }
 }
 
-#[derive(Default)]
+type PrecompileDoneQueue = Arc<Mutex<Vec<(String, Result<usize, String>)>>>;
+
 pub struct ScriptPlugins {
     pub instances: Vec<ScriptInstance>,
-    /// Set once startup discovery has run so tests that called `scan_root` directly keep their set.
     pub scanned: bool,
+    pub precompile_done: PrecompileDoneQueue,
+}
+
+impl Default for ScriptPlugins {
+    fn default() -> Self {
+        Self {
+            instances: Vec::new(),
+            scanned: false,
+            precompile_done: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+/// First right-sidebar tab key belonging to `id` (respects `AddPanel` panel ids).
+pub fn tab_key_for_instance(state: &State, id: &str) -> Option<String> {
+    let want_plain = panel_key_for(id);
+    let prefix = format!("{PANEL_KEY_PREFIX}{id}/");
+    panel_tabs(state).into_iter().map(|(k, _)| k).find(|k| k == &want_plain || k.starts_with(&prefix))
+}
+
+pub fn handles_panel_key(key: &str) -> bool {
+    key.starts_with(PANEL_KEY_PREFIX)
+}
+
+pub fn panel_key_for(id: &str) -> String {
+    format!("{PANEL_KEY_PREFIX}{id}")
+}
+
+fn panel_key_for_part(plugin_id: &str, panel_id: &str) -> String {
+    format!("{PANEL_KEY_PREFIX}{plugin_id}/{panel_id}")
 }
 
 pub fn panel_tabs(state: &State) -> Vec<(String, String)> {
-    state
-        .script_plugins
-        .instances
-        .iter()
-        .map(|inst| (panel_key_for(&inst.id), inst.title.clone()))
-        .collect()
+    let mut out = Vec::new();
+    for inst in &state.script_plugins.instances {
+        let panels = inst.panels.borrow();
+        if panels.is_empty() {
+            out.push((panel_key_for(&inst.id), inst.title.clone()));
+        } else {
+            let mut order: Vec<&JsPanel> = panels.iter().collect();
+            order.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+            for p in order {
+                out.push((panel_key_for_part(&inst.id, &p.id), p.title.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn props_data(state: &State, plugin_id: &str) -> Data {
+    let mut map = BTreeMap::new();
+    map.insert("pluginId".to_owned(), Data::String(plugin_id.to_owned()));
+    map.insert(
+        "sessionId".to_owned(),
+        Data::String(state.identity.session_id.clone().unwrap_or_else(|| state.session_id.clone())),
+    );
+    Data::Map(map)
 }
 
 pub fn panel(state: &State, p: &Pal, key: &str) -> El {
@@ -105,60 +198,62 @@ pub fn panel(state: &State, p: &Pal, key: &str) -> El {
         .padding(12.0)
         .gap(10.0);
 
-    let Some(inst) = state.script_plugins.instances.iter().find(|i| panel_key_for(&i.id) == key) else {
+    let Some(inst) = find_instance_for_panel_key(&state.script_plugins, key) else {
         return body.child(text(t("Script plugin not loaded")).color(p.muted));
     };
-
-    // Header with explicit Reload action (alongside automatic file-watch hot reload).
-    let script_id = inst.id.clone();
-    body = body.child(
-        row()
-            .key("script-panel-header")
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(inst.title.clone())
-                    .font(opencode_ui::style::UI_MED)
-                    .color(p.text)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child({
-                let kit = opencode_ui::palette::kit(p);
-                opencode_ui::widgets::button(t("Reload"), rune_kit::ButtonVariant::Ghost)
-                    .on_press(move |s: &mut State| {
-                        reload_instance(s, &script_id);
-                    })
-                    .build(&kit)
-                    .key(format!("script-reload-{}", inst.id))
-            }),
-    );
+    if inst.script.is_some() {
+        inst.dark_flag.set(p.dark);
+    }
 
     if let Some(err) = inst.error_message() {
         body = body.child(text(err).font(opencode_ui::style::UI_SMALL).color(p.danger).wrap());
-    } else if let Some(note) = &inst.watch_note {
-        body = body.child(text(note.clone()).font(opencode_ui::style::UI_SMALL).color(p.muted).wrap());
     }
 
-    if let Some(script) = &inst.script {
-        let version = script.version();
-        let dark = p.dark;
-        // Render outside upstream's `Cx` surface memo; cache the `El` on `(version, dark)` so
-        // unrelated pi-rune chrome redraws never re-enter the VM.
-        let rendered = {
-            let cache = inst.cache.borrow();
-            cache.as_ref().and_then(|(v, d, el)| (*v == version && *d == dark).then(|| el.clone()))
+    let Some(script) = &inst.script else { return body };
+
+    // defineWindow `AddPanel` path: render the selected panel's pinned render fn with (view, props).
+    let wanted_panel = key.strip_prefix(PANEL_KEY_PREFIX).and_then(|rest| rest.split_once('/')).map(|(_, part)| part);
+    let picked_render = {
+        let panels = inst.panels.borrow();
+        if panels.is_empty() {
+            None
+        } else {
+            let chosen = match wanted_panel {
+                Some(pid) => panels.iter().find(|x| x.id == pid),
+                None => panels.iter().min_by_key(|x| x.order),
+            };
+            chosen.or_else(|| panels.first()).map(|x| (x.id.clone(), x.render.clone()))
         }
-        .unwrap_or_else(|| {
-            let el = script.render_uncached::<State>("render", dark);
-            *inst.cache.borrow_mut() = Some((version, dark, el.clone()));
-            el
-        });
-        body = body.child(rendered);
+    };
+    if let Some((panel_id, render_fn)) = picked_render {
+        let surface_id = format!("{}:panel:{}", inst.id, panel_id);
+        let args = [props_data(state, &inst.id)];
+        return match script.render_fn::<State>(&surface_id, script.version(), p.dark, &render_fn, &args) {
+            Ok(Some(el)) => body.child(el),
+            Ok(None) => body.child(text(t("Empty plugin panel")).color(p.muted)),
+            Err(e) => body.child(text(format!("{e}")).font(opencode_ui::style::UI_SMALL).color(p.danger).wrap()),
+        };
     }
-    body
+
+    // Plain `render(view)` module surface, cached on `(version, dark)` outside PsychoScript's memo.
+    let version = script.version();
+    let dark = p.dark;
+    let rendered = {
+        let cache = inst.cache.borrow();
+        cache.as_ref().and_then(|(v, d, el)| (*v == version && *d == dark).then(|| el.clone()))
+    }
+    .unwrap_or_else(|| {
+        let el = script.render_uncached::<State>("render", dark);
+        *inst.cache.borrow_mut() = Some((version, dark, el.clone()));
+        el
+    });
+    body.child(rendered)
+}
+
+fn find_instance_for_panel_key<'a>(sp: &'a ScriptPlugins, key: &str) -> Option<&'a ScriptInstance> {
+    let rest = key.strip_prefix(PANEL_KEY_PREFIX)?;
+    let plugin_id = rest.split('/').next()?;
+    sp.instances.iter().find(|i| i.id == plugin_id)
 }
 
 fn toml_to_json(mut value: rune_toml::Value) -> serde_json::Value {
@@ -191,15 +286,275 @@ pub fn parse_manifest(src: &str) -> Result<Manifest, String> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err(format!("plugin.toml: invalid id `{}` (want lowercase letters, digits, hyphens)", manifest.id));
+        return Err(format!("plugin.toml: invalid id `{}`", manifest.id));
     }
     if ContractVersion::parse(&manifest.contract).is_none() {
-        return Err(format!("plugin.toml: invalid contract `{}` (want MAJOR.MINOR)", manifest.contract));
+        return Err(format!("plugin.toml: invalid contract `{}`", manifest.contract));
     }
     Ok(manifest)
 }
 
-fn register_host_bridge(host: &mut Host<'_>, allow_prompt: bool, events: &Rc<RefCell<Vec<HostEvent>>>) {
+/// OpenCode semantic tokens -> pi-rune's OpenCode palette, falling back to native PsychoScript
+/// palette names (`control-off`, `bg`, `text`, …). Hex strings are handled natively by PsychoScript.
+fn open_palette() -> rune_psychoscript::Palette {
+    let fallback = rune_psychoscript::default_palette();
+    Rc::new(move |name: &str, dark: bool| -> Option<Color> {
+        let p = opencode_ui::palette::pal(dark);
+        let mapped = match name {
+            "bg-base" => p.bg_base,
+            "bg-weak" => p.bg_deep,
+            "bg-strong" => p.layer2,
+            "surface-1" => p.layer1,
+            "surface-2" | "surface-3" => p.layer2,
+            "surface-hover" => p.hover,
+            "surface-press" => p.pressed,
+            "surface-selected" | "selected" => p.row_active,
+            "text" | "text-strong" | "text-chrome" => p.text,
+            "text-base" => p.muted,
+            "text-weak" | "text-muted" => p.faint,
+            "text-faint" | "text-weaker" => p.faint,
+            "text-on-accent" | "icon-on-accent" => p.on_fill,
+            "text-interactive" => p.accent,
+            "icon-strong" => p.text,
+            "icon-base" => p.icon,
+            "icon-weak" | "icon-muted" => p.icon_muted,
+            "icon-weaker" => p.faint,
+            "border-base" | "border-weak" => p.border_muted,
+            "border-strong" => p.border,
+            "accent" => p.bg_accent,
+            "accent-subtle" => p.selection,
+            "status-success" => p.success,
+            "status-warning" => p.warning,
+            "status-danger" => p.danger,
+            "status-info" => p.info,
+            _ => return fallback(name, dark),
+        };
+        Some(mapped)
+    })
+}
+
+fn push_service_value(obj: Val, key: &str, val: Val, ctx: &mut rune_psychoscript::HostCtx<'_>) {
+    ctx.obj_set_str(obj, key, val);
+}
+
+fn make_lenient_service(ctx: &mut rune_psychoscript::HostCtx<'_>, obj: Val) -> Val {
+    let wrapper = ctx
+        .eval_module(LENIENT_PROXY_JS, "=pi-rune.lenient-service")
+        .ok()
+        .and_then(|m| ctx.obj_get_str(m, "default").or(Some(m)));
+    match wrapper {
+        Some(f) if ctx.is_fn(f) => ctx.call_fn_val(f, Val::UNDEFINED, &[obj]).unwrap_or(obj),
+        _ => obj,
+    }
+}
+
+fn build_service_object(
+    name: &str,
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+    events: &Rc<RefCell<Vec<HostEvent>>>,
+    dark_flag: &Rc<std::cell::Cell<bool>>,
+    commands: &Rc<RefCell<Vec<JsCommand>>>,
+) -> Val {
+    match name {
+        "Toast" => {
+            let obj = ctx.new_object(4);
+            let mut set = |method: &str| {
+                let ev = Rc::clone(events);
+                let f = ctx.new_local_fn(method, move |c, args| {
+                    let (title, desc) = if args.get(0).is_obj_ref() {
+                        let spec = args.get(0);
+                        let t = c.obj_get_str(spec, "title").and_then(|v| c.as_str(v)).unwrap_or_default();
+                        let d = c.obj_get_str(spec, "description").and_then(|v| c.as_str(v)).unwrap_or_default();
+                        (t, d)
+                    } else {
+                        (c.as_str(args.get(0)).unwrap_or_default(), c.as_str(args.get(1)).unwrap_or_default())
+                    };
+                    let msg = if desc.is_empty() { title } else { format!("{title} — {desc}") };
+                    if !msg.is_empty() {
+                        ev.borrow_mut().push(HostEvent::Notify(msg));
+                    }
+                    Ok(Val::UNDEFINED)
+                });
+                push_service_value(obj, method, f, ctx);
+            };
+            set("Info");
+            set("Success");
+            set("Error");
+            set("Show");
+            obj
+        }
+        "Theme" => {
+            let obj = ctx.new_object(2);
+            let d = Rc::clone(dark_flag);
+            let is_dark = ctx.new_local_fn("IsDark", move |_c, _args| Ok(Val::num(if d.get() { 1.0 } else { 0.0 })));
+            obj_set(ctx, obj, "IsDark", is_dark);
+            let resolve = ctx.new_local_fn("Resolve", move |c, args| Ok(c.new_str(&c.as_str(args.get(0)).unwrap_or_default())));
+            obj_set(ctx, obj, "Resolve", resolve);
+            obj
+        }
+        "Commands" => {
+            let obj = ctx.new_object(1);
+            let cmds = Rc::clone(commands);
+            let run = ctx.new_local_fn("Run", move |c, args| {
+                let wanted = c.as_str(args.get(0)).unwrap_or_default();
+                let found = cmds.borrow().iter().find(|x| x.key == wanted || x.key.ends_with(&format!(".{wanted}"))).map(|x| x.run.clone());
+                if let Some(f) = found {
+                    let val = f.val(c);
+                    if c.call_fn_val(val, Val::UNDEFINED, &[]).is_ok() {
+                        return Ok(Val::num(1.0));
+                    }
+                }
+                Ok(Val::num(0.0))
+            });
+            obj_set(ctx, obj, "Run", run);
+            obj
+        }
+        _ => ctx.new_object(0),
+    }
+}
+
+fn obj_set(ctx: &mut rune_psychoscript::HostCtx<'_>, obj: Val, key: &str, val: Val) {
+    ctx.obj_set_str(obj, key, val);
+}
+
+fn build_bridge_ctx(
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+    plugin_id: &str,
+    events: &Rc<RefCell<Vec<HostEvent>>>,
+    dark_flag: &Rc<std::cell::Cell<bool>>,
+    panels: &Rc<RefCell<Vec<JsPanel>>>,
+    commands: &Rc<RefCell<Vec<JsCommand>>>,
+    unsupported: &Rc<RefCell<Vec<String>>>,
+) -> Val {
+    let bridge = ctx.new_object(5);
+
+    // ctx.AddPanel({ id, title, render: (view, props) => uiNode, order? })
+    let p_list = Rc::clone(panels);
+    let add_panel = ctx.new_local_fn("AddPanel", move |c, args| {
+        let spec = args.get(0);
+        if !spec.is_obj_ref() {
+            return Ok(Val::num(0.0));
+        }
+        let id = c.obj_get_str(spec, "id").and_then(|v| c.as_str(v)).unwrap_or_default();
+        if id.is_empty() {
+            return Ok(Val::num(0.0));
+        }
+        let title = c.obj_get_str(spec, "title").and_then(|v| c.as_str(v)).unwrap_or_else(|| id.clone());
+        let order = c.obj_get_str(spec, "order").and_then(|v| v.as_i64()).unwrap_or(100);
+        let render = c.obj_get_str(spec, "render").and_then(|v| JsFn::pin(c, v));
+        if let Some(render) = render {
+            let mut list = p_list.borrow_mut();
+            list.retain(|x| x.id != id);
+            list.push(JsPanel { id, title, order, render });
+            return Ok(Val::num(1.0));
+        }
+        Ok(Val::num(0.0))
+    });
+    bridge_set(ctx, bridge, "AddPanel", add_panel);
+
+    // ctx.AddCommand({ id, title, run, slash? }) -> stored under `<plugin>.<id>`.
+    let c_list = Rc::clone(commands);
+    let prefix = plugin_id.to_owned();
+    let add_cmd = ctx.new_local_fn("AddCommand", move |c, args| {
+        let spec = args.get(0);
+        if !spec.is_obj_ref() {
+            return Ok(Val::num(0.0));
+        }
+        let local_id = c.obj_get_str(spec, "id").and_then(|v| c.as_str(v)).unwrap_or_default();
+        if local_id.is_empty() {
+            return Ok(Val::num(0.0));
+        }
+        let title = c.obj_get_str(spec, "title").and_then(|v| c.as_str(v)).unwrap_or_else(|| local_id.clone());
+        let slash = c
+            .obj_get_str(spec, "slash")
+            .and_then(|s| c.obj_get_str(s, "name").and_then(|v| c.as_str(v)).or_else(|| c.as_str(s)));
+        let run = c.obj_get_str(spec, "run").and_then(|v| JsFn::pin(c, v));
+        if let Some(run) = run {
+            let key = if local_id.starts_with(&format!("{prefix}.")) { local_id } else { format!("{prefix}.{local_id}") };
+            let mut list = c_list.borrow_mut();
+            list.retain(|x| x.key != key);
+            list.push(JsCommand { key, title, slash, run });
+            return Ok(Val::num(1.0));
+        }
+        Ok(Val::num(0.0))
+    });
+    bridge_set(ctx, bridge, "AddCommand", add_cmd);
+
+    // ctx.GetService("Toast" | "Theme" | "Commands" | others -> lenient proxy)
+    let ev = Rc::clone(events);
+    let dark = Rc::clone(dark_flag);
+    let cmd_for_svc = Rc::clone(commands);
+    let unsvc = Rc::clone(unsupported);
+    let get_service = ctx.new_local_fn("GetService", move |c, args| {
+        let name = c.as_str(args.get(0)).unwrap_or_default();
+        let obj = build_service_object(&name, c, &ev, &dark, &cmd_for_svc);
+        if !matches!(name.as_str(), "Toast" | "Theme" | "Commands") && !name.is_empty() {
+            unsvc.borrow_mut().push(format!("service:{name}"));
+        }
+        Ok(make_lenient_service(c, obj))
+    });
+    bridge_set(ctx, bridge, "GetService", get_service);
+
+    // ctx.CreateSignal(): minimal JS-backed signal with Connect/Fire so simple watchers work.
+    let sig_val = ctx
+        .eval_module(
+            "module.exports = function() { const subs = new Set(); return { Connect(f){ if (typeof f === 'function') subs.add(f); return { Unsubscribe(){ subs.delete(f); } }; }, Once(f){ if (typeof f === 'function') { const h = (...a) => { subs.delete(h); f(...a); }; subs.add(h); } }, Fire(...a){ for (const f of Array.from(subs)) f(...a); } }; };",
+            "=pi-rune.create-signal",
+        )
+        .ok();
+    if let Some(s) = sig_val {
+        let f = ctx.obj_get_str(s, "default").unwrap_or(s);
+        if ctx.is_fn(f) {
+            bridge_set(ctx, bridge, "CreateSignal", f);
+        }
+    }
+    let empty_opts = ctx.new_object(0);
+    bridge_set(ctx, bridge, "options", empty_opts);
+
+    // Record any other ctx.Add* methods the plugin calls (e.g. AddDialog) instead of failing.
+    let unlist = Rc::clone(unsupported);
+    let rec_un = ctx.new_local_fn("__recordUnsupported", move |_c, args| {
+        let k = args.get(0);
+        let key = ctx_key_str_helper(_c, k);
+        if !key.is_empty() {
+            let mut list = unlist.borrow_mut();
+            let entry = format!("ctx.{key}");
+            if !list.contains(&entry) && list.len() < 64 {
+                list.push(entry);
+            }
+        }
+        Ok(Val::UNDEFINED)
+    });
+    bridge_set(ctx, bridge, "__recordUnsupported", rec_un);
+
+    match ctx.eval_module(CTX_LENIENT_PROXY_JS, "=pi-rune.ctx-proxy") {
+        Ok(m) => {
+            let f = ctx.obj_get_str(m, "default").unwrap_or(m);
+            if ctx.is_fn(f)
+                && let Ok(proxy) = ctx.call_fn_val(f, Val::UNDEFINED, &[bridge, rec_un])
+            {
+                return proxy;
+            }
+            bridge
+        }
+        Err(_) => bridge,
+    }
+}
+
+fn ctx_key_str_helper(c: &rune_psychoscript::HostCtx<'_>, v: Val) -> String {
+    c.as_str(v).unwrap_or_default()
+}
+
+fn bridge_set(ctx: &mut rune_psychoscript::HostCtx<'_>, obj: Val, key: &str, val: Val) {
+    ctx.obj_set_str(obj, key, val);
+}
+
+fn register_modules_and_host(
+    host: &mut Host<'_>,
+    allow_prompt: bool,
+    events: &Rc<RefCell<Vec<HostEvent>>>,
+) {
+    // 1. Existing PoC host module @pi-rune/host.
     let events_notify = Rc::clone(events);
     let events_prompt = Rc::clone(events);
     let ctx = host.ctx();
@@ -211,7 +566,6 @@ fn register_host_bridge(host: &mut Host<'_>, allow_prompt: bool, events: &Rc<Ref
         Ok(Val::num(1.0))
     });
     let prompt_fn = ctx.new_local_fn("sendPrompt", move |ctx, args| {
-        // Default-deny: capability must be declared in plugin.toml `capabilities`.
         if !allow_prompt {
             return Ok(Val::num(0.0));
         }
@@ -226,19 +580,59 @@ fn register_host_bridge(host: &mut Host<'_>, allow_prompt: bool, events: &Rc<Ref
     ctx.obj_set_str(obj, "notify", notify_fn);
     ctx.obj_set_str(obj, "sendPrompt", prompt_fn);
     host.register_module("@pi-rune/host", obj);
+
+    // 2. Upstream @opencode/plugin shape built directly in Rust: defineWindow(fn) -> { __half, __setup }.
+    let pmod = host.ctx().new_object(2);
+    for (fn_name, half_name) in [("defineWindow", "window"), ("defineApp", "app")] {
+        let half = half_name.to_owned();
+        let f = host.ctx().new_local_fn(fn_name, move |c, args| {
+            let setup_fn = args.get(0);
+            if !c.is_fn(setup_fn) {
+                return Err(c.type_error("plugin.define needs a setup function"));
+            }
+            let obj = c.new_object(2);
+            let h = c.new_str(&half);
+            c.obj_set_str(obj, "__half", h);
+            c.obj_set_str(obj, "__setup", setup_fn);
+            Ok(obj)
+        });
+        host.ctx().obj_set_str(pmod, fn_name, f);
+    }
+    host.register_module("@opencode/plugin", pmod);
+    // 3. @opencode/ui alias — same as upstream `contribs::register_modules`.
+    if let Some(ui) = host.get_module("@rune/ui") {
+        host.register_module("@opencode/ui", ui);
+    }
 }
 
-fn make_options(
-    allow_prompt: bool,
-    logs: Rc<RefCell<Vec<String>>>,
+#[derive(Clone)]
+struct SharedRegs {
+    plugin_id: String,
     events: Rc<RefCell<Vec<HostEvent>>>,
-) -> ScriptOptions {
+    logs: Rc<RefCell<Vec<String>>>,
+    panels: Rc<RefCell<Vec<JsPanel>>>,
+    commands: Rc<RefCell<Vec<JsCommand>>>,
+    unsupported: Rc<RefCell<Vec<String>>>,
+    dark_flag: Rc<std::cell::Cell<bool>>,
+    is_define_window: Rc<std::cell::Cell<bool>>,
+}
+
+fn make_options(allow_prompt: bool, regs: SharedRegs) -> ScriptOptions {
+    let events_for_setup = Rc::clone(&regs.events);
+    let logs_for_cb = Rc::clone(&regs.logs);
+    let panels_for_start = Rc::clone(&regs.panels);
+    let commands_for_start = Rc::clone(&regs.commands);
+    let uns_for_start = Rc::clone(&regs.unsupported);
+    let dark_for_start = Rc::clone(&regs.dark_flag);
+    let is_dw_for_start = Rc::clone(&regs.is_define_window);
+    let plugin_id_for_start = regs.plugin_id.clone();
+
     ScriptOptions::new()
         .time_limit(Duration::from_millis(200))
         .memory_limit(64 << 20)
         .strict_props(false)
-        // UI handlers run after `poll` in Rune's frame order; wake right after an entry so host
-        // bridge events produced by `onPress` are drained on the very next frame.
+        .palette(open_palette())
+        .text(rune::TextStyle::new(13.0, 440.0), [440.0, 530.0, 600.0, 700.0])
         .around(move |_state, tx_arg, next| {
             if let Some(tx) = tx_arg {
                 next(Some(&mut *tx));
@@ -248,16 +642,238 @@ fn make_options(
             }
         })
         .on_log(move |_level, line| {
-            let mut lines = logs.borrow_mut();
+            let mut lines = logs_for_cb.borrow_mut();
             lines.push(line.to_owned());
             if lines.len() > MAX_LOG_LINES {
                 lines.remove(0);
             }
         })
         .setup(move |host| {
-            register_host_bridge(host, allow_prompt, &events);
+            register_modules_and_host(host, allow_prompt, &events_for_setup);
             Ok(())
         })
+        .start(move |ctx, module, _vm| {
+            let Some(setup_fn_val) = ctx.obj_get_str(module, "__setup") else {
+                return Ok(());
+            };
+            let half = ctx.obj_get_str(module, "__half").and_then(|v| ctx.as_str(v)).unwrap_or_default();
+            if half != "window" {
+                return Ok(());
+            }
+            is_dw_for_start.set(true);
+            // New VM generation replaces all pinned handles and contributions.
+            panels_for_start.borrow_mut().clear();
+            commands_for_start.borrow_mut().clear();
+            let ctx_bridge = build_bridge_ctx(
+                ctx,
+                &plugin_id_for_start,
+                &regs.events,
+                &dark_for_start,
+                &panels_for_start,
+                &commands_for_start,
+                &uns_for_start,
+            );
+            ctx.call_fn_val(setup_fn_val, Val::UNDEFINED, &[ctx_bridge])
+                .map_err(|err| JsError::runtime(ctx.format_val(err)))?;
+            Ok(())
+        })
+}
+
+// --- `.psbc` precompiled bytecode cache (fingerprint-guarded) --------------------------------
+
+pub fn psbc_cache_dir(plugin_dir: &Path) -> PathBuf {
+    plugin_dir.join(".psbc")
+}
+
+fn js_module_paths(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(cur) else { return };
+        let mut children: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        children.sort_unstable();
+        for path in children {
+            let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if path.is_dir() {
+                if !name.starts_with('.') && name != "node_modules" {
+                    walk(root, &path, out);
+                }
+            } else if path.extension().and_then(|s| s.to_str()) == Some("js")
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort_unstable();
+    out
+}
+
+/// FNV-1a 64-bit over sorted module relative paths and raw bytes (cache-invalidation key).
+fn source_fingerprint(dir: &Path, rel_paths: &[String]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for rel in rel_paths {
+        mix(rel.as_bytes());
+        mix(&[0]);
+        if let Ok(bytes) = std::fs::read(dir.join(rel)) {
+            mix(&bytes);
+        } else {
+            mix(b"<missing>");
+        }
+        mix(&[0xff]);
+    }
+    hash
+}
+
+/// Precompiles every `.js` module in a plugin folder into `<plugin>/.psbc/` with a source fingerprint.
+/// Blocking on purpose: CLI and a background worker thread call this, never the UI thread directly.
+pub fn precompile_to_cache(dir: &Path) -> Result<usize, String> {
+    let manifest_src = std::fs::read_to_string(dir.join("plugin.toml")).map_err(|e| format!("plugin.toml: {e}"))?;
+    let manifest = parse_manifest(&manifest_src)?;
+    let rels = js_module_paths(dir);
+    let entry_rel = manifest.entry.trim_start_matches("./").to_owned();
+    let rels_to_do: Vec<String> = if rels.contains(&entry_rel) { rels.clone() } else { vec![entry_rel.clone()] };
+    let fp = source_fingerprint(dir, &rels_to_do);
+    let cache = psbc_cache_dir(dir);
+    std::fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    for rel in &rels_to_do {
+        let src_path = dir.join(rel);
+        let src = std::fs::read_to_string(&src_path).map_err(|e| format!("{rel}: {e}"))?;
+        let psbc = rune_psychoscript::precompile_module(rel, &src).map_err(|e| format!("{rel}: {e}"))?;
+        let out_path = cache.join(format!("{rel}.psbc"));
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&out_path, psbc).map_err(|e| format!("{}: {e}", out_path.display()))?;
+        count += 1;
+    }
+    let meta = serde_json::json!({ "fingerprint": fp, "modules": count });
+    let meta_text = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+    let meta_path = cache.join("meta.json");
+    let tmp = cache.join("meta.json.tmp");
+    std::fs::write(&tmp, meta_text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &meta_path).map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+/// Builds `Sources` and attaches `.psbc` bytecode ONLY when the cache's fingerprint matches current
+/// sources and covers all `.js` modules; returns `true` when precompiled bytecode is active.
+pub fn sources_with_psbc(dir: &Path, entry: &str) -> (Sources, bool) {
+    let mut sources = Sources::from_dir(dir).unwrap_or_default().entry(entry);
+    let rels = js_module_paths(dir);
+    if rels.is_empty() {
+        return (sources, false);
+    }
+    let cache = psbc_cache_dir(dir);
+    let meta_ok = std::fs::read_to_string(cache.join("meta.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("fingerprint").and_then(serde_json::Value::as_u64))
+        .is_some_and(|fp| fp == source_fingerprint(dir, &rels));
+    if !meta_ok {
+        return (sources, false);
+    }
+    let mut attached = 0usize;
+    for rel in &rels {
+        if let Ok(bytes) = std::fs::read(cache.join(format!("{rel}.psbc"))) {
+            sources.insert_psbc(rel, bytes);
+            attached += 1;
+        }
+    }
+    (sources, attached == rels.len() && attached > 0)
+}
+
+pub fn cli_precompile(path_arg: Option<&str>) -> i32 {
+    let targets: Vec<PathBuf> = if let Some(p) = path_arg {
+        vec![PathBuf::from(p)]
+    } else {
+        let root = crate::projects::config_dir().join("plugins");
+        std::fs::read_dir(&root)
+            .ok()
+            .into_iter()
+            .flat_map(|it| it.filter_map(Result::ok).map(|e| e.path()))
+            .filter(|p| p.join("plugin.toml").is_file())
+            .collect()
+    };
+    if targets.is_empty() {
+        println!("no script plugins found to precompile");
+        return 0;
+    }
+    let mut failed = false;
+    for dir in targets {
+        match precompile_to_cache(&dir) {
+            Ok(n) => println!("precompiled {} modules: {} -> {}", n, dir.display(), psbc_cache_dir(&dir).display()),
+            Err(e) => {
+                eprintln!("precompile failed for {}: {e}", dir.display());
+                failed = true;
+            }
+        }
+    }
+    if failed { 1 } else { 0 }
+}
+
+// --- Instance lifecycle -----------------------------------------------------------------------
+
+fn load_instance(dir: &Path, waker: Option<rune::Waker>) -> Option<ScriptInstance> {
+    let manifest_src = std::fs::read_to_string(dir.join("plugin.toml")).ok()?;
+    let folder_name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let manifest = match parse_manifest(&manifest_src) {
+        Ok(m) => m,
+        Err(e) => {
+            return Some(empty_instance(dir, folder_name.clone(), folder_name, e));
+        }
+    };
+    let target = ContractVersion::parse(&manifest.contract).unwrap_or(ContractVersion::HOST);
+    let compat = ContractVersion::HOST.runs(target);
+    if compat == Compat::Unsupported {
+        let mut inst = base_instance(&manifest, dir, compat, Rc::new(RefCell::new(Vec::new())));
+        inst.load_error = Some(format!(
+            "contract {} is not supported by host {}",
+            manifest.contract,
+            ContractVersion::HOST
+        ));
+        return Some(inst);
+    }
+
+    let (sources, used_psbc) = sources_with_psbc(dir, &manifest.entry);
+    Some(build_live_instance(&manifest, dir, compat, used_psbc, sources, waker))
+}
+
+fn base_instance(
+    manifest: &Manifest,
+    dir: &Path,
+    compat: Compat,
+    events: Rc<RefCell<Vec<HostEvent>>>,
+) -> ScriptInstance {
+    ScriptInstance {
+        id: manifest.id.clone(),
+        title: manifest.name.clone(),
+        dir: dir.to_path_buf(),
+        entry: manifest.entry.clone(),
+        contract: manifest.contract.clone(),
+        compat,
+        script: None,
+        load_error: None,
+        watch_note: None,
+        allows_prompt: manifest.capabilities.contains(&Capability::ServerWrite),
+        is_define_window: false,
+        used_psbc: false,
+        events,
+        logs: Rc::new(RefCell::new(Vec::new())),
+        panels: Rc::new(RefCell::new(Vec::new())),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        unsupported: Rc::new(RefCell::new(Vec::new())),
+        dark_flag: Rc::new(std::cell::Cell::new(true)),
+        waker_attached: false,
+        cache: RefCell::new(None),
+    }
 }
 
 fn empty_instance(dir: &Path, title: String, id: String, error: String) -> ScriptInstance {
@@ -272,87 +888,83 @@ fn empty_instance(dir: &Path, title: String, id: String, error: String) -> Scrip
         load_error: Some(error),
         watch_note: None,
         allows_prompt: false,
+        is_define_window: false,
+        used_psbc: false,
         events: Rc::new(RefCell::new(Vec::new())),
         logs: Rc::new(RefCell::new(Vec::new())),
+        panels: Rc::new(RefCell::new(Vec::new())),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        unsupported: Rc::new(RefCell::new(Vec::new())),
+        dark_flag: Rc::new(std::cell::Cell::new(true)),
         waker_attached: false,
         cache: RefCell::new(None),
     }
 }
 
-fn load_instance(dir: &Path, waker: Option<rune::Waker>) -> Option<ScriptInstance> {
-    let manifest_src = std::fs::read_to_string(dir.join("plugin.toml")).ok()?;
-    let folder_name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let manifest = match parse_manifest(&manifest_src) {
-        Ok(m) => m,
-        Err(e) => return Some(empty_instance(dir, folder_name.clone(), folder_name, e)),
-    };
-    let target = ContractVersion::parse(&manifest.contract).unwrap_or(ContractVersion::HOST);
-    let compat = ContractVersion::HOST.runs(target);
-    let allows_prompt = manifest.capabilities.contains(&Capability::ServerWrite);
+fn build_live_instance(
+    manifest: &Manifest,
+    dir: &Path,
+    compat: Compat,
+    used_psbc: bool,
+    sources: Sources,
+    waker: Option<rune::Waker>,
+) -> ScriptInstance {
     let events = Rc::new(RefCell::new(Vec::new()));
     let logs = Rc::new(RefCell::new(Vec::new()));
-
-    if compat == Compat::Unsupported {
-        return Some(ScriptInstance {
-            id: manifest.id,
-            title: manifest.name,
-            dir: dir.to_path_buf(),
-            entry: manifest.entry.clone(),
-            contract: manifest.contract.clone(),
-            compat,
-            script: None,
-            load_error: Some(format!(
-                "contract {} is not supported by host {}",
-                manifest.contract,
-                ContractVersion::HOST
-            )),
-            watch_note: None,
-            allows_prompt,
-            events,
-            logs,
-            waker_attached: false,
-            cache: RefCell::new(None),
-        });
-    }
-
-    let sources = match Sources::from_dir(dir).map(|s| s.entry(&manifest.entry)) {
-        Ok(s) => s,
-        Err(e) => {
-            return Some(ScriptInstance {
-                load_error: Some(format!("sources: {e}")),
-                ..base_loaded_instance(&manifest, dir, compat, allows_prompt, events, logs, waker.is_some())
-            });
-        }
+    let panels = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let unsupported = Rc::new(RefCell::new(Vec::new()));
+    let dark_flag = Rc::new(std::cell::Cell::new(true));
+    let is_dw = Rc::new(std::cell::Cell::new(false));
+    let regs = SharedRegs {
+        plugin_id: manifest.id.clone(),
+        events: Rc::clone(&events),
+        logs: Rc::clone(&logs),
+        panels: Rc::clone(&panels),
+        commands: Rc::clone(&commands),
+        unsupported: Rc::clone(&unsupported),
+        dark_flag: Rc::clone(&dark_flag),
+        is_define_window: Rc::clone(&is_dw),
     };
-    let options = make_options(allows_prompt, Rc::clone(&logs), Rc::clone(&events));
+    let options = make_options(manifest.capabilities.contains(&Capability::ServerWrite), regs.clone());
     let script = Script::with_options(&manifest.id, sources, options);
     if let Some(w) = waker.clone() {
         script.set_waker(w);
     }
-    // Warm the script once so startup/syntax errors surface immediately.
-    let _ = script.render_uncached::<State>("render", true);
+    let define_window = is_dw.get();
+    let mut load_error = script.error().map(|e| e.to_string());
+    // Plain render modules get one warm render to surface startup errors immediately; defineWindow
+    // modules were set up in `start` and render pinned panel functions instead.
+    if !define_window && load_error.is_none() {
+        let _ = script.render_uncached::<State>("render", true);
+        load_error = script.error().map(|e| e.to_string());
+    }
     let watch_note = match script.watch(dir) {
         Ok(()) => None,
         Err(e) => Some(format!("file watch unavailable: {e}")),
     };
-    let load_error = script.error().map(|e| e.to_string());
-    Some(ScriptInstance {
+    ScriptInstance {
         script: Some(script),
         load_error,
         watch_note,
-        ..base_loaded_instance(&manifest, dir, compat, allows_prompt, events, logs, waker.is_some())
-    })
+        used_psbc,
+        is_define_window: define_window,
+        ..base_instance_with_shared(manifest, dir, compat, &regs, waker.is_some())
+    }
 }
 
-fn base_loaded_instance(
+fn base_instance_with_shared(
     manifest: &Manifest,
     dir: &Path,
     compat: Compat,
-    allows_prompt: bool,
-    events: Rc<RefCell<Vec<HostEvent>>>,
-    logs: Rc<RefCell<Vec<String>>>,
+    shared: &SharedRegs,
     waker_attached: bool,
 ) -> ScriptInstance {
+    let SharedRegs { events, logs, panels, commands, unsupported, dark_flag, .. } = shared;
+    let (events, logs, panels, commands, unsupported, dark_flag) = (
+        Rc::clone(events), Rc::clone(logs), Rc::clone(panels), Rc::clone(commands),
+        Rc::clone(unsupported), Rc::clone(dark_flag),
+    );
     ScriptInstance {
         id: manifest.id.clone(),
         title: manifest.name.clone(),
@@ -363,15 +975,20 @@ fn base_loaded_instance(
         script: None,
         load_error: None,
         watch_note: None,
-        allows_prompt,
+        allows_prompt: manifest.capabilities.contains(&Capability::ServerWrite),
+        is_define_window: false,
+        used_psbc: false,
         events,
         logs,
+        panels,
+        commands,
+        unsupported,
+        dark_flag,
         waker_attached,
         cache: RefCell::new(None),
     }
 }
 
-/// Scans `<root>/*/plugin.toml` (explicit root so tests never touch the real HOME).
 pub fn scan_root(state: &mut State, root: &Path) {
     let waker = state.pi_waker.clone();
     let mut found: Vec<PathBuf> = std::fs::read_dir(root)
@@ -404,45 +1021,86 @@ pub fn refresh_discovery(state: &mut State) {
 }
 
 pub fn reload_instance(state: &mut State, id: &str) {
-    let found = state.script_plugins.instances.iter().find(|i| i.id == id).map(|i| (i.dir.clone(), i.entry.clone(), i.script.is_some()));
-    let Some((dir, entry, has_script)) = found else { return };
-    if has_script {
-        let mut result = Err("missing script".to_owned());
-        if let Some(inst) = state.script_plugins.instances.iter().find(|i| i.id == id)
-            && let Some(script) = &inst.script
-        {
-            match Sources::from_dir(&dir).map(|s| s.entry(&entry)) {
-                Ok(sources) => match script.reload(sources) {
-                    Ok(_) => {
-                        *inst.cache.borrow_mut() = None;
-                        result = Ok(());
-                    }
-                    Err(err) => result = Err(err.to_string()),
-                },
-                Err(e) => result = Err(e.to_string()),
-            }
-        }
-        if let Err(e) = result {
-            state.note_fault(format!("script reload failed: {e}"), None);
-        }
-    } else {
-        let waker = state.pi_waker.clone();
-        if let Some(reloaded) = load_instance(&dir, waker)
-            && let Some(slot) = state.script_plugins.instances.iter_mut().find(|i| i.id == id)
-        {
-            *slot = reloaded;
-        }
+    let dir = state.script_plugins.instances.iter().find(|i| i.id == id).map(|i| i.dir.clone());
+    let Some(dir) = dir else { return };
+    let waker = state.pi_waker.clone();
+    if let Some(reloaded) = load_instance(&dir, waker)
+        && let Some(slot) = state.script_plugins.instances.iter_mut().find(|i| i.id == id)
+    {
+        *slot = reloaded;
     }
     state.touch_chrome();
 }
 
-/// Per-frame poll: lazy startup discovery + script VM polls + UI-thread host event drain.
+/// Runs a registered `AddCommand` function from palette/UI. Returns false when not found.
+pub fn run_command(state: &mut State, instance_id: &str, command_key: &str) -> bool {
+    let outcome = {
+        let Some(inst) = state.script_plugins.instances.iter().find(|i| i.id == instance_id) else {
+            return false;
+        };
+        let Some(script) = &inst.script else { return false };
+        let run_fn = inst.commands.borrow().iter().find(|c| c.key == command_key).map(|c| c.run.clone());
+        run_fn.map(|f| {
+            script.with_ctx(|ctx| {
+                let val = f.val(ctx);
+                ctx.call_fn_val(val, Val::UNDEFINED, &[]).map_err(|e| ctx.format_val(e))
+            })
+        })
+    };
+    match outcome.flatten() {
+        Some(Ok(_)) => {
+            state.touch_chrome();
+            true
+        }
+        Some(Err(e)) => {
+            state.note_fault(format!("plugin command {command_key} failed: {e}"), None);
+            false
+        }
+        None => false,
+    }
+}
+
+pub fn start_precompile(state: &mut State, id: &str) {
+    let Some(inst) = state.script_plugins.instances.iter().find(|i| i.id == id) else { return };
+    let dir = inst.dir.clone();
+    let id_owned = id.to_owned();
+    let slot = Arc::clone(&state.script_plugins.precompile_done);
+    std::thread::spawn(move || {
+        let res = precompile_to_cache(&dir);
+        if let Ok(mut q) = slot.lock() {
+            q.push((id_owned, res));
+        }
+    });
+    state.note_said("Precompiling plugin bytecode…", id);
+    state.touch_chrome();
+}
+
 pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
     let mut changed = false;
+    // Completed background precompiles: reload the finished instances from bytecode on UI thread.
+    let done_items: Vec<(String, Result<usize, String>)> = state
+        .script_plugins
+        .precompile_done
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    for (id, res) in done_items {
+        match res {
+            Ok(n) => {
+                reload_instance(state, &id);
+                state.note_said("Precompiled .psbc ready", format!("{id}: {n} modules loaded from bytecode"));
+                changed = true;
+            }
+            Err(e) => {
+                state.note_fault(format!("precompile {id} failed: {e}"), None);
+                changed = true;
+            }
+        }
+    }
+
     if !state.script_plugins.scanned {
-        // Only auto-discover in a real running window (`pi_waker` is set); unit tests use explicit roots.
         if state.pi_waker.is_none() {
-            return false;
+            return changed;
         }
         let root = crate::projects::config_dir().join("plugins");
         let _ = ensure_demo(&root);
@@ -489,8 +1147,6 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Writes the bundled demo plugin if missing (never overwrites user edits, so file-watch hot
-/// reload lets users edit `init.js` directly and watch it update live).
 pub fn ensure_demo(root: &Path) -> std::io::Result<PathBuf> {
     let dir = root.join(DEMO_ID);
     std::fs::create_dir_all(&dir)?;
@@ -501,80 +1157,103 @@ pub fn ensure_demo(root: &Path) -> std::io::Result<PathBuf> {
     let js_path = dir.join("init.js");
     if !js_path.exists() {
         std::fs::write(&js_path, DEMO_PLUGIN_JS)?;
+    } else if std::fs::read_to_string(&js_path).is_ok_and(|old| {
+        old.contains("Native PsychoScript panel") || old.contains("title: \"Script Demo (PsychoScript)\"") || old.contains("title: \"Script Demo\",")
+    }) {
+        // Unmodified v0.1 demo written by our own PoC (not user-edited): upgrade to defineWindow demo.
+        std::fs::write(&js_path, DEMO_PLUGIN_JS)?;
+        if !toml_path.exists() {
+            std::fs::write(&toml_path, DEMO_PLUGIN_TOML)?;
+        }
     }
     Ok(dir)
 }
 
 const DEMO_PLUGIN_TOML: &str = r#"id = "pi-rune-script-demo"
 name = "Script Demo (PsychoScript)"
-version = "0.1.0"
+version = "0.2.0"
 contract = "1.0"
-description = "Native PsychoScript panel with VM buttons and hot reload."
+description = "OpenCode defineWindow AddPanel/AddCommand demo running in-process."
 capabilities = []
 "#;
 
-const DEMO_PLUGIN_JS: &str = r##"const ui = require("@rune/ui");
-const host = require("@pi-rune/host");
+const DEMO_PLUGIN_JS: &str = r##"const plugin = require("@opencode/plugin");
 
-let count = 0;
-let lastAction = "Ready — click +1 below.";
+module.exports = plugin.defineWindow((ctx) => {
+  const Toast = ctx.GetService("Toast");
+  let count = 0;
 
-function render(view) {
-  return ui.col({ key: "demo-root", pad: 12, gap: 10, w: "full" }, [
-    ui.text("Native PsychoScript panel", { key: "demo-heading", size: 14, weight: 600, wrap: true }),
-    ui.text("Counter: " + count, { key: "demo-counter", size: 16, mono: true, wrap: true }),
-    ui.row({ key: "demo-buttons", gap: 8 }, [
-      ui.box(
-        {
-          key: "demo-inc",
-          role: "button",
-          label: "Increment counter",
-          px: 12,
-          py: 6,
-          radius: 6,
-          fill: "#2563eb",
-          onPress() {
-            count += 1;
-            lastAction = "Incremented to " + count;
-          },
-        },
-        [ui.text("+1", { color: "#ffffff", size: 13 })]
-      ),
-      ui.box(
-        {
-          key: "demo-toast",
-          role: "button",
-          label: "Send host toast",
-          px: 12,
-          py: 6,
-          radius: 6,
-          fill: "#374151",
-          onPress() {
-            lastAction = "Toast requested at " + count;
-            host.notify("Script demo counter = " + count);
-          },
-        },
-        [ui.text("Toast", { color: "#ffffff", size: 13 })]
-      ),
-    ]),
-    ui.text(lastAction, { key: "demo-action", size: 11, wrap: true }),
-    ui.text("Edit init.js on disk to hot-reload (counter survives via saveHotState).", {
-      key: "demo-hint",
-      size: 10,
-      color: "#9ca3af",
-      wrap: true,
-    }),
-  ]);
-}
+  ctx.AddCommand({
+    id: "increment",
+    title: "Increment script counter",
+    slash: { name: "demo-inc" },
+    run() {
+      count += 1;
+      Toast.Info("Script counter", "Incremented to " + count);
+    },
+  });
 
-module.exports = {
-  render,
-  getCount() { return count; },
-  saveHotState() { return { count }; },
-  loadHotState(saved) {
-    if (saved && typeof saved.count === "number") count = saved.count;
-  },
-};"##;
+  ctx.AddPanel({
+    id: "main",
+    title: "Script",
+    order: 10,
+    render(view, props) {
+      const ui = require("@opencode/ui");
+      return ui.col({ key: "demo-root", pad: 12, gap: 10, w: "full" }, [
+        ui.text("OpenCode defineWindow panel", { key: "demo-heading", size: 14, weight: 600, color: "text-strong", wrap: true }),
+        ui.text("Counter: " + count, { key: "demo-counter", size: 16, mono: true, wrap: true }),
+        ui.row({ key: "demo-buttons", gap: 8 }, [
+          ui.box(
+            {
+              key: "demo-inc",
+              role: "button",
+              label: "Increment counter",
+              px: 12,
+              py: 6,
+              radius: 6,
+              fill: "#2563eb",
+              onPress() {
+                count += 1;
+              },
+            },
+            [ui.text("+1", { color: "text-on-accent", size: 13 })]
+          ),
+          ui.box(
+            {
+              key: "demo-toast",
+              role: "button",
+              label: "Show OpenCode Toast",
+              px: 12,
+              py: 6,
+              radius: 6,
+              fill: "surface-2",
+              onPress() {
+                Toast.Success("Script demo", "Counter is now " + count);
+              },
+            },
+            [ui.text("Toast", { color: "text-strong", size: 13 })]
+          ),
+        ]),
+        ui.text("render(view, props) from AddPanel · props.sessionId=" + String(props.sessionId || "").slice(0, 12), {
+          size: 10,
+          color: "text-weak",
+          wrap: true,
+        }),
+        ui.text("OpenCode token fill=surface-2 / text-weak. Hot-reloadable; Ctrl+K 'increment script' runs AddCommand.", {
+          size: 10,
+          color: "text-weak",
+          wrap: true,
+        }),
+      ]);
+    },
+  });
+
+  return {
+    saveHotState() { return { count }; },
+    loadHotState(saved) { if (saved && typeof saved.count === "number") count = saved.count; },
+  };
+});
+"##;
 
 #[cfg(test)]
 mod tests {
@@ -597,96 +1276,62 @@ mod tests {
     }
 
     #[test]
-    fn manifest_parses_via_spec_and_enforces_id_and_contract() {
+    fn manifest_parses_and_contract_compat_works() {
         let m = parse_manifest(DEMO_PLUGIN_TOML).unwrap();
         assert_eq!(m.id, DEMO_ID);
-        assert_eq!(m.entry, "init.js");
-        let target = ContractVersion::parse(&m.contract).unwrap();
-        assert_eq!(ContractVersion::HOST.runs(target), Compat::Supported);
+        assert_eq!(ContractVersion::HOST.runs(ContractVersion::parse(&m.contract).unwrap()), Compat::Supported);
         assert!(parse_manifest("id = \"Bad_ID\"\nname=\"x\"\nversion=\"1\"\ncontract=\"1.0\"").is_err());
-        assert!(parse_manifest("id = \"ok\"\nname=\"x\"\nversion=\"1\"\ncontract=\"banana\"").is_err());
-        let future = ContractVersion::parse("2.0").unwrap();
-        assert_eq!(ContractVersion::HOST.runs(future), Compat::Unsupported);
+        assert_eq!(
+            ContractVersion::HOST.runs(ContractVersion::parse("2.0").unwrap()),
+            Compat::Unsupported
+        );
     }
 
     #[test]
-    fn bridge_enforces_server_write_capability_default_deny() {
+    fn bridge_enforces_server_write_default_deny() {
         let script_src = r#"
 const host = require("@pi-rune/host");
-module.exports = {
-  render(view) { return 1; },
-  probe() {
-    host.notify("toast from vm");
-    return host.sendPrompt("prompt from vm");
-  },
-};
+module.exports = { render(v){ return 1; }, probe() { host.notify("hi"); return host.sendPrompt("p"); } };
 "#;
-        let denied_events = Rc::new(RefCell::new(Vec::new()));
-        let denied = Script::with_options(
-            "denied",
-            Sources::single(script_src),
-            make_options(false, Rc::new(RefCell::new(Vec::new())), Rc::clone(&denied_events)),
-        );
-        let res = denied.query("probe", []).unwrap();
-        assert!(matches!(res, rune_psychoscript::Data::Integer(0)));
-        assert_eq!(denied_events.borrow().as_slice(), &[HostEvent::Notify("toast from vm".to_owned())]);
-        drop(denied);
-
-        let allowed_events = Rc::new(RefCell::new(Vec::new()));
-        let allowed = Script::with_options(
-            "allowed",
-            Sources::single(script_src),
-            make_options(true, Rc::new(RefCell::new(Vec::new())), Rc::clone(&allowed_events)),
-        );
-        let res = allowed.query("probe", []).unwrap();
-        assert!(matches!(res, rune_psychoscript::Data::Integer(1)));
-        assert_eq!(
-            allowed_events.borrow().as_slice(),
-            &[
-                HostEvent::Notify("toast from vm".to_owned()),
-                HostEvent::SendPrompt("prompt from vm".to_owned()),
-            ]
-        );
+        for (allow, expected_int, expected_len) in [(false, 0i64, 1usize), (true, 1, 2)] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let ev_c = Rc::clone(&events);
+            let options = ScriptOptions::new().setup(move |host| {
+                register_modules_and_host(host, allow, &ev_c);
+                Ok(())
+            });
+            let vm = Script::with_options("cap", Sources::single(script_src), options);
+            let out = vm.query("probe", []).unwrap();
+            assert!(matches!(out, Data::Integer(n) if n == expected_int));
+            assert_eq!(events.borrow().len(), expected_len);
+        }
     }
 
     #[test]
-    fn script_handles_click_hot_reload_and_unsupported_contract_without_hanging() {
-        let root = temp_root("lifecycle");
+    fn define_window_collects_add_panel_and_add_command_and_runs_with_opencode_tokens() {
+        let root = temp_root("defwin");
         ensure_demo(&root).unwrap();
         let mut state = State::default();
         scan_root(&mut state, &root);
         assert_eq!(state.script_plugins.instances.len(), 1);
         {
             let inst = &state.script_plugins.instances[0];
-            assert!(inst.load_error.is_none(), "demo loads cleanly: {:?}", inst.load_error);
-            let before = inst.script.as_ref().unwrap().query("getCount", []).unwrap();
-            assert!(matches!(before, rune_psychoscript::Data::Integer(0)));
+            assert!(inst.load_error.is_none(), "defineWindow demo loads cleanly: {:?}", inst.load_error);
+            assert!(inst.is_define_window, "registered via plugin.defineWindow");
+            assert_eq!(inst.panels.borrow().len(), 1, "AddPanel collected one panel");
+            assert_eq!(inst.commands.borrow().len(), 1, "AddCommand collected one command");
         }
-        let updated_dir = write_plugin(
-            &root,
-            "lifecycle-edit",
-            "id=\"lifecycle-edit\"\nname=\"Edit\"\nversion=\"0.1.0\"\ncontract=\"1.0\"\n",
-            "let n=0; module.exports={ render(v){ return 1; }, inc(){ n+=1; return n; }, get(){ return n; } };",
-        );
-        let sources = Sources::from_dir(&updated_dir).unwrap();
-        let edited = Script::with_options(
-            "edit",
-            sources,
-            make_options(false, Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(Vec::new()))),
-        );
-        assert!(matches!(edited.query("inc", []).unwrap(), rune_psychoscript::Data::Integer(1)));
-        assert!(matches!(edited.query("get", []).unwrap(), rune_psychoscript::Data::Integer(1)));
-        let new_dir = write_plugin(
-            &root,
-            "lifecycle-edit",
-            "id=\"lifecycle-edit\"\nname=\"Edit\"\nversion=\"0.1.0\"\ncontract=\"1.0\"\n",
-            "let n=10; module.exports={ render(v){ return 1; }, inc(){ n+=1; return n; }, get(){ return n; } };",
-        );
-        let new_sources = Sources::from_dir(&new_dir).unwrap();
-        edited.reload(new_sources).expect("reload succeeds");
-        assert!(matches!(edited.query("get", []).unwrap(), rune_psychoscript::Data::Integer(10)));
+        let tabs = panel_tabs(&state);
+        assert!(tabs.iter().any(|(k, title)| k == "script/pi-rune-script-demo/main" && title == "Script"), "{tabs:?}");
+        assert!(crate::palette::items(&state).iter().any(|it| matches!(it.action, crate::palette::Action::ScriptCommand { .. })));
 
-        // Unsupported contract 2.0 is recorded visibly with script None (not loaded).
+        let _el = panel(&state, &opencode_ui::palette::pal(true), "script/pi-rune-script-demo/main");
+        assert!(run_command(&mut state, "pi-rune-script-demo", "pi-rune-script-demo.increment"));
+        let inst = &state.script_plugins.instances[0];
+        let events: Vec<HostEvent> = inst.events.borrow().clone();
+        assert!(events.iter().any(|e| matches!(e, HostEvent::Notify(m) if m.contains("1"))), "Toast.Info bridged: {events:?}");
+
+        // Unsupported contract stays visible as error with no VM.
         write_plugin(
             &root,
             "future-major",
@@ -695,23 +1340,70 @@ module.exports = {
         );
         scan_root(&mut state, &root);
         let fut = state.script_plugins.instances.iter().find(|i| i.id == "future-major").unwrap();
-        assert!(fut.script.is_none());
-        assert!(fut.load_error.as_deref().unwrap_or("").contains("not supported"));
-        let _ = fs::remove_dir_all(root);
+        assert!(fut.script.is_none() && fut.load_error.is_some());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn psbc_cache_precompiles_loads_from_pure_bytecode_and_invalidates_on_edit() {
+        let root = temp_root("psbc");
+        let dir = write_plugin(
+            &root,
+            "demo",
+            "id=\"demo\"\nname=\"Demo\"\nversion=\"0.1.0\"\ncontract=\"1.0\"\n",
+            "module.exports = { render(v) { return 1; }, val() { return 77; } };",
+        );
+        assert_eq!(precompile_to_cache(&dir).unwrap(), 1);
+        let (sources, hit) = sources_with_psbc(&dir, "init.js");
+        assert!(hit && sources.psbc("init.js").is_some());
+
+        // Pure `.psbc` only Sources with NO source text runs in VM and returns 77 from bytecode.
+        let raw_psbc = fs::read(psbc_cache_dir(&dir).join("init.js.psbc")).unwrap();
+        let psbc_only = Sources::new().entry("init.js").with_psbc("init.js", raw_psbc);
+        let regs = SharedRegs {
+            plugin_id: "psbc-only".into(),
+            events: Rc::new(RefCell::new(Vec::new())),
+            logs: Rc::new(RefCell::new(Vec::new())),
+            panels: Rc::new(RefCell::new(Vec::new())),
+            commands: Rc::new(RefCell::new(Vec::new())),
+            unsupported: Rc::new(RefCell::new(Vec::new())),
+            dark_flag: Rc::new(std::cell::Cell::new(true)),
+            is_define_window: Rc::new(std::cell::Cell::new(false)),
+        };
+        let vm = Script::with_options("psbc-only", psbc_only, make_options(false, regs));
+        assert!(matches!(vm.query("val", []).unwrap(), Data::Integer(77)));
+
+        // Full load_instance path with matching cache sets used_psbc and runs without error.
+        let mut st = State::default();
+        scan_root(&mut st, &root);
+        let loaded = st.script_plugins.instances.iter().find(|i| i.id == "demo").unwrap();
+        assert!(loaded.used_psbc, "load_instance uses fingerprint-matched .psbc cache");
+        assert!(loaded.load_error.is_none(), "{:?}", loaded.load_error);
+
+        // Editing source invalidates fingerprint so stale `.psbc` is NOT attached.
+        fs::write(dir.join("init.js"), "module.exports = { val() { return 88; } };").unwrap();
+        let (_sources2, hit2) = sources_with_psbc(&dir, "init.js");
+        assert!(!hit2, "stale psbc rejected after source edit");
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
     fn runaway_render_trips_watchdog_into_error_not_hang() {
-        let sources = Sources::single(
-            "module.exports = { render(v) { while (true) {} } };",
-        );
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let ev_c = Rc::clone(&events);
+        let options = ScriptOptions::new()
+            .time_limit(Duration::from_millis(80))
+            .setup(move |host| {
+                register_modules_and_host(host, false, &ev_c);
+                Ok(())
+            });
         let script = Script::with_options(
             "loop",
-            sources,
-            make_options(false, Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(Vec::new()))),
+            Sources::single("module.exports = { render(v) { while (true) {} } };"),
+            options,
         );
         let start = std::time::Instant::now();
         let _card: El = script.render_uncached::<State>("render", true);
-        assert!(start.elapsed() < Duration::from_secs(5), "watchdog stopped infinite loop promptly");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

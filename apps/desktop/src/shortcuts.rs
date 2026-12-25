@@ -28,7 +28,8 @@ pub const ACTIONS: &[Action] = &[
         id: "palette",
         label: "Command palette",
         description: "Everything the client can do and every pi command.",
-        default: "ctrl+shift+p",
+        // Physical Ctrl+K on Linux/Windows, Cmd+K on macOS (binding_matches accepts both). Not Super+K.
+        default: "ctrl+k",
     },
     Action {
         id: "terminal",
@@ -187,6 +188,13 @@ pub fn matches(prefs: &Prefs, ev: &KeyEvent, id: &str) -> bool {
     binding_matches(ev, &binding(prefs, id))
 }
 
+/// Command palette chord: configured/default `ctrl+k` plus the historical `ctrl+shift+p` alias
+/// when the user has not set a custom binding (so muscle memory keeps working).
+pub fn palette_matches(prefs: &Prefs, ev: &KeyEvent) -> bool {
+    matches(prefs, ev, "palette")
+        || (!prefs.shortcuts.contains_key("palette") && binding_matches(ev, "ctrl+shift+p"))
+}
+
 /// Builds a canonical binding from a recorded press, or `None` for an unusable chord.
 pub fn from_event(ev: &KeyEvent) -> Option<String> {
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
@@ -318,8 +326,9 @@ mod tests {
         assert_eq!(display("ctrl+o"), "Ctrl+O");
         assert!(parse("p").is_none(), "needs a modifier");
         let prefs = Prefs::default();
-        assert!(matches(&prefs, &chord('P', true, true), "palette"));
-        assert!(!matches(&prefs, &chord('P', true, false), "palette"));
+        assert!(matches(&prefs, &chord('K', true, false), "palette"));
+        assert!(!matches(&prefs, &chord('K', true, true), "palette"));
+        assert!(palette_matches(&prefs, &chord('P', true, true)), "legacy ctrl+shift+p alias");
         assert!(matches(&prefs, &chord('O', true, false), "open_project"));
         assert!(matches(&prefs, &chord('T', true, true), "terminal"));
         assert!(matches(&prefs, &chord('G', true, true), "git_panel"));
@@ -343,12 +352,13 @@ mod tests {
     #[test]
     fn assigning_a_held_chord_swaps_the_two_actions() {
         let mut prefs = Prefs::default();
-        apply_binding(&mut prefs, "terminal", "ctrl+shift+p");
-        assert_eq!(binding(&prefs, "terminal"), "ctrl+shift+p");
+        apply_binding(&mut prefs, "terminal", "ctrl+k");
+        assert_eq!(binding(&prefs, "terminal"), "ctrl+k");
         assert_eq!(binding(&prefs, "palette"), "ctrl+shift+t");
-        // Restoring the default drops the override entry.
+        // Customized palette drops the legacy alias; restoring defaults cleans overrides.
+        apply_binding(&mut prefs, "palette", "ctrl+j");
+        assert!(!palette_matches(&prefs, &chord('P', true, true)));
         apply_binding(&mut prefs, "terminal", "ctrl+shift+t");
         assert_eq!(binding(&prefs, "terminal"), "ctrl+shift+t");
-        assert!(!prefs.shortcuts.contains_key("palette") || binding(&prefs, "palette") == "ctrl+shift+p");
     }
 }

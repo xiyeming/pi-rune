@@ -100,10 +100,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let side_open = state.git_panel.open && state.settings_page.is_none();
     // Panel widths: clamped every frame so the session column keeps MIN_SESSION_W, while the
     // handles drag the Live values without rebuilding the view.
-    let side_max = (win[0] - MIN_SESSION_W - 3.0 * SHELL_INSET - if aside { 240.0 } else { 0.0 })
-        .clamp(240.0, 520.0);
+    let left_reserve = if aside { state.prefs.sidebar_width.clamp(180.0, 420.0) } else { 0.0 };
+    let side_max = (win[0] - MIN_SESSION_W - 3.0 * SHELL_INSET - left_reserve)
+        .clamp(crate::settings::SIDE_PANEL_MIN_W, crate::settings::SIDE_PANEL_MAX_W);
     let side_w = if side_open {
-        state.prefs.side_panel_width.clamp(240.0, side_max)
+        state.prefs.side_panel_width.clamp(crate::settings::SIDE_PANEL_MIN_W, side_max)
     } else {
         0.0
     };
@@ -116,7 +117,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.side_panel_drag_start.is_none() {
         state
             .side_panel_w_live
-            .set(if side_open { side_w } else { state.prefs.side_panel_width.clamp(240.0, 520.0) });
+            .set(if side_open { side_w } else { state.prefs.side_panel_width.clamp(crate::settings::SIDE_PANEL_MIN_W, crate::settings::SIDE_PANEL_MAX_W) });
     }
     if state.sidebar_drag_start.is_none() {
         state.sidebar_w_live.set(sidebar_w);

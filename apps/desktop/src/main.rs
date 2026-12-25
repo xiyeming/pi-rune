@@ -28,6 +28,12 @@ fn main() {
         let headers = pi_client_desktop::mcp_bridge::headers_from_env();
         std::process::exit(pi_client_desktop::mcp_bridge::run(&url, headers));
     }
+    // Offline bytecode precompiler: `pi-client --precompile-script-plugins [plugin-dir]` compiles
+    // plugin `.js` modules to `.psbc` next to sources and exits without opening a window.
+    if raw_args.get(1).is_some_and(|arg| arg == "--precompile-script-plugins") {
+        let path = raw_args.get(2).and_then(|a| a.to_str());
+        std::process::exit(pi_client_desktop::script_plugins::cli_precompile(path));
+    }
     // Rune's own tooling flags decide it before they are forwarded: a snapshot run must not spawn
     // a `pi` child, or the picture depends on this machine's sessions and on a process starting.
     let tooling = std::env::args().skip(1).any(|arg| {

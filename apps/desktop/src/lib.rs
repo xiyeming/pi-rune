@@ -188,6 +188,7 @@ pub fn run(dir: Option<PathBuf>) {
         ("dialog-input", dialog_input),
         ("queue", queue_scene),
         ("script-plugin", script_plugin_scene),
+        ("script-plugin-todo", script_plugin_todo_scene),
         ("attachments", attachments_scene),
         ("add-menu", add_menu_scene),
         ("slash-menu", slash_menu_scene),
@@ -708,14 +709,22 @@ fn demo_scene(state: &mut State) {
 }
 
 /// A running turn with prompts queued behind it: the composer's strip.
+fn script_plugin_todo_scene(state: &mut State) {
+    script_plugin_scene(state);
+    // Built-in Todo tab selected while the script plugin tab strip stays visible (unselected).
+    state.git_panel.plugin_tab = None;
+    state.git_panel.tab = crate::git_panel::Tab::Todo;
+    state.touch_chrome();
+}
+
 fn script_plugin_scene(state: &mut State) {
     demo_scene(state);
     let dir = std::env::temp_dir().join(format!("pi-rune-scene-plugins-{}", std::process::id()));
     let _ = crate::script_plugins::ensure_demo(&dir);
     crate::script_plugins::scan_root(state, &dir);
     state.git_panel.open = true;
-    state.git_panel.plugin_tab = Some(crate::script_plugins::panel_key_for("pi-rune-script-demo"));
-    state.prefs.side_panel_width = 380.0;
+    state.git_panel.plugin_tab = crate::script_plugins::tab_key_for_instance(state, "pi-rune-script-demo");
+    state.prefs.side_panel_width = 343.0;
     state.prefs.sidebar_width = 220.0;
     state.prefs.panel_alpha = 1.0;
     state.prefs.background_media = None;

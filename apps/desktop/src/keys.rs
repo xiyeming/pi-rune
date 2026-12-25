@@ -51,6 +51,10 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // Palette chord runs early in capture so neither the terminal PTY nor the composer eats it.
+    if crate::palette::on_key_capture(state, ev, tx) {
+        return true;
+    }
     // Ctrl+Shift+T: the terminal panel. Works even with a request up: it is the client's, not the
     // conversation's.
     let is_c = match &ev.key {
@@ -193,7 +197,7 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if crate::plugins::shortcut_pressed(state, ev) {
         return true;
     }
-    crate::palette::on_key_capture(state, ev, tx)
+    false
 }
 
 /// Returns whether the key was consumed.
@@ -489,4 +493,28 @@ mod tests {
         assert!(on_key(&mut state, &key(Key::Escape), &mut tx));
         assert!(state.dialog.is_none(), "Escape cancels");
     }
+
+    #[test]
+    fn palette_ctrl_k_toggles_even_with_terminal_focused_and_supports_alias() {
+        let mut state = State::default();
+        state.terminal_open = true;
+        state.terminal_focused = true;
+        let ctrl_k = KeyEvent {
+            key: Key::Command('k'),
+            mods: rune::Mods { ctrl: true, ..rune::Mods::default() },
+        };
+        let mut tx = Tx::default();
+        assert!(on_capture(&mut state, &ctrl_k, &mut tx), "Ctrl+K captured before terminal");
+        assert!(state.palette.is_some(), "palette opened by Ctrl+K");
+        assert!(on_capture(&mut state, &ctrl_k, &mut tx), "second Ctrl+K captured");
+        assert!(state.palette.is_none(), "second Ctrl+K toggles palette closed");
+
+        let ctrl_shift_p = KeyEvent {
+            key: Key::Command('P'),
+            mods: rune::Mods { ctrl: true, shift: true, ..rune::Mods::default() },
+        };
+        assert!(on_capture(&mut state, &ctrl_shift_p, &mut tx));
+        assert!(state.palette.is_some(), "legacy Ctrl+Shift+P alias also opens palette");
+    }
 }
+

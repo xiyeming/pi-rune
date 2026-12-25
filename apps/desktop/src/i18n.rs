@@ -74,7 +74,12 @@ pub fn t_in(language: Language, english: &str) -> String {
 /// `t` for a `String` that is already built (a row title that interpolates a name): the lookup is
 /// on the template, the value is appended as given.
 pub fn tf(template: &'static str, value: &str) -> String {
-    format!("{} {value}", t(template))
+    let translated = t(template);
+    if translated.contains("{}") {
+        translated.replace("{}", value)
+    } else {
+        format!("{translated} {value}")
+    }
 }
 
 fn translate(language: Language, english: &str) -> Option<String> {
@@ -259,6 +264,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("MCP sign-in cancelled", "已取消 MCP 登录"),
     ("MCP sign-in succeeded", "MCP 登录成功"),
     ("MCP signed out", "已退出 MCP 登录"),
+    ("Plugin panel tab", "插件面板标签（点击切换到此面板）"),
     ("Script plugins (PsychoScript)", "脚本插件（PsychoScript）"),
     ("Load demo", "加载示例"),
     ("Open panel", "打开面板"),
@@ -267,6 +273,10 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("unsupported", "不兼容"),
     ("VM mem", "VM 内存"),
     ("No PsychoScript plugins found. Use Load demo to add one, or place plugin.toml in a folder under plugins.", "尚未发现 PsychoScript 插件。点击「加载示例」添加一个，或将 plugin.toml 放到 plugins 子目录。"),
+    ("Precompile .psbc bytecode cache in background", "后台预编译 .psbc 字节码缓存"),
+    ("Precompiling plugin bytecode…", "正在预编译插件字节码…"),
+    ("Precompiled .psbc ready", "插件字节码预编译完成"),
+    ("OpenCode defineWindow panel", "OpenCode defineWindow 面板"),
     ("Fork", "分叉"),
     ("Queue follow-up", "排队追问"),
     ("Enter steers now; queue a follow-up for after this turn:", "Enter 立即引导当前轮；也可将草稿排到本轮结束后："),
@@ -687,6 +697,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Main window tab", "主窗口标签页"),
     ("Type a command…", "输入命令…"),
     ("{} commands · client actions", "{} 条命令 · 客户端操作"),
+    ("{} commands", "{} 条命令"),
     ("New session", "新会话"),
     ("Start a fresh session in this workspace", "在当前工作区开始一个新会话"),
     ("Switch model…", "切换模型…"),
@@ -1406,4 +1417,14 @@ mod tests {
         assert_eq!(Language::parse("zh"), Some(Language::SimplifiedChinese));
         assert_eq!(Language::parse("fr"), None);
     }
+    #[test]
+    fn tf_replaces_brace_placeholder_when_present_and_appends_otherwise() {
+        set(Language::SimplifiedChinese);
+        assert_eq!(tf("{} commands", "56"), "56 条命令");
+        assert_eq!(tf("{} 条命令 · 客户端操作", "7"), "7 条命令 · 客户端操作");
+        let tail = tf("Matches", "4");
+        assert!(tail.ends_with('4') && !tail.contains("{}"), "{tail}");
+        set(Language::English);
+    }
+
 }

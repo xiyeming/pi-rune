@@ -46,6 +46,7 @@ pub enum Action {
     Terminal,
     Diagnostics,
     Plugin { plugin_id: String, action_id: String, panel: Option<String> },
+    ScriptCommand { instance_id: String, command_key: String },
 }
 
 /// One row: what it reads as, and what it does.
@@ -172,6 +173,22 @@ pub fn items(state: &State) -> Vec<Item> {
             },
         });
     }
+    // PsychoScript `ctx.AddCommand` contributions from loaded script plugins.
+    for inst in &state.script_plugins.instances {
+        let cmds = inst.commands.borrow();
+        for cmd in cmds.iter() {
+            let note = cmd.slash.as_ref().map_or_else(
+                || format!("{} · script plugin", inst.title),
+                |s| format!("/{s} · {}", inst.title),
+            );
+            out.push(Item::action(
+                &format!("{}: {}", inst.title, cmd.title),
+                &note,
+                Action::ScriptCommand { instance_id: inst.id.clone(), command_key: cmd.key.clone() },
+                format!("script {} {}", cmd.key, cmd.slash.clone().unwrap_or_default()),
+            ));
+        }
+    }
     out
 }
 
@@ -257,18 +274,15 @@ pub fn toggle(state: &mut State) {
     }
 }
 
-/// The window-wide half of the palette: ⌘K (Ctrl+K elsewhere) toggles it.
+/// Window-wide palette toggle on physical Ctrl/Cmd+K (plus uncustomized Ctrl+Shift+P alias).
 ///
-/// Capture phase, because a text field owns ⌘K-adjacent chords otherwise: the composer has focus
-/// almost all the time, and a shortcut that only works when nothing is focused is not a shortcut.
+/// Capture phase, before terminal and TextEdit handlers: composer focus owns many chords (Ctrl+K
+/// in editors is kill-to-end), so the shortcut must be consumed at capture.
 pub fn on_key_capture(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    // Ctrl+Shift+P. ⌘K and the system's own chord were taken by the desktop on the machine this
-    // ships to, and a shortcut the window never receives is not a shortcut.
-    if !crate::shortcuts::matches(&state.prefs, ev, "palette") {
+    if !crate::shortcuts::palette_matches(&state.prefs, ev) {
         return false;
     }
-    // A pi request owns the window while it is up: answering it comes first.
-    if state.dialog.is_some() {
+    if state.dialog.is_some() || state.trust_prompt.is_some() || state.confirm.is_some() {
         return false;
     }
     toggle(state);
@@ -347,6 +361,9 @@ pub fn run(state: &mut State, tx: &mut Tx) {
         Action::Home => crate::project_ui::ask_close(state),
         Action::AddProject => crate::project_ui::add_project(tx),
         Action::ImportSession => crate::host::import_sessions(tx),
+        Action::ScriptCommand { instance_id, command_key } => {
+            crate::script_plugins::run_command(state, instance_id, command_key);
+        }
         Action::Plugin { plugin_id, action_id, panel } => {
             crate::plugins::trigger_palette_parts(state, plugin_id, action_id, panel.as_deref());
         }
@@ -495,7 +512,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 .padding(12.0)
                 .gap(8.0)
                 .child(
-                    text(crate::i18n::tf("{} commands · client actions", &rows.len().to_string()))
+                    text(crate::i18n::tf("{} commands", &rows.len().to_string()))
                         .font(UI_SMALL)
                         .color(p.faint),
                 )
@@ -651,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_shift_p_toggles_but_never_over_a_pi_request() {
+    fn palette_shortcuts_toggle_but_never_over_a_pi_request() {
         let mut state = state_with("", &[]);
         let mut tx = Tx::default();
         state.palette = None;
@@ -667,12 +684,15 @@ mod tests {
         assert!(state.palette.is_some());
         assert!(on_key_capture(&mut state, &command_p, &mut tx), "and as Command");
         assert!(state.palette.is_none());
-        // Bare Ctrl+K no longer toggles: it belongs to the desktop.
+        // Physical Ctrl+K toggles by default; Super+K is never required.
         let ctrl_k = KeyEvent {
             key: Key::Command('k'),
             mods: rune::Mods { ctrl: true, ..rune::Mods::default() },
         };
-        assert!(!on_key_capture(&mut state, &ctrl_k, &mut tx));
+        assert!(on_key_capture(&mut state, &ctrl_k, &mut tx));
+        assert!(state.palette.is_some());
+        assert!(on_key_capture(&mut state, &ctrl_k, &mut tx));
+        assert!(state.palette.is_none());
 
         // With a request waiting, the chord stays out of the way.
         state.dialog = Some(crate::state::Dialog {
