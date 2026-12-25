@@ -456,6 +456,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::files::poll(state);
     changed |= crate::file_viewer::poll(state);
     changed |= crate::mcp_live::poll(state, tx);
+    changed |= crate::script_plugins::poll(state, tx);
     changed |= session_view::poll(state, seconds, tx);
     changed |= crate::project_search::poll(state, seconds);
     if crate::file_find::take_refocus(state) {

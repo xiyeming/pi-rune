@@ -1518,6 +1518,71 @@ pub fn view(state: &State, p: &Pal) -> El {
             page = page.child(section_head(state, p, "plugin-settings", "Plugin settings", setting_count, Vec::new()));
         }
     }
+    let script_count = state.script_plugins.instances.len();
+    let script_actions = vec![
+        ghost(p, "script-plugins-rescan", &t("Rescan"), |s, _tx| crate::script_plugins::refresh_discovery(s)),
+        ghost(p, "script-plugins-demo", &t("Load demo"), |s, _tx| {
+            let root = crate::projects::config_dir().join("plugins");
+            let _ = crate::script_plugins::ensure_demo(&root);
+            crate::script_plugins::scan_root(s, &root);
+        }),
+    ];
+    let script_rows: Vec<El> = if state.script_plugins.instances.is_empty() {
+        vec![empty_row(p, t("No PsychoScript plugins found. Use Load demo to add one, or place plugin.toml in a folder under plugins."))]
+    } else {
+        state.script_plugins.instances.iter().enumerate().map(|(index, inst)| {
+            let id = inst.id.clone();
+            let id_open = id.clone();
+            let compat_label = match inst.compat {
+                opencode_plugin_spec::Compat::Supported => t("supported"),
+                opencode_plugin_spec::Compat::NewerMinor => t("newer minor"),
+                opencode_plugin_spec::Compat::Unsupported => t("unsupported"),
+            };
+            let status_line = if let Some(err) = inst.error_message() {
+                err
+            } else {
+                format!("contract {} · {} · {} {} KiB", inst.contract, compat_label, inst.memory_kb(), t("VM mem"))
+            };
+            let logs_tip = inst.logs.borrow().iter().rev().take(5).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            let sub = col().w_full().child(text(status_line).font(CODE).color(if inst.error_message().is_some() { p.danger } else { p.muted }).wrap());
+            let sub = if logs_tip.is_empty() { sub } else { sub.help(logs_tip) };
+            let open_btn = {
+                let kit = opencode_ui::palette::kit(p);
+                opencode_ui::widgets::button(t("Open panel"), rune_kit::ButtonVariant::Ghost)
+                    .on_press(move |s: &mut State| {
+                        s.git_panel.open = true;
+                        s.git_panel.plugin_tab = Some(crate::script_plugins::panel_key_for(&id_open));
+                        s.touch_chrome();
+                    })
+                    .build(&kit)
+                    .key(format!("script-open-{index}"))
+            };
+            let reload_btn = {
+                let kit = opencode_ui::palette::kit(p);
+                opencode_ui::widgets::button(t("Reload"), rune_kit::ButtonVariant::Ghost)
+                    .on_press(move |s: &mut State| crate::script_plugins::reload_instance(s, &id))
+                    .build(&kit)
+                    .key(format!("script-row-reload-{index}"))
+            };
+            row()
+                .key(format!("script-plugin-row-{index}"))
+                .w_full()
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(text(inst.title.clone()).font(LABEL).color(p.text).shrink().min_w(0.0).w(160.0).truncate())
+                .child(sub.grow(1.0).min_w(0.0))
+                .child(open_btn)
+                .child(reload_btn)
+        }).collect()
+    };
+    if !state.ext.collapsed.contains("script-plugins") {
+        page = page
+            .child(section_head(state, p, "script-plugins", "Script plugins (PsychoScript)", script_count, script_actions))
+            .child(section_card(p, state, "script-plugins", script_rows));
+    } else {
+        page = page.child(section_head(state, p, "script-plugins", "Script plugins (PsychoScript)", script_count, script_actions));
+    }
     page
 }
 

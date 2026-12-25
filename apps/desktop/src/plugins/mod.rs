@@ -511,6 +511,7 @@ pub fn panel_tabs(state: &State) -> Vec<(String, String)> {
             tabs.push((panel_key(&entry.id, &panel.id), panel.title.clone()));
         }
     }
+    tabs.extend(crate::script_plugins::panel_tabs(state));
     tabs
 }
 
@@ -982,6 +983,9 @@ pub fn file_view_key(state: &State, rel: &str) -> Option<String> {
 }
 
 pub fn panel(state: &State, p: &Pal, key: &str) -> El {
+    if crate::script_plugins::handles_panel_key(key) {
+        return crate::script_plugins::panel(state, p, key);
+    }
     let plugin_id = key.split_once('/').map(|(plugin, _)| plugin).unwrap_or("");
     let status = status_of(state, plugin_id);
     let error = state.plugins.runtime_errors.get(plugin_id).cloned().or_else(|| match &status {

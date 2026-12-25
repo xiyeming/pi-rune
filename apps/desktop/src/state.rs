@@ -286,6 +286,7 @@ pub struct State {
     /// In-memory per-project `--approve`/`--no-approve` override for this app run (never persisted).
     pub trust_overrides: std::collections::BTreeMap<String, bool>,
     pub mcp_live: crate::mcp_live::LiveState,
+    pub script_plugins: crate::script_plugins::ScriptPlugins,
     /// Pending inline user-bubble fork request: `(user message ordinal, expected text)`.
     pub inline_fork: Option<(usize, String)>,
     /// OS Reduce Motion mirror written from `Cx::is_reduced_motion()` during `view`.
@@ -485,6 +486,7 @@ impl Default for State {
             trust_prompt: None,
             trust_overrides: std::collections::BTreeMap::new(),
             mcp_live: crate::mcp_live::LiveState::default(),
+            script_plugins: crate::script_plugins::ScriptPlugins::default(),
             inline_fork: None,
             reduced_motion: std::cell::Cell::new(false),
             trust_prompt_seen: std::collections::BTreeSet::new(),

@@ -4485,3 +4485,73 @@ fn extensions_page_renders_live_status_chip_and_oauth_banner_inside_cards() {
     assert!(rt.presented("ext-mcp-live-refresh").is_some(), "manual refresh button present");
     std::fs::remove_dir_all(dir).ok();
 }
+
+
+#[test]
+fn psychoscript_right_panel_renders_and_vm_button_click_updates_js_state() {
+    let dir = std::env::temp_dir().join(format!("pi-rune-e2e-script-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    pi_client_desktop::script_plugins::ensure_demo(&dir).unwrap();
+
+    let mut state = State::default();
+    pi_client_desktop::script_plugins::scan_root(&mut state, &dir);
+    assert_eq!(state.script_plugins.instances.len(), 1, "demo discovered");
+    state.script_plugins.scanned = true;
+    state.git_panel.open = true;
+    state.git_panel.plugin_tab = Some(pi_client_desktop::script_plugins::panel_key_for("pi-rune-script-demo"));
+    state.prefs.side_panel_width = 380.0;
+
+    let mut rt = runtime(state);
+    rt.frame(0.05);
+    let shown0 = texts(&rt);
+    assert!(shown0.contains("Native PsychoScript panel"), "script panel text rendered:\n{shown0}");
+    assert!(shown0.contains("Counter: 0"), "initial counter visible:\n{shown0}");
+
+    // Find the VM-owned button's actual mounted key (surface may namespace keys).
+    let inc_key = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.as_deref())
+        .find(|k| k.ends_with("demo-inc") || k.contains("demo-inc"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let keys: Vec<_> = rt.elements().iter().filter_map(|e| e.key.clone()).collect();
+            panic!("demo-inc button key not found; keys={keys:?}")
+        });
+    rt.click(&inc_key);
+    for t in [0.06, 0.12, 0.18] {
+        rt.update(|s, tx| { pi_client_desktop::pi::poll(s, t, tx); });
+        rt.frame(t);
+    }
+    let shown1 = texts(&rt);
+    assert!(shown1.contains("Counter: 1"), "VM onPress handler ran and re-rendered counter:\n{shown1}");
+    let count_after = rt.state.script_plugins.instances[0]
+        .script
+        .as_ref()
+        .unwrap()
+        .query("getCount", [])
+        .unwrap();
+    assert!(matches!(count_after, rune_psychoscript::Data::Integer(1)), "VM state is 1: {count_after:?}");
+
+    // Click the Toast button -> VM pushes host event -> poll drains into a pi-rune toast.
+    let toast_key = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.as_deref())
+        .find(|k| k.ends_with("demo-toast") || k.contains("demo-toast"))
+        .map(str::to_owned)
+        .expect("demo-toast button present");
+    rt.click(&toast_key);
+    for t in [0.2, 0.25, 0.3] {
+        rt.update(|s, tx| { pi_client_desktop::pi::poll(s, t, tx); });
+        rt.frame(t);
+    }
+    assert!(
+        rt.state.toasts.current().is_some(),
+        "host.notify bridge produced a pi-rune toast; events={:?} faults={:?} shown={}",
+        rt.state.script_plugins.instances[0].events.borrow(),
+        rt.state.faults.iter().map(|f| &f.message).collect::<Vec<_>>(),
+        texts(&rt)
+    );
+    std::fs::remove_dir_all(dir).ok();
+}

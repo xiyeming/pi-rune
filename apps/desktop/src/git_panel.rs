@@ -921,16 +921,19 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 ),
         );
     }
+    // Plugin tabs get their own second-row strip so 6+ plugin titles never squeeze or clip the
+    // five built-in tabs; horizontal scrolling applies only inside this strip.
+    let mut plugin_tabs_row = row().key("plugin-tabs-strip").gap(4.0).padding(2.0);
     for (key, title) in &plugin_tabs {
         let active = active_plugin.as_deref() == Some(key.as_str());
         let key_for_press = key.clone();
-        tabs = tabs.child(
+        plugin_tabs_row = plugin_tabs_row.child(
             row()
                 .key(format!("git-plugin-tab-{}", key.replace(['/', '.'], "-")))
                 .role("button")
                 .label(title.clone())
-                .h(24.0)
-                .px(6.0)
+                .h(22.0)
+                .px(7.0)
                 .center_y()
                 .radius(5.0)
                 .shrink()
@@ -950,6 +953,21 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 ),
         );
     }
+    let plugin_tabs_bar = col()
+        .key("plugin-tabs-bar")
+        .w_full()
+        .h(28.0)
+        .pl(8.0)
+        .pr(8.0)
+        .center_y()
+        .child(
+            col()
+                .key("plugin-tabs-scroll")
+                .w_full()
+                .h(24.0)
+                .scroll_xy()
+                .child(plugin_tabs_row),
+        );
 
     let mut list = col().key("git-list").w_full().gap(1.0).padding(8.0);
     if gp.tab == Tab::Todo {
@@ -1269,6 +1287,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 }))
 
         )
+        .children((!plugin_tabs.is_empty()).then_some(plugin_tabs_bar))
         .children((!has_plugin && !matches!(gp.tab, Tab::Run | Tab::Todo | Tab::Search)).then(|| {
             row()
                 .key("git-branch-bar")
