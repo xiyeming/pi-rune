@@ -290,6 +290,123 @@ pub fn switch_project(state: &mut State, dir: &std::path::Path) {
     state.note_said("Switched project", name);
 }
 
+fn char_truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    s.chars().take(max).collect::<String>() + "…"
+}
+
+/// Builds a deterministic, self-contained handoff prompt from the current transcript so a
+/// fresh linked session can continue immediately without paying for a summary model turn.
+pub fn build_handoff_prompt(state: &State, focus: Option<&str>) -> String {
+    use opencode_kit::model::{Message, Part};
+    let mut user_msgs: Vec<String> = Vec::new();
+    let mut flow: Vec<String> = Vec::new();
+    let mut tools: Vec<String> = Vec::new();
+    for m in &state.transcript.messages {
+        match m {
+            Message::User { text, .. } => {
+                let t = text.to_string().trim().to_owned();
+                if !t.is_empty() {
+                    user_msgs.push(char_truncate(&t, 1600));
+                    flow.push(format!("User: {}", char_truncate(&t, 1400)));
+                }
+            }
+            Message::Assistant(a) => {
+                let mut texts = Vec::new();
+                for p in a.parts.iter() {
+                    match p {
+                        Part::Text { text } => {
+                            let t = text.to_string().trim().to_owned();
+                            if !t.is_empty() {
+                                texts.push(t);
+                            }
+                        }
+                        Part::Tool(tp) => {
+                            let name = tp.name.to_string();
+                            if !tools.contains(&name) {
+                                tools.push(name);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !texts.is_empty() {
+                    let joined = texts.join("\n");
+                    flow.push(format!("Assistant: {}", char_truncate(&joined, 1600)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::from("# Handoff from previous session\n\n");
+    if let Some(f) = focus.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("## Handoff focus (from user)\n{f}\n\n"));
+    }
+    if let Some(cwd) = &state.cwd {
+        out.push_str(&format!("Working directory: `{cwd}`\n\n"));
+    }
+    if let Some(summary) = state.transcript.messages.iter().rev().find_map(|m| match m {
+        Message::Compaction(c) if !c.summary.trim().is_empty() => Some(c.summary.trim()),
+        _ => None,
+    }) {
+        out.push_str(&format!("## Latest compaction summary\n{}\n\n", char_truncate(summary, 6000)));
+    }
+    if !user_msgs.is_empty() {
+        let recent: Vec<String> = user_msgs.iter().rev().take(8).rev().cloned().collect();
+        out.push_str(&format!(
+            "## Recent user requests (verbatim, chronological)\n{}\n\n",
+            recent.iter().map(|u| format!("- {u}")).collect::<Vec<_>>().join("\n")
+        ));
+    }
+    let recent_flow: Vec<&String> = flow.iter().rev().take(14).rev().collect();
+    if !recent_flow.is_empty() {
+        out.push_str(&format!("## Recent conversation tail\n{}\n\n", recent_flow.into_iter().cloned().collect::<Vec<_>>().join("\n\n")));
+    }
+    if !tools.is_empty() {
+        out.push_str(&format!("Tools used earlier in this project: {}\n\n", tools.join(", ")));
+    }
+    out.push_str(
+        "## How to continue\n- This session was handed off from an earlier linked session. Read current files on disk before editing; verify state rather than assuming.\n- Use `history_search` / `history_read` with `session=\"current\"` to recall exact wording from this session, or `session=\"parent\"` to inspect the immediate parent session (the one handed off from).\n- Briefly acknowledge what you are continuing and proceed with the work.\n",
+    );
+    out
+}
+
+/// Starts a linked replacement session via RPC `new_session` (`parentSession` linkage); once pi
+/// answers, `apply.rs` seeds it with the handoff prompt stored here.
+pub fn handoff_session(state: &mut State, focus: Option<String>) -> bool {
+    if state.streaming {
+        state.note_said("Handoff", "Wait for the current run to finish first");
+        state.touch_chrome();
+        return false;
+    }
+    if state.transcript.messages.is_empty() {
+        state.note_said("Handoff", "Nothing in the current conversation to hand off yet");
+        state.touch_chrome();
+        return false;
+    }
+    if !ensure_started(state) {
+        return false;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let tag = format!("handoff-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let kickoff = build_handoff_prompt(state, focus.as_deref());
+    let parent = state.identity.session_file.clone();
+    let sent = state
+        .supervisor
+        .as_mut()
+        .and_then(|sup| sup.send(&tag, &Command::NewSession { parent_session: parent }))
+        .is_some();
+    if sent {
+        state.pending_handoff_kickoff = Some(kickoff);
+    } else {
+        state.note_fault("handoff: pi is not running", None);
+    }
+    state.touch_chrome();
+    sent
+}
+
 /// Creates a new lazy session in the active project: no pi child starts until the first prompt.
 pub fn new_session(state: &mut State) {
     let Some(project) = crate::runtime::active_project(state)
@@ -1132,6 +1249,14 @@ pub fn submit(state: &mut State) {
     let Some((tag, command)) = command_for(state) else {
         return;
     };
+    if tag == "handoff" {
+        let raw = state.composer.text.trim();
+        let focus = raw.strip_prefix("/handoff").map(str::trim).unwrap_or("").to_owned();
+        state.composer = rune::TextEdit::default();
+        state.clear_attachments();
+        handoff_session(state, (!focus.is_empty()).then_some(focus));
+        return;
+    }
     if tag == "reload" {
         if state.streaming {
             state.note_fault("Wait for the current run to finish before reloading.", None);
@@ -1292,6 +1417,18 @@ pub fn command_for(state: &State) -> Option<(&'static str, Command)> {
                 Command::Bash { command: command.to_owned(), exclude_from_context: None },
             )
         });
+    }
+    if let Some(rest) = raw.strip_prefix("/handoff")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return Some((
+            "handoff",
+            Command::Prompt {
+                message: raw.to_owned(),
+                images: None,
+                streaming_behavior: None,
+            },
+        ));
     }
     // pi's built-in `/reload` is interactive-only and is not executable as a prompt in RPC
     // mode, so the client maps it to the bundled `/pi-rune-reload` extension command, which
@@ -1979,6 +2116,34 @@ pub fn escape(state: &mut State) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn handoff_slash_command_maps_with_optional_focus() {
+        let mut state = State::default();
+        state.composer = rune::TextEdit::new("/handoff 接下来专注修 M3");
+        let (tag, _) = command_for(&state).expect("handoff mapped");
+        assert_eq!(tag, "handoff");
+        state.composer = rune::TextEdit::new("/handoffx");
+        let (tag, _) = command_for(&state).expect("non-exact word is a normal prompt");
+        assert_ne!(tag, "handoff");
+    }
+
+    #[test]
+    fn handoff_prompt_keeps_user_words_focus_and_summary() {
+        let mut state = State::default();
+        crate::apply::history(
+            &mut state,
+            &[
+                serde_json::json!({"role":"user","content":"请保留原始开关 KEEP-77","timestamp":1}),
+                serde_json::json!({"role":"assistant","content":[{"type":"text","text":"已把开关放在 settings.rs"}],"timestamp":2}),
+            ],
+        );
+        let prompt = build_handoff_prompt(&state, Some("下一步先写测试"));
+        assert!(prompt.contains("请保留原始开关 KEEP-77"), "{prompt}");
+        assert!(prompt.contains("settings.rs"), "{prompt}");
+        assert!(prompt.contains("下一步先写测试"), "{prompt}");
+        assert!(prompt.contains("session=\"parent\""), "{prompt}");
+    }
+
     use super::*;
 
     #[test]

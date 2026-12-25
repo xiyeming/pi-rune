@@ -215,6 +215,7 @@ pub struct State {
     pub image_rows_epoch: u64,
     pub pick_project_for_prompt: bool,
     pub pending_prompt_drafts: std::collections::HashMap<String, PromptDraftBackup>,
+    pub pending_handoff_kickoff: Option<String>,
     pub dialog: Option<Dialog>,
     /// Whether a structured permission card's raw JSON disclosure is open.
     pub permission_raw_open: bool,
@@ -478,6 +479,7 @@ impl Default for State {
             image_rows_epoch: 1,
             pick_project_for_prompt: false,
             pending_prompt_drafts: std::collections::HashMap::new(),
+            pending_handoff_kickoff: None,
             dialog: None,
             permission_raw_open: false,
             pending_dialogs: std::collections::VecDeque::new(),

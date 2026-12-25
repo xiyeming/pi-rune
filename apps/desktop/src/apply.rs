@@ -35,6 +35,9 @@ fn apply_response(state: &mut State, response: Response) -> bool {
         .map(|(tag, _)| tag.to_owned());
 
     if !response.success {
+        if response.id.as_deref().and_then(|id| id.split_once('-')).map(|(t, _)| t) == Some("handoff") {
+            state.pending_handoff_kickoff = None;
+        }
         let what = response.error.as_deref().unwrap_or("failed");
         if response.command == "compact" {
             // Let the auto-compaction watcher retry on a later turn instead of latching forever.
@@ -82,6 +85,30 @@ fn apply_response(state: &mut State, response: Response) -> bool {
         // `export_html` answers with the path it wrote. The client has no toast surface of its
         // own, so the notice rides the fault strip — it is one line, above the composer, and it
         // clears itself.
+        Some("handoff") => {
+            // New linked session exists; handoff kickoff prompt starts the fresh turn with the
+            // previous session's handoff packet (parentSession linkage + exact recovery tools).
+            let kickoff = state.pending_handoff_kickoff.take();
+            crate::pi::reset_session(state);
+            state.history_pending = true;
+            state.sessions_dirty = true;
+            if let Some(supervisor) = state.supervisor.as_mut() {
+                supervisor.send("state", &pi_protocol::Command::GetState);
+                supervisor.send("messages", &pi_protocol::Command::GetMessages);
+                if let Some(text) = kickoff {
+                    supervisor.send(
+                        "prompt_action",
+                        &pi_protocol::Command::Prompt {
+                            message: text,
+                            images: None,
+                            streaming_behavior: None,
+                        },
+                    );
+                }
+            }
+            state.note_said("Handoff", "Started a linked session with handoff context");
+            true
+        }
         Some("fork_msg") => crate::session_tree::apply_fork_messages(state, &response),
         Some("get_tree" | "fork" | "clone") => crate::session_tree::apply_response(state, &response),
         Some("export") => {
@@ -1264,6 +1291,21 @@ pub fn select_answer(request: &UiRequest, at: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn handoff_response_resets_transcript_and_consumes_kickoff() {
+        let mut state = State::default();
+        crate::apply::history(&mut state, &[json!({"role":"user","content":"old session words"})]);
+        state.pending_handoff_kickoff = Some("kickoff text".into());
+        let response = json!({
+            "type": "response", "id": "handoff-1", "command": "new_session",
+            "success": true, "data": {"cancelled": false}
+        });
+        assert!(apply(&mut state, Record::Response(serde_json::from_value(response).unwrap())));
+        assert!(state.transcript.messages.is_empty());
+        assert!(state.pending_handoff_kickoff.is_none());
+        assert!(state.history_pending);
+    }
+
     use super::*;
     use pi_protocol::event::Event;
     use serde_json::json;

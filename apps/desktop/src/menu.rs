@@ -163,6 +163,7 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
             let mut out: Vec<Item> = Vec::new();
             for (name, note) in [
                 ("compact", crate::i18n::t("Compact the current context")),
+                ("handoff", "Handoff 交接上下文到新会话".into()),
                 ("reload", crate::i18n::t("Reload pi resources")),
             ] {
                 let builtin_matches = needle.is_empty()

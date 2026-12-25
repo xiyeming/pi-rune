@@ -142,6 +142,12 @@ pub fn items(state: &State) -> Vec<Item> {
             action: Action::Command("compact".into()),
         });
     }
+    out.push(Item {
+        title: "/handoff".into(),
+        note: "Handoff 交接上下文到新会话".into(),
+        keywords: "handoff handover context new session 交接 上下文".into(),
+        action: Action::Command("handoff".into()),
+    });
     if !state.commands.iter().any(|command| command.name == "reload") {
         out.push(Item {
             title: "/reload".into(),
