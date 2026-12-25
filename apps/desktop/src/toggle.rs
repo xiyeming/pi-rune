@@ -398,6 +398,7 @@ pub fn reload_pi(state: &mut crate::state::State) {
             },
         );
         state.reload_refresh_at = Some(std::time::Instant::now());
+        state.mcp_live.dirty = true;
     }
     state.touch_chrome();
 }

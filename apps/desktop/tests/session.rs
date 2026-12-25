@@ -4429,3 +4429,59 @@ fn queue_strip_shows_mode_chips_and_composer_shows_follow_up_only_while_running(
     assert!(rt.presented("composer-follow-up").is_none(), "hidden when idle");
     assert!(rt.presented("queue-mode-steer").is_some(), "queue mode still available");
 }
+
+
+#[test]
+fn extensions_page_renders_live_status_chip_and_oauth_banner_inside_cards() {
+    let dir = std::env::temp_dir().join(format!("pi-rune-ext-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".pi")).unwrap();
+    std::fs::write(dir.join(".pi/mcp.json"), r#"{"mcpServers":{"zz-live-test":{"command":"/bin/true"}}}"#).unwrap();
+
+    let mut state = State::default();
+    state.cwd = Some(dir.to_string_lossy().into_owned());
+    state.settings_page = Some(pi_client_desktop::settings::Page::Extensions);
+    state.mcp_live.last_run = Some(std::time::Instant::now());
+    state.mcp_live.dirty = false;
+    state.mcp_live.statuses.insert(
+        "zz-live-test".into(),
+        pi_client_desktop::mcp_live::LiveServer {
+            name: "zz-live-test".into(),
+            scope: "project".into(),
+            enabled: true,
+            exposure: Some("codemode".into()),
+            state: "connected".into(),
+            error: None,
+            tools: (0..38).map(|i| format!("tool_{i}")).collect(),
+            resources: true,
+        },
+    );
+    // Live OAuth banner with a harmless already-exited child (Drop cleans it safely).
+    let child = std::process::Command::new("/bin/true")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    state.mcp_live.job = Some(pi_client_desktop::mcp_live::OAuthJob {
+        server: "zz-live-test".into(),
+        kind: pi_client_desktop::mcp_live::OAuthKind::Login,
+        child,
+        started: std::time::Instant::now(),
+        timeout: std::time::Duration::from_secs(60),
+        stderr_tail: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+    });
+
+    let mut rt = runtime(state);
+    // Two frames: first reads settings-page layout, second settles positions.
+    rt.frame(0.2);
+    let els = rt.elements();
+    let live_chip = els
+        .iter()
+        .find(|e| e.key.as_deref().is_some_and(|k| k.starts_with("ext-mcp-live-")))
+        .expect("live status chip rendered");
+    let (chip_rect, _) = rt.presented(live_chip.key.as_deref().unwrap()).expect("chip laid out");
+    assert!(chip_rect[2] > 0.0 && chip_rect[0] + chip_rect[2] <= 901.0, "chip inside window: {chip_rect:?}");
+    let (cancel, _) = rt.presented("mcp-oauth-cancel").expect("OAuth cancel button laid out");
+    assert!(cancel[0] >= 0.0 && cancel[0] + cancel[2] <= 901.0, "cancel button inside window width: {cancel:?}");
+    assert!(rt.presented("ext-mcp-live-refresh").is_some(), "manual refresh button present");
+    std::fs::remove_dir_all(dir).ok();
+}

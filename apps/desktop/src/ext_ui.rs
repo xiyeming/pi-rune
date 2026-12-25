@@ -161,7 +161,7 @@ fn ghost(p: &Pal, key: &str, label: &str, press: impl Fn(&mut State, &mut Tx) + 
         .child(text(label.to_owned()).font(opencode_ui::style::UI_SMALL).color(p.muted))
 }
 
-fn tag(_p: &Pal, key: &str, label: String, color: rune::Color) -> El {
+pub(crate) fn tag(_p: &Pal, key: &str, label: String, color: rune::Color) -> El {
     row()
         .key(key.to_owned())
         .h(18.0)
@@ -375,6 +375,12 @@ fn open_row_menu(state: &mut State, tx: &mut Tx, anchor: PopupAnchor, target: Ro
             menu = menu.item(Item::new("copy-tools", t("Copy tools")).enabled(tool_count > 0));
             menu = menu.item(Item::new("reveal-config", t("Reveal config")).enabled(config.is_some()));
             menu = menu.item(Item::new("open-config", t("Open config")).enabled(config.is_some()));
+            if server.transport == crate::mcp::Transport::Http {
+                menu = menu.separator();
+                let oauth_idle = state.mcp_live.job.is_none();
+                menu = menu.item(Item::new("oauth-login", t("Sign in with OAuth…")).enabled(oauth_idle));
+                menu = menu.item(Item::new("oauth-logout", t("Sign out OAuth")).enabled(oauth_idle));
+            }
             if server.origin != crate::mcp::Origin::Session {
                 menu = menu.separator();
                 menu = menu.item(Item::new("remove", t("Remove from config")).danger(true));
@@ -394,6 +400,14 @@ fn open_row_menu(state: &mut State, tx: &mut Tx, anchor: PopupAnchor, target: Ro
         let Some(picked) = picked else { return };
         match (&target, picked) {
             (RowTarget::Mcp { server, .. }, "edit") => open_editor(s, Some(server)),
+            (RowTarget::Mcp { server, .. }, "oauth-login") => {
+                let project = server.origin == crate::mcp::Origin::Project;
+                crate::mcp_live::start_oauth(s, &server.name, project, crate::mcp_live::OAuthKind::Login);
+            }
+            (RowTarget::Mcp { server, .. }, "oauth-logout") => {
+                let project = server.origin == crate::mcp::Origin::Project;
+                crate::mcp_live::start_oauth(s, &server.name, project, crate::mcp_live::OAuthKind::Logout);
+            }
             (RowTarget::Mcp { server, .. }, "copy-name") => {
                 tx.copy(server.name.clone());
                 s.note_said(t("Copied"), server.name.clone());
@@ -632,6 +646,47 @@ pub fn view(state: &State, p: &Pal) -> El {
 
     // ----- MCP rows -----
     let mut mcp_rows: Vec<El> = Vec::new();
+    if let Some(job) = state.mcp_live.job.as_ref() {
+        let kit = opencode_ui::palette::kit(p);
+        let title = match job.kind {
+            crate::mcp_live::OAuthKind::Login => t("OAuth sign-in in progress…"),
+            crate::mcp_live::OAuthKind::Logout => t("Signing out of MCP server…"),
+        };
+        let tail = state.mcp_live.last_log_tail.trim().to_owned();
+        let label = if tail.is_empty() {
+            format!("{title} {}", job.server)
+        } else {
+            format!("{title} {} · {}", job.server, tail.chars().take(80).collect::<String>())
+        };
+        mcp_rows.push(
+            row()
+                .key("mcp-oauth-job-banner")
+                .w_full()
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(rune::icon(&rune_theme_opencode::icons::WARNING, 14.0).color(p.info))
+                .child(text(label).font(LABEL).color(p.info).grow(1.0).shrink().min_w(0.0).wrap())
+                .child(
+                    button("Cancel", rune_kit::ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| crate::mcp_live::cancel_oauth(s))
+                        .build(&kit)
+                        .key("mcp-oauth-cancel"),
+                ),
+        );
+    }
+    for err in state.mcp_live.errors.clone().into_iter().chain(state.mcp_live.last_error.clone())
+        .chain(state.mcp_live.note.clone())
+    {
+        mcp_rows.push(
+            row()
+                .key(format!("ext-mcp-live-note-{}", mcp_rows.len()))
+                .w_full()
+                .py(4.0)
+                .center_y()
+                .child(text(err).font(LABEL).color(p.warning).wrap()),
+        );
+    }
     for warning in &warnings {
         mcp_rows.push(
             row()
@@ -712,6 +767,9 @@ pub fn view(state: &State, p: &Pal) -> El {
                 t("Overrides global"),
                 p.info,
             ));
+        }
+        if let Some(live) = state.mcp_live.statuses.get(&server.name) {
+            tags.push(crate::mcp_live::live_chip(p, live, index));
         }
         if let Some(command) = &server.command
             && (command.contains('/') || command.contains('\\'))
@@ -1393,6 +1451,7 @@ pub fn view(state: &State, p: &Pal) -> El {
     let mcp_actions = vec![
         ghost(p, "ext-mcp-add", &t("Add server…"), |s, _tx| open_editor(s, None)),
         ghost(p, "ext-mcp-copy-to", &t("Copy to…"), open_copy_menu),
+        ghost(p, "ext-mcp-live-refresh", &t("Refresh status"), |s, _tx| crate::mcp_live::refresh_now(s)),
     ];
     let extension_actions = vec![ghost(p, "ext-add-extension", &t("Add extension…"), |_s, tx| {
         pick_extension(tx);

@@ -31,6 +31,7 @@ pub mod i18n;
 pub mod keys;
 pub mod log_highlight;
 pub mod mcp;
+pub mod mcp_live;
 pub mod mcp_bridge;
 pub mod menu;
 pub mod notify;
