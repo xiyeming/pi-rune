@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "pi-adapter"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "base64 0.22.1",
  "opencode-kit",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "pi-client-desktop"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "base64 0.22.1",
  "fontique",
@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "pi-protocol"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -1337,14 +1337,14 @@ dependencies = [
 
 [[package]]
 name = "pi-sandbox-win"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "pi-supervisor"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "pi-protocol",
  "serde_json",
