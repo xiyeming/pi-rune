@@ -21,6 +21,7 @@ env:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v5
         with:
@@ -51,18 +52,14 @@ jobs:
       - name: Verify Rune pins
         working-directory: ToolsProjects/pi-rune/pi-client
         run: python scripts/check-pins.py --opencode-rev "$OPENCODE_REF"
-      - name: Test (lib unit tests)
+      - name: Build tests
         working-directory: ToolsProjects/pi-rune/pi-client
-        timeout-minutes: 25
-        env:
-          CARGO_BUILD_JOBS: "2"
-        run: timeout -k 30 1500 cargo test --workspace --lib -j 2
-      - name: Test (session integration tests)
+        timeout-minutes: 30
+        run: cargo test --workspace --no-run
+      - name: Test (unit + integration)
         working-directory: ToolsProjects/pi-rune/pi-client
-        timeout-minutes: 25
-        env:
-          CARGO_BUILD_JOBS: "2"
-        run: timeout -k 30 1500 cargo test -p pi-client-desktop --test session -j 2 -- --test-threads=2
+        timeout-minutes: 15
+        run: cargo test --workspace
       - name: Clippy
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo clippy --all-targets

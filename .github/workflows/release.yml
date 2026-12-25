@@ -14,7 +14,6 @@ on:
       - "crates/**/Cargo.toml"
       - "rust-toolchain.toml"
       - ".github/workflows/release.yml"
-      - ".github/workflows/ci.yml"
   workflow_dispatch:
     inputs:
       version:
