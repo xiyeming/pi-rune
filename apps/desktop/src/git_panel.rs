@@ -1258,7 +1258,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 }))
 
         )
-        .children((!has_plugin && !matches!(gp.tab, Tab::Run | Tab::Todo | Tab::Search)).then(|| {
+        .children((!has_plugin && !matches!(gp.tab, Tab::Run | Tab::Todo | Tab::Search | Tab::Docs)).then(|| {
             row()
                 .key("git-branch-bar")
                 .w_full()

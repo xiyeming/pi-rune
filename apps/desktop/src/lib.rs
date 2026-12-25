@@ -373,6 +373,71 @@ pub fn run(dir: Option<PathBuf>) {
                 let _ = s.terminals.new_tab(None, waker.clone());
             }
         }),
+        ("diff-notes", |s| {
+            projects_scene(s);
+            let before = "fn deploy(region: &str) {\n    let timeout = 5;\n    connect(region, timeout);\n    push_canary(10);\n    check_health();\n}\n";
+            let after = "fn deploy(region: &str) {\n    let timeout = 30;\n    connect(region, timeout);\n    push_canary(50);\n    check_health();\n    notify_slack();\n}\n";
+            let diff = rune_kit::diff::FileDiff::between(
+                Some("src/deploy.rs".into()),
+                Some("src/deploy.rs".into()),
+                before,
+                after,
+            );
+            s.cwd = Some("/home/u/src/pi-rune".into());
+            s.git_panel.loaded_cwd = s.cwd.clone();
+            s.git_panel.diff = Some(opencode_code_view::DiffDocState::new(vec![diff]));
+            s.git_panel.diff_title = "src/deploy.rs — 行批注".into();
+            s.diff_notes.push(crate::diff_notes::DiffNote {
+                id: 1,
+                path: "src/deploy.rs".into(),
+                start: 2,
+                end: 2,
+                side: rune_kit::diff::Side::New,
+                text: "超时从 5 直接改到 30 秒跨度太大，建议提取为命名常量并默认 15 秒".into(),
+            });
+            s.diff_notes.push(crate::diff_notes::DiffNote {
+                id: 2,
+                path: "src/deploy.rs".into(),
+                start: 7,
+                end: 7,
+                side: rune_kit::diff::Side::New,
+                text: "新加的 notify_slack 失败时应只记录警告，不能阻塞发布返回".into(),
+            });
+            s.diff_notes_version = 5;
+            s.touch_chrome();
+        }),
+        ("docs-panel", |s| {
+            projects_scene(s);
+            let dir = std::env::temp_dir().join(format!("pi-docs-scene-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let rel1 = crate::docs::create_doc(&dir, "发布计划").unwrap();
+            let rel2 = crate::docs::create_doc(&dir, "架构说明").unwrap();
+            std::fs::write(dir.join(&rel1), "# 发布计划\n\n第一阶段灰度 10%…\n").ok();
+            std::fs::write(dir.join(&rel2), "# 架构说明\n\n客户端与 tmux 共享终端…\n").ok();
+            s.cwd = Some(dir.to_string_lossy().into_owned());
+            s.git_panel.loaded_cwd = s.cwd.clone();
+            s.projects.active = Some(dir.clone());
+            s.git_panel.open = true;
+            s.git_panel.tab = crate::git_panel::Tab::Docs;
+            s.prefs.side_panel_width = 420.0;
+            s.docs.notes.push(crate::docs::DocAnnotation {
+                rel: rel1,
+                quote: "第一阶段灰度 10%".into(),
+                comment: "改成先灰度 5% 观察 30 分钟再扩量".into(),
+            });
+            let _ = rel2;
+            s.touch_chrome();
+        }),
+        ("ssh-remote", |s| {
+            projects_scene(s);
+            s.ssh_editor = Some(crate::ssh::SshEditor {
+                project: std::path::PathBuf::from("/home/dev/pi-service"),
+                host: rune::TextEdit::new("deploy@192.168.1.20"),
+                remote_cwd: rune::TextEdit::new("~/apps/pi-service"),
+                remote_pi: rune::TextEdit::new("pi"),
+            });
+            s.touch_chrome();
+        }),
         ("settings", |s| {
             projects_scene(s);
             s.settings_page = Some(crate::settings::Page::General);

@@ -417,7 +417,7 @@ fn render_annotations(state: &State, p: &Pal) -> Option<El> {
             let s: String = quote.chars().take(300).collect();
             format!("引用：{}", if quote.chars().count() > 300 { format!("{s}…") } else { s })
         };
-        card = card.child(text(q).font(LABEL).color(p.muted).wrap());
+        card = card.child(text(q).font(LABEL).color(p.muted).w_full().wrap());
         let input = field(&state.docs.note_input, BODY)
             .w_full()
             .color(p.text)
@@ -440,10 +440,10 @@ fn render_annotations(state: &State, p: &Pal) -> Option<El> {
     }
     if !state.docs.notes.is_empty() {
         let n = state.docs.notes.len();
-        card = card.child(text(format!("批注篮：已收集 {n} 条（点击「发送」后 AI 直接改文档）")).font(UI_MED).color(p.text));
+        card = card.child(text(format!("批注篮：已收集 {n} 条")).font(UI_MED).color(p.text).w_full());
         for (i, note) in state.docs.notes.iter().enumerate().take(8) {
             let summary: String = note.comment.chars().take(46).collect();
-            card = card.child(text(format!("{}. {}：{}", i + 1, note.rel, summary)).font(LABEL).color(p.muted));
+            card = card.child(text(format!("{}. {}：{}", i + 1, note.rel, summary)).font(LABEL).color(p.muted).shrink().min_w(0.0).truncate_fade());
         }
         card = card.child(
             row()
@@ -484,10 +484,12 @@ fn render_history(state: &State, p: &Pal, cwd: &Path, rel: &str) -> El {
                 s.docs.history_for = None;
                 s.touch_chrome();
             }))
-            .child(text(rel.to_owned()).font(UI_MED).color(p.text).shrink().truncate_fade()),
+            .child(text(rel.to_owned()).font(UI_MED).color(p.text).shrink().min_w(0.0).truncate_fade()),
     );
     let snap_input = field(&state.docs.snapshot_note, BODY)
         .w_full()
+        .shrink()
+        .min_w(0.0)
         .color(p.text)
         .caret(p.text, p.selection)
         .placeholder("版本说明（可选，如：定稿前初稿）", p.faint)
@@ -520,7 +522,7 @@ fn render_history(state: &State, p: &Pal, cwd: &Path, rel: &str) -> El {
                     row()
                         .w_full()
                         .gap(6.0)
-                        .child(text(format!("#{seq}  {}  ·  {} 字{note_line}", format_ts(v.created_ms), v.chars)).font(UI).color(p.text).shrink().wrap()),
+                        .child(text(format!("#{seq}  {}  ·  {} 字{note_line}", format_ts(v.created_ms), v.chars)).font(UI).color(p.text).shrink().min_w(0.0).wrap()),
                 )
                 .child(
                     row()
@@ -540,17 +542,21 @@ fn render_list(state: &State, p: &Pal, cwd: &Path) -> El {
         row()
             .w_full()
             .center_y()
-            .gap(6.0)
-            .child(text("项目协作文档").font(UI_MED).color(p.text).shrink())
-            .child(text(DOCS_SUBDIR).font(LABEL).color(p.muted).shrink()),
+            .gap(8.0)
+            .child(text("项目协作文档").font(UI_MED).color(p.text))
+            .child(text(DOCS_SUBDIR).font(LABEL).color(p.muted).shrink().min_w(0.0).truncate_fade()),
     );
     list = list.child(
-        text("文档保存在项目内，可直接让 AI 读写；点「@」插入引用，点「打开」用内置预览/编辑器查看。")
+        text("保存在项目 .pi-rune/docs/ 内，AI 可直接读写；点「@」插入引用，点「打开」预览或编辑。")
             .font(LABEL)
-            .color(p.muted),
+            .color(p.muted)
+            .w_full()
+            .wrap(),
     );
     let new_input = field(&state.docs.new_name, BODY)
         .w_full()
+        .shrink()
+        .min_w(0.0)
         .color(p.text)
         .caret(p.text, p.selection)
         .placeholder("新文档名，如：发布方案.md", p.faint)
