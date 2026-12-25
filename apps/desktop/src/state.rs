@@ -223,6 +223,7 @@ pub struct State {
     pub diff_notes_version: u64,
     pub docs: crate::docs::DocsState,
     pub ssh_editor: Option<crate::ssh::SshEditor>,
+    pub ssh_sessions: crate::ssh::SshSessionsUi,
     pub dialog: Option<Dialog>,
     /// Whether a structured permission card's raw JSON disclosure is open.
     pub permission_raw_open: bool,
@@ -494,6 +495,7 @@ impl Default for State {
             diff_notes_version: 1,
             docs: crate::docs::DocsState::default(),
             ssh_editor: None,
+            ssh_sessions: crate::ssh::SshSessionsUi::default(),
             dialog: None,
             permission_raw_open: false,
             pending_dialogs: std::collections::VecDeque::new(),

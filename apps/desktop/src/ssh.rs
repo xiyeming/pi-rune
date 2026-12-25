@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use opencode_ui::dialog::DialogSize;
 use opencode_ui::palette::{Pal, kit};
-use opencode_ui::style::UI_MED;
+use opencode_ui::style::{UI, UI_MED};
 use opencode_ui::widgets::{self, BODY, DialogKind, Fit, LABEL};
 use rune::{Cx, El, TextEdit, col, row, text};
 use rune_kit::{ButtonVariant, ControlSize};
@@ -249,10 +250,13 @@ pub fn open_terminal_host(state: &mut State, host: &str) {
 }
 
 pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
-    let ed = state.ssh_editor.as_ref()?;
     let pal = crate::view::palette();
     let p: &Pal = &pal;
     let win = cx.layout_size("window").unwrap_or([1100.0, 760.0]);
+    if state.ssh_sessions.open {
+        return Some(sessions_modal(state, p, win));
+    }
+    let ed = state.ssh_editor.as_ref()?;
     let host_in = opencode_ui::style::field(&ed.host, BODY)
         .w_full()
         .color(p.text)
@@ -357,8 +361,401 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
 }
 
 
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSessionInfo {
+    pub path: String,
+    pub id: String,
+    pub timestamp: String,
+    pub cwd: String,
+    pub preview: String,
+}
+
+#[derive(Default)]
+pub struct SshSessionsUi {
+    pub open: bool,
+    pub project: Option<PathBuf>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub items: Vec<RemoteSessionInfo>,
+    pub rx: Option<std::sync::mpsc::Receiver<Result<Vec<RemoteSessionInfo>, String>>>,
+}
+
+/// Rule: brand-new drafts (resume=None) or remote session files (path absent locally) run on
+/// the remote host; explicit local `.jsonl` files clicked in the sidebar run locally.
+pub fn should_spawn_remote(resume: Option<&Path>) -> bool {
+    match resume {
+        None => true,
+        Some(p) => !p.exists(),
+    }
+}
+
+fn unescape_json_string_prefix(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' { break; }
+        if c == '\\' {
+            match chars.next() {
+                Some('n') | Some('r') | Some('t') => out.push(' '),
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else if c == '\n' {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+        if out.chars().count() >= 140 { break; }
+    }
+    out.trim().to_owned()
+}
+
+fn preview_of_user_line(line: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+        && let Some(m) = v.get("message")
+    {
+        match m.get("content") {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                return s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+            }
+            Some(serde_json::Value::Array(arr)) => {
+                for b in arr {
+                    if let Some(t) = b.get("text").and_then(|x| x.as_str())
+                        && !t.trim().is_empty()
+                    {
+                        return t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(pos) = line.find("\"text\":\"") {
+        return unescape_json_string_prefix(&line[pos + 8..]);
+    }
+    String::new()
+}
+
+/// Parses `path \t header_json \t first_user_line` rows produced by `REMOTE_SESSION_LIST_CMD`.
+pub fn parse_remote_session_lines(raw: &str) -> Vec<RemoteSessionInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(path) = parts.next().map(str::trim).filter(|s| s.ends_with(".jsonl")) else { continue };
+        let header = parts.next().unwrap_or("");
+        let user_line = parts.next().unwrap_or("");
+        let Ok(h) = serde_json::from_str::<serde_json::Value>(header) else { continue };
+        let id = h.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let cwd = h.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let timestamp = h.get("timestamp").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let mut preview = preview_of_user_line(user_line);
+        if preview.is_empty() {
+            preview = format!("会话 {}", &id[..id.len().min(8)]);
+        }
+        out.push(RemoteSessionInfo { path: path.to_owned(), id, timestamp, cwd, preview });
+    }
+    out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    out
+}
+
+/// Fixed remote shell script (no interpolated user/model input): newest ISO-named `.jsonl`
+/// files, emitting header JSON and the first user message line separated by tabs.
+pub const REMOTE_SESSION_LIST_CMD: &str = r#"d="$HOME/.pi/agent/sessions"; [ -d "$d" ] || exit 0; find "$d" -type f -name '*.jsonl' 2>/dev/null | sort -r | head -n 80 | while IFS= read -r f; do h=$(head -n 1 "$f" | tr '\n' ' '); u=$(grep -m 1 '"role":"user"' "$f" 2>/dev/null | cut -c 1-800 | tr '\n' ' '); printf '%s\t%s\t%s\n' "$f" "$h" "$u"; done"#;
+
+pub fn fetch_remote_sessions(remote: &SshRemote) -> Result<Vec<RemoteSessionInfo>, String> {
+    let output = Command::new("timeout")
+        .args([
+            "20",
+            "ssh",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=6",
+            &remote.host,
+            REMOTE_SESSION_LIST_CMD,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("无法启动 ssh: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let msg = err.lines().last().unwrap_or("SSH 连接失败").trim().to_owned();
+        return Err(format!("读取远端会话失败：{msg}"));
+    }
+    Ok(parse_remote_session_lines(&String::from_utf8_lossy(&output.stdout)))
+}
+
+pub fn open_sessions_modal(state: &mut State, project: &Path) {
+    let Some(remote) = lookup(project) else {
+        open_editor(state, project);
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.ssh_sessions = SshSessionsUi {
+        open: true,
+        project: Some(project.to_path_buf()),
+        loading: true,
+        error: None,
+        items: Vec::new(),
+        rx: Some(rx),
+    };
+    std::thread::Builder::new()
+        .name("pi-ssh-list-sessions".into())
+        .spawn(move || {
+            let _ = tx.send(fetch_remote_sessions(&remote));
+        })
+        .ok();
+    state.touch_chrome();
+}
+
+pub fn poll_remote_sessions(state: &mut State) -> bool {
+    let Some(rx) = state.ssh_sessions.rx.as_ref() else { return false };
+    match rx.try_recv() {
+        Ok(Ok(items)) => {
+            state.ssh_sessions.items = items;
+            state.ssh_sessions.loading = false;
+            state.ssh_sessions.rx = None;
+            state.touch_chrome();
+            true
+        }
+        Ok(Err(e)) => {
+            state.ssh_sessions.error = Some(e);
+            state.ssh_sessions.loading = false;
+            state.ssh_sessions.rx = None;
+            state.touch_chrome();
+            true
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            state.ssh_sessions.loading = false;
+            state.ssh_sessions.error = Some("读取线程意外结束".into());
+            state.ssh_sessions.rx = None;
+            state.touch_chrome();
+            true
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => false,
+    }
+}
+
+/// Switches the project's running remote `pi` child to `session_path` via RPC `switch_session`.
+pub fn switch_to_remote_session(state: &mut State, session_path: &str) {
+    if state.streaming {
+        state.note_said("正在生成回复", "等本轮结束后再切换远端会话");
+        return;
+    }
+    if !session_path.ends_with(".jsonl") || session_path.contains('\n') {
+        state.note_fault("无效的远端会话路径".to_owned(), None);
+        return;
+    }
+    let project = state.ssh_sessions.project.clone();
+    state.ssh_sessions.open = false;
+    if let Some(project) = project {
+        let active_matches = crate::runtime::active_project(state).as_deref() == Some(project.as_path())
+            && state.cwd.as_deref() == project.to_str();
+        if !active_matches || state.supervisor.is_none() {
+            crate::pi::new_session_in_project(state, &project);
+        }
+    }
+    if !crate::pi::ensure_started(state) || state.supervisor.is_none() {
+        state.note_fault("无法启动 SSH 远端 pi 进程".to_owned(), None);
+        state.touch_chrome();
+        return;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let tag = format!("swrem-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    if let Some(sup) = state.supervisor.as_mut() {
+        sup.send(&tag, &pi_protocol::Command::SwitchSession { session_path: session_path.to_owned() });
+    }
+    state.note_said("正在切换远端会话", session_path.rsplit('/').next().unwrap_or(session_path).to_owned());
+    state.touch_chrome();
+}
+
+fn sessions_modal(state: &State, p: &Pal, win: [f32; 2]) -> El {
+    let mut content = col().w_full().gap(6.0).padding(4.0);
+    if state.ssh_sessions.loading {
+        content = content.child(text("正在通过 SSH 读取远端会话列表…").font(UI).color(p.muted));
+    }
+    if let Some(err) = state.ssh_sessions.error.as_ref() {
+        content = content.child(text(err.clone()).font(LABEL).color(p.danger).w_full().wrap());
+    }
+    if !state.ssh_sessions.loading && state.ssh_sessions.error.is_none() && state.ssh_sessions.items.is_empty() {
+        content = content.child(text("远端主机上暂无该项目的 .jsonl 会话记录（也可能目录不是默认的 ~/.pi/agent/sessions）。").font(LABEL).color(p.muted).w_full().wrap());
+    }
+    let cur_file = state.identity.session_file.as_deref().unwrap_or("");
+    let mut sorted = state.ssh_sessions.items.clone();
+    // Current remote cwd matches first, newest first within each group.
+    let proj_str = state.ssh_sessions.project.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let _ = proj_str;
+    sorted.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    let list_h = if state.ssh_sessions.loading || state.ssh_sessions.items.is_empty() {
+        96.0
+    } else {
+        (state.ssh_sessions.items.len().min(4) as f32 * 84.0 + 16.0).clamp(96.0, 360.0)
+    };
+    for (i, item) in sorted.iter().take(40).enumerate() {
+        let is_cur = item.path == cur_file;
+        let path = item.path.clone();
+        let path_short = item.path.rsplit('/').next().unwrap_or(&item.path).to_owned();
+        let ts_short: String = item.timestamp.chars().take(16).collect();
+        let row_card = col()
+            .key(format!("ssh-session-item-{i}"))
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .radius(6.0)
+            .border(1.0, if is_cur { p.accent } else { p.border })
+            .fill(p.layer1)
+            .child(text(item.preview.clone()).font(UI_MED).color(p.text).w_full().wrap())
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(text(format!("{ts_short} · {path_short}{}", if is_cur { "（当前）" } else { "" })).font(LABEL).color(p.muted).shrink().min_w(0.0).truncate_fade())
+                    .child(
+                        row()
+                            .key(format!("ssh-session-open-{i}"))
+                            .role("button")
+                            .h(24.0)
+                            .px(8.0)
+                            .center_y()
+                            .radius(5.0)
+                            .fill(p.accent)
+                            .hover(p.hover)
+                            .hit()
+                            .on_press(move |s: &mut State| switch_to_remote_session(s, &path))
+                            .child(text("切换到此会话").font(LABEL).color(rune::Color::WHITE)),
+                    ),
+            );
+        content = content.child(row_card);
+    }
+    let project = state.ssh_sessions.project.clone();
+    let proj_label = project
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let card = widgets::dialog_card(p, DialogKind::Form)
+        .key("ssh-sessions-card")
+        .w(580.0)
+        .border(1.0, p.border)
+        .modal_tx(true, |s: &mut State, _tx: &mut rune::Tx| {
+            s.ssh_sessions.open = false;
+            s.touch_chrome();
+        })
+        .child(
+            col()
+                .w_full()
+                .padding(16.0)
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(text(format!("远端历史会话（SSH） · {proj_label}")).font(UI_MED).color(p.text).shrink().min_w(0.0).truncate_fade())
+                        .child(
+                            row()
+                                .key("ssh-sessions-refresh")
+                                .h(26.0)
+                                .px(9.0)
+                                .center_y()
+                                .radius(5.0)
+                                .fill(p.layer2)
+                                .hover(p.hover)
+                                .hit()
+                                .on_press(move |s: &mut State| {
+                                    if let Some(proj) = project.clone() { open_sessions_modal(s, &proj); }
+                                })
+                                .child(text("刷新").font(LABEL).color(p.text)),
+                        ),
+                )
+                .child(
+                    text("选择后通过 RPC switch_session 切换到远端会话；点击侧栏本地 .jsonl 会话文件仍会启动本机 pi。")
+                        .font(LABEL)
+                        .color(p.muted)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(col().w_full().h(list_h).child(
+                    opencode_ui::scroller::scroller("ssh-sessions-scroll")
+                        .bar(opencode_ui::scroller::Bar::ScrollView)
+                        .always_visible()
+                        .build::<State>(p, col().w_full(), content)
+                        .w_full(),
+                )),
+        );
+    let children = widgets::sized_modal("ssh-sessions-modal", p, DialogSize::Normal, Fit::Fixed, win, card);
+    col()
+        .key("ssh-sessions-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .children(children)
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn remote_list_shell_command_parses_fixture_sessions_via_sh() {
+        let home = std::env::temp_dir().join(format!("pi-fake-home-{}", std::process::id()));
+        fs::remove_dir_all(&home).ok();
+        let sdir = home.join(".pi/agent/sessions/--srv-app--");
+        fs::create_dir_all(&sdir).unwrap();
+        for (fname, sid, text) in [
+            ("2026-12-01T08-00-00-000Z_a.jsonl", "sess-a", "第一条需求 KEEP-A"),
+            ("2026-12-20T08-00-00-000Z_b.jsonl", "sess-b", "最新需求 KEEP-B"),
+        ] {
+            let content = format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"{sid}\",\"timestamp\":\"2026-12-01T08:00:00Z\",\"cwd\":\"/srv/app\"}}\n{{\"type\":\"message\",\"id\":\"m-{sid}\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}\n"
+            );
+            fs::write(sdir.join(fname), content).unwrap();
+        }
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(REMOTE_SESSION_LIST_CMD)
+            .env("HOME", &home)
+            .output()
+            .expect("run sh fixture script");
+        assert!(out.status.success(), "sh status {}", out.status);
+        let parsed = parse_remote_session_lines(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(parsed.len(), 2, "parsed rows: {parsed:?}");
+        assert!(parsed[0].path.ends_with("2026-12-20T08-00-00-000Z_b.jsonl"), "newest first: {:?}", parsed[0].path);
+        assert!(parsed.iter().any(|r| r.preview == "第一条需求 KEEP-A"));
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn parse_remote_session_lines_handles_full_and_truncated_user_json() {
+        let raw = concat!(
+            "/h/.pi/agent/sessions/--srv-proj--/2026-12-01T10-00-00-000Z_abc.jsonl\t",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"abc123\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"cwd\":\"/srv/proj\"}\t",
+            "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"部署前先把备份确认好\"}]}\n",
+            "/h/.pi/agent/sessions/--srv-proj--/2026-12-05T11-00-00-000Z_def.jsonl\t",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"def456\",\"timestamp\":\"2026-12-05T11:00:00Z\",\"cwd\":\"/srv/other\"}\t",
+            "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"被截断的长消息前半句内容保留下来"
+        );
+        let list = parse_remote_session_lines(raw);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].path, "/h/.pi/agent/sessions/--srv-proj--/2026-12-05T11-00-00-000Z_def.jsonl");
+        assert!(list[0].preview.contains("被截断的长消息"), "fallback extractor works on cut JSON: {}", list[0].preview);
+        assert_eq!(list[1].preview, "部署前先把备份确认好");
+    }
+
+    #[test]
+    fn remote_spawn_rule_distinguishes_drafts_and_local_files() {
+        assert!(should_spawn_remote(None));
+        assert!(should_spawn_remote(Some(Path::new("/remote/nonexistent-on-local/.pi/session.jsonl"))));
+        let tmp = std::env::temp_dir().join(format!("pi-local-sess-{}.jsonl", std::process::id()));
+        fs::write(&tmp, b"{\"type\":\"session\"}\n").unwrap();
+        assert!(!should_spawn_remote(Some(&tmp)), "existing local session file runs locally");
+        fs::remove_file(&tmp).ok();
+    }
+
     use super::*;
 
     #[test]

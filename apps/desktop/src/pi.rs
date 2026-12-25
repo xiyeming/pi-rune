@@ -124,9 +124,15 @@ pub(crate) fn spawn_child(state: &mut State, project: &std::path::Path, waker: W
         .unwrap_or_default();
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
     args.extend(extra.clone());
-    if let Some(remote) = crate::ssh::lookup(project) {
+    if crate::ssh::should_spawn_remote(resume)
+        && let Some(remote) = crate::ssh::lookup(project)
+    {
         // Remote pi runs on the SSH host: never pass local -e/--skill paths, local guard env or
-        // local sandbox wrappers. Remote session files stay on the remote host.
+        // local sandbox wrappers. A `resume` path that does not exist locally is a remote .jsonl.
+        if let Some(remote_file) = resume {
+            args.push("--session".to_owned());
+            args.push(remote_file.to_string_lossy().into_owned());
+        }
         let cfg = crate::ssh::supervisor_config(&remote, args);
         let mut supervisor = Supervisor::spawn(cfg, wake);
         supervisor.send("state", &Command::GetState);
@@ -658,6 +664,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::background::poll_still(state);
     changed |= crate::plugin_ui_nodes::sync_input_edits(state);
+    changed |= crate::ssh::poll_remote_sessions(state);
     changed |= crate::timeline_images::poll(state);
     if state.terminal_open && crate::tmux::available() {
         let cwd = state.cwd.clone().map(std::path::PathBuf::from);
@@ -1322,7 +1329,7 @@ pub fn submit(state: &mut State) {
 
 /// Starts the active session's lazy pi child when needed. Returns false after recording the
 /// reason when no project or frame waker is available.
-fn ensure_started(state: &mut State) -> bool {
+pub(crate) fn ensure_started(state: &mut State) -> bool {
     if state.supervisor.is_some() {
         return true;
     }

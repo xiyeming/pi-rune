@@ -109,6 +109,29 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             state.note_said("Handoff", "Started a linked session with handoff context");
             true
         }
+        Some("swrem") => {
+            // RPC `switch_session` on a remote pi child; only clear transcript if not cancelled.
+            let cancelled = response
+                .data
+                .as_ref()
+                .and_then(|d| d.get("cancelled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if cancelled {
+                state.note_said("已取消切换远端会话", "");
+                true
+            } else {
+                crate::pi::reset_session(state);
+                state.history_pending = true;
+                state.sessions_dirty = true;
+                if let Some(supervisor) = state.supervisor.as_mut() {
+                    supervisor.send("state", &pi_protocol::Command::GetState);
+                    supervisor.send("messages", &pi_protocol::Command::GetMessages);
+                }
+                state.touch_chrome();
+                true
+            }
+        }
         Some("fork_msg") => crate::session_tree::apply_fork_messages(state, &response),
         Some("get_tree" | "fork" | "clone") => crate::session_tree::apply_response(state, &response),
         Some("export") => {
@@ -1291,6 +1314,19 @@ pub fn select_answer(request: &UiRequest, at: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn switch_remote_session_respects_cancelled_flag() {
+        let mut state = State::default();
+        crate::apply::history(&mut state, &[json!({"role":"user","content":"keep me on cancel"})]);
+        let cancelled = json!({"type":"response","id":"swrem-1","command":"switch_session","success":true,"data":{"cancelled":true}});
+        apply(&mut state, Record::Response(serde_json::from_value(cancelled).unwrap()));
+        assert_eq!(state.transcript.messages.len(), 1, "cancelled switch keeps old transcript");
+        let ok = json!({"type":"response","id":"swrem-2","command":"switch_session","success":true,"data":{"cancelled":false}});
+        apply(&mut state, Record::Response(serde_json::from_value(ok).unwrap()));
+        assert!(state.transcript.messages.is_empty(), "confirmed switch resets for new history");
+        assert!(state.history_pending);
+    }
+
     #[test]
     fn handoff_response_resets_transcript_and_consumes_kickoff() {
         let mut state = State::default();

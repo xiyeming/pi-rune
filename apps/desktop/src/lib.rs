@@ -447,6 +447,28 @@ pub fn run(dir: Option<PathBuf>) {
             let _ = rel2;
             s.touch_chrome();
         }),
+        ("ssh-remote-sessions", |s| {
+            projects_scene(s);
+            s.ssh_sessions.open = true;
+            s.ssh_sessions.project = Some(std::path::PathBuf::from("/home/u/src/pi-rune"));
+            s.ssh_sessions.items = vec![
+                crate::ssh::RemoteSessionInfo {
+                    path: "/home/dev/.pi/agent/sessions/2026-12-24_01.jsonl".into(),
+                    id: "01".into(),
+                    timestamp: "2026-12-24T10:30:00Z".into(),
+                    cwd: "/home/dev/app".into(),
+                    preview: "把服务端超时重试改成指数退避并补测试".into(),
+                },
+                crate::ssh::RemoteSessionInfo {
+                    path: "/home/dev/.pi/agent/sessions/2026-12-23_02.jsonl".into(),
+                    id: "02".into(),
+                    timestamp: "2026-12-23T18:15:00Z".into(),
+                    cwd: "/home/dev/app".into(),
+                    preview: "排查 SSH 远端部署卡住的问题".into(),
+                },
+            ];
+            s.touch_chrome();
+        }),
         ("ssh-remote", |s| {
             projects_scene(s);
             s.ssh_editor = Some(crate::ssh::SshEditor {

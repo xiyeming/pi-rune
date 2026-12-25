@@ -89,6 +89,14 @@ pub fn project_action_rows(state: &State, path: &Path) -> Vec<Row> {
             danger: false,
             after_gap: false,
         });
+        out.push(Row {
+            id: "ssh_sessions".into(),
+            label: "Remote sessions (SSH)…".into(),
+            note: String::new(),
+            checked: false,
+            danger: false,
+            after_gap: false,
+        });
     }
     out.push(Row {
         id: "forget".into(),
@@ -143,6 +151,7 @@ pub fn open_project_menu(state: &mut State, path: &Path, at: [f32; 2], tx: &mut 
             "import_session" => crate::host::import_sessions_into(target, tx),
             "ssh_config" => crate::ssh::open_editor(s, &target),
             "ssh_terminal" => crate::ssh::open_terminal_for(s, &target),
+            "ssh_sessions" => crate::ssh::open_sessions_modal(s, &target),
             "reveal" => {
                 let _ = tx.reveal_path(&target);
             }
