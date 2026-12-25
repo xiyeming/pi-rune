@@ -5,6 +5,7 @@
 //! has two jobs: make where-you-are obvious, and never start that restart by accident. The chip
 //! names the project; the menu lists the rest and is where a switch is asked for.
 
+use std::cell::RefCell;
 use std::path::Path;
 
 use opencode_ui::dialog::DialogSize;
@@ -28,42 +29,37 @@ pub struct Row {
     pub after_gap: bool,
 }
 
-/// The chip's menu rows: close/home, every project, then the list's own actions.
-pub fn rows(state: &State) -> Vec<Row> {
+/// Rows for a specific project row's right-click menu, ordered so pure tests can assert order,
+/// separators and destructive styling without opening a popup. Labels are i18n keys passed to
+/// `t()` by the menu builder.
+pub fn project_action_rows(state: &State, path: &Path) -> Vec<Row> {
     let mut out = Vec::new();
-    // Closing the project: the same act as Home, named for what it does to the one that is open.
-    let closing = state.projects.active.is_some();
+    let is_active = state.projects.active.as_deref() == Some(path);
+    if !is_active {
+        out.push(Row {
+            id: "switch".into(),
+            label: "Switch to this project".into(),
+            note: String::new(),
+            checked: false,
+            danger: false,
+            after_gap: false,
+        });
+    }
     out.push(Row {
-        id: "close".to_owned(),
-        label: if closing { "Close project" } else { "Home" }.to_owned(),
-        note: if closing { "stop pi and go home" } else { "no project open" }.to_owned(),
+        id: "new_session".into(),
+        label: "New session".into(),
+        note: String::new(),
         checked: false,
         danger: false,
         after_gap: false,
     });
-    // The project entries carry their path as the id: picking one switches to it.
-    for project in &state.projects.list {
-        let sessions = crate::sessions::scan(&project.path).len();
-        out.push(Row {
-            id: project.path.to_string_lossy().into_owned(),
-            label: project.name.clone(),
-            note: if crate::i18n::active() == crate::i18n::Language::SimplifiedChinese {
-                format!("{} · {} 个会话", project.path.display(), sessions)
-            } else {
-                format!("{} · {} session{}", project.path.display(), sessions, if sessions == 1 { "" } else { "s" })
-            },
-            checked: state.projects.active.as_deref() == Some(project.path.as_path()),
-            danger: false,
-            after_gap: true,
-        });
-    }
     out.push(Row {
-        id: "add".into(),
-        label: "Add project…".into(),
-        note: "Ctrl+O".into(),
+        id: "import_session".into(),
+        label: "Import session…".into(),
+        note: String::new(),
         checked: false,
         danger: false,
-        after_gap: true,
+        after_gap: false,
     });
     out.push(Row {
         id: "reveal".into(),
@@ -71,38 +67,36 @@ pub fn rows(state: &State) -> Vec<Row> {
         note: String::new(),
         checked: false,
         danger: false,
+        after_gap: true,
+    });
+    // Two levels of removal, distinguished in labels and confirmation text:
+    // forget only drops the list entry; delete removes session records but never the source dir.
+    out.push(Row {
+        id: "forget".into(),
+        label: "Remove from list…".into(),
+        note: String::new(),
+        checked: false,
+        danger: false,
+        after_gap: true,
+    });
+    out.push(Row {
+        id: "delete_sessions".into(),
+        label: "Delete project…".into(),
+        note: String::new(),
+        checked: false,
+        danger: true,
         after_gap: false,
     });
-    if state.projects.active.is_some() {
-        out.push(Row {
-            id: "remove".into(),
-            label: "Remove from list…".into(),
-            note: String::new(),
-            checked: false,
-            danger: true,
-            after_gap: false,
-        });
-    }
     out
 }
 
-/// The chip's menu: the rows above, dressed as popup items.
-pub fn menu(state: &State) -> Menu {
-    let mut menu = Menu::new(crate::i18n::t("Projects"));
-    for row in rows(state) {
+pub fn menu_for_project(state: &State, path: &Path) -> Menu {
+    let mut menu = Menu::new(crate::i18n::t("Project"));
+    for row in project_action_rows(state, path) {
         if row.after_gap {
             menu = menu.separator();
         }
-        let mut item = Item::new(row.id.clone(), crate::i18n::t(&row.label));
-        if let Some(status) = crate::runtime::project_status(state, std::path::Path::new(&row.id)) {
-            let tag = match status {
-                crate::runtime::SessionStatus::Working => crate::i18n::t("running in background"),
-                crate::runtime::SessionStatus::WaitingInput => crate::i18n::t("waiting for input"),
-                _ => crate::i18n::t("kept alive"),
-            };
-            let note = row.note.clone();
-            item = item.note(format!("● {tag} · {note}"));
-        }
+        let mut item = Item::new(row.id, crate::i18n::t(&row.label));
         if !row.note.is_empty() {
             item = item.note(crate::i18n::t(&row.note));
         }
@@ -117,56 +111,76 @@ pub fn menu(state: &State) -> Menu {
     menu
 }
 
-/// Opens the chip's menu, anchored to the chip itself.
-pub fn open_menu(state: &mut State, tx: &mut Tx) {
-    let menu = menu(state);
-    popup::open_drawn(state, menu, PopupAnchor::Key("projects-chip".into()), tx, |s, picked, tx| {
-        let Some(picked) = picked else {
-            return;
-        };
+/// Opens the context menu for the project folder `path` at window point `at`.
+pub fn open_project_menu(state: &mut State, path: &Path, at: [f32; 2], tx: &mut Tx) {
+    let target = path.to_path_buf();
+    let menu = menu_for_project(state, path);
+    popup::open_drawn(state, menu, PopupAnchor::Point(at[0], at[1]), tx, move |s, picked, tx| {
+        let Some(picked) = picked else { return };
+        let target = target.clone();
         match picked {
-            // Closing stops pi, so it is asked, not assumed (the same card grammar as Remove).
-            "close" => ask_close(s),
-            "add" => add_project(tx),
+            "switch" => crate::pi::switch_project(s, &target),
+            "new_session" => crate::pi::new_session_in_project(s, &target),
+            "import_session" => crate::host::import_sessions_into(target, tx),
             "reveal" => {
-                if let Some(active) = s.projects.active.clone() {
-                    let _ = tx.reveal_path(&active);
-                }
+                let _ = tx.reveal_path(&target);
             }
-            "remove" => {
-                // A confirmation, because a project's sessions disappear from the list with it —
-                // the directory stays, but the way back is re-adding a path.
-                if let Some(project) = s.projects.active_project() {
-                    s.confirm = Some(crate::state::Confirm {
-                        title: "Remove from list?".to_owned(),
-                        subject: project.name.clone(),
-                        detail: project.path.display().to_string(),
-                        note: "The directory and its sessions stay on disk.".to_owned(),
-                        ok: "Remove".to_owned(),
-                        danger: true,
-                        action: crate::state::ConfirmAction::ForgetProject(project.path.clone()),
-                    });
-                    s.touch_chrome();
-                }
+            "forget" => {
+                let name = s.projects.list.iter().find(|p| p.path == target).map(|p| p.name.clone())
+                    .unwrap_or_else(|| target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                s.confirm = Some(crate::state::Confirm {
+                    title: crate::i18n::t("Remove from list?"),
+                    subject: name,
+                    detail: target.display().to_string(),
+                    note: crate::i18n::t("Only removes this project from the sidebar list; the directory and session files stay on disk."),
+                    ok: crate::i18n::t("Remove"),
+                    danger: false,
+                    action: crate::state::ConfirmAction::ForgetProject(target),
+                });
+                s.touch_chrome();
             }
-            path => crate::pi::switch_project(s, Path::new(path)),
+            "delete_sessions" => {
+                let name = s.projects.list.iter().find(|p| p.path == target).map(|p| p.name.clone())
+                    .unwrap_or_else(|| target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                s.confirm = Some(crate::state::Confirm {
+                    title: crate::i18n::t("Delete project sessions?"),
+                    subject: name,
+                    detail: target.display().to_string(),
+                    note: crate::i18n::t("Deletes this project's pi session history files (.jsonl); the project source directory stays untouched."),
+                    ok: crate::i18n::t("Delete"),
+                    danger: true,
+                    action: crate::state::ConfirmAction::DeleteProjectSessions(target),
+                });
+                s.touch_chrome();
+            }
+            _ => {}
         }
     });
 }
 
-/// Asks before closing the open project (the same card the menu asks with).
+/// Preview helper for `--scene project-menu`.
+pub fn open_project_menu_for_scene(state: &mut State, tx: &mut Tx) {
+    let mut prefs = state.prefs.clone();
+    prefs.language = crate::settings::load(&crate::projects::config_dir()).language;
+    crate::i18n::apply(&prefs);
+    let path = state.projects.active.clone().or_else(|| state.projects.list.first().map(|p| p.path.clone()));
+    if let Some(path) = path {
+        open_project_menu(state, &path, [220.0, 220.0], tx);
+    }
+}
+
+/// Asks before closing the open project (kept for CloseProject confirm / palette action).
 pub fn ask_close(state: &mut State) {
     let Some(project) = state.projects.active_project().cloned() else {
-        // Nothing open: Home has nothing to close.
         crate::pi::go_home(state);
         return;
     };
     state.confirm = Some(crate::state::Confirm {
-        title: "Close project?".to_owned(),
+        title: crate::i18n::t("Close project?"),
         subject: project.name.clone(),
         detail: project.path.display().to_string(),
-        note: "pi stops and the window returns to the home page. The project and its sessions stay in the list.".to_owned(),
-        ok: "Close project".to_owned(),
+        note: crate::i18n::t("pi stops and returns to a fresh session view. The project and its sessions stay in the list."),
+        ok: crate::i18n::t("Close project"),
         danger: false,
         action: crate::state::ConfirmAction::CloseProject,
     });
@@ -187,40 +201,64 @@ pub fn add_project(tx: &mut Tx) {
     });
 }
 
-/// The chip: the project's name and a chevron, as the session list's heading.
-pub fn chip(state: &State, p: &Pal) -> El {
+/// Non-interactive compact project name label (narrow header and file-tab strip).
+pub fn label(state: &State, p: &Pal, key: &str) -> El {
     let name = state
         .projects
         .active_name()
         .map(str::to_owned)
-        .or_else(|| {
-            state
-                .cwd
-                .as_deref()
-                .map(|cwd| crate::projects::display_name(Path::new(cwd), &[]))
-        })
+        .or_else(|| state.cwd.as_deref().map(|cwd| crate::projects::display_name(Path::new(cwd), &[])))
         .unwrap_or_else(|| "No project".to_owned());
     row()
-        .key("projects-chip")
-        .role("button")
-        .label(format!("Project: {name}"))
+        .key(key.to_owned())
         .h(28.0)
-        .px(8.0)
-        .gap(6.0)
-        .radius(6.0)
         .center_y()
-        .hover(p.hover)
-        .hit()
-        .on_press(|s: &mut State, tx: &mut Tx| open_menu(s, tx))
-        .child(
-            text(name)
-                .font(opencode_ui::style::UI_MED)
-                .color(p.text)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(text("▾").font(opencode_ui::style::UI_SMALL).color(p.muted))
+        .child(text(name).font(opencode_ui::style::UI_MED).color(p.text).truncate())
+}
+
+fn brand_logo(state: &State, p: &Pal) -> El {
+    thread_local! {
+        static ICON_SRC: RefCell<Option<rune::Image>> = const { RefCell::new(None) };
+        static LOGO_PX: RefCell<Option<rune::Pixels>> = const { RefCell::new(None) };
+    }
+    let px = LOGO_PX.with(|slot| {
+        if let Some(p) = slot.borrow().clone() {
+            return Some(p);
+        }
+        let image = ICON_SRC.with(|src| {
+            let mut b = src.borrow_mut();
+            if b.is_none() {
+                *b = Some(session_view::TimelineHost::media_store(state).image_cache().load(include_bytes!("../assets/icon.png").as_slice()));
+            }
+            b.clone()
+        });
+        if let Some(img) = image && let Some((w, h, rgba)) = img.pixels().to_rgba() {
+            let p = rune::Pixels::from_rgba(w, h, rgba);
+            *slot.borrow_mut() = Some(p.clone());
+            return Some(p);
+        }
+        None
+    });
+    let frame = rune::el().key("sidebar-brand-logo").size(20.0, 20.0).radius(5.0);
+    match px {
+        Some(p) => frame.pixels_fit(&p, rune::SurfaceFit::Fill),
+        None => frame.fill(paccent(state)).center().child(text("π").font(opencode_ui::style::UI_SMALL).color(p.text)),
+    }
+}
+
+fn paccent(_state: &State) -> rune::Color {
+    crate::view::palette().accent.alpha(0.18)
+}
+
+/// Top-left brand identity: app logo + product name, no dropdown menu.
+pub fn brand(state: &State, p: &Pal) -> El {
+    row()
+        .key("sidebar-brand")
+        .h(28.0)
+        .gap(8.0)
+        .center_y()
+        .child(brand_logo(state, p))
+        .child(text("pi-rune").font(opencode_ui::style::UI_MED).color(p.text))
 }
 
 /// The confirmation card: one per client-side decision, with the button saying exactly what it
@@ -394,6 +432,7 @@ pub fn confirm_with_tx(state: &mut State, tx: &mut Tx) {
     }
     match confirm.action {
         crate::state::ConfirmAction::ForgetProject(path) => crate::pi::forget_project(state, &path),
+        crate::state::ConfirmAction::DeleteProjectSessions(path) => crate::pi::delete_project_sessions(state, &path),
         crate::state::ConfirmAction::HideSession(path) => crate::pi::hide_session(state, &path),
         crate::state::ConfirmAction::HideSessions(paths) => crate::pi::hide_sessions(state, &paths),
         crate::state::ConfirmAction::DeleteSession(path) => crate::pi::delete_session(state, &path),
@@ -498,16 +537,28 @@ mod tests {
     }
 
     #[test]
-    fn an_open_project_offers_close_project_and_nothing_offers_it_without_one() {
-        // Closing is named for what it does to the project that is open — and with none open
-        // there is nothing to close, so the same row reads as Home.
-        let open = rows(&with_project());
-        assert_eq!(open[0].id, "close");
-        assert_eq!(open[0].label, "Close project");
-        assert!(open.iter().any(|row| row.id == "remove" && row.danger), "remove stays danger");
+    fn project_action_rows_split_switch_create_forget_and_delete_semantics() {
+        let state = with_project();
+        let active = std::path::Path::new("/home/u/src/acme-api");
+        let rows = project_action_rows(&state, active);
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["new_session", "import_session", "reveal", "forget", "delete_sessions"]);
 
-        let home = rows(&State::default());
-        assert_eq!(home[0].label, "Home");
-        assert!(!home.iter().any(|row| row.id == "remove"), "nothing to remove with no project");
+        let other = project_action_rows(&state, std::path::Path::new("/other/proj"));
+        assert_eq!(other[0].id, "switch");
+        let delete = rows.iter().find(|r| r.id == "delete_sessions").unwrap();
+        assert!(delete.danger, "delete project sessions is destructive red");
+        let forget = rows.iter().find(|r| r.id == "forget").unwrap();
+        assert!(!forget.danger, "remove from list keeps files on disk, not red");
+        let _ = menu_for_project(&state, active);
+    }
+
+    #[test]
+    fn all_project_menu_labels_translate_to_chinese() {
+        let state = with_project();
+        for r in project_action_rows(&state, std::path::Path::new("/other/path")) {
+            let zh = crate::i18n::t_in(crate::i18n::Language::SimplifiedChinese, &r.label);
+            assert_ne!(zh, r.label, "label must have Chinese translation: {}", r.label);
+        }
     }
 }

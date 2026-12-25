@@ -243,7 +243,8 @@ pub fn import_sessions(tx: &mut Tx) {
         let Ok(Some(paths)) = answer else {
             return;
         };
-        let Some(cwd) = s.cwd.clone().map(std::path::PathBuf::from) else {
+        let Some(cwd) = s.cwd.clone().map(std::path::PathBuf::from).or_else(|| s.projects.active.clone()) else {
+            s.note_fault("open a project before importing a session", None);
             return;
         };
         let dir = crate::sessions::dir_for(&cwd);
@@ -260,6 +261,37 @@ pub fn import_sessions(tx: &mut Tx) {
                 }
                 Err(error) => s.note_fault(format!("could not import: {error}"), None),
             }
+        }
+        s.touch_chrome();
+    });
+}
+
+/// Project-row context-menu import: copies chosen `.jsonl` sessions into `target` project's
+/// session directory, registers/switches to `target` (which refreshes its session list), then
+/// opens the imported session. Falls back to reporting a fault instead of silently dropping.
+pub fn import_sessions_into(target: std::path::PathBuf, tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Import session".to_owned(),
+        filters: vec![("pi session".to_owned(), vec!["jsonl".to_owned()])],
+        ..Default::default()
+    };
+    tx.open_files(options, move |s: &mut State, answer, _tx| {
+        let Ok(Some(paths)) = answer else { return };
+        let dir = crate::sessions::dir_for(&target);
+        let mut first: Option<std::path::PathBuf> = None;
+        for source in paths {
+            match crate::sessions::import_into(&dir, &source) {
+                Ok(imported) => {
+                    if first.is_none() {
+                        first = Some(imported.path);
+                    }
+                }
+                Err(error) => s.note_fault(format!("could not import: {error}"), None),
+            }
+        }
+        if let Some(path) = first {
+            crate::pi::add_project(s, &target);
+            crate::pi::switch_session(s, &path);
         }
         s.touch_chrome();
     });

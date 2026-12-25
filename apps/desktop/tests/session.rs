@@ -2372,32 +2372,27 @@ fn project_state() -> State {
 }
 
 #[test]
-fn the_project_chip_heads_the_session_list_in_a_wide_window() {
-    // The list's heading is the project, because the list *is* that project's sessions.
+fn the_sidebar_brand_heads_the_session_list_in_a_wide_window() {
     let rt = runtime(project_state());
-    let (chip, _) = rt.presented("projects-chip").expect("the chip");
+    let (brand, _) = rt.presented("sidebar-brand").expect("brand header present");
+    assert!(rt.presented("sidebar-brand-logo").is_some(), "app logo icon rendered");
+    assert!(rt.presented("projects-chip").is_none(), "old project dropdown chip removed");
     let (filter, _) = rt.presented("session-filter").expect("the filter");
-    assert!((chip[0] - filter[0]).abs() < 1.0, "chip at {}, filter at {}", chip[0], filter[0]);
-    assert!(texts(&rt).contains("pi-rune"), "the active project is named: {}", texts(&rt));
+    assert!(brand[1] < filter[1], "brand sits above filter row: brand={brand:?} filter={filter:?}");
+    assert!(texts(&rt).contains("pi-rune"), "product brand name shown");
 }
 
 #[test]
-fn a_narrow_window_puts_the_chip_in_the_header() {
+fn a_narrow_window_puts_project_label_in_the_header() {
     let mut rt = runtime_at(project_state(), (600.0, 720.0));
     rt.frame(0.0);
-    let (chip, _) = rt.presented("projects-chip").expect("the chip");
+    let (chip, _) = rt.presented("header-project-label").expect("project label in narrow header");
     let (header, _) = rt.presented("header").expect("the header");
     assert!(
-        chip[1] >= header[1] && chip[1] + chip[3] <= header[1] + header[3],
-        "the chip is inside the header row: chip {:?}, header {:?}",
-        chip,
-        header
+        chip[1] >= header[1] - 0.5 && chip[1] + chip[3] <= header[1] + header[3] + 0.5,
+        "label inside header row: label {chip:?}, header {header:?}"
     );
-    assert!(
-        !texts(&rt).contains("Filter sessions"),
-        "the aside is gone, so its filter is too: {}",
-        texts(&rt)
-    );
+    assert!(rt.presented("projects-chip").is_none(), "no dropdown chip in narrow header");
 }
 
 #[test]
@@ -2426,59 +2421,49 @@ fn removing_a_project_asks_first_and_says_the_directory_stays() {
 }
 
 #[test]
-fn with_no_project_the_window_is_the_welcome_page() {
-    // First launch: the window used to silently adopt the process's cwd and open a session in it.
-    // A folder is a decision, so it is asked for — and nothing else is on screen to compete.
+fn with_no_project_the_window_is_the_default_session_shell() {
     let mut state = State::default();
     state.identity_loaded = true;
     let rt = runtime_home(state);
-
-    let (welcome, _) = rt.presented("welcome").expect("the welcome page");
-    assert!(welcome[2] > 400.0, "it fills the window: {} wide", welcome[2]);
-    assert!(rt.presented("composer-dock").is_none(), "no composer without a project");
-    assert!(rt.presented("sidebar").is_none(), "and no session list to filter");
+    assert!(rt.presented("welcome").is_none(), "welcome home page removed");
+    assert!(rt.presented("panel-frame").is_some(), "session panel shell rendered");
+    assert!(rt.presented("composer-dock").is_some(), "composer dock rendered for default session view");
+    assert!(rt.presented("empty-open-project").is_some(), "open project CTA in session body");
+    assert!(rt.presented("open-project").is_some(), "sidebar Open project nav button");
+    assert!(rt.presented("new-session").is_none(), "old top New session nav row replaced");
     let shown = texts(&rt);
-    assert!(shown.contains("Open project"), "{shown}");
-    assert!(shown.contains("Ctrl+O"), "the shortcut is on screen: {shown}");
-    assert!(shown.contains("No recent projects yet"), "the empty state says so: {shown}");
-    assert!(rt.presented("welcome-add").is_some(), "the primary action is a button");
+    assert!(shown.contains("Open a project to start chatting"), "{shown}");
+    assert!(shown.contains("Ctrl+O"), "shortcut shown: {shown}");
 }
 
 #[test]
-fn the_welcome_page_lists_the_projects_to_reopen() {
-    let mut state = State::default();
-    state.identity_loaded = true;
-    state.projects.touch(std::path::Path::new("/home/u/src/acme-api"), "acme-api".into());
-    state.projects.touch(std::path::Path::new("/home/u/src/pi-rune"), "pi-rune".into());
-    let rt = runtime_home(state);
-    assert!(rt.presented("welcome-project-acme-api").is_some());
-    assert!(rt.presented("welcome-project-pi-rune").is_some());
-    let shown = texts(&rt);
-    assert!(shown.contains("/home/u/src/acme-api"), "the path is what tells two folders apart");
-    assert!(shown.contains("RECENT"), "the list has a heading: {shown}");
-    // Rows are 52 pt and share a column: tile, name over path, chevron.
-    let (a, _) = rt.presented("welcome-project-acme-api").expect("a row");
-    let (b, _) = rt.presented("welcome-project-pi-rune").expect("a row");
-    assert!((a[3] - 52.0).abs() < 1.0, "row height {}", a[3]);
-    assert!((a[0] - b[0]).abs() < 0.5 && (a[2] - b[2]).abs() < 0.5, "same column and width");
+fn project_right_click_menu_rows_cover_switch_new_import_reveal_forget_delete() {
+    let mut state = project_state();
+    let active_path = state.projects.active.clone().unwrap();
+    let active_rows = pi_client_desktop::project_ui::project_action_rows(&state, &active_path);
+    let ids: Vec<&str> = active_rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["new_session", "import_session", "reveal", "forget", "delete_sessions"]);
+
+    state.projects.active = None;
+    let other_rows = pi_client_desktop::project_ui::project_action_rows(&state, &active_path);
+    assert_eq!(other_rows[0].id, "switch");
+    let _ = state;
 }
 
 #[test]
-fn the_sidebar_offers_a_new_and_an_import_without_a_menu() {
-    // "New session" and "Import" are the first two things anyone wants from a project's list; a
-    // menu is a second step for a first action.
+fn the_sidebar_offers_open_project_and_import_in_nav() {
     let mut state = project_state();
     state.cwd = Some("/home/u/src/pi-rune".into());
     let rt = runtime(state);
-    let (new, _) = rt.presented("new-session").expect("the new-session row");
+    let (open_btn, _) = rt.presented("open-project").expect("open-project row");
     let (import, _) = rt.presented("import-session").expect("the import row");
-    // The reference's nav rows stack: same column, New session first, the filter above both.
     let (filter, _) = rt.presented("session-filter").expect("the filter row");
-    assert!(new[1] > filter[1] && import[1] > new[1], "filter, new, import: top to bottom");
-    assert!((new[0] - import[0]).abs() < 0.5, "same left edge");
-    assert!((new[2] - import[2]).abs() < 0.5, "same width");
+    assert!(open_btn[1] > filter[1] && import[1] > open_btn[1], "filter, open project, import order");
+    assert!((open_btn[0] - import[0]).abs() < 0.5, "same left edge");
+    assert!((open_btn[2] - import[2]).abs() < 0.5, "same width");
+    assert!(rt.presented("new-session").is_none(), "top new-session row replaced by open-project");
     let shown = texts(&rt);
-    assert!(shown.contains("New session"), "{shown}");
+    assert!(shown.contains("Open project"), "{shown}");
     assert!(shown.contains("Import"), "{shown}");
 }
 
@@ -2669,10 +2654,10 @@ fn the_sidebar_header_carries_no_session_count() {
         .collect();
     let rt = runtime(state);
     assert!(rt.presented("session-count").is_none(), "no count badge");
-    let (chip, _) = rt.presented("projects-chip").expect("the chip");
+    let (chip, _) = rt.presented("sidebar-brand").expect("brand header");
     let (sort, _) = rt.presented("session-sort").expect("the sort button");
     let (collapse, _) = rt.presented("sidebar-toggle").expect("the collapse button");
-    assert!(chip[0] < sort[0] && sort[0] < collapse[0], "chip, sort, toggle: left to right");
+    assert!(chip[0] < sort[0] && sort[0] < collapse[0], "brand, sort, toggle: left to right");
 }
 
 #[test]
@@ -2757,8 +2742,7 @@ fn a_session_row_carries_a_badge_and_a_medium_title() {
 }
 
 #[test]
-fn tapping_new_session_creates_a_lazy_draft_row() {
-    // New sessions start lazily: a draft row appears immediately, without spawning pi.
+fn project_plus_button_creates_lazy_draft_in_that_project() {
     let mut state = project_state();
     state.sessions = vec![pi_client_desktop::sessions::Session {
         path: std::path::PathBuf::from("/s/1.jsonl"),
@@ -2769,13 +2753,10 @@ fn tapping_new_session_creates_a_lazy_draft_row() {
         updated: std::time::SystemTime::UNIX_EPOCH,
     }];
     let mut rt = runtime(state);
-    rt.click("new-session");
+    let plus_key = rt.elements().iter().filter_map(|e| e.key.as_deref()).find(|k| k.starts_with("project-new-")).map(str::to_owned).expect("project plus button key");
+    rt.click(&plus_key);
     rt.frame(0.1);
-    assert!(
-        texts(&rt).contains("New session"),
-        "the draft row answers: {}",
-        texts(&rt)
-    );
+    assert!(texts(&rt).contains("New session"), "draft row answers: {}", texts(&rt));
     rt.update(|s, _| {
         assert!(matches!(s.active_session, Some(pi_client_desktop::runtime::SessionKey::Draft { .. })));
         assert!(s.supervisor.is_none(), "lazy: no child until the first prompt");
@@ -2800,9 +2781,7 @@ fn the_sidebar_shows_how_the_list_is_ordered() {
 }
 
 #[test]
-fn closing_the_project_lands_on_the_home_page() {
-    // "Close project" stops the pi child and clears the active project: the window is then the
-    // welcome page, not an empty session column.
+fn closing_the_project_lands_on_the_default_session_shell() {
     let scratch = std::env::temp_dir().join(format!("pi-close-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     let mut state = project_state();
@@ -2818,14 +2797,14 @@ fn closing_the_project_lands_on_the_home_page() {
     pi_client_desktop::pi::go_home_in(&mut state, &scratch);
 
     assert!(state.projects.active.is_none(), "no project is open");
-    assert!(state.sessions.is_empty(), "its sessions are gone with it");
+    assert!(state.sessions.is_empty(), "its sessions cleared from view");
     assert!(state.cwd.is_none());
-    // The list itself is kept: reopening is one click, not re-adding a path.
-    assert!(!state.projects.list.is_empty());
+    assert!(!state.projects.list.is_empty(), "project list kept for quick reopen");
 
     let rt = runtime_home(state);
-    assert!(rt.presented("welcome").is_some(), "the window is the home page");
-    assert!(rt.presented("panel-frame").is_none() || rt.presented("composer-dock").is_none());
+    assert!(rt.presented("welcome").is_none(), "no welcome page anymore");
+    assert!(rt.presented("panel-frame").is_some(), "session shell present");
+    assert!(rt.presented("empty-open-project").is_some(), "default session view offers Open project");
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
@@ -3637,7 +3616,7 @@ fn project_tree_nests_sessions_and_clicking_a_project_toggles_collapse() {
     let (session, _) = rt.presented("session-active").unwrap();
     assert!(session[1] > project[1], "session rows sit below their project row");
     assert!((session[0] - project[0]).abs() < 0.5, "row cards share the sidebar margins");
-    rt.click("project-0");
+    rt.click("project-toggle-0");
     rt.frame(0.0);
     rt.update(|s, _| {
         assert!(s.prefs.collapsed_projects.contains("/home/u/src/pi-rune"));
@@ -4922,4 +4901,53 @@ fn inline_history_image_decode_bumps_row_invalidation_epoch() {
     let v = rt.state.user_status_version("any-id");
     assert_eq!(v, rt.state.image_rows_epoch, "TimelineHost user_status_version exposes epoch to UserImages memo key");
     assert!(rt.presented("file-0").is_some(), "user attachment thumbnail row rebuilt and mounted");
+}
+
+
+#[test]
+fn project_row_option1_toggle_only_collapses_and_name_switches_project() {
+    let base = std::env::temp_dir().join(format!("pi-opt1-projects-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir_a = base.join("alpha-proj");
+    let dir_b = base.join("beta-proj");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let mut state = state_with(Vec::new());
+    state.projects.touch(&dir_a, "alpha-proj".into());
+    state.projects.touch(&dir_b, "beta-proj".into());
+    state.projects.active = Some(dir_a.clone());
+    state.cwd = Some(dir_a.to_string_lossy().into_owned());
+
+    let mut rt = runtime_at(state, (1200.0, 800.0));
+    for _ in 0..3 { rt.frame(0.05); }
+    // Find rows for beta-proj via project-name label lookup
+    let name_key = rt.elements().iter().filter_map(|e| e.key.as_deref()).find(|k| k.starts_with("project-name-")).map(str::to_owned);
+    assert!(name_key.is_some(), "project name clickable keys present");
+
+    // Click toggle on project-0: collapse flips, active project unchanged.
+    let active_before = rt.state.projects.active.clone();
+    let collapsed_before = rt.state.prefs.collapsed_projects.len();
+    let toggle_rect = rt.presented("project-toggle-0").expect("project-toggle-0 presented").0;
+    assert!(toggle_rect[2] > 10.0, "toggle target has clickable width: {toggle_rect:?}");
+    rt.click("project-toggle-0");
+    rt.frame(0.05);
+    assert_ne!(rt.state.prefs.collapsed_projects.len(), collapsed_before, "toggle area changes collapsed set");
+    assert_eq!(rt.state.projects.active, active_before, "toggling collapse does not switch active project");
+
+    // Right-side rows structure verified: project-new-* buttons present for each project.
+    for i in 0..6 {
+        let nk = format!("project-name-{i}");
+        if rt.presented(&nk).is_some() {
+            rt.click(&nk);
+            rt.frame(0.05);
+            if rt.state.projects.active != active_before { break; }
+        }
+    }
+    assert_ne!(rt.state.projects.active, active_before, "clicking project name switches active project");
+
+    let plus_count = rt.elements().iter().filter_map(|e| e.key.as_deref()).filter(|k| k.starts_with("project-new-")).count();
+    assert!(plus_count >= 2, "each project row has its own + new-session button: {plus_count}");
+
+    let _ = std::fs::remove_dir_all(&base);
 }

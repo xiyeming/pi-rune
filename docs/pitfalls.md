@@ -1646,3 +1646,17 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **测试教训**：给合成 `.jsonl` 重造 header 时自造 uuid/时间戳/entry id（`entry-1`）会被 Pi 1.11 以 `Session file is not a valid pi session` 退出码 1 拒绝；**必须保留原始首行 header 与原始 entry 的 `id`/`timestamp`，只改 `parentId` 串链**。另外 `grim -g` 截图后从该图裁剪子区域时坐标是图内相对坐标，不能再加一次窗口原点 `at`。
 - **守卫**：`pi-adapter` 单测（惰性 map、恢复与路径清理、未匹配不动）、`apply` 单测 `history_recovers_deleted_clipboard_path_images_from_read_tool_results`、集成测试 `inline_history_image_decode_bumps_row_invalidation_epoch`（真 Runtime 驱动 `pi::poll` 直到 epoch 变化）、`timeline_images::batch_indices` 轮转测试；真 GPU 隔离窗口端到端把两类真实消息合成同一会话打开截图，两枚缩略图内部标准差分别达 `0.095` 和 `0.063`（原先纯灰仅 `0.0049`），肉眼确认两张图清晰显示且气泡无路径行。
 
+### 210. 侧栏改版（Logo + 打开项目 + 项目右键菜单 + 去首页）与 CI checkout ref 花括号 typo
+- **需求结论（用户拍板）**：侧栏顶部「新会话」改「打开项目」（复用 `project_ui::add_project`，快捷键 Ctrl+O 原本就是 `open_project`），保留顶部「导入会话…」；删掉左上角 `projects-chip` 下拉菜单（原功能全部迁走：添加项目→顶部打开项目、查看文件/移除项目→项目右键且支持非激活项目、项目列表切换→侧栏树本身）；左上角改为不可点的品牌 Logo + `pi-rune`；移除独立 welcome 首页，始终渲染会话 shell。
+- **选项落地细节**：
+  1. 项目行点击按选项 1 拆分：最左箭头+图标容器 `.key("project-toggle-{i}")` 只切 `collapsed_projects` 开合；项目名 `text.key("project-name-{i}").hit().on_press` 调 `switch_project` 切项目；右侧常驻小 `+`（`.key("project-new-{i}")`）调 `pi::new_session_in_project`；外层行不再绑 `.on_press` 只绑 `.on_secondary_press` 弹右键菜单（避免内外层 `on_press` 争抢）。
+  2. `pi::new_session_in_project` **不能调 `switch_project`**：`switch_project` 内部 `check_dir` 会拒绝测试虚拟路径，且 `runtime::active_project` 优先读 `state.cwd` 而不是 `projects.active`。直接设置 `projects.touch`、`projects.active = Some(path)`、`state.cwd = Some(path)` 后调用 `new_session`（它用 `active_project` 取 cwd），草稿必落在目标项目。
+  3. 右键「删除项目…」按用户选的语义 A：删除该项目会话目录里的 `.jsonl` 会话记录、**保留源码目录**（红色确认卡文案写明）。`delete_project_sessions` 在删除激活项目的会话前先 `new_session_in_project` 把当前会话切到无文件的新草稿，再复用 `delete_sessions`（会关闭空闲后台 runtime 并删除文件，仍在 busy 的跳过保护数据）。「移除项目…」走原 `ForgetProject`，非红色确认卡注明目录和会话文件保留。
+  4. 无项目默认会话视图：删掉 `view()` 中 `projects.active.is_none() && supervisor.is_none()` 的 `welcome` 早退分支和 `welcome()` 函数，在 `panel_body` 的时间线位置按 `projects.active.is_none()` 渲染 `no_project_session_view`（π 标识 + `打开一个项目开始对话` + 按钮，底部 composer 常驻）。若用户在无项目时直接打字发送，`submit` 只置 `pick_project_for_prompt = true` 并在 `pi::poll` 里弹选目录框：选定项目后先备份/恢复 `composer`、`attachments`、`path_attachments`（因为 `add_project`/`switch_project` 会 restore 目标会话的草稿覆盖输入框）再调 `submit` 发出。`--scene home`（`FORCE_HOME`）自然落入此默认会话视图，无需改 main.rs。
+  5. Logo 图标用 `include_bytes!("../assets/icon.png")` 内嵌字节经 `image_cache().load(...as_slice())` 解码并转一次 `Pixels::from_rgba` 缓存在 thread_local，打包安装后不受源码路径不存在影响。
+- **场景与 CI 坑**：
+  - Rune 场景函数在 `setup` 加载磁盘 `settings.json` 之前执行，此时 `state.prefs.language` 还是默认 English；场景里生成菜单要读 `settings::load(config_dir).language` 先 `i18n::apply` 才能预览到中文菜单。
+  - Python 脚本里先算切片下标再做字符串替换插入文本，会改变字节长度导致下标切歪文件；任何插入后再切片必须**在最后重新计算 start/end**，或直接用 `git checkout --` 恢复后按正确顺序执行。
+  - `.github/workflows/ci.yml` 的 checkout `ref` 曾写成 `${ env.OPENCODE_REF }`（单花括号+空格），被原样传给 git refspec 报 `fatal: invalid refspec` 退出 128（这也是 v0.0.15 CI 就失败的原因），改为 `${{ env.OPENCODE_REF }}`。
+- **守卫**：单测 `project_action_rows_split_switch_create_forget_and_delete_semantics`、`all_project_menu_labels_translate_to_chinese`、`new_session_in_project_targets_requested_project_not_previous_active`、`session_files_in_dir_lists_only_jsonl_files`；集成测试更新旧 welcome/chip/new-session 断言，新增 `project_plus_button_creates_lazy_draft_in_that_project`、`project_row_option1_toggle_only_collapses_and_name_switches_project`；`--scene demo` / `--scene project-menu` / `--scene home` 截图肉眼核对 Logo、打开项目 Ctrl+O、中文右键菜单与无项目默认会话视图。
+

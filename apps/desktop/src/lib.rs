@@ -436,7 +436,7 @@ pub fn run(dir: Option<PathBuf>) {
         ("project-menu", |s| {
             projects_scene(s);
             let mut tx = rune::Tx::default();
-            crate::project_ui::open_menu(s, &mut tx);
+            crate::project_ui::open_project_menu_for_scene(s, &mut tx);
         }),
         ("project-remove", |s| {
             projects_scene(s);

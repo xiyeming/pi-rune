@@ -232,7 +232,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .grow(1.0)
             .shrink()
             .min_h(0.0)
-            .child(session.grow(1.0).shrink().min_h(0.0))
+            .child(if state.projects.active.is_none() { no_project_session_view(p) } else { session.grow(1.0).shrink().min_h(0.0) })
             .child(dock)
     };
     let base = crate::settings::session_base(&state.prefs, p.bg_base);
@@ -288,40 +288,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // puts the list in its own 240 pt aside (`SIDEBAR_W`) and the padding between them is the card's.
     // No project yet: the window is the welcome page, which is where one is chosen. A composer
     // with nothing behind it would be a prompt that goes nowhere.
-    if state.projects.active.is_none() && state.supervisor.is_none() {
-        let home = welcome(state, p);
-        let mut root = col()
-            .key("window")
-            .role("window")
-            .w_full()
-            .h_full()
-            .linear_gradient(
-                state.prefs.background_angle.to_radians(),
-                [(0.0, ground_top), (1.0, ground_bottom)],
-            );
-        let dim = state.prefs.background_dim.clamp(0.0, crate::settings::BACKGROUND_DIM_MAX);
-        if dim > 0.001 {
-            root = root.child(
-                rune::el()
-                    .key("background-dim")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .fill(rune::Color::BLACK.alpha(dim)),
-            );
-        }
-        if state.background_media.is_none() {
-            for layer in crate::settings::effect_layers(state, p, win) {
-                root = root.child(layer);
-            }
-        }
-        root = root.children(crate::background::element(state));
-        let root = root.child(home);
-        let root = toast_layer(state, p).into_iter().fold(root, El::child);
-        let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
-        let root = crate::trust::layer(state, cx).into_iter().fold(root, El::child);
-        return opencode_ui::popup::view(state, p).into_iter().fold(root, El::child);
-    }
 
     // Wide: the list is the shell's first column. Narrow: it is a drawer over the session
     // column, and the panel takes the whole width.
@@ -617,9 +583,12 @@ fn session_nav(state: &State, p: &Pal) -> El {
             ),
         )
         .child(
-            nav_row(p, "new-session", &rune_theme_opencode::icons::NEW_SESSION)
-                .child(text(crate::i18n::t("New session")).font(UI).color(p.muted))
-                .on_press(|s: &mut State, _tx: &mut Tx| crate::pi::new_session(s)),
+            nav_row(p, "open-project", &rune_theme_opencode::icons::FOLDER_ADD_LEFT)
+                .child(text(crate::i18n::t("Open project")).font(UI).color(p.muted))
+                .child(el().grow(1.0))
+                .child(text("Ctrl+O").font(opencode_ui::style::UI_SMALL).color(p.faint))
+                .help(crate::i18n::t("Open project folder (Ctrl+O)"))
+                .on_press(|_s: &mut State, tx: &mut Tx| crate::project_ui::add_project(tx)),
         )
         .child(
             nav_row(p, "import-session", &rune_theme_opencode::icons::ARROW_DOWN_TO_LINE)
@@ -966,57 +935,70 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
             .w_full()
             .h(30.0)
             .px(8.0)
-            .gap(6.0)
+            .gap(4.0)
             .center_y()
             .radius(6.0)
             .hover(p.hover.alpha(state.prefs.panel_alpha * 0.35))
             .hit()
-            .on_press({
-                let path = group.path.to_string_lossy().into_owned();
-                move |s: &mut State, _tx: &mut Tx| {
-                    let collapsed = s.prefs.collapsed_projects.contains(&path);
-                    if collapsed {
-                        s.prefs.collapsed_projects.remove(&path);
-                    } else {
-                        s.prefs.collapsed_projects.insert(path.clone());
-                    }
-                    crate::settings::save_prefs(s);
-                    s.touch_chrome();
+            .on_secondary_press({
+                let menu_path = group.path.clone();
+                move |s: &mut State, press, tx: &mut Tx| {
+                    crate::project_ui::open_project_menu(s, &menu_path, [press.x, press.y], tx);
                 }
-            })
-            .child(
-                rune::icon(
-                    if group.collapsed {
-                        &rune_theme_opencode::icons::CHEVRON_RIGHT
-                    } else {
-                        &rune_theme_opencode::icons::CHEVRON_DOWN
-                    },
-                    14.0,
+            });
+        // Left chevron + folder icon: expand/collapse only (option 1).
+        project_row = project_row.child(
+            row()
+                .key(format!("project-toggle-{project_index}"))
+                .h(30.0)
+                .gap(4.0)
+                .center_y()
+                .hit()
+                .on_press({
+                    let path = group.path.to_string_lossy().into_owned();
+                    move |s: &mut State, _tx: &mut Tx| {
+                        let collapsed = s.prefs.collapsed_projects.contains(&path);
+                        if collapsed {
+                            s.prefs.collapsed_projects.remove(&path);
+                        } else {
+                            s.prefs.collapsed_projects.insert(path.clone());
+                        }
+                        crate::settings::save_prefs(s);
+                        s.touch_chrome();
+                    }
+                })
+                .child(
+                    rune::icon(
+                        if group.collapsed { &rune_theme_opencode::icons::CHEVRON_RIGHT } else { &rune_theme_opencode::icons::CHEVRON_DOWN },
+                        14.0,
+                    )
+                    .color(p.icon_muted),
                 )
-                .color(p.icon_muted),
-            )
-            .child(
-                row()
-                    .key("project-icon")
-                    .size(18.0, 18.0)
-                    .radius(5.0)
-                    .fill(p.layer2)
-                    .center()
-                    .child(
-                        text(initial(&group.name))
-                            .font(opencode_ui::style::UI_SMALL)
-                            .color(p.muted),
-                    ),
-            )
-            .child(
-                text(group.name.clone())
-                    .font(opencode_ui::style::UI_MED)
-                    .color(p.text)
-                    .truncate_fade()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            );
+                .child(
+                    row()
+                        .size(18.0, 18.0)
+                        .radius(5.0)
+                        .fill(p.layer2)
+                        .center()
+                        .child(text(initial(&group.name)).font(opencode_ui::style::UI_SMALL).color(p.muted)),
+                ),
+        );
+        // Project name: switch to this project; `+` button: new draft in this project.
+        project_row = project_row.child(
+            text(group.name.clone())
+                .key(format!("project-name-{project_index}"))
+                .font(opencode_ui::style::UI_MED)
+                .color(p.text)
+                .truncate_fade()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .hit()
+                .on_press({
+                    let path = group.path.clone();
+                    move |s: &mut State, _tx: &mut Tx| crate::pi::switch_project(s, &path)
+                }),
+        );
         if let Some(status) = status {
             project_row = project_row.child(
                 row().key("project-status").gap(4.0).center_y()
@@ -1026,6 +1008,21 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                     })),
             );
         }
+        project_row = project_row.child(
+            row()
+                .key(format!("project-new-{project_index}"))
+                .size(22.0, 22.0)
+                .radius(5.0)
+                .center()
+                .hover(p.hover)
+                .hit()
+                .help(crate::i18n::t("New session in this project"))
+                .on_press({
+                    let path = group.path.clone();
+                    move |s: &mut State, _tx: &mut Tx| crate::pi::new_session_in_project(s, &path)
+                })
+                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 14.0).color(p.icon_muted)),
+        );
         list = list.child(project_row);
         if group.collapsed {
             continue;
@@ -1255,7 +1252,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(
-                    crate::project_ui::chip(state, p)
+                    crate::project_ui::brand(state, p)
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
@@ -1619,7 +1616,7 @@ fn file_tab_strip(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
     if !aside {
         bar = bar
             .child(sidebar_toggle(state, p, narrow))
-            .child(crate::project_ui::chip(state, p).shrink().min_w(0.0));
+            .child(crate::project_ui::label(state, p, "file-tab-project-label").shrink().min_w(0.0));
     }
     bar
         .child(session_tab)
@@ -1696,283 +1693,31 @@ fn close_tabs_where(state: &mut State, should_close: impl Fn(usize, usize) -> bo
     state.touch_chrome();
 }
 
-pub fn welcome(state: &State, p: &Pal) -> El {
+fn no_project_session_view(p: &Pal) -> El {
     let kit = opencode_ui::palette::kit(p);
-
-    // Brand header: a tinted squircle mark, product name and a one-line what-it-is.
     let mark = col()
-        .key("welcome-logo")
-        .size(46.0, 46.0)
-        .radius(13.0)
+        .size(48.0, 48.0)
+        .radius(14.0)
         .fill(p.accent.alpha(0.16))
-        .border(1.0, p.accent.alpha(0.35))
+        .border(1.0, p.accent.alpha(0.3))
         .center()
-        .child(
-            text("π")
-                .font(rune::TextStyle::new(24.0, 600.0))
-                .color(p.accent),
-        );
-    let head = col()
-        .key("welcome-head")
-        .w_full()
-        .gap(12.0)
-        .child(
-            row()
-                .key("welcome-mark")
-                .w_full()
-                .gap(14.0)
-                .center_y()
-                .child(mark)
-                .child(
-                    col()
-                        .gap(2.0)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .child(
-                            text("pi-rune")
-                                .font(rune::TextStyle::new(22.0, 620.0))
-                                .color(p.text),
-                        )
-                        .child(
-                            text(crate::i18n::t("A native client for pi"))
-                                .font(opencode_ui::style::UI_SMALL)
-                                .color(p.muted),
-                        ),
-                ),
-        )
-        .child(
-            text(crate::i18n::t(
-                "Open a folder to start. pi works in that folder, and its sessions are listed under it.",
-            ))
-            .font(UI)
-            .color(p.muted)
-            .wrap(),
-        );
-
-    let open = opencode_ui::widgets::button(
-        crate::i18n::t("Open project…"),
-        rune_kit::ButtonVariant::Contrast,
-    )
-    .on_press(|_s: &mut State, tx: &mut Tx| crate::project_ui::add_project(tx))
-    .build(&kit)
-    .key("welcome-add");
-    let actions = row()
-        .key("welcome-actions")
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(open)
-        .child(
-            text("Ctrl+O")
-                .font(opencode_ui::style::UI_SMALL)
-                .color(p.muted)
-                .px(7.0)
-                .py(4.0)
-                .radius(6.0)
-                .fill(p.layer2.alpha(0.7))
-                .border(1.0, p.border),
-        )
-        .child(el().grow(1.0))
-        .child(
-            row()
-                .key("welcome-import")
-                .role("button")
-                .label(crate::i18n::t("Import session…"))
-                .h(28.0)
-                .px(10.0)
-                .center_y()
-                .radius(6.0)
-                .hover(p.hover.alpha(0.5))
-                .hit()
-                .on_press(|_s: &mut State, tx: &mut Tx| crate::host::import_sessions(tx))
-                .child(
-                    text(crate::i18n::t("Import session…"))
-                        .font(UI)
-                        .color(p.muted),
-                ),
-        );
-
-    let recent_body = if state.projects.list.is_empty() {
-        col()
-            .key("welcome-empty-box")
-            .w_full()
-            .radius(12.0)
-            .fill(p.layer1.alpha(0.3))
-            .border(1.0, p.border)
-            .padding(22.0)
-            .gap(8.0)
-            .center()
-            .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 22.0).color(p.icon_faint))
-            .child(
-                text(crate::i18n::t("No recent projects yet."))
-                    .key("welcome-empty")
-                    .font(UI)
-                    .color(p.muted),
-            )
-            .child(
-                text(crate::i18n::t("Open a folder to get started."))
-                    .font(opencode_ui::style::UI_SMALL)
-                    .color(p.faint),
-            )
-    } else {
-        let mut rows = col()
-            .key("welcome-recent-list")
-            .w_full()
-            .radius(12.0)
-            .fill(p.layer1.alpha(0.3))
-            .border(1.0, p.border)
-            .clip_rounded(12.0);
-        for (index, project) in state.projects.list.iter().enumerate() {
-            if index > 0 {
-                rows = rows.child(el().w_full().h(0.5).fill(p.border.alpha(0.5)));
-            }
-            let path = project.path.clone();
-            let path_text = project.path.to_string_lossy().into_owned();
-            let initial = project
-                .name
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().collect::<String>())
-                .unwrap_or_else(|| "?".into());
-            rows = rows.child(
-                row()
-                    .key(format!("welcome-project-{}", project.name))
-                    .role("button")
-                    .label(format!("Open {}", project.name))
-                    .help(path_text.clone())
-                    .w_full()
-                    .h(52.0)
-                    .px(12.0)
-                    .gap(12.0)
-                    .center_y()
-                    .hover(p.hover.alpha(0.4))
-                    .hit()
-                    .on_press(move |s: &mut State| crate::pi::switch_project(s, &path))
-                    .child(
-                        col()
-                            .size(32.0, 32.0)
-                            .radius(8.0)
-                            .fill(p.layer2.alpha(0.55))
-                            .center()
-                            .child(
-                                text(initial)
-                                    .font(opencode_ui::style::UI_SMALL)
-                                    .color(p.muted),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .w_full()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text(project.name.clone())
-                                    .font(opencode_ui::style::UI_MED)
-                                    .color(p.text)
-                                    .truncate()
-                                    .shrink()
-                                    .min_w(0.0),
-                            )
-                            .child(
-                                text(path_text)
-                                    .font(opencode_ui::style::UI_SMALL)
-                                    .color(p.faint)
-                                    .truncate()
-                                    .shrink()
-                                    .min_w(0.0),
-                            ),
-                    )
-                    .child(
-                        rune::icon(&rune_theme_opencode::icons::CHEVRON_RIGHT, 14.0)
-                            .color(p.icon_faint),
-                    ),
-            );
-        }
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(
-                row()
-                    .key("welcome-recent-head")
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text(crate::i18n::t("RECENT"))
-                            .font(LABEL)
-                            .color(p.faint),
-                    )
-                    .child(
-                        text(state.projects.list.len().to_string())
-                            .font(LABEL)
-                            .color(p.faint),
-                    ),
-            )
-            .child(
-                col()
-                    .key("welcome-recent")
-                    .w_full()
-                    .scroll(rune::ScrollSpec { stick_bottom: false })
-                    .child(rows),
-            )
-    };
-
-    let body = col()
-        .key("welcome-card")
-        .w_full()
-        .max_w(600.0)
-        .padding(28.0)
-        .radius(18.0)
-        .fill(p.bg_base.alpha(0.86))
-        .border(1.0, p.border)
-        .backdrop_blur(18.0)
-        .box_shadow(opencode_ui::palette::Pal::ring_out(p.ring))
-        .gap(18.0)
-        .child(head)
-        .child(actions)
-        .child(el().w_full().h(0.5).fill(p.border))
-        .child(recent_body);
-
+        .child(text("π").font(rune::TextStyle::new(24.0, 600.0)).color(p.accent));
+    let open_btn = opencode_ui::widgets::button(crate::i18n::t("Open project…"), rune_kit::ButtonVariant::Contrast)
+        .on_press(|_s: &mut State, tx: &mut Tx| crate::project_ui::add_project(tx))
+        .build(&kit)
+        .key("empty-open-project");
     col()
-        .key("welcome")
+        .key("empty-session-state")
         .w_full()
-        .h_full()
-        .items_center()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .center()
-        .padding(24.0)
-        // Soft accent glow under the glass card so the page has depth even with a flat theme.
-        .child(
-            el()
-                .key("welcome-glow")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .radial_gradient(
-                    [0.5, 0.42],
-                    520.0,
-                    [
-                        (0.0, p.accent.alpha(0.10)),
-                        (0.55, p.accent.alpha(0.03)),
-                        (1.0, p.accent.alpha(0.0)),
-                    ],
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .items_center()
-                .center()
-                .gap(14.0)
-                .child(body)
-                .child(
-                    text(format!("pi-rune {}", env!("CARGO_PKG_VERSION")))
-                        .font(LABEL)
-                        .color(p.faint),
-                ),
-        )
+        .gap(12.0)
+        .child(mark)
+        .child(text(crate::i18n::t("Open a project to start chatting")).font(UI).color(p.muted))
+        .child(open_btn)
+        .child(text("Ctrl+O").font(LABEL).color(p.faint))
 }
 
 /// The session list as a drawer: absolute, 240 wide, over the panel, dismissed by the button,
@@ -2065,7 +1810,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
         // it sits here, so the click that closed it is the click that opens it.
         head = head
             .child(sidebar_toggle(state, p, narrow))
-            .child(crate::project_ui::chip(state, p).shrink().min_w(0.0));
+            .child(crate::project_ui::label(state, p, "header-project-label").shrink().min_w(0.0));
     }
     head = head.child(dot);
     if narrow {

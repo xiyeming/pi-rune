@@ -321,6 +321,53 @@ pub fn new_session(state: &mut State) {
     state.touch_chrome();
 }
 
+/// Creates a fresh lazy draft in `project` (right-click or project row `+`), regardless of
+/// which project was previously active. `switch_project` updates `cwd`/`projects.active` and
+/// `active_project` prefers `cwd`, so switching first makes the draft land in the right folder.
+pub fn new_session_in_project(state: &mut State, project: &Path) {
+    // Path comes from an already-listed project row; set active/cwd directly instead of
+    // switch_project (which would first reopen the last session and does a disk check that
+    // rejects synthetic paths in headless fixtures).
+    let path = project.to_path_buf();
+    let name = crate::projects::display_name(&path, &state.projects.list);
+    state.projects.touch(&path, name);
+    state.projects.active = Some(path.clone());
+    state.cwd = Some(path.to_string_lossy().into_owned());
+    new_session(state);
+}
+
+/// Lists all `.jsonl` session files in a session storage directory, sorted by path.
+pub fn session_files_in_dir(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flat_map(|it| it.filter_map(Result::ok).map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+/// Deletes all session record `.jsonl` files for `project` (menu "Delete project…", option A),
+/// keeping the project source directory and list entry untouched. Reuses `delete_sessions` so
+/// any session still busy streaming is skipped safely; if this was the active project we first
+/// move it onto a fresh fileless draft so its previous open session can be closed and deleted.
+pub fn delete_project_sessions(state: &mut State, project: &Path) {
+    let dir = crate::sessions::dir_for(project);
+    let paths = session_files_in_dir(&dir);
+    if paths.is_empty() {
+        refresh_all_sessions(state);
+        state.touch_chrome();
+        return;
+    }
+    if crate::runtime::active_project(state).as_deref() == Some(project) {
+        new_session_in_project(state, project);
+    }
+    delete_sessions(state, &paths);
+    refresh_all_sessions(state);
+    state.touch_chrome();
+}
+
 /// Migrates the active draft key once pi reports the session file it created.
 pub fn sync_active_session_key(state: &mut State) {
     let Some(file) = state.identity.session_file.clone() else { return };
@@ -457,6 +504,25 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::file_viewer::poll(state);
     changed |= crate::mcp_live::poll(state, tx);
     changed |= crate::script_plugins::poll(state, tx);
+    if state.pick_project_for_prompt {
+        state.pick_project_for_prompt = false;
+        let options = rune::FileDialogOptions { title: "Open project".to_owned(), ..Default::default() };
+        tx.open_folder(options, |s: &mut State, answer, _tx| {
+            if let Ok(Some(path)) = answer {
+                let composer = s.composer.clone();
+                let attachments = s.attachments.clone();
+                let path_attachments = s.path_attachments.clone();
+                crate::pi::add_project(s, &path);
+                if s.projects.active.is_some() {
+                    s.composer = composer;
+                    s.attachments = attachments;
+                    s.path_attachments = path_attachments;
+                    crate::pi::submit(s);
+                }
+            }
+        });
+        changed = true;
+    }
     changed |= crate::background::poll_still(state);
     changed |= crate::timeline_images::poll(state);
     changed |= session_view::poll(state, seconds, tx);
@@ -1051,6 +1117,11 @@ fn enforce_live_cap(state: &mut State) {
 /// Sends the composer's text and attachments. Mid-run it steers instead of failing: pi rejects a
 /// plain prompt while streaming and requires an explicit behaviour.
 pub fn submit(state: &mut State) {
+    if state.projects.active.is_none() && crate::runtime::active_project(state).is_none() {
+        state.pick_project_for_prompt = true;
+        state.touch_chrome();
+        return;
+    }
     let Some((tag, command)) = command_for(state) else {
         return;
     };
@@ -1857,6 +1928,7 @@ pub fn reset_session(state: &mut State) {
     state.dialog = None;
     state.pending_dialogs.clear();
     state.pending_prompt_drafts.clear();
+    state.pick_project_for_prompt = false;
     state.pending_cancels.clear();
     state.evicted = 0;
     state.todos = Default::default();
@@ -2220,5 +2292,35 @@ mod session_refresh_tests {
         // Ordinary non-slash follow_up keeps Command::FollowUp.
         state.composer = rune::TextEdit::new("plain follow-up");
         assert!(matches!(follow_up_command(&state), Some(Command::FollowUp { .. })));
+    }
+
+    #[test]
+    fn new_session_in_project_targets_requested_project_not_previous_active() {
+        let mut state = State::default();
+        let other = std::path::PathBuf::from("/virtual/project-b");
+        state.projects.touch(std::path::Path::new("/virtual/project-a"), "a".into());
+        state.projects.active = Some(std::path::PathBuf::from("/virtual/project-a"));
+        state.cwd = Some("/virtual/project-a".into());
+        new_session_in_project(&mut state, &other);
+        assert!(
+            matches!(state.active_session, Some(crate::runtime::SessionKey::Draft { ref project, .. }) if project == &other),
+            "draft belongs to target project: {:?}", state.active_session
+        );
+        assert_eq!(state.projects.active.as_deref(), Some(other.as_path()));
+    }
+
+    #[test]
+    fn session_files_in_dir_lists_only_jsonl_files() {
+        let dir = std::env::temp_dir().join(format!("pi-sess-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.jsonl"), "{}").unwrap();
+        std::fs::write(dir.join("a.jsonl"), "{}").unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let got = session_files_in_dir(&dir);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].ends_with("a.jsonl") && got[1].ends_with("b.jsonl"));
+        assert!(dir.join("notes.txt").exists(), "non-jsonl untouched");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

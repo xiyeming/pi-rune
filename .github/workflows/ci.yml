@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: anomalyco/opencode
-          ref: ${ env.OPENCODE_REF }
+          ref: ${{ env.OPENCODE_REF }}
           path: ToolsProjects/pi-rune/opencode
           sparse-checkout: packages/desktop
       - name: Install system dependencies

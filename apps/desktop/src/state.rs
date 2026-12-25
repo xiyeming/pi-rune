@@ -89,6 +89,7 @@ pub struct Confirm {
 pub enum ConfirmAction {
     /// Forget a project: the directory and its sessions stay.
     ForgetProject(std::path::PathBuf),
+    DeleteProjectSessions(std::path::PathBuf),
     /// Hide a session from the list: the file stays.
     HideSession(std::path::PathBuf),
     /// Hide several sessions from the list: the files stay.
@@ -212,6 +213,7 @@ pub struct State {
     pub streaming: bool,
     pub queue: pi_protocol::event::QueueUpdate,
     pub image_rows_epoch: u64,
+    pub pick_project_for_prompt: bool,
     pub pending_prompt_drafts: std::collections::HashMap<String, PromptDraftBackup>,
     pub dialog: Option<Dialog>,
     /// Whether a structured permission card's raw JSON disclosure is open.
@@ -474,6 +476,7 @@ impl Default for State {
             streaming: false,
             queue: pi_protocol::event::QueueUpdate::default(),
             image_rows_epoch: 1,
+            pick_project_for_prompt: false,
             pending_prompt_drafts: std::collections::HashMap::new(),
             dialog: None,
             permission_raw_open: false,
