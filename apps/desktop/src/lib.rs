@@ -54,6 +54,7 @@ pub mod tasks_ui;
 pub mod updates;
 pub mod diff_notes;
 pub mod docs;
+pub mod ssh;
 pub mod term;
 pub mod tmux;
 pub mod toggle;

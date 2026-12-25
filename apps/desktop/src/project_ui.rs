@@ -71,6 +71,25 @@ pub fn project_action_rows(state: &State, path: &Path) -> Vec<Row> {
     });
     // Two levels of removal, distinguished in labels and confirmation text:
     // forget only drops the list entry; delete removes session records but never the source dir.
+    let has_ssh = crate::ssh::lookup(path).is_some();
+    out.push(Row {
+        id: "ssh_config".into(),
+        label: "SSH remote…".into(),
+        note: String::new(),
+        checked: has_ssh,
+        danger: false,
+        after_gap: false,
+    });
+    if has_ssh {
+        out.push(Row {
+            id: "ssh_terminal".into(),
+            label: "Open SSH remote terminal".into(),
+            note: String::new(),
+            checked: false,
+            danger: false,
+            after_gap: false,
+        });
+    }
     out.push(Row {
         id: "forget".into(),
         label: "Remove from list…".into(),
@@ -122,6 +141,8 @@ pub fn open_project_menu(state: &mut State, path: &Path, at: [f32; 2], tx: &mut 
             "switch" => crate::pi::switch_project(s, &target),
             "new_session" => crate::pi::new_session_in_project(s, &target),
             "import_session" => crate::host::import_sessions_into(target, tx),
+            "ssh_config" => crate::ssh::open_editor(s, &target),
+            "ssh_terminal" => crate::ssh::open_terminal_for(s, &target),
             "reveal" => {
                 let _ = tx.reveal_path(&target);
             }
@@ -542,7 +563,7 @@ mod tests {
         let active = std::path::Path::new("/home/u/src/acme-api");
         let rows = project_action_rows(&state, active);
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, vec!["new_session", "import_session", "reveal", "forget", "delete_sessions"]);
+        assert_eq!(ids, vec!["new_session", "import_session", "reveal", "ssh_config", "forget", "delete_sessions"]);
 
         let other = project_action_rows(&state, std::path::Path::new("/other/proj"));
         assert_eq!(other[0].id, "switch");

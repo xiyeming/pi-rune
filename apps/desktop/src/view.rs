@@ -475,6 +475,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::palette::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::font_picker::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::git_panel::diff_layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::ssh::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::file_ops::prompt_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::tasks_ui::editor_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::ext_ui::editor_layer(state, cx).into_iter().fold(root, El::child);

@@ -188,6 +188,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Open a project to start chatting", "打开一个项目开始对话"),
     ("Open project folder (Ctrl+O)", "打开项目文件夹 (Ctrl+O)"),
     ("New session in this project", "在此项目新建会话"),
+    ("SSH remote…", "SSH 远端主机…"),
+    ("Open SSH remote terminal", "打开 SSH 远程终端"),
     ("pi stops and returns to a fresh session view. The project and its sessions stay in the list.", "停止当前项目进程并回到新的会话视图；项目和会话保留在列表中。"),
     ("Terminal panel", "终端面板"),
     ("Files & Git panel", "文件与 Git 面板"),

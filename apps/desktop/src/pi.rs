@@ -123,7 +123,23 @@ pub(crate) fn spawn_child(state: &mut State, project: &std::path::Path, waker: W
         .map(|raw| split_launch_args(&raw))
         .unwrap_or_default();
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
-    args.extend(extra);
+    args.extend(extra.clone());
+    if let Some(remote) = crate::ssh::lookup(project) {
+        // Remote pi runs on the SSH host: never pass local -e/--skill paths, local guard env or
+        // local sandbox wrappers. Remote session files stay on the remote host.
+        let cfg = crate::ssh::supervisor_config(&remote, args);
+        let mut supervisor = Supervisor::spawn(cfg, wake);
+        supervisor.send("state", &Command::GetState);
+        supervisor.send("messages", &Command::GetMessages);
+        supervisor.send("models", &Command::GetAvailableModels);
+        supervisor.send("commands", &Command::GetCommands);
+        supervisor.send("levels", &Command::GetAvailableThinkingLevels);
+        state.history_pending = true;
+        state.supervisor = Some(supervisor);
+        state.note_said("SSH 远端 pi", format!("{} · {}", remote.host, remote.remote_cwd));
+        state.touch_chrome();
+        return;
+    }
     crate::trust::apply_launch_override(
         &mut args,
         state.trust_overrides.get(&crate::trust::path_key(project)).copied(),

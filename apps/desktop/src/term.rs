@@ -54,6 +54,14 @@ impl Terminal {
         Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: Some(session_name.to_owned()) })
     }
 
+    pub fn start_program(program: &str, args: &[String], cwd: Option<&std::path::Path>, cols: u16, rows: u16, waker: rune::Waker) -> Result<Self, String> {
+        let cell = (8u32, 18u32);
+        let pty = Pty::spawn_command(program, args, cwd, cols, rows, cell, waker.clone())?;
+        let config = TerminalConfig { cols, rows, cell_w_px: cell.0, cell_h_px: cell.1, ..TerminalConfig::default() };
+        let (session, handle) = TerminalSession::spawn_stream(config, Some(RestoreState::default()), waker)?;
+        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: None })
+    }
+
     /// Pumps shell output into the VT engine. Returns whether the published VT snapshot advanced.
     ///
     /// Feeding bytes returns *before* the worker has parsed them: the frame that feeds must not
@@ -252,6 +260,26 @@ impl TerminalTabs {
             self.active = self.tabs.len() - 1;
         }
         self.manual_detached.remove(name);
+        Ok(())
+    }
+
+    /// Opens an interactive SSH terminal tab (`ssh -tt`), allowing password prompts on TTY.
+    pub fn start_ssh_terminal(&mut self, host: &str, waker: rune::Waker) -> Result<(), String> {
+        if !crate::ssh::is_valid_host(host) {
+            return Err(format!("invalid SSH host: {host}"));
+        }
+        let args = vec!["-tt".to_owned(), "-o".to_owned(), "ConnectTimeout=10".to_owned(), host.to_owned()];
+        let term = Terminal::start_program("ssh", &args, None, 80, 24, waker)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let base = format!("SSH {host}");
+        let title = if self.tabs.iter().all(|t| t.title != base) {
+            base
+        } else {
+            (2..).map(|n| format!("{base} {n}")).find(|c| self.tabs.iter().all(|t| &t.title != c)).unwrap_or(base)
+        };
+        self.tabs.push(TerminalTab { id, title, unread: false, term });
+        self.active = self.tabs.len() - 1;
         Ok(())
     }
 
