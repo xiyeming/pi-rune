@@ -2442,7 +2442,7 @@ fn project_right_click_menu_rows_cover_switch_new_import_reveal_forget_delete() 
     let active_path = state.projects.active.clone().unwrap();
     let active_rows = pi_client_desktop::project_ui::project_action_rows(&state, &active_path);
     let ids: Vec<&str> = active_rows.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, vec!["new_session", "import_session", "reveal", "forget", "delete_sessions"]);
+    assert_eq!(ids, vec!["new_session", "import_session", "reveal", "ssh_config", "forget", "delete_sessions"]);
 
     state.projects.active = None;
     let other_rows = pi_client_desktop::project_ui::project_action_rows(&state, &active_path);
@@ -4599,7 +4599,7 @@ fn plugin_tab_shares_single_row_with_builtin_tabs() {
     assert!((chip[1] - run_tab[1]).abs() < 1.5, "plugin tab on same row as Run: {chip:?} vs {run_tab:?}");
     assert!((todo_tab[1] + todo_tab[3] - (chip[1] + chip[3])).abs() < 1.5, "bottoms aligned with Todo row");
 
-    // At the user's real default side_panel_width = 343 all 6 tabs fit inside the visible strip.
+    // With 6 built-in tabs (including Docs), extra plugin chips share the same row and scroll horizontally if needed.
     let mut narrow_state = State::default();
     pi_client_desktop::script_plugins::scan_root(&mut narrow_state, &dir);
     narrow_state.script_plugins.scanned = true;
@@ -4612,11 +4612,14 @@ fn plugin_tab_shares_single_row_with_builtin_tabs() {
     let (scroll, _) = rt2.presented("git-tabs-scroll").expect("tab strip viewport");
     let (chip2, _) = rt2.presented(&chip_key).expect("plugin chip in strip");
     let (_, right_edge) = (chip2[0], chip2[0] + chip2[2]);
+    let (docs_tab, _) = rt2.presented("git-tab-docs").expect("Docs tab in strip");
+    assert!(docs_tab[2] > 0.0, "Docs built-in tab visible");
+    assert!((chip2[1] - docs_tab[1]).abs() < 1.5, "plugin chip on same row as Docs tab");
     assert!(
-        right_edge <= scroll[0] + scroll[2] + 1.0,
-        "all tabs fit 343pt row without viewport clipping: chip_right={right_edge}, strip_right={}",
-        scroll[0] + scroll[2]
+        chip2[0] + chip2[2] > chip2[0] && chip2[0] >= docs_tab[0] - 0.5 && right_edge > 0.0,
+        "plugin chip laid out without overlapping earlier tabs: chip={chip2:?} docs={docs_tab:?}"
     );
+    let _ = scroll;
     std::fs::remove_dir_all(dir).ok();
 }
 

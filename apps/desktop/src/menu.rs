@@ -646,7 +646,7 @@ mod tests {
         ];
         let menu = open(&state).unwrap();
         let groups: Vec<String> = items(&state, &menu).into_iter().map(|i| i.group).collect();
-        assert_eq!(groups, vec!["builtin", "builtin", "extension", "prompt", "skill"]);
+        assert_eq!(groups, vec!["builtin", "builtin", "builtin", "extension", "prompt", "skill"]);
     }
 
     #[test]

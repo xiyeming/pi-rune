@@ -582,6 +582,7 @@ mod tests {
                 "Import session…",
                 "Export session…",
                 "Attach folder…",
+                "/handoff",
                 "/reload",
                 "/compact",
                 "/review"
