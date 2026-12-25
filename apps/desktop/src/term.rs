@@ -19,6 +19,7 @@ pub struct Terminal {
     size: std::sync::Mutex<(u16, u16)>,
     last_generation: std::sync::atomic::AtomicU64,
     theme_dark: std::sync::atomic::AtomicBool,
+    pub tmux_session: Option<String>,
 }
 
 impl Terminal {
@@ -33,7 +34,24 @@ impl Terminal {
         let pty = Pty::spawn(None, cwd, cols, rows, cell, waker.clone())?;
         let config = TerminalConfig { cols, rows, cell_w_px: cell.0, cell_h_px: cell.1, ..TerminalConfig::default() };
         let (session, handle) = TerminalSession::spawn_stream(config, Some(RestoreState::default()), waker)?;
-        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true) })
+        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: None })
+    }
+
+    /// Starts (or attaches to) a persistent tmux session; closing the client PTY detaches only.
+    pub fn start_tmux(
+        session_name: &str,
+        cwd: Option<&std::path::Path>,
+        cols: u16,
+        rows: u16,
+        waker: rune::Waker,
+    ) -> Result<Self, String> {
+        crate::tmux::ensure_session(session_name, cwd)?;
+        let cell = (8u32, 18u32);
+        let args = vec!["attach-session".to_owned(), "-t".to_owned(), session_name.to_owned()];
+        let pty = Pty::spawn_command("tmux", &args, cwd, cols, rows, cell, waker.clone())?;
+        let config = TerminalConfig { cols, rows, cell_w_px: cell.0, cell_h_px: cell.1, ..TerminalConfig::default() };
+        let (session, handle) = TerminalSession::spawn_stream(config, Some(RestoreState::default()), waker)?;
+        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: Some(session_name.to_owned()) })
     }
 
     /// Pumps shell output into the VT engine. Returns whether the published VT snapshot advanced.
@@ -161,6 +179,9 @@ pub struct TerminalTabs {
     pub active: usize,
     pub next_id: u64,
     pub rename: Option<RenamePrompt>,
+    /// Persistent sessions the user detached by closing a tab (don't auto-reattach them right away).
+    pub manual_detached: std::collections::HashSet<String>,
+    pub last_discover: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 impl TerminalTabs {
@@ -169,11 +190,19 @@ impl TerminalTabs {
     }
 
     pub fn new_tab(&mut self, cwd: Option<&std::path::Path>, waker: rune::Waker) -> Result<(), String> {
-        let term = Terminal::start(cwd, 80, 20, waker)?;
+        self.new_tab_mode(cwd, waker, false)
+    }
+
+    pub fn new_tab_mode(&mut self, cwd: Option<&std::path::Path>, waker: rune::Waker, persistent: bool) -> Result<(), String> {
+        let use_tmux = persistent && crate::tmux::available();
+        let tmux_name = if use_tmux { Some(crate::tmux::new_unique_name()) } else { None };
+        let term = if let Some(name) = &tmux_name {
+            Terminal::start_tmux(name, cwd, 80, 20, waker)?
+        } else {
+            Terminal::start(cwd, 80, 20, waker)?
+        };
         let id = self.next_id;
         self.next_id += 1;
-        // Smart default title: the folder's name, else the shell's (`zsh`, `bash`, …). Duplicates
-        // get a numeric suffix so two tabs in the same directory stay distinguishable.
         let base = cwd
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
@@ -198,6 +227,73 @@ impl TerminalTabs {
         Ok(())
     }
 
+    /// Attaches (or switches to an already attached) persistent tmux session. Background attaches
+    /// do not steal focus from the active terminal tab.
+    pub fn attach_tmux_session(&mut self, name: &str, cwd: Option<&std::path::Path>, waker: rune::Waker, activate: bool) -> Result<(), String> {
+        if !crate::tmux::is_valid_session_name(name) {
+            return Err(format!("not a shared pi-rune terminal session: {name}"));
+        }
+        if let Some(idx) = self.tabs.iter().position(|t| t.term.tmux_session.as_deref() == Some(name)) {
+            if activate {
+                self.switch(idx);
+            }
+            return Ok(());
+        }
+        let term = Terminal::start_tmux(name, cwd, 80, 20, waker)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let short = name.strip_prefix(crate::tmux::SESSION_PREFIX).unwrap_or(name);
+        let title = cwd
+            .and_then(|p| p.file_name())
+            .map(|n| format!("{} · {}", n.to_string_lossy(), &short[short.len().saturating_sub(4)..]))
+            .unwrap_or_else(|| format!("TM·{short}"));
+        self.tabs.push(TerminalTab { id, title, unread: !activate, term });
+        if activate {
+            self.active = self.tabs.len() - 1;
+        }
+        self.manual_detached.remove(name);
+        Ok(())
+    }
+
+    /// Explicitly kills the tmux session (shell/program inside too), then closes its tab.
+    pub fn kill_persistent_at(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get(index)
+            && let Some(name) = tab.term.tmux_session.clone() {
+                crate::tmux::kill_session(&name);
+                self.manual_detached.remove(&name);
+            }
+        self.close_where(|i, _| i == index);
+    }
+
+    /// Discovers surviving `pirune-*` tmux sessions (reopen after app restart, or terminals the
+    /// agent opened via `term_open`) and attaches them as tabs without stealing focus.
+    pub fn discover_persistent(&mut self, cwd: Option<&std::path::Path>, waker: rune::Waker, force: bool) -> bool {
+        if !crate::tmux::available() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if !force
+            && let Some(last) = self.last_discover.get()
+                && now.duration_since(last) < std::time::Duration::from_millis(2500) {
+                    return false;
+                }
+        self.last_discover.set(Some(now));
+        let mut changed = false;
+        for s in crate::tmux::list_sessions() {
+            if self.manual_detached.contains(&s.name) {
+                continue;
+            }
+            if self.tabs.iter().any(|t| t.term.tmux_session.as_deref() == Some(s.name.as_str())) {
+                continue;
+            }
+            if self.attach_tmux_session(&s.name, cwd, waker.clone(), false).is_ok() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+
     /// Activates a tab and clears its unread marker.
     pub fn switch(&mut self, index: usize) {
         if index < self.tabs.len() {
@@ -210,10 +306,17 @@ impl TerminalTabs {
     pub fn close_where(&mut self, should_close: impl Fn(usize, usize) -> bool) {
         let len = self.tabs.len();
         let active = self.active;
+        let flags: Vec<bool> = (0..len).map(|i| should_close(i, len)).collect();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if flags[i]
+                && let Some(name) = &tab.term.tmux_session {
+                    self.manual_detached.insert(name.clone());
+                }
+        }
         let mut kept = Vec::with_capacity(len);
         let mut active_new = None;
         for (i, tab) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
-            if should_close(i, len) {
+            if flags[i] {
                 continue;
             }
             if i == active {
@@ -229,8 +332,9 @@ impl TerminalTabs {
     }
 
     pub fn ensure_started(&mut self, cwd: Option<&std::path::Path>, waker: rune::Waker) -> Result<(), String> {
+        self.discover_persistent(cwd, waker.clone(), true);
         if self.tabs.is_empty() {
-            self.new_tab(cwd, waker)?;
+            self.new_tab_mode(cwd, waker, crate::tmux::available())?;
         }
         Ok(())
     }
@@ -252,6 +356,8 @@ pub fn toggle(state: &mut crate::state::State) {
             .pi_waker
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
+        if !state.prefs.terminal_persistent && state.terminals.tabs.is_empty()
+            && let Err(error) = state.terminals.new_tab(cwd.as_deref(), waker.clone()) { state.note_fault(error, None); }
         if let Err(error) = state.terminals.ensure_started(cwd.as_deref(), waker) {
             state.note_fault(format!("terminal: {error}"), None);
         }
@@ -579,7 +685,7 @@ pub fn panel(state: &crate::state::State, p: &opencode_ui::palette::Pal, win: [f
                             .on_press(|s: &mut crate::state::State, tx: &mut rune::Tx| {
                                 let cwd = s.cwd.clone().map(std::path::PathBuf::from);
                                 let waker = s.pi_waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
-                                if let Err(err) = s.terminals.new_tab(cwd.as_deref(), waker) {
+                                if let Err(err) = s.terminals.new_tab_mode(cwd.as_deref(), waker, s.prefs.terminal_persistent) {
                                     s.note_fault(err, None);
                                 }
                                 if let Some(id) = s.terminals.tabs.last().map(|tab| tab.id) {
@@ -779,15 +885,26 @@ fn open_tab_list(state: &mut crate::state::State, tx: &mut rune::Tx) {
 fn open_tab_menu(state: &mut crate::state::State, index: usize, at: [f32; 2], tx: &mut rune::Tx) {
     use opencode_ui::popup::{Item, Menu, PopupAnchor};
     let len = state.terminals.tabs.len();
+    let is_persistent = state.terminals.tabs.get(index).and_then(|t| t.term.tmux_session.as_ref()).is_some();
     let mut menu = Menu::new(crate::i18n::t("Tab actions"));
     menu = menu.item(Item::new("rename", crate::i18n::t("Rename…")));
     menu = menu.separator();
+    if is_persistent {
+        menu = menu.item(Item::new("detach-current", "Detach tab (keep running in background)"));
+        menu = menu.item(Item::new("kill-current", "Terminate persistent session (kill shell)").danger(true));
+        menu = menu.separator();
+    }
+    menu = menu.item(Item::new("attach-sessions", "Attach persistent terminal…"));
+    if !is_persistent {
+        menu = menu.item(Item::new("new-persistent", "New persistent terminal (tmux)"));
+        menu = menu.separator();
+    }
     menu = menu.item(Item::new("close-current", crate::i18n::t("Close current")));
     menu = menu.item(Item::new("close-others", crate::i18n::t("Close others")).enabled(len > 1));
     menu = menu.item(Item::new("close-left", crate::i18n::t("Close to the left")).enabled(index > 0));
     menu = menu.item(Item::new("close-right", crate::i18n::t("Close to the right")).enabled(index + 1 < len));
     menu = menu.item(Item::new("close-all", crate::i18n::t("Close all")));
-    opencode_ui::popup::open_drawn(state, menu, PopupAnchor::Point(at[0], at[1]), tx, move |s, picked, _tx| {
+    opencode_ui::popup::open_drawn(state, menu, PopupAnchor::Point(at[0], at[1]), tx, move |s, picked, tx| {
         match picked {
             Some("rename") => {
                 if let Some(tab) = s.terminals.tabs.get(index) {
@@ -798,12 +915,49 @@ fn open_tab_menu(state: &mut crate::state::State, index: usize, at: [f32; 2], tx
                     s.touch_chrome();
                 }
             }
-            Some("close-current") => close_tabs_where(s, |i, _| i == index),
+            Some("detach-current") | Some("close-current") => close_tabs_where(s, |i, _| i == index),
+            Some("kill-current") => {
+                s.terminals.kill_persistent_at(index);
+                s.touch_chrome();
+            }
+            Some("new-persistent") => {
+                let cwd = s.cwd.clone().map(std::path::PathBuf::from);
+                let waker = s.pi_waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
+                if let Err(err) = s.terminals.new_tab_mode(cwd.as_deref(), waker, true) {
+                    s.note_fault(err, None);
+                }
+                s.touch_chrome();
+            }
+            Some("attach-sessions") => open_persistent_sessions_menu(s, tx),
             Some("close-others") => close_tabs_where(s, |i, _| i != index),
             Some("close-left") => close_tabs_where(s, |i, _| i < index),
             Some("close-right") => close_tabs_where(s, |i, _| i > index),
             Some("close-all") => close_tabs_where(s, |_, _| true),
             _ => {}
+        }
+    });
+}
+
+fn open_persistent_sessions_menu(state: &mut crate::state::State, tx: &mut rune::Tx) {
+    use opencode_ui::popup::{Item, Menu, PopupAnchor};
+    let sessions = crate::tmux::list_sessions();
+    let mut menu = Menu::new("Persistent terminals (tmux)");
+    if sessions.is_empty() {
+        menu = menu.item(Item::new("__empty", "No running shared terminals").enabled(false));
+    }
+    for s in &sessions {
+        let attached = if s.attached > 0 { format!("attached ({})", s.attached) } else { "detached".to_owned() };
+        menu = menu.item(Item::new(s.name.clone(), format!("{} · {}", s.name, attached)));
+    }
+    opencode_ui::popup::open_drawn(state, menu, PopupAnchor::Point(140.0, 220.0), tx, move |s, picked, _tx| {
+        if let Some(name) = picked {
+            let cwd = s.cwd.clone().map(std::path::PathBuf::from);
+            let waker = s.pi_waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
+            s.terminal_open = true;
+            if let Err(err) = s.terminals.attach_tmux_session(name, cwd.as_deref(), waker, true) {
+                s.note_fault(err, None);
+            }
+            s.touch_chrome();
         }
     });
 }
@@ -973,6 +1127,23 @@ fn scrollbar(snap: &terminal::TerminalSnapshot, p: &opencode_ui::palette::Pal, v
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_persistent_tab_detaches_and_keeps_tmux_session_alive() {
+        if !crate::tmux::available() {
+            return;
+        }
+        let mut tabs = TerminalTabs::default();
+        tabs.new_tab_mode(None, std::sync::Arc::new(|| {}), true).expect("persistent tmux tab");
+        let name = tabs.tabs[0].term.tmux_session.clone().expect("tmux session name");
+        assert!(crate::tmux::session_exists(&name));
+        tabs.close_tab(0);
+        assert!(tabs.tabs.is_empty());
+        assert!(tabs.manual_detached.contains(&name));
+        assert!(crate::tmux::session_exists(&name), "closing tab only detaches client; tmux session survives");
+        crate::tmux::kill_session(&name);
+        assert!(!crate::tmux::session_exists(&name));
+    }
 
     #[test]
     fn resizing_the_panel_resizes_the_shell_grid() {

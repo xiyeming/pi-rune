@@ -525,6 +525,13 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::background::poll_still(state);
     changed |= crate::timeline_images::poll(state);
+    if state.terminal_open && crate::tmux::available() {
+        let cwd = state.cwd.clone().map(std::path::PathBuf::from);
+        let waker = state.pi_waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
+        if state.terminals.discover_persistent(cwd.as_deref(), waker, false) {
+            changed = true;
+        }
+    }
     changed |= session_view::poll(state, seconds, tx);
     changed |= crate::project_search::poll(state, seconds);
     if crate::file_find::take_refocus(state) {

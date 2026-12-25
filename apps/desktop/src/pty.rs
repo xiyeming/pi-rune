@@ -42,6 +42,19 @@ impl Pty {
             .map(str::to_owned)
             .or_else(|| std::env::var("SHELL").ok())
             .unwrap_or_else(|| "/bin/sh".to_owned());
+        Self::spawn_command(&program, &["-l".to_owned()], cwd, cols, rows, cell, waker)
+    }
+
+    /// Spawns an explicit program with `args` under a PTY (used by tmux attach / ssh remote shell).
+    pub fn spawn_command(
+        program: &str,
+        args: &[String],
+        cwd: Option<&std::path::Path>,
+        cols: u16,
+        rows: u16,
+        cell: (u32, u32),
+        waker: rune::Waker,
+    ) -> Result<Self, String> {
         let pair = portable_pty::native_pty_system()
             .openpty(portable_pty::PtySize {
                 rows: rows.max(2),
@@ -51,10 +64,10 @@ impl Pty {
             })
             .map_err(|error| format!("openpty: {error}"))?;
 
-        let mut command = portable_pty::CommandBuilder::new(&program);
-        // A login shell, so zsh/bash read their rc files and the prompt looks like the user's own
-        // (`zsh -l` sources .zprofile / .zshrc; `bash -l` reads .bash_profile).
-        command.args(["-l"]);
+        let mut command = portable_pty::CommandBuilder::new(program);
+        command.args(args);
+        // Never nest inside a parent tmux session when attaching another tmux session.
+        command.env_remove("TMUX");
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         if let Some(cwd) = cwd {
@@ -64,8 +77,6 @@ impl Pty {
             .slave
             .spawn_command(command)
             .map_err(|error| format!("spawn {program}: {error}"))?;
-        // The slave side belongs to the child now; keeping our copy open would mean the reader
-        // never sees EOF after the shell exits.
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().map_err(|error| error.to_string())?;
@@ -92,9 +103,6 @@ impl Pty {
                                     guard.drain(..drop_to);
                                 }
                                 drop(guard);
-                                // Without this the echo of a keystroke would sit in the buffer
-                                // until some unrelated event drew a frame: the terminal felt laggy
-                                // until the mouse moved.
                                 waker();
                             }
                         }
@@ -196,5 +204,38 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(seen.contains("still-here-7"), "{seen:?}");
+    }
+
+    #[test]
+    fn tmux_client_drop_keeps_session_for_reattach() {
+        if !crate::tmux::available() {
+            return;
+        }
+        let name = crate::tmux::new_unique_name();
+        let args = vec!["attach-session".to_owned(), "-t".to_owned(), name.clone()];
+        {
+            crate::tmux::ensure_session(&name, None).unwrap();
+            let pty1 = Pty::spawn_command("tmux", &args, None, 80, 24, (8, 18), std::sync::Arc::new(|| {})).expect("attach 1");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = pty1.write(b"echo first-attach-marker\n");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = pty1.take_output();
+            // pty1 dropped here -> local tmux client exits
+        }
+        assert!(crate::tmux::session_exists(&name), "tmux session survives client PTY drop");
+        let pty2 = Pty::spawn_command("tmux", &args, None, 80, 24, (8, 18), std::sync::Arc::new(|| {})).expect("attach 2");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = pty2.write(b"echo second-attach-marker\n");
+        let mut seen = String::new();
+        for _ in 0..100 {
+            seen.push_str(&String::from_utf8_lossy(&pty2.take_output()));
+            if seen.contains("second-attach-marker") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(seen.contains("second-attach-marker"), "reattached terminal runs commands: {seen}");
+        drop(pty2);
+        crate::tmux::kill_session(&name);
     }
 }

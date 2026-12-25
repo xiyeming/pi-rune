@@ -53,6 +53,7 @@ pub mod usage;
 pub mod tasks_ui;
 pub mod updates;
 pub mod term;
+pub mod tmux;
 pub mod toggle;
 pub mod todos;
 pub mod trust;

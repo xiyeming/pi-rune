@@ -281,6 +281,7 @@ pub struct Prefs {
     pub effect_intensity: f32,
     /// The terminal panel's height when it sits at the bottom.
     pub terminal_height: f32,
+    pub terminal_persistent: bool,
     /// Terminal character size in points (independent of whole-window zoom).
     pub terminal_font_size: f32,
     /// `--system-prompt` replacement (empty = pi default).
@@ -862,6 +863,7 @@ impl Default for Prefs {
             effect_speed: 1.0,
             effect_intensity: 1.0,
             terminal_height: 264.5,
+            terminal_persistent: true,
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),
             system_prompt_append: String::new(),
@@ -1083,6 +1085,7 @@ pub fn load(dir: &std::path::Path) -> Prefs {
             .and_then(serde_json::Value::as_f64)
             .map(|h| (h as f32).clamp(164.5, 800.0))
             .unwrap_or(264.5),
+        terminal_persistent: value.get("terminal_persistent").and_then(serde_json::Value::as_bool).unwrap_or(true),
         ui_font: value.get("ui_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         code_font: value.get("code_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         terminal_font: value.get("terminal_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
@@ -1192,6 +1195,7 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "effect_speed": prefs.effect_speed,
         "effect_intensity": prefs.effect_intensity,
         "terminal_height": prefs.terminal_height,
+        "terminal_persistent": prefs.terminal_persistent,
         "terminal_font_size": prefs.terminal_font_size,
         "system_prompt_override": prefs.system_prompt_override,
         "system_prompt_append": prefs.system_prompt_append,
@@ -3009,6 +3013,7 @@ mod tests {
             effect_speed: 1.0,
             effect_intensity: 1.0,
             terminal_height: 264.5,
+            terminal_persistent: true,
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),
             system_prompt_append: String::new(),

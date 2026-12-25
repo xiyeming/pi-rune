@@ -14,6 +14,7 @@ use crate::settings::{ApprovalMode, Prefs};
 const EXTENSION: &str = include_str!("../pi-extensions/pi-rune-guard.js");
 const TODOS_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-todos.js");
 const RELOAD_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-reload.js");
+const TERM_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-term.js");
 const TASKS_SKILL: &str = include_str!("../pi-skills/pi-rune-tasks/SKILL.md");
 const PLUGINS_SKILL: &str = include_str!("../pi-skills/pi-rune-plugins/SKILL.md");
 
@@ -32,6 +33,13 @@ pub fn todos_extension_path() -> PathBuf {
     crate::projects::config_dir()
         .join("extensions")
         .join("pi-rune-todos")
+        .join("index.js")
+}
+
+pub fn term_extension_path() -> PathBuf {
+    crate::projects::config_dir()
+        .join("extensions")
+        .join("pi-rune-term")
         .join("index.js")
 }
 
@@ -86,6 +94,10 @@ pub fn ensure_installed() -> Result<(), String> {
     if current_reload.as_deref() != Some(RELOAD_EXTENSION) {
         write_atomic(&reload_path, RELOAD_EXTENSION)?;
     }
+    let term_path = term_extension_path();
+    if std::fs::read_to_string(&term_path).ok().as_deref() != Some(TERM_EXTENSION) {
+        write_atomic(&term_path, TERM_EXTENSION)?;
+    }
     for (dir, text) in [(tasks_skill_dir(), TASKS_SKILL), (plugins_skill_dir(), PLUGINS_SKILL)] {
         let path = dir.join("SKILL.md");
         let current = std::fs::read_to_string(&path).ok();
@@ -137,6 +149,8 @@ pub fn launch(prefs: &Prefs) -> GuardLaunch {
                 todos_extension_path().to_string_lossy().into_owned(),
                 "-e".to_owned(),
                 reload_extension_path().to_string_lossy().into_owned(),
+                "-e".to_owned(),
+                term_extension_path().to_string_lossy().into_owned(),
                 "--skill".to_owned(),
                 tasks_skill_dir().to_string_lossy().into_owned(),
                 "--skill".to_owned(),
