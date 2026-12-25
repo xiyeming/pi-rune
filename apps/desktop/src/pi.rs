@@ -457,6 +457,8 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::file_viewer::poll(state);
     changed |= crate::mcp_live::poll(state, tx);
     changed |= crate::script_plugins::poll(state, tx);
+    changed |= crate::background::poll_still(state);
+    changed |= crate::timeline_images::poll(state);
     changed |= session_view::poll(state, seconds, tx);
     changed |= crate::project_search::poll(state, seconds);
     if crate::file_find::take_refocus(state) {
@@ -1079,6 +1081,11 @@ pub fn submit(state: &mut State) {
         _ => None,
     };
     let sent = state.supervisor.as_mut().and_then(|supervisor| supervisor.send(tag, &command));
+    if let Some(id) = sent.as_deref()
+        && matches!(tag, "prompt" | "steer" | "follow_up")
+    {
+        state.remember_prompt_draft(id);
+    }
     if tag == "compact" {
         state.compact_requested = sent.is_some();
     }
@@ -1238,6 +1245,18 @@ pub fn command_for(state: &State) -> Option<(&'static str, Command)> {
 
     let (message, images) = prompt_body_and_images(state);
     if state.streaming {
+        // Pi rejects slash/extension commands on `steer` ("use `prompt` instead"); `prompt`
+        // with `streamingBehavior: "steer"` queues them legally while the run continues.
+        if raw.starts_with('/') {
+            return Some((
+                "prompt",
+                Command::Prompt {
+                    message,
+                    images,
+                    streaming_behavior: Some(pi_protocol::prelude::StreamingBehavior::Steer),
+                },
+            ));
+        }
         Some(("steer", Command::Steer { message, images }))
     } else {
         Some(("prompt", Command::Prompt { message, images, streaming_behavior: None }))
@@ -1272,6 +1291,13 @@ pub(crate) fn follow_up_command(state: &State) -> Option<Command> {
     if message.is_empty() && images.is_none() {
         return None;
     }
+    if message.starts_with('/') {
+        return Some(Command::Prompt {
+            message,
+            images,
+            streaming_behavior: Some(pi_protocol::prelude::StreamingBehavior::FollowUp),
+        });
+    }
     Some(Command::FollowUp { message, images })
 }
 
@@ -1291,7 +1317,8 @@ pub fn submit_follow_up(state: &mut State) {
         .supervisor
         .as_mut()
         .and_then(|supervisor| supervisor.send("follow_up", &command));
-    if sent.is_some() {
+    if let Some(id) = sent {
+        state.remember_prompt_draft(&id);
         state.composer = rune::TextEdit::default();
         state.clear_attachments();
         state.touch_chrome();
@@ -1829,6 +1856,7 @@ pub fn reset_session(state: &mut State) {
     state.identity_loaded = false;
     state.dialog = None;
     state.pending_dialogs.clear();
+    state.pending_prompt_drafts.clear();
     state.pending_cancels.clear();
     state.evicted = 0;
     state.todos = Default::default();
@@ -1844,6 +1872,14 @@ pub fn reset_session(state: &mut State) {
 pub fn clear_queue(state: &mut State) {
     if let Some(supervisor) = state.supervisor.as_mut() {
         supervisor.send("clear", &Command::ClearQueue);
+    }
+}
+
+/// Clear button on the queue strip: drop pending queue items without aborting the running turn
+/// or pasting cleared text into the draft (distinct tag `"clear_ui"` from Esc's `"clear"`).
+pub fn clear_queue_from_ui(state: &mut State) {
+    if let Some(supervisor) = state.supervisor.as_mut() {
+        supervisor.send("clear_ui", &Command::ClearQueue);
     }
 }
 
@@ -2160,5 +2196,29 @@ mod session_refresh_tests {
         assert!(!busy.exists(), "after closing, deletion succeeds");
         crate::projects::set_config_dir_override(None);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn slash_commands_while_streaming_route_through_prompt_with_streaming_behavior() {
+        let mut state = State::default();
+        state.streaming = true;
+        state.composer = rune::TextEdit::new("/review-pr 42");
+        let (tag, cmd) = command_for(&state).expect("command for slash while streaming");
+        assert_eq!(tag, "prompt");
+        assert!(
+            matches!(cmd, Command::Prompt { streaming_behavior: Some(pi_protocol::prelude::StreamingBehavior::Steer), .. }),
+            "slash command uses prompt+steer behavior so Pi accepts it: {cmd:?}"
+        );
+        assert!(
+            matches!(follow_up_command(&state), Some(Command::Prompt { streaming_behavior: Some(pi_protocol::prelude::StreamingBehavior::FollowUp), .. })),
+            "slash command follow-up uses prompt+followUp behavior"
+        );
+
+        state.composer = rune::TextEdit::new("plain steer");
+        assert!(matches!(command_for(&state).map(|(t, _)| t), Some("steer")), "plain text still uses steer");
+
+        // Ordinary non-slash follow_up keeps Command::FollowUp.
+        state.composer = rune::TextEdit::new("plain follow-up");
+        assert!(matches!(follow_up_command(&state), Some(Command::FollowUp { .. })));
     }
 }

@@ -452,6 +452,12 @@ pub fn confirm_with_tx(state: &mut State, tx: &mut Tx) {
                 Err(err) => state.note_fault(format!("plugin: {err}"), None),
             }
         }
+        crate::state::ConfirmAction::ScriptPluginUninstall { id, dir } => {
+            match crate::script_plugins::uninstall_instance(state, &id, &dir) {
+                Ok(()) => state.note_said(crate::i18n::t("Plugin uninstalled"), id),
+                Err(err) => state.note_fault(format!("script plugin: {err}"), None),
+            }
+        }
         crate::state::ConfirmAction::ProjectReplaceFile(rel) => crate::project_search::replace_file(state, &rel),
         crate::state::ConfirmAction::ProjectReplaceAll => crate::project_search::replace_all(state),
         crate::state::ConfirmAction::FileReplaceAll(rel) => crate::file_find::replace_all_for(state, &rel),

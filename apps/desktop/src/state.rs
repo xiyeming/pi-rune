@@ -122,6 +122,7 @@ pub enum ConfirmAction {
     PluginInstall { source: std::path::PathBuf },
     /// Remove an installed plugin folder.
     PluginUninstall { id: String, dir: std::path::PathBuf },
+    ScriptPluginUninstall { id: String, dir: std::path::PathBuf },
     /// Terminate the running task's child process.
     StopTask(u64),
     /// Terminate every running task and its children.
@@ -186,6 +187,14 @@ pub struct Dialog {
     pub rich: Option<crate::dialog::RichAsk>,
 }
 
+/// Snapshot of the composer fields saved before clearing them on prompt send.
+#[derive(Clone)]
+pub struct PromptDraftBackup {
+    pub composer: TextEdit,
+    pub attachments: Vec<Attachment>,
+    pub path_attachments: Vec<opencode_kit::prompt::PathAttachment>,
+}
+
 pub struct State {
     pub supervisor: Option<Supervisor>,
     pub identity: Identity,
@@ -202,6 +211,8 @@ pub struct State {
     pub open_reply: Option<usize>,
     pub streaming: bool,
     pub queue: pi_protocol::event::QueueUpdate,
+    pub image_rows_epoch: u64,
+    pub pending_prompt_drafts: std::collections::HashMap<String, PromptDraftBackup>,
     pub dialog: Option<Dialog>,
     /// Whether a structured permission card's raw JSON disclosure is open.
     pub permission_raw_open: bool,
@@ -462,6 +473,8 @@ impl Default for State {
             open_reply: None,
             streaming: false,
             queue: pi_protocol::event::QueueUpdate::default(),
+            image_rows_epoch: 1,
+            pending_prompt_drafts: std::collections::HashMap::new(),
             dialog: None,
             permission_raw_open: false,
             pending_dialogs: std::collections::VecDeque::new(),
@@ -639,6 +652,24 @@ impl State {
             self.path_attachments.clear();
             self.touch_chrome();
         }
+    }
+
+    /// Keeps a snapshot of the composer and attachments for a prompt/steer/follow_up request id so
+    /// a Pi rejection (`success: false`) can hand the words back instead of losing them.
+    pub fn remember_prompt_draft(&mut self, id: &str) {
+        if self.pending_prompt_drafts.len() >= 64
+            && let Some(k) = self.pending_prompt_drafts.keys().next().cloned()
+        {
+            self.pending_prompt_drafts.remove(&k);
+        }
+        self.pending_prompt_drafts.insert(
+            id.to_owned(),
+            PromptDraftBackup {
+                composer: self.composer.clone(),
+                attachments: self.attachments.clone(),
+                path_attachments: self.path_attachments.clone(),
+            },
+        );
     }
 
     pub fn touch_chrome(&mut self) {
@@ -1395,6 +1426,71 @@ impl session_view::TimelineHost for State {
                 .build(&kit)
                 .key(format!("user-fork-{id}")),
         )
+    }
+
+    fn code_block_lang(&self, language: &str) -> bool {
+        language == "ui" || crate::script_plugins::may_match_cb_language_in(self, language)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn code_block(
+        &self,
+        p: &opencode_ui::palette::Pal,
+        language: &str,
+        key: &str,
+        code: &str,
+        streaming: bool,
+        _version: u64,
+        native: rune::El,
+    ) -> Option<rune::El> {
+        if language != "ui"
+            && crate::script_plugins::may_match_cb_language_in(self, language)
+            && let Some(custom) = crate::script_plugins::render_cb_markdown_for_state(
+                self, p.dark, language, key, code, streaming,
+            )
+        {
+            return Some(custom);
+        }
+        Some(native)
+    }
+
+    fn user_status_version(&self, _id: &str) -> u64 {
+        self.image_rows_epoch
+    }
+
+    fn code_blocks_version(&self) -> u64 {
+        crate::script_plugins::code_blocks_version_of(self)
+    }
+
+    fn enter_code_blocks<R>(&self, session: Option<&str>, f: impl FnOnce() -> R) -> R {
+        crate::script_plugins::with_code_blocks_scope(self, session, f)
+    }
+
+    fn active_code_blocks_version() -> u64 {
+        crate::script_plugins::active_cb_version()
+    }
+
+    fn has_markdown_code_blocks() -> bool {
+        crate::script_plugins::has_cb_renderers()
+    }
+
+    fn may_match_markdown_code_block(language: &str) -> bool {
+        crate::script_plugins::may_match_cb_language(language)
+    }
+
+    fn has_diff_code_blocks() -> bool {
+        crate::script_plugins::may_match_cb_language("diff")
+            || crate::script_plugins::may_match_cb_language("patch")
+    }
+
+    fn markdown_code_block(
+        p: &opencode_ui::palette::Pal,
+        language: &str,
+        key: &str,
+        code: &str,
+        streaming: bool,
+    ) -> Option<rune::El> {
+        crate::script_plugins::render_cb_markdown(p.dark, language, key, code, streaming)
     }
 
     session_view::delegate_view_state!(view);

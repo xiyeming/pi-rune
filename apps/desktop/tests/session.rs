@@ -4660,3 +4660,266 @@ fn side_panel_handle_sits_in_gap_and_width_can_exceed_old_520_cap() {
     rt.pointer_move(handle[0] + 4.0, handle[1] + 30.0);
     assert_eq!(rt.cursor(), rune::Cursor::ResizeColumn);
 }
+
+
+#[test]
+fn script_code_block_replaces_matching_timeline_fence_and_falls_back_for_others() {
+    let dir = std::env::temp_dir().join(format!("pi-rune-cb-fence-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let plugin_dir = dir.join("fence-card");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        "id=\"fence-card\"\nname=\"Fence Card\"\nversion=\"1.0.0\"\ncontract=\"1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("init.js"),
+        r##"
+const plugin = require("@opencode/plugin");
+const ui = require("@opencode/ui");
+module.exports = plugin.defineWindow((ctx) => {
+  let clicks = 0;
+  let swOn = true;
+  ctx.AddCodeBlock({
+    id: "pillcard",
+    languages: ["pillcard"],
+    render(view, props) {
+      const body = (props.code || "").trim();
+      if (body.indexOf("plain-fallback") >= 0) return null;
+      return ui.col({ pad: 8, gap: 6, fill: "surface-2", radius: 8 }, [
+        ui.badge({ text: "CUSTOM FENCE" }),
+        ui.text("BODY=" + body + " LANG=" + props.language, { size: 13, color: "text-strong" }),
+        ui.switch({ key: "fence-sw", checked: swOn, onChange(e) { swOn = e.checked; } }),
+        ui.text("Switch on: " + (swOn ? "yes" : "no"), { size: 11 }),
+        ui.button({ key: "fence-inc-btn", text: "Fence clicks: " + clicks, variant: "contrast", size: "small", onPress() { clicks += 1; } }),
+      ]);
+    },
+  });
+});
+"##,
+    )
+    .unwrap();
+
+    let mut state = state_with(vec![
+        user("u1", "show custom fence"),
+        assistant(
+            "a1",
+            vec![Part::Text {
+                text: ProseText::settled(
+                    "Before:\n\n```pillcard\nalpha-fence-body\n```\n\nNative rust:\n\n```rust\nlet native_value = 42;\n```\n\nFallback:\n\n```pillcard\nplain-fallback\n```\n",
+                ),
+            }],
+        ),
+    ]);
+    pi_client_desktop::script_plugins::scan_root(&mut state, &dir);
+    assert_eq!(state.script_plugins.instances.len(), 1, "plugin loaded");
+    state.script_plugins.scanned = true;
+
+    let mut rt = runtime_at(state, (1400.0, 900.0));
+    for _ in 0..6 {
+        rt.frame(0.05);
+    }
+    let screen = texts(&rt);
+    assert!(screen.contains("CUSTOM FENCE"), "plugin badge rendered in timeline: {screen}");
+    assert!(screen.contains("BODY=alpha-fence-body LANG=pillcard"), "props.code & language passed to renderer: {screen}");
+    assert!(screen.contains("let native_value = 42;"), "unrelated rust fence still renders native code: {screen}");
+    assert!(screen.contains("plain-fallback"), "returning null keeps native code card text: {screen}");
+    assert!(screen.contains("Fence clicks: 0"), "native ui.button rendered inside fence card: {screen}");
+
+    // Real press on the native ui.button inside the code-block card increments VM state and re-renders.
+    let btn_key = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.as_deref())
+        .find(|k| k.contains("fence-inc-btn"))
+        .map(str::to_owned)
+        .expect("fence button mounted with key");
+    rt.click(&btn_key);
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    assert!(texts(&rt).contains("Fence clicks: 1"), "clicking ui.button in fence updates JS state and re-renders: {}", texts(&rt));
+
+    assert!(texts(&rt).contains("Switch on: yes"), "switch initially on");
+    let sw_key = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.as_deref())
+        .find(|k| k.contains("fence-sw"))
+        .map(str::to_owned)
+        .expect("switch mounted with key");
+    rt.click(&sw_key);
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    assert!(texts(&rt).contains("Switch on: no"), "clicking ui.switch passes e.checked to onChange: {}", texts(&rt));
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+
+#[test]
+fn script_plugin_excluded_from_legacy_list_and_uninstalls_via_ui() {
+    use pi_client_desktop::{projects, script_plugins};
+
+    struct CfgGuard;
+    impl Drop for CfgGuard {
+        fn drop(&mut self) {
+            projects::set_config_dir_override(None);
+        }
+    }
+    let scratch = std::env::temp_dir().join(format!("pi-rune-script-uninstall-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    projects::set_config_dir_override(Some(scratch.clone()));
+    let _guard = CfgGuard;
+
+    let plugins_root = scratch.join("plugins");
+    let plugin_dir = plugins_root.join("del-me-script");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        "id=\"del-me-script\"\nname=\"Del Me Script\"\nversion=\"1.0.0\"\ncontract=\"1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(plugin_dir.join("init.js"), "module.exports = { render(v) { return null; } };\n").unwrap();
+    // A genuinely broken legacy folder with neither manifest still appears in legacy list.
+    let broken_legacy = plugins_root.join("broken-legacy");
+    std::fs::create_dir_all(&broken_legacy).unwrap();
+
+    let mut state = project_state();
+    pi_client_desktop::plugins::ensure_discovered(&mut state);
+    assert!(
+        !state.plugins.entries.iter().any(|e| e.dir == plugin_dir),
+        "PsychoScript plugin.toml folder must not be listed as broken legacy plugin: {:?}",
+        state.plugins.entries.iter().map(|e| (&e.id, &e.error)).collect::<Vec<_>>()
+    );
+    assert!(state.plugins.entries.iter().any(|e| e.dir == broken_legacy), "broken legacy folder still listed for cleanup");
+
+    script_plugins::scan_root(&mut state, &plugins_root);
+    assert!(state.script_plugins.instances.iter().any(|i| i.id == "del-me-script"));
+
+    state.settings_page = Some(pi_client_desktop::settings::Page::Extensions);
+    state.ext.collapsed.extend(["mcp", "extensions", "skills", "codemode", "plugins", "plugin-settings"].into_iter().map(str::to_owned));
+    let mut rt = runtime_at(state, (1500.0, 1000.0));
+    // `runtime_at` calls `isolate_config()` which overwrites the thread-local override.
+    projects::set_config_dir_override(Some(scratch.clone()));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+
+    // Open uninstall confirm dialog from the PsychoScript row and confirm.
+    let uninstall_key = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.as_deref())
+        .find(|k| k.starts_with("script-uninstall-"))
+        .map(str::to_owned)
+        .expect("script plugin uninstall button mounted on extensions page");
+    rt.click(&uninstall_key);
+    rt.frame(0.05);
+    assert!(rt.state.confirm.is_some(), "uninstall opens confirmation dialog");
+    rt.click("confirm-ok");
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+
+    assert!(!plugin_dir.exists(), "plugin folder removed from disk");
+    assert!(rt.state.script_plugins.instances.iter().all(|i| i.id != "del-me-script"), "script instance removed from state");
+    assert!(broken_legacy.exists(), "other folders untouched");
+
+    // Direct call outside managed plugins root is refused (path safety).
+    let outside = scratch.join("outside-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("plugin.toml"), "id=\"outside\"\n").unwrap();
+    assert!(script_plugins::uninstall_instance(&mut rt.state, "outside", &outside).is_err());
+    assert!(outside.exists(), "outside directory not deleted");
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+
+#[test]
+fn queue_strip_aligns_with_composer_and_header_buttons_fit_inside_row() {
+    let mut state = state_with(vec![]);
+    state.identity_loaded = true;
+    state.streaming = true;
+    state.prefs.sidebar_width = 420.0;
+    state.identity.steering_mode = "one-at-a-time".into();
+    state.identity.follow_up_mode = "one-at-a-time".into();
+    state.set_queue(pi_protocol::event::QueueUpdate {
+        steering: vec!["stop and check the logs".into()],
+        follow_up: vec!["then summarise what changed".into(), "and open a PR".into()],
+    });
+    let mut rt = runtime_at(state, (1600.0, 1000.0));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    let q = rt.presented("queue").expect("queue strip presented").0;
+    let c = rt.presented("composer").expect("composer presented").0;
+    assert!((q[0] - c[0]).abs() < 1.5 && (q[2] - c[2]).abs() < 1.5, "queue strip width/left must match composer: queue={q:?} composer={c:?}");
+
+    let qh = rt.presented("queue-header").unwrap().0;
+    let qs_btn = rt.presented("queue-mode-steer").unwrap().0;
+    let qf_btn = rt.presented("queue-mode-follow").unwrap().0;
+    let qc_btn = rt.presented("queue-clear").unwrap().0;
+    for b in [qs_btn, qf_btn, qc_btn] {
+        assert!(b[1] >= qh[1] - 0.5 && b[1] + b[3] <= qh[1] + qh[3] + 0.5, "button inside header row vertically: button={b:?} header={qh:?}");
+    }
+    let row0 = rt.presented("queue-s-0").unwrap().0;
+    assert!(qc_btn[1] + qc_btn[3] <= row0[1] + 0.1, "clear button does not touch/overlap first queue row: btn={qc_btn:?} row0={row0:?}");
+
+    // Narrow session column (left and right panels open): header buttons stay inside strip and never collide.
+    let mut narrow_state = state_with(vec![]);
+    narrow_state.identity_loaded = true;
+    narrow_state.streaming = true;
+    narrow_state.git_panel.open = true;
+    narrow_state.prefs.sidebar_width = 360.0;
+    narrow_state.prefs.side_panel_width = 380.0;
+    narrow_state.set_queue(pi_protocol::event::QueueUpdate {
+        steering: (0..12).map(|i| format!("steer {i}")).collect(),
+        follow_up: (0..8).map(|i| format!("follow {i}")).collect(),
+    });
+    let mut nrt = runtime_at(narrow_state, (1150.0, 900.0));
+    for _ in 0..4 {
+        nrt.frame(0.05);
+    }
+    let nq = nrt.presented("queue").expect("narrow queue presented").0;
+    let nqc = nrt.presented("queue-clear").unwrap().0;
+    let nqf = nrt.presented("queue-mode-follow").unwrap().0;
+    assert!(nqc[0] >= nq[0] - 0.5 && nqc[0] + nqc[2] <= nq[0] + nq[2] + 1.0, "Clear stays inside narrow queue strip: {nqc:?} in {nq:?}");
+    assert!(nqc[0] >= nqf[0] + nqf[2] - 0.5, "Clear does not overlap follow-up mode button: clear={nqc:?} follow={nqf:?}");
+}
+
+
+#[test]
+fn inline_history_image_decode_bumps_row_invalidation_epoch() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGP4DwABAQEAGnGZlwAAAABJRU5ErkJggg==";
+    let mut state = state_with(Vec::new());
+    state.identity_loaded = true;
+    let msgs = vec![serde_json::json!({
+        "role":"user","timestamp":1,
+        "content":[{"type":"text","text":"截图如下"},{"type":"image","data":PNG,"mimeType":"image/png"}]
+    })];
+    pi_client_desktop::apply::history(&mut state, &msgs);
+    let epoch0 = state.image_rows_epoch;
+    let mut rt = runtime_at(state, (1000.0, 800.0));
+    let mut bumped = false;
+    for _ in 0..60 {
+        rt.update(|s, tx| {
+            pi_client_desktop::pi::poll(s, 0.05, tx);
+        });
+        rt.frame(0.05);
+        if rt.state.image_rows_epoch != epoch0 {
+            bumped = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(bumped, "timeline_images poll bumped image_rows_epoch on decode/upload transition");
+    use session_view::TimelineHost;
+    let v = rt.state.user_status_version("any-id");
+    assert_eq!(v, rt.state.image_rows_epoch, "TimelineHost user_status_version exposes epoch to UserImages memo key");
+    assert!(rt.presented("file-0").is_some(), "user attachment thumbnail row rebuilt and mounted");
+}

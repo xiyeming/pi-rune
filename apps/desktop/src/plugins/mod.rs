@@ -135,6 +135,12 @@ pub fn ensure_discovered(state: &mut State) {
         if !path.is_dir() {
             continue;
         }
+        // PsychoScript plugins share this folder root and use `plugin.toml` instead of
+        // `plugin.json`; listing them here as broken legacy plugins would show a bogus
+        // `plugin.json: No such file` error and a duplicate uninstall row.
+        if path.join("plugin.toml").is_file() && !path.join("plugin.json").is_file() {
+            continue;
+        }
         let fallback = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())

@@ -42,7 +42,9 @@ pub mod text_search;
 pub mod subagents;
 pub mod shortcuts;
 pub mod settings;
+pub mod plugin_ui_nodes;
 pub mod script_plugins;
+pub mod timeline_images;
 pub mod shader_bg;
 pub mod pi;
 pub mod pty;
@@ -188,6 +190,7 @@ pub fn run(dir: Option<PathBuf>) {
         ("dialog-input", dialog_input),
         ("queue", queue_scene),
         ("script-plugin", script_plugin_scene),
+        ("script-fence", script_fence_scene),
         ("script-plugin-todo", script_plugin_todo_scene),
         ("attachments", attachments_scene),
         ("add-menu", add_menu_scene),
@@ -728,6 +731,32 @@ fn script_plugin_scene(state: &mut State) {
     state.prefs.sidebar_width = 220.0;
     state.prefs.panel_alpha = 1.0;
     state.prefs.background_media = None;
+    state.touch_chrome();
+}
+
+/// A ```` ```pill ```` fenced block rendered by the demo plugin's `ctx.AddCodeBlock`, beside a native Rust block.
+fn script_fence_scene(state: &mut State) {
+    use opencode_kit::model::{Assistant, Message, OptTimestamp, Part, Parts, ProseText};
+
+    demo_scene(state);
+    state.transcript.messages.clear();
+    state.transcript.messages.push(Message::User {
+        id: "cb-u1".into(),
+        text: ProseText::settled("Summarize the rollout plan as a pill card, then keep the Rust snippet native."),
+    });
+    let body = "Here is the rollout summary rendered by `ctx.AddCodeBlock`:\n\n```pill\nRollout: canary 10% -> 50% -> 100% (region us-west-2)\n```\n\nAnd a regular Rust block that keeps native highlighting:\n\n```rust\nfn main() {\n    println!(\"native card untouched\");\n}\n```";
+    state.transcript.messages.push(Message::Assistant(Assistant {
+        id: "cb-a1".into(),
+        created: 1_700_000_000_000,
+        completed: OptTimestamp::some(1_700_000_004_000),
+        parts: Parts::from_vec(vec![Part::Text { text: ProseText::settled(body) }]),
+        ..Assistant::default()
+    }));
+    let dir = std::env::temp_dir().join(format!("pi-rune-scene-plugins-{}", std::process::id()));
+    let _ = crate::script_plugins::ensure_demo(&dir);
+    crate::script_plugins::scan_root(state, &dir);
+    state.script_plugins.scanned = true;
+    state.git_panel.open = false;
     state.touch_chrome();
 }
 

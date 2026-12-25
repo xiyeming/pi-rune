@@ -246,6 +246,132 @@ pub fn user_images_and_text(message: &Value, raw_text: &str) -> (String, Vec<ope
     (text, files)
 }
 
+/// Maps image file paths passed to `read` tool calls to their result's base64 `image` block,
+/// borrowed without decoding yet. Older clients (or Pi TUI) persisted user images as plain
+/// `/tmp/pi-clipboard-*.png` path text with no inline `image` block on the user message, while the
+/// bytes later entered the session when the agent `read` that path. If `/tmp` later cleans the
+/// file, those tool results are still on disk in the session and can restore the echo.
+pub fn read_image_blocks_by_path(messages: &[Value]) -> std::collections::HashMap<&str, &Value> {
+    let mut calls: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "assistant" {
+            continue;
+        }
+        let Some(Value::Array(blocks)) = m.get("content") else { continue };
+        for b in blocks {
+            if b.get("type").and_then(Value::as_str) != Some("toolCall")
+                || b.get("name").and_then(Value::as_str) != Some("read")
+            {
+                continue;
+            }
+            let Some(id) = b.get("id").and_then(Value::as_str) else { continue };
+            let path = b
+                .get("arguments")
+                .and_then(|args| args.get("path").or_else(|| args.get("filePath")).or_else(|| args.get("file_path")))
+                .and_then(Value::as_str);
+            if let Some(path) = path {
+                calls.insert(id, path);
+            }
+        }
+    }
+    let mut out: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
+    if calls.is_empty() {
+        return out;
+    }
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "toolResult" && role != "tool" {
+            continue;
+        }
+        let Some(cid) = m.get("toolCallId").or_else(|| m.get("tool_call_id")).and_then(Value::as_str) else { continue };
+        let Some(path) = calls.get(cid).copied() else { continue };
+        if out.contains_key(path) {
+            continue;
+        }
+        if !path_is_image_name(path) {
+            continue;
+        }
+        let Some(Value::Array(blocks)) = m.get("content") else { continue };
+        if let Some(img) = blocks.iter().find(|b| {
+            b.get("type").and_then(Value::as_str) == Some("image")
+                && b.get("data").and_then(Value::as_str).is_some_and(|d| !d.trim().is_empty())
+        }) {
+            out.insert(path, img);
+        }
+    }
+    out
+}
+
+fn path_is_image_name(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"))
+}
+
+/// Replaces standalone image path lines in `text` that have a matching recovered `read` image
+/// block with decoded attachments, dropping only those recovered path lines from `text`.
+/// Paths with no recovered bytes (and paths mentioned mid-sentence) are left untouched.
+pub fn recover_missing_path_images(
+    text: &str,
+    blocks: &std::collections::HashMap<&str, &Value>,
+) -> (String, Vec<opencode_kit::model::Attachment>) {
+    use base64::Engine as _;
+    if blocks.is_empty() || !text.contains('/') {
+        return (text.to_owned(), Vec::new());
+    }
+    let mut files: Vec<opencode_kit::model::Attachment> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut strip_lines: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for line in text.lines() {
+        let cand = line.trim().strip_prefix('@').unwrap_or(line.trim());
+        if !cand.starts_with('/') || !seen.insert(cand.to_owned()) {
+            continue;
+        }
+        let Some(img_block) = blocks.get(cand).copied() else { continue };
+        let Some(data) = img_block.get("data").and_then(Value::as_str) else { continue };
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.trim()) else { continue };
+        if bytes.is_empty() {
+            continue;
+        }
+        let mime = img_block
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| match std::path::Path::new(cand).extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase().as_str() {
+                _ if cand.to_ascii_lowercase().ends_with(".jpg") || cand.to_ascii_lowercase().ends_with(".jpeg") => Some("image/jpeg".to_owned()),
+                _ if cand.to_ascii_lowercase().ends_with(".webp") => Some("image/webp".to_owned()),
+                _ if cand.to_ascii_lowercase().ends_with(".gif") => Some("image/gif".to_owned()),
+                _ if cand.to_ascii_lowercase().ends_with(".bmp") => Some("image/bmp".to_owned()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "image/png".to_owned());
+        let name = std::path::Path::new(cand)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image.png".into());
+        files.push(opencode_kit::model::Attachment {
+            mime,
+            name,
+            bytes: bytes.into(),
+            media: None,
+        });
+        strip_lines.insert(line);
+    }
+    if files.is_empty() {
+        return (text.to_owned(), Vec::new());
+    }
+    let mut lines: Vec<&str> = text.lines().filter(|l| !strip_lines.contains(*l)).collect();
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    (lines.join("\n"), files)
+}
+
 fn user_text(message: &Value) -> String {
     match message.get("content") {
         Some(Value::String(text)) => text.clone(),
@@ -344,6 +470,30 @@ fn assistant(entry: &Entry<'_>, outputs: &std::collections::HashMap<String, Outp
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_result_recovery_restores_deleted_clipboard_path_without_decoding_unmatched() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGP4DwABAQEAGnGZlwAAAABJRU5ErkJggg==";
+        let path = "/tmp/pi-rune-test-definitely-missing-clipboard-123.png";
+        let msgs = vec![
+            serde_json::json!({"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":path}}]}),
+            serde_json::json!({"role":"toolResult","toolCallId":"c1","content":[{"type":"text","text":"Read image file"},{"type":"image","data":PNG,"mimeType":"image/png"}]}),
+        ];
+        let map = read_image_blocks_by_path(&msgs);
+        assert_eq!(map.len(), 1);
+        let raw = format!("{path}\n帮我看看按钮颜色");
+        let (text, files) = recover_missing_path_images(&raw, &map);
+        assert_eq!(text, "帮我看看按钮颜色");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "pi-rune-test-definitely-missing-clipboard-123.png");
+        assert_eq!(&files[0].bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Unmatched path line and inline mention stay untouched.
+        let other = "/tmp/no-such-recovery-image-zzz.png\n还有这个 /tmp/no-such-recovery-image-zzz.png 句子里的保留";
+        let (t2, f2) = recover_missing_path_images(other, &map);
+        assert_eq!(t2, other);
+        assert!(f2.is_empty());
+    }
+
     use super::*;
     use serde_json::json;
 

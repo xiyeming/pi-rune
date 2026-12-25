@@ -86,6 +86,13 @@ pub struct JsCommand {
     pub run: JsFn,
 }
 
+/// A code-block renderer registered through `ctx.AddCodeBlock` (OpenCode `CodeBlockSpec`).
+pub struct JsCodeBlock {
+    pub id: String,
+    pub languages: Vec<String>,
+    pub render: JsFn,
+}
+
 pub struct ScriptInstance {
     pub id: String,
     pub title: String,
@@ -93,7 +100,7 @@ pub struct ScriptInstance {
     pub entry: String,
     pub contract: String,
     pub compat: Compat,
-    pub script: Option<Script>,
+    pub script: Option<Rc<Script>>,
     pub load_error: Option<String>,
     pub watch_note: Option<String>,
     pub allows_prompt: bool,
@@ -103,6 +110,7 @@ pub struct ScriptInstance {
     pub logs: Rc<RefCell<Vec<String>>>,
     pub panels: Rc<RefCell<Vec<JsPanel>>>,
     pub commands: Rc<RefCell<Vec<JsCommand>>>,
+    pub code_blocks: Rc<RefCell<Vec<JsCodeBlock>>>,
     pub unsupported: Rc<RefCell<Vec<String>>>,
     pub dark_flag: Rc<std::cell::Cell<bool>>,
     pub waker_attached: bool,
@@ -417,6 +425,7 @@ fn obj_set(ctx: &mut rune_psychoscript::HostCtx<'_>, obj: Val, key: &str, val: V
     ctx.obj_set_str(obj, key, val);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_bridge_ctx(
     ctx: &mut rune_psychoscript::HostCtx<'_>,
     plugin_id: &str,
@@ -424,6 +433,7 @@ fn build_bridge_ctx(
     dark_flag: &Rc<std::cell::Cell<bool>>,
     panels: &Rc<RefCell<Vec<JsPanel>>>,
     commands: &Rc<RefCell<Vec<JsCommand>>>,
+    code_blocks: &Rc<RefCell<Vec<JsCodeBlock>>>,
     unsupported: &Rc<RefCell<Vec<String>>>,
 ) -> Val {
     let bridge = ctx.new_object(5);
@@ -479,6 +489,40 @@ fn build_bridge_ctx(
         Ok(Val::num(0.0))
     });
     bridge_set(ctx, bridge, "AddCommand", add_cmd);
+
+    // ctx.AddCodeBlock({ id, languages: ["..."], render(view, props) }) -> replaces matching
+    // Markdown fenced code cards via session-view's TimelineHost hooks. `props` carries
+    // `{ code, language, streaming, sessionId? }`; returning null keeps native highlighted code.
+    let cb_list = Rc::clone(code_blocks);
+    let add_code_block = ctx.new_local_fn("AddCodeBlock", move |c, args| {
+        let spec = args.get(0);
+        if !spec.is_obj_ref() {
+            return Ok(Val::num(0.0));
+        }
+        let id = c.obj_get_str(spec, "id").and_then(|v| c.as_str(v)).unwrap_or_default();
+        let mut languages = Vec::new();
+        if let Some(lv) = c.obj_get_str(spec, "languages") {
+            if let Some(len) = c.array_len(lv) {
+                for i in 0..len.min(64) {
+                    if let Some(lang) = c.array_get(lv, i).and_then(|v| c.as_str(v)).filter(|l| !l.is_empty()) {
+                        languages.push(lang);
+                    }
+                }
+            } else if let Some(one) = c.as_str(lv).filter(|l| !l.is_empty()) {
+                languages.push(one);
+            }
+        }
+        let render = c.obj_get_str(spec, "render").and_then(|v| JsFn::pin(c, v));
+        if let (Some(render), false) = (render, languages.is_empty()) {
+            let id = if id.is_empty() { format!("cb:{}", languages.join(",")) } else { id };
+            let mut list = cb_list.borrow_mut();
+            list.retain(|x| x.id != id);
+            list.push(JsCodeBlock { id, languages, render });
+            return Ok(Val::num(1.0));
+        }
+        Ok(Val::num(0.0))
+    });
+    bridge_set(ctx, bridge, "AddCodeBlock", add_code_block);
 
     // ctx.GetService("Toast" | "Theme" | "Commands" | others -> lenient proxy)
     let ev = Rc::clone(events);
@@ -612,6 +656,7 @@ struct SharedRegs {
     logs: Rc<RefCell<Vec<String>>>,
     panels: Rc<RefCell<Vec<JsPanel>>>,
     commands: Rc<RefCell<Vec<JsCommand>>>,
+    code_blocks: Rc<RefCell<Vec<JsCodeBlock>>>,
     unsupported: Rc<RefCell<Vec<String>>>,
     dark_flag: Rc<std::cell::Cell<bool>>,
     is_define_window: Rc<std::cell::Cell<bool>>,
@@ -622,12 +667,13 @@ fn make_options(allow_prompt: bool, regs: SharedRegs) -> ScriptOptions {
     let logs_for_cb = Rc::clone(&regs.logs);
     let panels_for_start = Rc::clone(&regs.panels);
     let commands_for_start = Rc::clone(&regs.commands);
+    let code_blocks_for_start = Rc::clone(&regs.code_blocks);
     let uns_for_start = Rc::clone(&regs.unsupported);
     let dark_for_start = Rc::clone(&regs.dark_flag);
     let is_dw_for_start = Rc::clone(&regs.is_define_window);
     let plugin_id_for_start = regs.plugin_id.clone();
 
-    ScriptOptions::new()
+    let mut opts = ScriptOptions::new()
         .time_limit(Duration::from_millis(200))
         .memory_limit(64 << 20)
         .strict_props(false)
@@ -664,6 +710,7 @@ fn make_options(allow_prompt: bool, regs: SharedRegs) -> ScriptOptions {
             // New VM generation replaces all pinned handles and contributions.
             panels_for_start.borrow_mut().clear();
             commands_for_start.borrow_mut().clear();
+            code_blocks_for_start.borrow_mut().clear();
             let ctx_bridge = build_bridge_ctx(
                 ctx,
                 &plugin_id_for_start,
@@ -671,12 +718,17 @@ fn make_options(allow_prompt: bool, regs: SharedRegs) -> ScriptOptions {
                 &dark_for_start,
                 &panels_for_start,
                 &commands_for_start,
+                &code_blocks_for_start,
                 &uns_for_start,
             );
             ctx.call_fn_val(setup_fn_val, Val::UNDEFINED, &[ctx_bridge])
                 .map_err(|err| JsError::runtime(ctx.format_val(err)))?;
             Ok(())
-        })
+        });
+    for node in crate::plugin_ui_nodes::all() {
+        opts = opts.node(node);
+    }
+    opts
 }
 
 // --- `.psbc` precompiled bytecode cache (fingerprint-guarded) --------------------------------
@@ -860,6 +912,7 @@ fn base_instance(
         contract: manifest.contract.clone(),
         compat,
         script: None,
+        code_blocks: Rc::new(RefCell::new(Vec::new())),
         load_error: None,
         watch_note: None,
         allows_prompt: manifest.capabilities.contains(&Capability::ServerWrite),
@@ -885,6 +938,7 @@ fn empty_instance(dir: &Path, title: String, id: String, error: String) -> Scrip
         contract: String::new(),
         compat: Compat::Unsupported,
         script: None,
+        code_blocks: Rc::new(RefCell::new(Vec::new())),
         load_error: Some(error),
         watch_note: None,
         allows_prompt: false,
@@ -916,12 +970,14 @@ fn build_live_instance(
     let unsupported = Rc::new(RefCell::new(Vec::new()));
     let dark_flag = Rc::new(std::cell::Cell::new(true));
     let is_dw = Rc::new(std::cell::Cell::new(false));
+    let code_blocks = Rc::new(RefCell::new(Vec::new()));
     let regs = SharedRegs {
         plugin_id: manifest.id.clone(),
         events: Rc::clone(&events),
         logs: Rc::clone(&logs),
         panels: Rc::clone(&panels),
         commands: Rc::clone(&commands),
+        code_blocks: Rc::clone(&code_blocks),
         unsupported: Rc::clone(&unsupported),
         dark_flag: Rc::clone(&dark_flag),
         is_define_window: Rc::clone(&is_dw),
@@ -944,7 +1000,8 @@ fn build_live_instance(
         Err(e) => Some(format!("file watch unavailable: {e}")),
     };
     ScriptInstance {
-        script: Some(script),
+        script: Some(Rc::new(script)),
+        code_blocks: Rc::clone(&code_blocks),
         load_error,
         watch_note,
         used_psbc,
@@ -973,6 +1030,7 @@ fn base_instance_with_shared(
         contract: manifest.contract.clone(),
         compat,
         script: None,
+        code_blocks: Rc::new(RefCell::new(Vec::new())),
         load_error: None,
         watch_note: None,
         allows_prompt: manifest.capabilities.contains(&Capability::ServerWrite),
@@ -1012,12 +1070,47 @@ pub fn scan_root(state: &mut State, root: &Path) {
     }
     state.script_plugins.instances = instances;
     state.script_plugins.scanned = true;
+    CB_LAST_SCOPE.with(|last| {
+        *last.borrow_mut() = None;
+    });
     state.touch_chrome();
 }
 
 pub fn refresh_discovery(state: &mut State) {
     let root = crate::projects::config_dir().join("plugins");
     scan_root(state, &root);
+}
+
+/// Removes a PsychoScript plugin folder (only directly inside the managed `plugins/` root),
+/// drops its VM instance and closes any open right-sidebar tab belonging to it.
+pub fn uninstall_instance(state: &mut State, id: &str, dir: &Path) -> Result<(), String> {
+    let base = crate::projects::config_dir().join("plugins");
+    let canon_dir = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let canon_base = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+    if !canon_dir.starts_with(&canon_base) || canon_dir == canon_base {
+        return Err(format!("refusing to remove a directory outside the plugins folder (dir={} base={canon_base})", canon_dir.display(), canon_base = canon_base.display()));
+    }
+    if !canon_dir.join("plugin.toml").is_file() {
+        return Err("refusing to remove a folder without plugin.toml".to_owned());
+    }
+    // Drop instances first so Script VMs and pinned callbacks release before files vanish.
+    state.script_plugins.instances.retain(|inst| !(inst.id == id && inst.dir == dir));
+    std::fs::remove_dir_all(&canon_dir).map_err(|e| format!("{}: {e}", canon_dir.display()))?;
+    state.plugins.entries.retain(|entry| entry.dir != dir && entry.dir != canon_dir);
+    let tab_root = format!("{PANEL_KEY_PREFIX}{id}");
+    if state
+        .git_panel
+        .plugin_tab
+        .as_deref()
+        .is_some_and(|k| k == tab_root || k.starts_with(&format!("{tab_root}/")))
+    {
+        state.git_panel.plugin_tab = None;
+    }
+    CB_LAST_SCOPE.with(|last| {
+        *last.borrow_mut() = None;
+    });
+    state.touch_chrome();
+    Ok(())
 }
 
 pub fn reload_instance(state: &mut State, id: &str) {
@@ -1147,6 +1240,158 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
     changed
 }
 
+
+// --- AddCodeBlock static bridge for `session_view::TimelineHost` --------------------------------
+//
+// `TimelineHost`'s Markdown code-block hooks are static methods without `&self`, whereas plugin VMs
+// and their pinned `JsFn`s live on the UI thread (`Rc`, `!Send`). `with_code_blocks_scope` wraps the
+// timeline's row build (`enter_code_blocks`) and pushes a thread-local scope holding `Rc<Script>` and
+// `JsFn` clones. A last-seen fallback keeps language probes (`may_match_*`, `has_*`) accurate outside
+// the scope too. Borrows are released before entering any VM so nested callbacks never RefCell-panic.
+
+struct CbEntry {
+    script: Rc<Script>,
+    languages: Vec<String>,
+    render: JsFn,
+}
+
+struct CbScope {
+    entries: Vec<CbEntry>,
+    version: u64,
+    session_id: Option<String>,
+}
+
+thread_local! {
+    static CB_STACK: RefCell<Vec<Rc<CbScope>>> = const { RefCell::new(Vec::new()) };
+    static CB_LAST_SCOPE: RefCell<Option<Rc<CbScope>>> = const { RefCell::new(None) };
+}
+
+struct CbScopeGuard;
+
+impl Drop for CbScopeGuard {
+    fn drop(&mut self) {
+        CB_STACK.with(|s| {
+            let _ = s.borrow_mut().pop();
+        });
+    }
+}
+
+pub fn code_blocks_version_of(state: &State) -> u64 {
+    let mut version = 0u64;
+    let mut count = 0u64;
+    for inst in &state.script_plugins.instances {
+        if inst.load_error.is_some() {
+            continue;
+        }
+        let cbs = inst.code_blocks.borrow();
+        if cbs.is_empty() {
+            continue;
+        }
+        count += cbs.len() as u64;
+        if let Some(script) = &inst.script {
+            version = version.wrapping_mul(1_000_003).wrapping_add(script.version());
+        }
+    }
+    version ^ count.rotate_left(17)
+}
+
+pub fn with_code_blocks_scope<R>(state: &State, session: Option<&str>, f: impl FnOnce() -> R) -> R {
+    let mut entries = Vec::new();
+    for inst in &state.script_plugins.instances {
+        if inst.load_error.is_some() {
+            continue;
+        }
+        let Some(script) = inst.script.clone() else { continue };
+        let cbs = inst.code_blocks.borrow();
+        for cb in cbs.iter() {
+            entries.push(CbEntry {
+                script: Rc::clone(&script),
+                languages: cb.languages.clone(),
+                render: cb.render.clone(),
+            });
+        }
+    }
+    let mut version = 0u64;
+    for e in &entries {
+        version = version.wrapping_add(e.script.version());
+    }
+    let scope = Rc::new(CbScope {
+        entries,
+        version,
+        session_id: session.map(str::to_owned),
+    });
+    CB_LAST_SCOPE.with(|last| {
+        *last.borrow_mut() = Some(Rc::clone(&scope));
+    });
+    CB_STACK.with(|stack| stack.borrow_mut().push(scope));
+    let guard = CbScopeGuard;
+    let out = f();
+    drop(guard);
+    out
+}
+
+fn current_cb_scope() -> Option<Rc<CbScope>> {
+    let active = CB_STACK.with(|stack| stack.borrow().last().cloned());
+    active.or_else(|| CB_LAST_SCOPE.with(|last| last.borrow().clone()))
+}
+
+pub fn active_cb_version() -> u64 {
+    CB_STACK.with(|stack| stack.borrow().last().map_or(0, |s| s.version))
+}
+
+pub fn has_cb_renderers() -> bool {
+    current_cb_scope().is_some_and(|s| !s.entries.is_empty())
+}
+
+pub fn may_match_cb_language(language: &str) -> bool {
+    current_cb_scope().is_some_and(|s| {
+        s.entries.iter().any(|e| e.languages.iter().any(|l| l.eq_ignore_ascii_case(language)))
+    })
+}
+
+pub fn may_match_cb_language_in(state: &State, language: &str) -> bool {
+    state.script_plugins.instances.iter().any(|inst| {
+        inst.load_error.is_none()
+            && inst.code_blocks.borrow().iter().any(|cb| {
+                cb.languages.iter().any(|l| l.eq_ignore_ascii_case(language))
+            })
+    })
+}
+
+pub fn render_cb_markdown(
+    dark: bool,
+    language: &str,
+    _key: &str,
+    code: &str,
+    streaming: bool,
+) -> Option<El> {
+    let scope = current_cb_scope()?;
+    let entry = scope
+        .entries
+        .iter()
+        .find(|e| e.languages.iter().any(|l| l.eq_ignore_ascii_case(language)))?;
+    let mut map = BTreeMap::new();
+    map.insert("code".to_owned(), Data::String(code.to_owned()));
+    map.insert("language".to_owned(), Data::String(language.to_owned()));
+    map.insert("streaming".to_owned(), Data::Bool(streaming));
+    if let Some(sid) = &scope.session_id {
+        map.insert("sessionId".to_owned(), Data::String(sid.clone()));
+    }
+    // Plugin returning null/undefined (`Ok(None)`) or erroring keeps the native highlighted card.
+    entry.script.try_render_fn::<State>(dark, &entry.render, &[Data::Map(map)]).ok().flatten()
+}
+
+pub fn render_cb_markdown_for_state(
+    state: &State,
+    dark: bool,
+    language: &str,
+    key: &str,
+    code: &str,
+    streaming: bool,
+) -> Option<El> {
+    with_code_blocks_scope(state, None, || render_cb_markdown(dark, language, key, code, streaming))
+}
+
 pub fn ensure_demo(root: &Path) -> std::io::Result<PathBuf> {
     let dir = root.join(DEMO_ID);
     std::fs::create_dir_all(&dir)?;
@@ -1158,11 +1403,16 @@ pub fn ensure_demo(root: &Path) -> std::io::Result<PathBuf> {
     if !js_path.exists() {
         std::fs::write(&js_path, DEMO_PLUGIN_JS)?;
     } else if std::fs::read_to_string(&js_path).is_ok_and(|old| {
-        old.contains("Native PsychoScript panel") || old.contains("title: \"Script Demo (PsychoScript)\"") || old.contains("title: \"Script Demo\",")
+        old.contains("Native PsychoScript panel")
+            || old.contains("title: \"Script Demo (PsychoScript)\"")
+            || old.contains("title: \"Script Demo\",")
+            || (old.contains("title: \"Script\",\n    order: 10,") && !old.contains("AddCodeBlock"))
     }) {
-        // Unmodified v0.1 demo written by our own PoC (not user-edited): upgrade to defineWindow demo.
+        // Unmodified earlier demo written by us (not user-edited): upgrade in place.
         std::fs::write(&js_path, DEMO_PLUGIN_JS)?;
-        if !toml_path.exists() {
+        let unmodified_toml = std::fs::read_to_string(&toml_path)
+            .is_ok_and(|t| t.contains("version = \"0.2.0\"") || t.contains("version = \"0.3.0\""));
+        if !toml_path.exists() || unmodified_toml {
             std::fs::write(&toml_path, DEMO_PLUGIN_TOML)?;
         }
     }
@@ -1171,9 +1421,9 @@ pub fn ensure_demo(root: &Path) -> std::io::Result<PathBuf> {
 
 const DEMO_PLUGIN_TOML: &str = r#"id = "pi-rune-script-demo"
 name = "Script Demo (PsychoScript)"
-version = "0.2.0"
+version = "0.3.0"
 contract = "1.0"
-description = "OpenCode defineWindow AddPanel/AddCommand demo running in-process."
+description = "OpenCode defineWindow AddPanel/AddCommand/AddCodeBlock demo running in-process."
 capabilities = []
 "#;
 
@@ -1182,6 +1432,49 @@ const DEMO_PLUGIN_JS: &str = r##"const plugin = require("@opencode/plugin");
 module.exports = plugin.defineWindow((ctx) => {
   const Toast = ctx.GetService("Toast");
   let count = 0;
+
+  const uiDemo = require("@opencode/ui");
+  const pillState = new Map();
+  ctx.AddCodeBlock({
+    id: "pill-card",
+    languages: ["pill"],
+    render(view, props) {
+      const code = (props.code || "").trim();
+      if (!code || code.indexOf("native") >= 0) return null;
+      let st = pillState.get(code);
+      if (!st) { st = { n: 0, on: true }; pillState.set(code, st); }
+      return uiDemo.col({ pad: 10, gap: 8, radius: 8, fill: "surface-2", w: "full" }, [
+        uiDemo.row({ gap: 8, align: "center" }, [
+          uiDemo.badge({ text: "PLUGIN CARD", tone: "accent" }),
+          uiDemo.text("Pill fence: " + code, { size: 13, weight: 600, color: "text-strong", wrap: true }),
+        ]),
+        uiDemo.text("Custom renderer from ctx.AddCodeBlock — try the controls below:", {
+          size: 11,
+          color: "text-weak",
+        }),
+        uiDemo.row({ gap: 10, align: "center" }, [
+          uiDemo.switch({
+            checked: st.on,
+            onChange(e) { st.on = e.checked; },
+          }),
+          uiDemo.text("Toggle: " + (st.on ? "on" : "off"), { size: 12, color: "text-strong" }),
+          uiDemo.button({
+            text: "+1 (" + st.n + ")",
+            variant: "contrast",
+            size: "small",
+            onPress() { st.n += 1; },
+          }),
+          uiDemo.iconButton({
+            icon: "copy",
+            size: "small",
+            title: "Toast code",
+            onPress() { Toast.Info("Pill code block", code); },
+          }),
+        ]),
+      ]);
+    },
+  });
+
 
   ctx.AddCommand({
     id: "increment",
@@ -1366,6 +1659,7 @@ module.exports = { render(v){ return 1; }, probe() { host.notify("hi"); return h
             logs: Rc::new(RefCell::new(Vec::new())),
             panels: Rc::new(RefCell::new(Vec::new())),
             commands: Rc::new(RefCell::new(Vec::new())),
+            code_blocks: Rc::new(RefCell::new(Vec::new())),
             unsupported: Rc::new(RefCell::new(Vec::new())),
             dark_flag: Rc::new(std::cell::Cell::new(true)),
             is_define_window: Rc::new(std::cell::Cell::new(false)),
@@ -1406,4 +1700,89 @@ module.exports = { render(v){ return 1; }, probe() { host.notify("hi"); return h
         let _card: El = script.render_uncached::<State>("render", true);
         assert!(start.elapsed() < Duration::from_secs(5));
     }
+    #[test]
+    fn add_code_block_bridges_hooks_native_ui_nodes_and_hot_reload() {
+        let root = temp_root("codeblock");
+        let toml_src = "id=\"cb-plugin\"\nname=\"CB Plugin\"\nversion=\"1.0.0\"\ncontract=\"1.0\"\n";
+        let js = r##"
+const plugin = require("@opencode/plugin");
+const ui = require("@opencode/ui");
+module.exports = plugin.defineWindow((ctx) => {
+  ctx.AddCodeBlock({
+    id: "pill-renderer",
+    languages: ["pill"],
+    render(view, props) {
+      const c = (props.code || "").trim();
+      if (c.indexOf("native") >= 0) return null;
+      return ui.col({ pad: 6 }, [ui.text("CUSTOM:" + c + ":" + props.language)]);
+    },
+  });
+  ctx.AddCodeBlock({
+    id: "null-renderer",
+    languages: ["spark"],
+    render() { return null; },
+  });
+  ctx.AddPanel({
+    id: "controls",
+    title: "CB",
+    render() {
+      return ui.col({ gap: 6 }, [
+        ui.button({ key: "cb-btn", text: "Click me", variant: "contrast", icon: "plus", onPress() {} }),
+        ui.iconButton({ key: "cb-ib", icon: "copy", size: "small", onPress() {} }),
+        ui.switch({ key: "cb-sw", checked: true, onChange() {} }),
+        ui.badge({ key: "cb-badge", text: "BETA", tone: "success" }),
+      ]);
+    },
+  });
+});
+"##;
+        write_plugin(&root, "cb-plugin", toml_src, js);
+        let mut state = State::default();
+        scan_root(&mut state, &root);
+        assert_eq!(state.script_plugins.instances.len(), 1);
+        {
+            let inst = &state.script_plugins.instances[0];
+            assert!(inst.load_error.is_none(), "load error: {:?}", inst.load_error);
+            assert_eq!(inst.code_blocks.borrow().len(), 2, "both AddCodeBlock registrations collected");
+            let uns = inst.unsupported.borrow();
+            assert!(!uns.iter().any(|u| u.contains("AddCodeBlock")), "AddCodeBlock must be bridged, not unsupported: {uns:?}");
+            assert_ne!(code_blocks_version_of(&state), 0, "non-zero code_blocks_version when registered");
+        }
+
+        assert!(may_match_cb_language_in(&state, "PILL"));
+        assert!(may_match_cb_language_in(&state, "spark"));
+        assert!(!may_match_cb_language_in(&state, "rust"));
+
+        let rendered = render_cb_markdown_for_state(&state, true, "pill", "k0", "hello-world", true);
+        assert!(rendered.is_some(), "plugin-rendered card returned for matching language");
+        assert!(
+            render_cb_markdown_for_state(&state, true, "pill", "k1", "native code here", false).is_none(),
+            "returning null falls back to native highlighted card"
+        );
+        assert!(
+            render_cb_markdown_for_state(&state, true, "spark", "k2", "let a = 1;", false).is_none(),
+            "plugin returning null for spark keeps native card"
+        );
+        assert!(
+            render_cb_markdown_for_state(&state, true, "rust", "k3", "fn main() {}", false).is_none(),
+            "undeclared language never matches plugin"
+        );
+        assert!(active_cb_version() == 0, "active_cb_version is 0 outside enter_code_blocks scope");
+
+        // Native ui.button / iconButton / switch / badge all render inside VM without errors.
+        let el = panel(&state, &opencode_ui::palette::pal(true), "script/cb-plugin/controls");
+        drop(el);
+        assert!(state.script_plugins.instances[0].error_message().is_none(), "ui nodes render cleanly: {:?}", state.script_plugins.instances[0].error_message());
+
+        // Hot reload replaces renderer handles and languages.
+        let dir = root.join("cb-plugin");
+        fs::write(dir.join("init.js"), js.replace("languages: [\"pill\"]", "languages: [\"quartz\"]")).unwrap();
+        reload_instance(&mut state, "cb-plugin");
+        let inst = &state.script_plugins.instances[0];
+        assert!(inst.load_error.is_none(), "reload clean: {:?}", inst.load_error);
+        assert!(may_match_cb_language_in(&state, "quartz"), "reloaded language active");
+        assert!(!may_match_cb_language_in(&state, "pill"), "old renderer removed on reload");
+        std::fs::remove_dir_all(root).ok();
+    }
+
 }

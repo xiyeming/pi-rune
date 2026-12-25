@@ -55,6 +55,7 @@ pub struct SessionState {
     pub open_reply: Option<usize>,
     pub streaming: bool,
     pub queue: QueueUpdate,
+    pub pending_prompt_drafts: std::collections::HashMap<String, crate::state::PromptDraftBackup>,
     pub dialog: Option<Dialog>,
     pub pending_dialogs: std::collections::VecDeque<Dialog>,
     pub pending_cancels: Vec<String>,
@@ -96,6 +97,7 @@ impl Default for SessionState {
             open_reply: None,
             streaming: false,
             queue: QueueUpdate::default(),
+            pending_prompt_drafts: std::collections::HashMap::new(),
             dialog: None,
             pending_dialogs: std::collections::VecDeque::new(),
             pending_cancels: Vec::new(),
@@ -141,6 +143,7 @@ impl SessionState {
             open_reply: state.open_reply.take(),
             streaming: std::mem::replace(&mut state.streaming, false),
             queue: std::mem::take(&mut state.queue),
+            pending_prompt_drafts: std::mem::take(&mut state.pending_prompt_drafts),
             dialog: state.dialog.take(),
             pending_dialogs: std::mem::take(&mut state.pending_dialogs),
             pending_cancels: std::mem::take(&mut state.pending_cancels),
@@ -182,6 +185,7 @@ impl SessionState {
         state.open_reply = self.open_reply;
         state.streaming = self.streaming;
         state.queue = self.queue;
+        state.pending_prompt_drafts = self.pending_prompt_drafts;
         state.dialog = self.dialog;
         state.pending_dialogs = self.pending_dialogs;
         state.pending_cancels = self.pending_cancels;
@@ -546,5 +550,16 @@ mod tests {
         assert!(state.cwd.is_none());
         snap.restore(&mut state);
         assert_eq!(state.cwd.as_deref(), Some("/tmp/proj-a"));
+    }
+
+    #[test]
+    fn session_state_capture_moves_pending_prompt_drafts_with_its_own_session() {
+        let mut state = crate::state::State::default();
+        state.composer = rune::TextEdit::new("session A prompt");
+        state.remember_prompt_draft("follow_up-1");
+        let snap = super::SessionState::capture(&mut state);
+        assert!(state.pending_prompt_drafts.is_empty(), "capture removes drafts from active state");
+        snap.restore(&mut state);
+        assert!(state.pending_prompt_drafts.contains_key("follow_up-1"), "draft map restored with its session");
     }
 }

@@ -163,8 +163,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .key("queue-room")
                 .w_full()
                 .center()
-                .child(queue_strip(state, p))
-                .child(follow_up_bar(state, p)),
+                .child(
+                    col()
+                        .key("queue-column")
+                        .w_full()
+                        .max_w(opencode_ui::style::dock_w())
+                        .gap(4.0)
+                        .child(queue_strip(state, p))
+                        .child(follow_up_bar(state, p)),
+                ),
         )
         .children(widget_block(state, p, pi_protocol::ui::WidgetPlacement::AboveEditor))
         .child(
@@ -1604,9 +1611,6 @@ fn file_tab_strip(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
         .child(context_meter(state, p))
         .child(status_chips(state, p))
         .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
-        .children((!state.queue.is_empty()).then(|| {
-            text(format!("{} queued", state.queue.len())).font(UI).color(p.muted)
-        }))
         .children((state.evicted > 0).then(|| {
             text(format!("{} older hidden", state.evicted)).font(UI).color(p.faint)
         }));
@@ -2051,7 +2055,6 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
         .window_title
         .clone()
         .or_else(|| state.identity.session_name.clone());
-    let queued = state.queue.len();
     let hidden = state.evicted;
 
     let mut head = row().key("header").w_full().h(48.0).px(16.0).gap(10.0).center_y();
@@ -2078,11 +2081,6 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
                     .min_w(0.0)
             }))
             .children(trouble.map(|trouble| trouble_bits(p, trouble)))
-            .child(if queued > 0 {
-                text(format!("{queued} queued")).font(UI).color(p.muted)
-            } else {
-                el().size(0.0, 0.0)
-            })
             .child(status_chips(state, p))
             .child(context_meter(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
@@ -2105,11 +2103,6 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(terminal_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p))
-            .child(if queued > 0 {
-                text(format!("{queued} queued")).font(UI).color(p.muted)
-            } else {
-                el().size(0.0, 0.0)
-            })
             .child(if hidden > 0 {
                 text(format!("{hidden} older hidden")).font(UI).color(p.faint)
             } else {
@@ -2487,55 +2480,63 @@ fn queue_strip(state: &State, p: &Pal) -> El {
         return el().h(0.0);
     }
     let k = kit(p);
+    let steer_word = crate::i18n::t("steering");
+    let follow_word = crate::i18n::t("follow-up");
     let counts = match (state.queue.steering.len(), state.queue.follow_up.len()) {
-        (steering, 0) => format!("{steering} steering"),
-        (0, follow) => format!("{follow} follow-up"),
-        (steering, follow) => format!("{steering} steering · {follow} follow-up"),
+        (steering, 0) => format!("{steering} {steer_word}"),
+        (0, follow) => format!("{follow} {follow_word}"),
+        (steering, follow) => format!("{steering} {steer_word} · {follow} {follow_word}"),
     };
 
-    let mut list = col().key("queue").w_full().gap(2.0).child(
+    let mut list = col().key("queue").w_full().gap(3.0).child(
         row()
             .key("queue-header")
             .w_full()
-            .h(24.0)
+            .h(30.0)
             .gap(6.0)
             .center_y()
-            .child(text(counts).font(LABEL).color(p.muted))
+            .child(text(counts).font(LABEL).color(p.muted).shrink().min_w(0.0).truncate())
             .child(el().grow(1.0))
             .child({
                 let raw = if state.identity.steering_mode.is_empty() { "one-at-a-time" } else { &state.identity.steering_mode };
-                button(format!("steer: {}", crate::i18n::t(raw)), ButtonVariant::Ghost)
+                button(format!("{}: {}", crate::i18n::t("Steer"), crate::i18n::t(raw)), ButtonVariant::Ghost)
+                    .control_size(rune_kit::ControlSize::Small)
                     .on_press(|s: &mut State| crate::pi::cycle_steering_mode(s))
                     .build(&k)
+                    .shrink_by(0.0)
                     .help(crate::i18n::t("Cycle steering delivery mode (one-at-a-time vs all)"))
                     .key("queue-mode-steer")
             })
             .child({
                 let raw = if state.identity.follow_up_mode.is_empty() { "one-at-a-time" } else { &state.identity.follow_up_mode };
-                button(format!("follow-up: {}", crate::i18n::t(raw)), ButtonVariant::Ghost)
+                button(format!("{}: {}", crate::i18n::t("Follow-up"), crate::i18n::t(raw)), ButtonVariant::Ghost)
+                    .control_size(rune_kit::ControlSize::Small)
                     .on_press(|s: &mut State| crate::pi::cycle_follow_up_mode(s))
                     .build(&k)
+                    .shrink_by(0.0)
                     .help(crate::i18n::t("Cycle follow-up delivery mode (one-at-a-time vs all)"))
                     .key("queue-mode-follow")
             })
             .child(
-                button("Clear", ButtonVariant::Ghost)
-                    .on_press(|s: &mut State| pi::clear_queue(s))
+                button(crate::i18n::t("Clear"), ButtonVariant::Ghost)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .on_press(|s: &mut State| pi::clear_queue_from_ui(s))
                     .build(&k)
+                    .shrink_by(0.0)
                     .key("queue-clear"),
             ),
     );
 
     for (index, item) in state.queue.steering.iter().enumerate() {
-        list = list.child(queue_row(p, format!("queue-s-{index}"), "steering", item));
+        list = list.child(queue_row(p, format!("queue-s-{index}"), steer_word.clone(), item));
     }
     for (index, item) in state.queue.follow_up.iter().enumerate() {
-        list = list.child(queue_row(p, format!("queue-f-{index}"), "follow-up", item));
+        list = list.child(queue_row(p, format!("queue-f-{index}"), follow_word.clone(), item));
     }
     list
 }
 
-fn queue_row(p: &Pal, key: String, tag: &'static str, text_of_item: &str) -> El {
+fn queue_row(p: &Pal, key: String, tag: String, text_of_item: &str) -> El {
     row()
         .key(key)
         .w_full()
@@ -2546,7 +2547,7 @@ fn queue_row(p: &Pal, key: String, tag: &'static str, text_of_item: &str) -> El 
         .radius(6.0)
         .fill(p.layer2)
         .child(text(text_of_item.to_owned()).font(UI).color(p.text).truncate().grow(1.0).shrink().min_w(0.0))
-        .child(text(tag).font(LABEL).color(p.faint))
+        .child(text(tag).font(LABEL).color(p.faint).shrink_by(0.0))
 }
 
 

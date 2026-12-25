@@ -1578,3 +1578,71 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **拖拽分割条偏移**：原先 `side-panel-resize` 是圆角裁剪卡片 `frame` 的子元素并 `.pin(Some(0), ...)`，落在卡片内部左侧 8px（既偏离两卡之间的 8pt 缝隙，又遮挡第一排 tab 点击）。现参照同文件 `terminal-splitter` 的成熟模式：外层未裁剪 `side-panel-slot` 用 `live_width` 控总宽，内部放 `.w(8).ml(-8)` 的把手（外边距 -8 让其外边盒宽为 0，不挤占卡片宽度，视觉 rect 恰好是 `[card_left-8, card_left]` 整条缝隙）+ 内层卡片 `grow(1)`。
 - **最大宽度写死三处**：`view.rs` 的 `side_max` 和 `side_panel_w_live` else 分支、`settings.rs` 读盘 `side_panel_width` 的 `.clamp(240, 520)` 都把上限写死 520——即使拖动允许更宽，重启读盘也会被夹回 520。现统一抽 `settings::SIDE_PANEL_MIN_W=240` / `SIDE_PANEL_MAX_W=1200`，并保留 `MIN_SESSION_W` 会话最小宽保护，`side_max` 也按实际左栏宽度预留。
 - **守卫**：`plugin_tab_shares_single_row_with_builtin_tabs`（插件 chip 与 Run/Todo 同行，且 343pt 宽下 chip 右缘 `<= git-tabs-scroll` 右缘）；`side_panel_handle_sits_in_gap_and_width_can_exceed_old_520_cap`（1700 窗口设 760 宽不被压回 520、把手右缘贴合卡片左缘、把手内光标为 `ResizeColumn`）。
+
+### 203. `TimelineHost` 代码块钩子是静态方法，线程局部桥要注意空作用域与 `active_code_blocks_version`
+- **现象/难点**：`markdown_code_block`、`has_markdown_code_blocks`、`may_match_markdown_code_block` 在 `session-view` 里是**不带 `&self` 的静态方法**（普通 Markdown 代码卡由 `style/wrap.rs` 的 `code_card_inner` 在 `has_markdown_code_blocks()` 为真时调用 `markdown_code_block` 替换），而 PsychoScript `Script`/`JsFn` 是 `Rc`（非 `Send`）不能放全局 `static`。
+- **修法**：用 `thread_local!` 维护 `CB_STACK: RefCell<Vec<Rc<CbScope>>>`，在 `enter_code_blocks` 压入由当前 `State` 实例克隆出的 `Rc<Script>` + `JsFn` 句柄列表（用 RAII `Drop` guard 保证弹栈），回调静态函数先克隆栈顶 `Rc<CbScope>`、释放借用后再进 VM（防嵌套 `RefCell` panic）。要点三处：
+  1. **没有代码块插件时也要压入空 `CbScope`**，否则 `current_cb_scope` 回退到上一次非空作用域，测试或切实例后会在当前状态里读到陈旧插件卡片。
+  2. `active_code_blocks_version()` 按契约**只查活跃栈顶**（栈外返回 0），不能回退到 `CB_LAST_SCOPE`。
+  3. `code_blocks_version(&self)` 汇总各实例 `script.version()` 与代码块数量——卡片内按钮点击改 JS 状态会推进 `script.version()`，时间线行 memo 与行高随之更新。插件 `render` 返回 `null`/`undefined` 时 `try_render_fn` 给 `Ok(None)`，映射为 `None` 正好让 `unwrap_or(card)` 保留原生高亮代码卡；脚本出错也用 `.ok().flatten()` 回退原生卡。
+- **守卫**：单测 `add_code_block_bridges_hooks_native_ui_nodes_and_hot_reload` 与无头真时间线测试 `script_code_block_replaces_matching_timeline_fence_and_falls_back_for_others`（同一回复里 `pillcard` 走自定义卡、`rust` 保持原生、`plain-fallback` 返回 null 回退原生）。
+
+### 204. PsychoScript `on_press_with` 的 fields 平铺在 JS 事件对象顶层；`rune_kit::Switch` 无障碍标签
+- **事件参数形状**：`NodeArgs::on_press_with(el, "onChange", vec![("checked", Data::Bool(!checked))])` 传给 JS 的是 `Event::to_val` 构造的对象，`for (name, value) in self.fields { r.data(name, value); }` 把 fields **平铺在顶层**（与 `kind`/`shift` 同级），因此插件里写 `onChange(e) { st.on = e.checked; }`，不是 `e.fields.checked` 也不是第二个位置参数布尔值。
+- **无障碍告警**：直接 `rune_kit::Switch::new(checked).build(&kit)`（不带 `.on_toggle`）渲染后在 debug 模式触发 Rune 的 `a focusable switch has no name` 警告。用 `.label(...).hide_label()` 只提供屏幕阅读器名称、不重复绘制可视文本，交互放在外层 `row` 的 `on_press_with` 上（与上游 `ui_nodes.rs` 一致）。
+- **守卫**：集成测试用 `rt.click` 真点击围栏卡片内的 `ui.switch`，断言界面从 `"Switch on: yes"` 变为 `"Switch on: no"`；`--scene script-fence --snap` 实测 stderr 无 a11y 告警。
+
+### 205. 自定义 `HostNode` 的导入路径与 `Button` 图标槽位
+- **导入路径**：本仓依赖下 `HostNode`/`NodeArgs` 从 `rune_psychoscript::{HostNode, NodeArgs}` 根导出（`rune_psychoscript::ui` 模块是 private 的）；`Pal` 用 `opencode_ui::palette::pal(dark)`（`Arc<Pal>`）解引用拿值，`Kit` 用 `opencode_ui::palette::kit(&pal)`（`Kit::from_palette` 收的是 `PaletteSeed` 而非 `opencode_ui::palette::Pal`）；`LABEL` 在 `opencode_ui::widgets::LABEL`、`UI_MED` 在 `opencode_ui::style::UI_MED`；`ButtonVariant`/`ControlSize` 从 `rune_kit` 引。
+- **Button 构建器**：`rune_kit::Button` 没有 `.icon(Icon)` 方法（`Badge` 才有），左侧图标用 `.leading(rune::icon(ic, 14.0))`；尺寸避免已弃用的 `.size(ButtonSize)` 用 `.control_size(ControlSize)` 消除 deprecation 警告。
+- **相对路径基准陷阱**：agent 的 `write`/`edit` 工具相对路径基准在工作区根 `pi-rune/`，给 `pi-client` 写文件务必用绝对路径或先核对，否则会出现 `file not found for module`（文件落在外层目录）。
+
+### 206. 脚本插件与旧插件同目录导致「配置无效 plugin.json 缺失」重复行，且脚本插件缺卸载按钮
+- **现象**：设置 → 扩展里上面的「插件」列表出现 `pi-rune-script-demo` 红字 `plugin.json: No such file or directory`（`已停止` / `配置无效`），下面「脚本插件（PsychoScript）」列表却有自己的一行且只有 `Reload` 没有卸载按钮。
+- **根因**：两类插件共用 `~/.config/pi-rune/plugins/` 目录。旧扫描 `plugins::ensure_discovered` 把所有子目录都当旧版插件读 `plugin.json`，读不到就放进 `manifest: None` 的错误条目（该错误分支本意是给残缺的旧插件提供「卸载」入口）；而 `script_plugins` 行当初只做 `AddPanel` 管理漏加了卸载。
+- **修法**：
+  1. 旧扫描跳过 `plugin.toml` 存在但 `plugin.json` 不存在的目录（两个清单都有时才同时归类），既消除误报又不丢失对真正残缺旧目录的清理能力。
+  2. 新增 `script_plugins::uninstall_instance`：校验目标规范化后路径必须位于 `config_dir()/plugins` 内且含 `plugin.toml`（拒绝删外部目录与根目录本身）；先 `retain` 移除实例释放 `Rc<Script>` 再 `remove_dir_all`，清理右栏属于该插件的 `plugin_tab` 与 `CB_LAST_SCOPE` 缓存。
+  3. 脚本行新增「卸载」按钮，走与旧插件一致的 `s.confirm` 确认弹窗，新增 `ConfirmAction::ScriptPluginUninstall` 分支执行。
+- **测试注意**：`projects::set_config_dir_override` 是线程局部，但 `runtime_at` 内部会调 `isolate_config()` 覆盖它，测试里必须在 `runtime_at` 之后再设置 override。
+- **守卫**：集成测试 `script_plugin_excluded_from_legacy_list_and_uninstalls_via_ui`（旧列表不含脚本目录但仍含无清单的残缺旧目录、UI 点卸载→点 `confirm-ok` 真删目录并移除实例、越界目录拒绝删除且保留完好）。
+
+### 207. 右键后壁纸背景“变成黑色”：Rune 固定 pin 的 ImageAtlas overlay 帧误清驻留导致大图被闲置淘汰
+- **现象与定位过程**：用户反馈「一个项目新会话，右键背景会变成黑色」，且开了半透明毛玻璃（`panel_alpha: 0.63`、`panel_blur: 5`）+ 壁纸图片（`background_media`）。用 Rune `--inspect-socket` 在**非 tooling 真 GPU 窗口**（隔离 `HOME`/`XDG_CONFIG_HOME`，不碰真实配置）里按 `paced: True` 注入输入并用 `grim` 截图量背景块标准差，复现出必现序列：**右键输入框 `editor` → 再点一下左外侧缝隙 `(3,250)`（左键即可）**，壁纸瞬间消失且一直不回，变成均匀色 `(37,37,40)`（外沿 `(6,6,6)`）。
+- **证据链**：
+  1. 黑屏前后 `tree` RPC 全量树 diff 为 **0**（元素、rect、fill、`background-media` 节点都没变）；`prefs` 也没变。
+  2. 颜色算术核对：外沿 `(6,6,6)` = 根 `linear_gradient` 暗底被 `background-dim`（24% 黑）压暗的值；面板 `(37,37,40)` = 半透明 `#37373d`（alpha≈0.631）盖在 `(6,6,6)` 上的精确合成值。**唯一没画出来的是壁纸图像层**，其余层都正常——所以深色半透明面板在暗底上看起来“变黑了”。
+  3. 黑屏时 `image.size()` 仍是 `Some([2160, 4677])`（解码数据还在）、`RUNE_LOOP_CHECK=2` 不报局部重绘差异；关掉 `panel_blur` 仍复现（排除 backdrop blur）；左键点「新会话」触发一次完整 `view()` 重建后壁纸立即恢复。最后在上游 `rune-eval` 仓库 pin 之后 300 个提交里找到官方修复 **`b5ec088cc`（#11565，修 #11536）**，changelog 逐字吻合：
+     > tooltip-fade overlay 等叠加帧调用了完整的 `ImageAtlas::end_frame()`，把所有可见图片槽从 `Settled` 降为 `Cold`，清空 `shown_slots` 与 budgeted `shown_last_frame`、释放 GPU pins，并在随后的可见 idle `rest()` 里把可见槽位/budget 大图全部淘汰。
+- **修法（不改 Rune pin、不改上游源码，在 pi-client 层规避）**：静态壁纸仍用 `state.view.media.image_cache().file(path, DECODE_PT, 1.0)` 走 Rune 异步解码（保留全部解码器与 GIF 判断），但解码完成后由 `background::poll_still` / `element` 用 `image.pixels().to_rgba()` **一次性转成 `Pixels::from_rgba` 自持 CPU 像素句柄**并缓存在 `Media::Image.still: RefCell<Option<Pixels>>` 中，`poll_still` 首次转换成功时返回 true 让 `pi::poll` 触发一次 chrome 重绘。`Pixels::from_rgba` 的 `FrameData::Rgba` 的 `gpu_slot()` 为 None，**完全绕过 `residency` GPU 预算驻留池**（不再被 `rest()` 误淘汰），CPU RGBA 字节常驻、走普通 shelf 图集按需重传。动画图与视频仍用 Rune 原句柄。
+- **两个坑**：
+  - 不要用 `cache.file_with_limits(..., ImageLimits::new().with_max_side(1920))` 替代 `file`：非默认 limits 走另一套像素预算校验，实测直接报 `image exceeds pixel budget` 导致壁纸解码失败；保持原 `cache.file` 参数不变即可。
+  - 测试脚本 `input` 必须用 `events` + `paced: True`（跨帧按下/抬起间隔）才稳定触发真实右键序列；一次性 `event`（`paced: false`）常常同帧合并触发不了。另外脚本里文本粘贴字段是 `"paste": "..."` 而不是 `"type": "paste"`（写错 `"type": "paste"` 会落到键盘快捷键把系统计算器按出来）。
+- **守卫与实测**：单测 `background::tests::still_wallpaper_converts_to_app_owned_cpu_pixels` 验证解码→转换→缓存幂等与 RGBA 往返字节一致；真 GPU 隔离窗口 16 轮新会话+右键组合（旧逻辑 4/4 复现）全部 16 轮保持壁纸 0 丢失，单窗口 30 次混合右键后 31 次截图背景标准差恒为 `0.0318423`。
+
+### 208. 会话队列 UI 八处问题：Clear 按钮误 abort、队列条宽度不对齐、被拒草稿丢失
+- **现象与实测**：宽窗下（1600×1000）队列条铺满 1132pt 而下方居中输入框只有 720pt（左右各突出 206pt）；header 行高写死 24pt 装 28pt 默认按钮导致上下各溢出 2pt 且按钮底顶到第一条队列卡顶；中文界面混杂 `1 steering`、`steer: 逐条`、`Clear` 未走 `t()`；顶栏重复画不可点的英文 `N queued`。
+- **更严重的交互问题（代码核查）**：
+  1. 队列条 Clear 按钮与 Esc 共用 `clear_queue` tag `"clear"`，而 `apply` 的 `Some("clear")` 在文本非空时无条件发 `abort`——**点 Clear 按钮会把正在运行的模型回合停掉**，还会把清掉的文本塞进正在编辑的草稿。
+  2. Esc 只发 `clear_queue` 依赖响应补发 `abort`，但原代码 `parsed.is_empty()` 时直接 return——若队列刚好在间隙被投递，**Esc 清了个寂寞也没停住任务**。
+  3. `submit` / `submit_follow_up` 写进 stdin 就立刻清空 composer 与附件，`apply` 在 `!response.success` 只弹 fault 不还草稿。且流式回车发 `Command::Steer`、Ctrl+Enter 发 `Command::FollowUp`，而 Pi 1.11 文档明确 **`steer`/`follow_up` 不允许扩展命令**——输入 `/扩展命令` 排队被拒后字直接丢。
+- **修法**：
+  - 新增 `queue-column`（`w_full().max_w(dock_w())`）包在居中的 `queue-room` 里，队列条和追问条宽度严格等于 composer；header 改 `h(30)`、按钮用 `ControlSize::Small` 并 `.shrink_by(0.0)`，计数文本 `.shrink().truncate()`；删掉顶栏 3 处冗余 `N queued` 文本（`let queued` 一并清理）。
+  - 文案全部走 `t()`：`steering`→`插队`、`follow-up`→`追问`、`Steer`→`插队`、`Follow-up`→`追问`，Clear 用 `t("Clear")`。
+  - 拆开 tag：UI Clear 调 `pi::clear_queue_from_ui` 发 tag `"clear_ui"`，响应只清 `state.queue`、不动草稿、不发 `abort`；Esc 仍走 `"clear"` 保证响应先回来再发 `abort`（维持顺序），但**即使返回空也发 `abort`** 并清本地队列。
+  - `command_for` 流式中以 `/` 开头改走 `Command::Prompt { streaming_behavior: Steer }`；`follow_up_command` 对 `/` 开头改走 `Command::Prompt { streaming_behavior: FollowUp }`。
+  - 新增 `state.pending_prompt_drafts`（`PromptDraftBackup` 存 `composer`/`attachments`/`path_attachments` 快照，上限 64，成功响应移除），`apply` 在 `!response.success` 且 command 为 prompt/steer/follow_up 时按 request id 恢复草稿（若用户已另起新草稿则前插合并）。该 map 同时加进 `runtime::SessionState` 的 `capture`/`restore`/`Default` 与 `reset_session` 清理，避免跨会话串草稿。
+- **编码小坑**：本版 Rune 的 `El::shrink()` 不收参数，设置收缩系数用 `shrink_by(factor)`；`TextEdit` 实现了 `Drop` 不能移出 `.text` 字段，需 `.clone()`。
+- **守卫**：单测覆盖 Esc 空返回也 abort 并清本地队列、`clear_ui` 不动草稿、被拒 prompt 恢复草稿与合并不覆盖、`/` 命令流式路由到 Prompt+behavior、`SessionState` 搬运草稿 map；无头 UI 测试 `queue_strip_aligns_with_composer_and_header_buttons_fit_inside_row` 验证宽窗 queue/composer 宽度与左缘一致、按钮全在 header 内且不碰首行，以及窄会话双栏展开时按钮不越界不重叠。`--scene queue` 实测截图确认中文标签与对齐。
+
+### 209. 历史会话图片回显两个独立问题：行 memo 固化占位灰块 + 旧路径文本消息 `/tmp` 已删
+- **两个来源不同的现象**：用户两张截图分别对应——（A）12-23 会话用户消息 JSONL 里**有** base64 `image` 块，重开历史却画成一块纯灰圆角方块（无图）；（B）12-13 老会话用户消息 JSONL 里**只有** `/tmp/pi-clipboard-<uuid>.png` 文本行（无 `image` 块，图片是后续助手 `read` 工具调用读进会话的，在 `toolResult` 的 `image` 块里），而 `/tmp` 临时文件早已被系统清理，于是客户端只显示裸露路径文本。
+- **A 根因（用临时插桩 `thumb` 铁证）**：`session-view` 的 `UserImages` 行 memo 键为 `(cx.base, id, pt, user_status_version, ..., prompt_extras_generation(), (store.media.version(), ...), ...)`，内联 base64 图片的 `Image` 解码完成或 GPU 上传完成都**不会** bump `store.media.version()`。行第一次在 `img.is_ready() == false` 时构建 `thumb`，缓存的是不带像素的 `tile.child(ring)` 分支；插桩证明随后 8 秒内 `thumb` **只被调用过一次**、`touch_rows()` 也不影响该键。并且 GPU-only `Image` 即使 `ready=true` 也可能长期 `is_resident() == false` 画不出纹理（调用公开 `Image::warm()` 后转为 resident 并常驻）。
+- **A 修法（不改上游源码、不改 pin）**：新模块 `apps/desktop/src/timeline_images.rs` 在 `pi::poll` 中：
+  1. 缓存最近最多 400 个图片附件候选（含用户 `user_files` 与工具 `files`，键带会话 transcript session 哈希防串会话），每拍轮转取 24 个调 `store.image_sized(f, 264.0)`（与缩略图相同的查询），对 `ready && !is_resident` 调 `img.warm()`（后台线程上传 GPU 纹理并在完成时唤醒 App）。
+  2. 在 `(is_ready, is_resident)` 状态跃迁时（120ms 限速合并、支持 pending 补触发）递增 `State::image_rows_epoch`；在 `impl TimelineHost for State` 覆盖 `user_status_version` 返回该值——`user_status_version` 就在 `UserImages` `ver` 元组里，于是 `thumb` 会在图片真正可画时重跑并挂上 `pixels_fit`。单调递增不在切会话时清零，避免命中旧 memo 键。
+- **B 修法（会话内找回丢失临时图）**：`pi-adapter` 新增惰性 `read_image_blocks_by_path`（先建 `toolCallId -> path` 的 `read` 调用索引，再把匹配到 image 块的 path 映射到 `&Value` 引用，**不预先解码 base64**）和 `recover_missing_path_images`（仅当某条独立图片路径行在 map 中命中时才解码对应 base64 生成 `Attachment`，去掉该路径行、清掉首尾空行；没找回图片的路径行和句中行内路径原样保留）。`apply::history` 在 `user_images_and_text` 后补充合并恢复出的图片再 `set_user_files`。
+- **边界**：若老消息既没有内联图片、`/tmp` 文件又已删除、且会话里没有任何针对该路径的 `read` 工具结果，则无字节可恢复，保留路径文本作为如实回退。侧栏会话标题来自原始 JSONL 首行文本扫描（仍是路径开头），不属于气泡图片回显本身，未改。工具图沿用原有 `ToolImages` 行逻辑，本次覆盖的 `user_status_version` 主要作用于 `UserImages` 行。
+- **测试教训**：给合成 `.jsonl` 重造 header 时自造 uuid/时间戳/entry id（`entry-1`）会被 Pi 1.11 以 `Session file is not a valid pi session` 退出码 1 拒绝；**必须保留原始首行 header 与原始 entry 的 `id`/`timestamp`，只改 `parentId` 串链**。另外 `grim -g` 截图后从该图裁剪子区域时坐标是图内相对坐标，不能再加一次窗口原点 `at`。
+- **守卫**：`pi-adapter` 单测（惰性 map、恢复与路径清理、未匹配不动）、`apply` 单测 `history_recovers_deleted_clipboard_path_images_from_read_tool_results`、集成测试 `inline_history_image_decode_bumps_row_invalidation_epoch`（真 Runtime 驱动 `pi::poll` 直到 epoch 变化）、`timeline_images::batch_indices` 轮转测试；真 GPU 隔离窗口端到端把两类真实消息合成同一会话打开截图，两枚缩略图内部标准差分别达 `0.095` 和 `0.063`（原先纯灰仅 `0.0049`），肉眼确认两张图清晰显示且气泡无路径行。
+

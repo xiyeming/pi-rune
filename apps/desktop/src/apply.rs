@@ -41,8 +41,28 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             state.compact_requested = false;
             state.compact_latched_session = None;
         }
+        // A rejected queued prompt already cleared the composer on send: hand the words (and
+        // attachments, when still empty) back so nothing the user typed is lost.
+        if matches!(response.command.as_str(), "prompt" | "steer" | "follow_up")
+            && let Some(draft) = response.id.as_deref().and_then(|id| state.pending_prompt_drafts.remove(id))
+        {
+                if state.composer.text.trim().is_empty() {
+                    state.composer = draft.composer;
+                    state.attachments = draft.attachments;
+                    state.path_attachments = draft.path_attachments;
+                } else {
+                    let mut merged = draft.composer.text.clone();
+                    merged.push('\n');
+                    merged.push_str(&state.composer.text);
+                    state.composer.text = merged;
+                }
+        }
         state.note_fault(format!("{} refused: {what}", response.command), None);
         return true;
+    }
+
+    if let Some(id) = response.id.as_deref() {
+        state.pending_prompt_drafts.remove(id);
     }
 
     match tag.as_deref() {
@@ -168,24 +188,31 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             };
             apply_shell_result(state, &id, &parsed)
         }
+        Some("clear_ui") => {
+            // Queue strip's Clear button: only drop pending queue items. Never abort the running
+            // turn and never paste cleared text into whatever the user is currently typing.
+            state.queue = pi_protocol::event::QueueUpdate::default();
+            state.touch_chrome();
+            true
+        }
         Some("clear") => {
-            // pi hands back what it dropped so the client can put it in the editor. Losing the
-            // words on Escape would be the one unforgivable outcome here.
+            // Esc path: pi hands back what it dropped so the client can put it in the editor.
             let Some(parsed) = response.into_parsed::<response::ClearedQueue>() else {
                 return false;
             };
-            if parsed.is_empty() {
-                return false;
-            }
-            let mut text = state.composer.text.clone();
-            for item in parsed.steering.iter().chain(parsed.follow_up.iter()) {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
+            state.queue = pi_protocol::event::QueueUpdate::default();
+            if !parsed.is_empty() {
+                let mut text = state.composer.text.clone();
+                for item in parsed.steering.iter().chain(parsed.follow_up.iter()) {
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(item);
                 }
-                text.push_str(item);
+                state.composer.text = text;
             }
-            state.composer.text = text;
-            // pi keeps delivering queued messages after an abort, so Esc clears first, then stops.
+            // Always abort after Esc's clear_queue, even when the queue drained in between so the
+            // cleared payload came back empty (otherwise Esc fails to stop the running turn).
             if let Some(supervisor) = state.supervisor.as_mut() {
                 supervisor.send("abort", &pi_protocol::Command::Abort);
             }
@@ -399,6 +426,7 @@ fn usage_of(message: &serde_json::Value) -> (Option<Tokens>, f64) {
 pub fn history(state: &mut State, messages: &[Value]) -> bool {
     let mut out = Vec::with_capacity(messages.len());
     let mut tools = tool_results(messages);
+    let read_images_by_path = pi_adapter::read_image_blocks_by_path(messages);
     for (index, message) in messages.iter().enumerate() {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("assistant");
         let id = format!("h{index}");
@@ -408,7 +436,14 @@ pub fn history(state: &mut State, messages: &[Value]) -> bool {
                 // `user_images_and_text` already extracts inline image blocks and strips pi's
                 // generated `[Image: original ...]` coordinate hints; don't append the same
                 // image blocks a second time from `user_images`.
-                let (text, images) = pi_adapter::user_images_and_text(message, &raw_text);
+                let (mut text, mut images) = pi_adapter::user_images_and_text(message, &raw_text);
+                if !read_images_by_path.is_empty() && text.contains('/') {
+                    let (rt, rfiles) = pi_adapter::recover_missing_path_images(&text, &read_images_by_path);
+                    if !rfiles.is_empty() {
+                        text = rt;
+                        images.extend(rfiles);
+                    }
+                }
                 if !text.is_empty() || !images.is_empty() {
                     if !images.is_empty() {
                         opencode_kit::model::set_user_files(&id, images);
@@ -1930,15 +1965,65 @@ mod tests {
     }
 
     #[test]
-    fn a_cleared_empty_queue_changes_nothing() {
+    fn a_cleared_empty_queue_still_clears_local_queue_and_aborts() {
         let mut state = State::default();
+        state.queue = pi_protocol::event::QueueUpdate {
+            steering: vec!["raced item".into()],
+            follow_up: Vec::new(),
+        };
         let response = serde_json::from_value::<Response>(json!({
             "id":"clear-2","type":"response","command":"clear_queue","success":true,
             "data":{"steering":[],"followUp":[]}
         }))
         .unwrap();
-        assert!(!apply(&mut state, Record::Response(response)));
-        assert!(state.composer.text.is_empty());
+        assert!(apply(&mut state, Record::Response(response)));
+        assert!(state.queue.is_empty(), "local queue strip cleared from response");
+        assert!(state.composer.text.is_empty(), "no words appended when response empty");
+    }
+
+    #[test]
+    fn ui_clear_queue_response_neither_aborts_into_draft_nor_edits_composer() {
+        let mut state = State::default();
+        state.composer = rune::TextEdit::new("user is typing this");
+        state.queue = pi_protocol::event::QueueUpdate {
+            steering: vec!["queued steer".into()],
+            follow_up: vec!["queued follow".into()],
+        };
+        let response = serde_json::from_value::<Response>(json!({
+            "id":"clear_ui-7","type":"response","command":"clear_queue","success":true,
+            "data":{"steering":["queued steer"],"followUp":["queued follow"]}
+        }))
+        .unwrap();
+        assert!(apply(&mut state, Record::Response(response)));
+        assert_eq!(state.composer.text, "user is typing this", "Clear button must not mix queue words into draft");
+        assert!(state.queue.is_empty(), "queue strip cleared");
+    }
+
+    #[test]
+    fn rejected_queued_prompt_restores_draft_and_attachments() {
+        let mut state = State::default();
+        state.composer = rune::TextEdit::new("/ext-task run it");
+        state.remember_prompt_draft("follow_up-42");
+        state.composer = rune::TextEdit::default(); // cleared optimistically on send
+        let response = serde_json::from_value::<Response>(json!({
+            "id":"follow_up-42","type":"response","command":"follow_up","success":false,
+            "error":"Extension commands are not allowed"
+        }))
+        .unwrap();
+        assert!(apply(&mut state, Record::Response(response)));
+        assert_eq!(state.composer.text, "/ext-task run it", "rejected prompt draft restored");
+
+        // If user has already started typing another draft, merge rather than clobber.
+        state.composer = rune::TextEdit::new("second prompt");
+        state.remember_prompt_draft("steer-43");
+        state.composer = rune::TextEdit::new("already typing");
+        let response2 = serde_json::from_value::<Response>(json!({
+            "id":"steer-43","type":"response","command":"steer","success":false,
+            "error":"rejected"
+        }))
+        .unwrap();
+        assert!(apply(&mut state, Record::Response(response2)));
+        assert_eq!(state.composer.text, "second prompt\nalready typing");
     }
 
     #[test]
@@ -2129,4 +2214,23 @@ mod tests {
         assert_eq!(state.identity.follow_up_mode, "one-at-a-time");
     }
 
+
+    #[test]
+    fn history_recovers_deleted_clipboard_path_images_from_read_tool_results() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGP4DwABAQEAGnGZlwAAAABJRU5ErkJggg==";
+        let missing_path = "/tmp/pi-clipboard-missing-test-777.png";
+        let messages = vec![
+            json!({"role":"user","timestamp":1,"content":[{"type":"text","text":format!("{missing_path}\n看下这个截图问题")}]}),
+            json!({"role":"assistant","timestamp":2,"content":[{"type":"toolCall","id":"read-1","name":"read","arguments":{"path":missing_path}}]}),
+            json!({"role":"toolResult","toolCallId":"read-1","timestamp":3,"content":[{"type":"text","text":"Read image file [image/png]"},{"type":"image","data":PNG,"mimeType":"image/png"}]}),
+        ];
+        let mut state = State::default();
+        assert!(history(&mut state, &messages));
+        let Message::User { id, text } = &state.transcript.messages[0] else { panic!() };
+        assert_eq!(text.to_string(), "看下这个截图问题", "deleted tmp path line stripped once image recovered");
+        let files = opencode_kit::model::user_files(id);
+        assert_eq!(files.len(), 1, "recovered image attachment stored for user bubble");
+        assert_eq!(files[0].mime, "image/png");
+        assert_eq!(&files[0].bytes[..8], b"\x89PNG\r\n\x1a\n");
+    }
 }

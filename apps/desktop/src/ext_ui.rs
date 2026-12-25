@@ -1580,6 +1580,30 @@ pub fn view(state: &State, p: &Pal) -> El {
                     .build(&kit)
                     .key(format!("script-row-reload-{index}"))
             };
+            let uninstall_btn = {
+                let id_u = inst.id.clone();
+                let title_u = inst.title.clone();
+                let dir_u = inst.dir.clone();
+                let kit = opencode_ui::palette::kit(p);
+                opencode_ui::widgets::button(t("Uninstall"), rune_kit::ButtonVariant::Ghost)
+                    .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                        s.confirm = Some(crate::state::Confirm {
+                            title: t("Uninstall plugin?"),
+                            subject: title_u.clone(),
+                            detail: dir_u.display().to_string(),
+                            note: t("The plugin folder is removed; its data stays under plugins-data."),
+                            ok: t("Uninstall"),
+                            danger: true,
+                            action: crate::state::ConfirmAction::ScriptPluginUninstall {
+                                id: id_u.clone(),
+                                dir: dir_u.clone(),
+                            },
+                        });
+                        s.touch_chrome();
+                    })
+                    .build(&kit)
+                    .key(format!("script-uninstall-{index}"))
+            };
             row()
                 .key(format!("script-plugin-row-{index}"))
                 .w_full()
@@ -1599,6 +1623,7 @@ pub fn view(state: &State, p: &Pal) -> El {
                 })
                 .child(open_btn)
                 .child(reload_btn)
+                .child(uninstall_btn)
         }).collect()
     };
     if !state.ext.collapsed.contains("script-plugins") {
