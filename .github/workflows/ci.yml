@@ -22,6 +22,12 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
+    env:
+      # Full DWARF debuginfo on Rune test binaries thrashes 7 GB GitHub runners into swap during
+      # parallel linking. Line tables keep backtraces without multi-GB debug sections; cap link
+      # parallelism so two/three test binaries never link concurrently at full memory pressure.
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
         with:
