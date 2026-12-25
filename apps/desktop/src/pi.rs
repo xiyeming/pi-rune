@@ -641,6 +641,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= crate::background::poll_still(state);
+    changed |= crate::plugin_ui_nodes::sync_input_edits(state);
     changed |= crate::timeline_images::poll(state);
     if state.terminal_open && crate::tmux::available() {
         let cwd = state.cwd.clone().map(std::path::PathBuf::from);

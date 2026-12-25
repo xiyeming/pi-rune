@@ -1407,6 +1407,7 @@ pub fn ensure_demo(root: &Path) -> std::io::Result<PathBuf> {
             || old.contains("title: \"Script Demo (PsychoScript)\"")
             || old.contains("title: \"Script Demo\",")
             || (old.contains("title: \"Script\",\n    order: 10,") && !old.contains("AddCodeBlock"))
+            || (old.contains("Custom renderer from ctx.AddCodeBlock") && !old.contains("uiDemo.progress"))
     }) {
         // Unmodified earlier demo written by us (not user-edited): upgrade in place.
         std::fs::write(&js_path, DEMO_PLUGIN_JS)?;
@@ -1452,7 +1453,24 @@ module.exports = plugin.defineWindow((ctx) => {
           size: 11,
           color: "text-weak",
         }),
+        uiDemo.progress({ value: 25 + st.n * 10, max: 100, label: "Rollout progress", tone: "success" }),
+        uiDemo.table({
+          columns: [{ key: "stage", label: "Stage" }, { key: "region", label: "Region" }, { key: "health", label: "Health" }],
+          rows: [
+            { stage: "Canary 10%", region: "us-west-2", health: "healthy", reply: "把 canary 扩到 50%" },
+            { stage: "Expand 50%", region: "us-west-2", health: st.n >= 3 ? "ready" : "pending", reply: "检查 50% 扩容条件并继续发布" },
+          ],
+          compact: true,
+        }),
+        uiDemo.tabs({
+          tabs: [{ value: "summary", label: "摘要" }, { value: "metrics", label: "指标" }],
+          active: st.tab || "summary",
+          onChange(e) { st.tab = e.value; },
+        }),
+        uiDemo.checkbox({ label: "通知发布群", checked: st.notify !== false, onChange(e) { st.notify = e.checked; } }),
+        uiDemo.textInput({ id: "pill-note", label: "备注", placeholder: "输入后回车可发给会话", value: st.note || "", sendOnSubmit: true }),
         uiDemo.row({ gap: 10, align: "center" }, [
+          uiDemo.button({ text: "发送到会话：继续发布", reply: "请继续执行发布计划，先检查指标再推进。", variant: "primary", size: "small" }),
           uiDemo.switch({
             checked: st.on,
             onChange(e) { st.on = e.checked; },
@@ -1782,6 +1800,51 @@ module.exports = plugin.defineWindow((ctx) => {
         assert!(inst.load_error.is_none(), "reload clean: {:?}", inst.load_error);
         assert!(may_match_cb_language_in(&state, "quartz"), "reloaded language active");
         assert!(!may_match_cb_language_in(&state, "pill"), "old renderer removed on reload");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn extended_ui_nodes_render_table_progress_checkbox_input_tabs_and_reply() {
+        let root = temp_root("extended-ui");
+        let toml_src = "id=\"xu-plugin\"\nname=\"XU\"\nversion=\"1.0.0\"\ncontract=\"1.0\"\n";
+        let js = r##"
+const plugin = require("@opencode/plugin");
+const ui = require("@opencode/ui");
+module.exports = plugin.defineWindow((ctx) => {
+  let inputVal = "hello";
+  let checked = true;
+  ctx.AddCodeBlock({
+    id: "xu-card",
+    languages: ["xcard"],
+    render() {
+      return ui.col({ pad: 10, gap: 8, w: "full" }, [
+        ui.table({
+          columns: [{ key: "name", label: "名称", width: 120 }, { key: "count", label: "数量" }],
+          rows: [{ name: "alpha", count: 3, reply: "处理 alpha" }, { name: "beta", count: 5 }],
+          onRowPress(e) { ctx.GetService("Toast").Info("row", String(e.index)); },
+        }),
+        ui.progress({ value: 60, max: 100, label: "完成度", tone: "success" }),
+        ui.checkbox({ label: "开启选项", checked: checked, onChange(e) { checked = e.checked; } }),
+        ui.textInput({ id: "xu-in", label: "输入", placeholder: "提示", value: inputVal, onChange(e) { inputVal = e.value; } }),
+        ui.tabs({ tabs: ["全部", "进行中"], active: "全部", onChange() {} }),
+        ui.button({ text: "批准方案 A", reply: "批准方案 A，开始执行", variant: "primary" }),
+      ]);
+    },
+  });
+});
+"##;
+        write_plugin(&root, "xu-plugin", toml_src, js);
+        let mut state = State::default();
+        scan_root(&mut state, &root);
+        assert_eq!(state.script_plugins.instances.len(), 1);
+        assert!(state.script_plugins.instances[0].load_error.is_none(), "{:?}", state.script_plugins.instances[0].load_error);
+        let card = with_code_blocks_scope(&state, Some("s-test"), || {
+            render_cb_markdown(true, "xcard", "key-1", "data", false)
+        });
+        assert!(card.is_some(), "extended ui card rendered");
+        crate::plugin_ui_nodes::sync_input_edits(&mut state);
+        assert_eq!(state.plugin_inputs.get("xu-in").map(|t| t.text.as_str()), Some("hello"), "textInput initial value synced into State");
+        assert!(state.script_plugins.instances[0].error_message().is_none(), "{:?}", state.script_plugins.instances[0].error_message());
         std::fs::remove_dir_all(root).ok();
     }
 
