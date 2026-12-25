@@ -359,10 +359,15 @@ impl TerminalTabs {
         self.active = active_new.unwrap_or(0);
     }
 
+    /// Non-persistent default used by unit tests and bare tab initialisation.
     pub fn ensure_started(&mut self, cwd: Option<&std::path::Path>, waker: rune::Waker) -> Result<(), String> {
+        self.ensure_started_mode(cwd, waker, false)
+    }
+
+    pub fn ensure_started_mode(&mut self, cwd: Option<&std::path::Path>, waker: rune::Waker, persistent: bool) -> Result<(), String> {
         self.discover_persistent(cwd, waker.clone(), true);
         if self.tabs.is_empty() {
-            self.new_tab_mode(cwd, waker, crate::tmux::available())?;
+            self.new_tab_mode(cwd, waker, persistent && crate::tmux::available())?;
         }
         Ok(())
     }
@@ -384,9 +389,7 @@ pub fn toggle(state: &mut crate::state::State) {
             .pi_waker
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
-        if !state.prefs.terminal_persistent && state.terminals.tabs.is_empty()
-            && let Err(error) = state.terminals.new_tab(cwd.as_deref(), waker.clone()) { state.note_fault(error, None); }
-        if let Err(error) = state.terminals.ensure_started(cwd.as_deref(), waker) {
+        if let Err(error) = state.terminals.ensure_started_mode(cwd.as_deref(), waker, state.prefs.terminal_persistent) {
             state.note_fault(format!("terminal: {error}"), None);
         }
     }

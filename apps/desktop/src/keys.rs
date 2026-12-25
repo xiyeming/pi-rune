@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn a_focused_terminal_receives_typing_enter_and_arrows_and_escape_gives_it_back() {
         let mut state = State::default();
-        state.terminals.new_tab_mode(None, std::sync::Arc::new(|| {}) as rune::Waker, state.prefs.terminal_persistent).ok();
+        state.terminals.new_tab(None, std::sync::Arc::new(|| {}) as rune::Waker).ok();
         assert!(state.terminals.active().is_some(), "a shell");
         state.terminal_open = true;
         state.terminal_focused = true;

@@ -373,6 +373,25 @@ pub fn run(dir: Option<PathBuf>) {
                 let _ = s.terminals.new_tab(None, waker.clone());
             }
         }),
+        ("tmux-persist", |s| {
+            projects_scene(s);
+            if crate::tmux::available() {
+                let _ = crate::tmux::ensure_session("pirune-scenedemo", None);
+                let _ = std::process::Command::new("tmux")
+                    .args(["send-keys", "-t", "pirune-scenedemo", "-l", "echo HUMAN_AND_AI_SHARED_OK"])
+                    .status();
+                let _ = std::process::Command::new("tmux")
+                    .args(["send-keys", "-t", "pirune-scenedemo", "Enter"])
+                    .status();
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                let waker = std::sync::Arc::new(|| {}) as rune::Waker;
+                let cwd = std::env::temp_dir();
+                let _ = s.terminals.attach_tmux_session("pirune-scenedemo", Some(&cwd), waker, true);
+                s.terminal_open = true;
+                s.terminal_focused = true;
+            }
+            s.touch_chrome();
+        }),
         ("diff-notes", |s| {
             projects_scene(s);
             let before = "fn deploy(region: &str) {\n    let timeout = 5;\n    connect(region, timeout);\n    push_canary(10);\n    check_health();\n}\n";
@@ -410,8 +429,8 @@ pub fn run(dir: Option<PathBuf>) {
             projects_scene(s);
             let dir = std::env::temp_dir().join(format!("pi-docs-scene-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&dir);
-            let rel1 = crate::docs::create_doc(&dir, "发布计划").unwrap();
-            let rel2 = crate::docs::create_doc(&dir, "架构说明").unwrap();
+            let Ok(rel1) = crate::docs::create_doc(&dir, "发布计划") else { return };
+            let Ok(rel2) = crate::docs::create_doc(&dir, "架构说明") else { return };
             std::fs::write(dir.join(&rel1), "# 发布计划\n\n第一阶段灰度 10%…\n").ok();
             std::fs::write(dir.join(&rel2), "# 架构说明\n\n客户端与 tmux 共享终端…\n").ok();
             s.cwd = Some(dir.to_string_lossy().into_owned());

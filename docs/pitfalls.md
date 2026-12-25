@@ -1671,3 +1671,36 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
   - 顺带加测试覆盖：「孙进程持管道时超时返回 <4s」和「shell 已正常退出但后台孙进程持 stdout 时仍能拿到已输出的 `done` 且返回有界（<5s）」。
 - **守卫**：新测试 `timeout_and_exit_do_not_wait_for_grandchild_holding_pipe` 与原 `probe_accepts...` 连续 8 轮并行运行全绿。
 
+### 212. tmux 持久终端：detach 与 kill 边界、状态栏选项粒度、测试默认偏好导致系统 socket 会话泄漏
+- **detach 本质**：客户端 PTY 里运行的只是 `tmux attach-session -t <name>` 客户端进程，`Pty::Drop` 杀掉本地 PTY 子进程只让 tmux server 里的 client 断开（`session_attached` 归零），shell 与内部服务继续活。先 `new-session -d -s <name> -x 120 -y 32` 同步创建再 `attach-session` 比 `new-session -A` 一步走更好控制尺寸与选项。
+- **状态栏选项是 session 级**：在终端标签里再叠一条 tmux 绿底状态栏既丑又偷一行高度；用 `tmux set-option -t <name>:0 status off` 关**该会话**的 status（`set-option` 默认就是 session 选项，千万不要写 `set -g status off` 改用户全局 tmux 配置），同时 `history-limit 5000`。`Pty` spawn tmux 必须 `command.env_remove("TMUX")`，防止用户在 tmux 里启动客户端时 `attach-session` 报 `sessions should be nested with care`。
+- **测试会话泄漏（实测踩到）**：`Prefs.terminal_persistent` 默认 `true`，若把 `TerminalTabs::ensure_started` 或快捷键测试里的 `new_tab` 默认改成走 tmux，跑 `cargo test` 会在**系统默认 tmux socket** 留下多个 `pirune-*` 会话且测试结束无人 kill。修法：`ensure_started` 保留纯本地非 tmux 默认给测试/普通调用；持久模式只经 `ensure_started_mode(..., state.prefs.terminal_persistent)` 由真实 UI `toggle`/`+` 调用，且单元测试用独立 session 名跑完显式 `kill-session` 清理。修完用「测试前后 `tmux list-sessions` diff 为空」验证零泄漏。
+- **会话名白名单**：扩展工具和客户端只认 `pirune-` 前缀 + `[A-Za-z0-9_-]`（总长 ≤64），拒绝 `:`、`;`、空格等（tmux `-t` 支持 `session:window.pane` 目标语法，不校验会被拼窗口/窗格甚至当参数）；所有 tmux 调用走 argv 数组 + `execFileSync`（零 shell eval）。
+
+### 213. Handoff 为什么不用扩展 `/handoff` 里的 `ctx.newSession`，而用客户端 RPC `NewSession`
+- Pi 二进制里 `mode: "rpc"` 确实绑定了 `commandContextActions.newSession -> runtimeHost.newSession`（可用 Python 在二进制字节串里 `find` 定位 `case "new_session":` 和 `mode: "rpc"` 附近确认，比 `grep -E` 大正则扫描 120MB 二进制快且不会回溯卡死）。
+- 但 RPC `prompt` 执行扩展斜杠命令时，返回给客户端的是 `{ command: "prompt", disposition: "command" }` 响应，而 `apply.rs` 清 transcript、重置 identity 并请求 `GetState`/`GetMessages` 的逻辑挂在 `tag == "new"` 的 `new_session` 响应上——扩展内部换会话不会触发那条清理，桌面会停在旧时间线。
+- 因此桌面 `/handoff [focus]` 放在客户端 `command_for`/`submit` 拦截：发 `Command::NewSession { parent_session }`（tag `handoff-<n>`），等 `apply.rs` 收到 `tag == "handoff"` 的响应（pi 已换完会话，遵守 #88 顺序坑）后 `reset_session`、请求 `GetState`+`GetMessages` 并立即发 handoff kickoff `Prompt`；`new_session` 失败时清掉 `pending_handoff_kickoff` 不残留。`handoff_session` 里插入辅助函数注意别插到 `new_session` 文档注释与函数之间（会产生 `empty line after doc comment` clippy 告警）。
+- 历史自查扩展的 `.jsonl` 直接解析要容忍最后一行写到一半的 JSON（逐行 `try JSON.parse` 跳过坏行）；`contextIdsFor` 按 `firstKeptEntryId` 在当前分支 `ordered` 列表中的位置区间保留（`firstKeptEntryId == compaction.id` 表示 retain-none），并用 `compactedOut` 明确标注给模型哪些命中已被压缩出上下文。
+
+### 214. 插件卡片「回传会话」必须用 `chain_on_press` 并存插件回调；`ui.textInput` 的缓冲必须挂在 `State` 上
+- `NodeArgs::on_press` 通过 psychoscript 的 `Press::attach` 挂 VM press handler（内部走 `script.around_write(s, Some(tx), ...)` 管理 VM 写周期）。直接在同一个 `El` 上再调 `.on_press(closure)` 会**覆盖**插件自己的 `onPress`。改用 `El::chain_on_press`（Rune 原生支持按顺序组合多个 press 闭包）：先 `a.on_press(el, "onPress")`，再对配置了 `reply`/`sendToSession` 的按钮链上 `move |s: &mut State, _tx: &mut Tx| { pi::send_prompt_text(s, msg) }`——只在真实点击（或聚焦按钮键盘激活）触发，插件代码本身拿不到后台发消息句柄。
+- 若需在循环子元素上带不同数据调 JS 回调（`ui.tabs` 每个 tab、`ui.table` 每行），用 `a.press_later("onChange")` 拿 `Press` 再逐个 `p.attach(el, vec![("index", ...), ("value", ...)])`；要在已有闭包里直接调则用 `Press::run(s, tx, fields)`（内部同样走 `around_write`）。
+- `text_input`/`field` 的 `.on_edit_opt` 签名是 `for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit>`，生命周期绑定在 `&mut S` 上——**从 `thread_local RefCell<HashMap>` 里借不出 `&mut TextEdit`** 返回给调用方。把缓冲放进 `State.plugin_inputs: HashMap<String, TextEdit>`，构建时把初始值推到线程局部 `INPUT_INITS` 队列，在 `pi::poll` 里 `sync_input_edits` 搬进 `State`（返回 `bool` 触发重绘；只在 `!edit.focused` 时用外部 `value` prop 覆盖缓冲，避免用户打字时光标被外部值打断），用 `.on_input_change` + `Press::run` 把最新 `value` 传给 `onChange`。
+
+### 215. 直接复用上游 `DiffViewer::notes` 的接线约定与场景里的 `loaded_cwd` 清理坑
+- 上游 `DiffViewer`（pin `e654298`）已内置：`NoteGutters` 画悬停 `+` 按钮、行号注释标记、`wrap_notes_row` 排布 `annotations` 返回的槽位（`--diffs-comment-bg` 底色）、overview 导航圆点（`commented_lines`）以及文本选区观察（调 `text_selection`）。宿主 `LineNotes` 的 `annotations` 只需返回**注释内容卡片 `Vec<El>`**，不要自己再调 `annotation_row` 包一层 gutter buffer。
+- `pose_quiet` 默认 `false` 才能走注释检查（`decorate_notes_row` 开头 `if notes.pose_quiet(s, path) { return row_el; }` 会直接跳过）；`plus` 里参考上游逻辑用 `selected_range.filter(|r| r.contains(line, side)).unwrap_or(LineRange::line(line, side))`，这样先拖选多行再点 `+` 自动变成区间批注，普通文本复制选区（`text_selection`）不弹编辑器。在 annotation 编辑器里用 `.on_edit_opt` + `Option::map` 防闭包触发时草稿已被关闭而 `unwrap()` panic。
+- 无头 `--scene` 测试 diff 弹窗时，场景函数在启动 `setup`/`poll` 前执行；若只设 `state.git_panel.diff` 不设 `state.git_panel.loaded_cwd`，第一次 `pi::poll` 检测到 `loaded_cwd != cwd` 会执行 `state.git_panel.diff = None` 把场景里的 diff 清掉，截图里只剩聊天页。场景里务必同步 `s.git_panel.loaded_cwd = s.cwd.clone()`。
+
+### 216. 右栏 `field` 挤掉按钮与卡片文本不换行；版本快照存放位置与可逆回滚
+- `field(&edit, BODY)` 本质是 `rune::text_input(edit, BODY)`，给它 `.w_full()` 放进横向 `row()` 再跟一个按钮兄弟节点时，输入框吃掉整行宽度把按钮推出可视区（截图里「新建」按钮消失、右边缘被截）。在横向 flex 行里用 `.w_full().shrink().min_w(0.0)` 让输入框可收缩，按钮自然留在行内。
+- scroller 的 content 列里 `text("长句")` 默认按 max-content 单行排版，不自动换行就会超出卡片右边界：独立说明段落加 `.w_full().wrap()`，列表摘要行加 `.shrink().min_w(0.0).truncate_fade()`，弹窗里这种 1pt 差别用 `--scene` 无头 PNG 截图一眼就能看出来。
+- 文档版本快照**不要**放进 `<project>/.pi-rune/docs/` 里（会出现在工作区文件树和 git untracked 里，甚至快照目录被当成文档扫进去）；存 `<config_dir>/doc-versions/<DefaultHasher(project+rel)>/<seq:06>.md` + `<seq:06>.json` 元数据，内容 hash 对比最新版本去重。回滚属于覆盖写操作，稳妥做法是回滚前先把当前磁盘内容 `snapshot(..., "回滚到 #N 前的自动备份")` 再原子替换，同时同步已打开 `FileView` 的 `edit` 与 `saved_text` 防 buffer 变脏冲突。
+
+### 217. SSH 远端 `pi --mode rpc` 与本机 guard 扩展路径/沙箱解耦、host 防选项注入、交互式终端与 RPC 的 BatchMode 差异
+- `guard::launch` 返回的 `-e ~/.config/pi-rune/extensions/...` 和 `--skill` 全是**本机**绝对路径，`sandbox::wrap` 包装的也是本机二进制。把 pi 子进程改为远端 `ssh` 时，若沿用这套 args 远端 `pi` 会因找不到本地扩展路径而报错；必须在本机 `trust::apply_launch_override` / `guard::launch` / `sandbox::wrap` 之前分流：用 `pi_supervisor::Config { program: "ssh", args: ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", host, remote_cmd], cwd: None }`（远端 `cd` 写在 remote_cmd 里，本地 supervisor 不需要也不应设置远端 cwd 作为本地 `current_dir`）。`cwd: None` 避免本机 `Command::current_dir` 去找远端路径。
+- `remote_cmd` 是交给远端 shell 解析的**单个字符串参数**：`cd <quote_remote_dir> && exec <pi_cmd> '<arg1>' '<arg2>'`——`pi_cmd` 只允许安全字符白名单且不以 `-` 开头；cwd 用 POSIX 单引号转义（`'` → `'\''`），`~/` 前缀转成 `"$HOME/..."`（内部仍转义 `\` `$` `` ` `` `"`），不要把 `~` 包进单引号（远端 shell 不展开）。`pi_args` 每个参数分别 `sh_quote`。
+- **`host` 也必须防 ssh 选项注入**：即便用 argv 数组不经 shell，若 `host` 是 `-oProxyCommand=touch /tmp/pwn`，`ssh` 会把它当成自己的命令行选项执行！`is_valid_host` 必须要求首字符为 ASCII 字母数字、只允许 `[A-Za-z0-9_.@-]`。
+- **BatchMode 差异**：非交互式 RPC 会话必须 `BatchMode=yes`（管道无法回答密码提示，挂起会卡死启动），因此要求用户预配密钥登录；交互式 SSH 终端（`ssh -tt`）在 PTY 里跑，**不能加 `BatchMode=yes`**，让用户在终端标签里直接输密码/密钥口令。
+- 项目右键菜单 `label` 是传给 `i18n::t` 的英文键（`project_ui` 测试断言 `t(label) != label` 保证已中文化）：新增菜单项要写英文 key 并在 `i18n.rs` 表里加中文映射，直接写中文文案会触发该测试失败。
