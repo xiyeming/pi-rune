@@ -1649,8 +1649,19 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         |s: &State| s.git_panel.diff.as_ref().unwrap_or(&s.git_panel.empty_diff),
         |s: &mut State| s.git_panel.diff.as_mut().unwrap_or(&mut s.git_panel.empty_diff),
     )
-    .build(state, &crate::view::palette());
-    Some(viewer_modal(state, cx, "git-diff-modal", &state.git_panel.diff_title, viewer, Some(|_| {})))
+    .notes(crate::diff_notes::controller())
+    .build(state, &crate::view::palette())
+    .w_full()
+    .grow(1.0)
+    .min_h(0.0);
+    let body = col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(crate::diff_notes::toolbar(state, &crate::view::palette()))
+        .child(viewer);
+    Some(viewer_modal(state, cx, "git-diff-modal", &state.git_panel.diff_title, body, Some(|_| {})))
 }
 
 #[cfg(test)]

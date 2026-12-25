@@ -52,6 +52,7 @@ pub mod tasks;
 pub mod usage;
 pub mod tasks_ui;
 pub mod updates;
+pub mod diff_notes;
 pub mod term;
 pub mod tmux;
 pub mod toggle;

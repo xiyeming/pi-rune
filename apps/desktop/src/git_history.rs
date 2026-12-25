@@ -180,6 +180,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
             |s: &State| s.history.diff.as_ref().unwrap_or(&s.history.empty_diff),
             |s: &mut State| s.history.diff.as_mut().unwrap_or(&mut s.history.empty_diff),
         )
+        .notes(crate::diff_notes::controller())
         .build(state, p);
         let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
             .key("history-diff-card")
@@ -198,7 +199,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                     ),
             )
             .child(el().w_full().h(0.5).fill(p.border))
-            .child(col().key("history-diff-body").w_full().grow(1.0).shrink().min_h(0.0).px(4.0).pb(4.0).child(viewer));
+            .child(col().key("history-diff-body").w_full().grow(1.0).shrink().min_h(0.0).px(4.0).pb(4.0).child(crate::diff_notes::toolbar(state, p)).child(viewer));
         return Some(
             col().key("history-diff-overlay").absolute(0.0, 0.0).w_full().h_full().fill(p.bg_deep.alpha(0.5)).justify_center().center_y().child(card),
         );
