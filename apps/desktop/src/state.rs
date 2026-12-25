@@ -221,6 +221,7 @@ pub struct State {
     pub diff_note_draft: Option<crate::diff_notes::DiffNoteDraft>,
     pub diff_note_selected: Option<opencode_code_view::LineRange>,
     pub diff_notes_version: u64,
+    pub docs: crate::docs::DocsState,
     pub dialog: Option<Dialog>,
     /// Whether a structured permission card's raw JSON disclosure is open.
     pub permission_raw_open: bool,
@@ -490,6 +491,7 @@ impl Default for State {
             diff_note_draft: None,
             diff_note_selected: None,
             diff_notes_version: 1,
+            docs: crate::docs::DocsState::default(),
             dialog: None,
             permission_raw_open: false,
             pending_dialogs: std::collections::VecDeque::new(),

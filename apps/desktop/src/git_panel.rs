@@ -45,6 +45,7 @@ pub enum Tab {
     Search,
     Run,
     Todo,
+    Docs,
 }
 
 #[derive(Clone, Debug)]
@@ -884,6 +885,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         (crate::i18n::t("Search"), Tab::Search),
         (crate::i18n::t("Run"), Tab::Run),
         (todo_tab_label, Tab::Todo),
+        ("文档".to_owned(), Tab::Docs),
     ] {
         let active = gp.tab == tab && !has_plugin;
         // A row, not the text itself: `center_y` centres children, and a bare text leaf has
@@ -896,6 +898,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                     Tab::Search => "search",
                     Tab::Run => "run",
                     Tab::Todo => "todo",
+                    Tab::Docs => "docs",
                 }))
                 .h(24.0)
                 .px(tab_px)
@@ -1383,7 +1386,8 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         }))
         .children((!has_plugin && gp.tab == Tab::Run).then(|| crate::tasks_ui::panel(state, p)))
         .children((!has_plugin && gp.tab == Tab::Search).then(|| crate::project_search::panel(state, p)))
-        .children((!has_plugin && !matches!(gp.tab, Tab::Run | Tab::Search)).then(|| {
+        .children((!has_plugin && gp.tab == Tab::Docs).then(|| crate::docs::panel(state, p)))
+        .children((!has_plugin && !matches!(gp.tab, Tab::Run | Tab::Search | Tab::Docs)).then(|| {
             col()
                 .key("git-scroll")
                 .w_full()

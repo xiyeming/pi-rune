@@ -752,6 +752,32 @@ pub fn toggle_preview(view: &mut FileView) {
 /// Preview/Source toggle + Save button for a given open view.
 pub fn header_actions(view: &FileView, p: &Pal) -> Vec<El> {
     let mut out = Vec::new();
+    if !matches!(view.kind, Kind::Image | Kind::Binary) && view.large_lines.is_none() {
+        let rel = view.rel.clone();
+        out.push(
+            row()
+                .key("file-annotate-selection")
+                .h(26.0)
+                .px(10.0)
+                .center_y()
+                .radius(6.0)
+                .fill(p.layer2)
+                .border(1.0, p.border)
+                .hover(p.hover)
+                .hit()
+                .help("把选中的源码文字（未选中则为整篇文档）带到「文档」面板写批注发给 AI")
+                .on_press(move |s: &mut State| {
+                    let sel = s.active_file
+                        .and_then(|i| s.open_files.get(i))
+                        .filter(|v| v.rel == rel)
+                        .map(|v| v.edit.selected().to_owned())
+                        .or_else(|| s.file_view.as_ref().filter(|v| v.rel == rel).map(|v| v.edit.selected().to_owned()))
+                        .unwrap_or_default();
+                    crate::docs::start_annotation(s, &rel, sel);
+                })
+                .child(text("批注选中").font(UI).color(p.text)),
+        );
+    }
     if matches!(view.kind, Kind::Markdown | Kind::Csv) {
         let preview = view.preview;
         out.push(
