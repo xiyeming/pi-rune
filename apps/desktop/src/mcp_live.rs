@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -108,13 +109,6 @@ pub fn parse_report(raw: &str) -> Result<LiveReport, String> {
     })
 }
 
-fn read_capped<R: Read>(mut reader: R) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut limited = (&mut reader).take(MAX_OUTPUT_BYTES as u64);
-    let _ = limited.read_to_end(&mut buf);
-    buf
-}
-
 fn tail_chars(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
@@ -129,18 +123,99 @@ pub(crate) fn terminate_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Kills the child's whole process group on Unix (when spawned with `process_group(0)`) so
+/// grandchildren cannot keep holding pipes open, then reaps the direct child.
+fn kill_child_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let group = format!("-{}", child.id());
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", &group])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct PipeReader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: Arc<AtomicBool>,
+}
+
+impl PipeReader {
+    fn spawn<R: Read + Send + 'static>(mut reader: R) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let b2 = Arc::clone(&buf);
+        let d2 = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut g = b2.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.len() < MAX_OUTPUT_BYTES {
+                            let take = n.min(MAX_OUTPUT_BYTES - g.len());
+                            g.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            d2.store(true, Ordering::Release);
+        });
+        Self { buf, done }
+    }
+
+    fn take_bytes(&self) -> Vec<u8> {
+        let mut g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    }
+}
+
+fn wait_readers_done(readers: &[&PipeReader], grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        if readers.iter().all(|r| r.done.load(Ordering::Acquire)) || Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Runs `<program> <args...>` with a hard deadline and capped output readers.
+///
+/// Readers stream into shared buffers and never gate the deadline on pipe EOF: an orphaned
+/// grandchild keeping stdout open can neither stall timeout return nor discard bytes already read.
 fn run_capped_child(program: &Path, args: &[String], cwd: Option<&Path>, timeout: Duration) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    let mut child = command.spawn().map_err(|e| format!("could not run {}: {e}", program.display()))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_handle = stdout.map(|s| std::thread::spawn(|| read_capped(s)));
-    let err_handle = stderr.map(|s| std::thread::spawn(|| read_capped(s)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    // Multithreaded hosts (tests, parallel probes) can hit ETXTBSY (26) when spawning a freshly
+    // written executable while a sibling fork child briefly holds an inherited write fd.
+    let mut attempt = 0u32;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 30 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("could not run {}: {e}", program.display())),
+        }
+    };
+    let out_reader = child.stdout.take().map(PipeReader::spawn);
+    let err_reader = child.stderr.take().map(PipeReader::spawn);
 
     let start = Instant::now();
     let status = loop {
@@ -148,31 +223,31 @@ fn run_capped_child(program: &Path, args: &[String], cwd: Option<&Path>, timeout
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    terminate_child(&mut child);
-                    if let Some(h) = out_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = err_handle {
-                        let _ = h.join();
-                    }
-                    return Err(format!("{} timed out after {}s", program.display(), timeout.as_secs()));
+                    kill_child_group(&mut child);
+                    let refs: Vec<&PipeReader> = [&out_reader, &err_reader].into_iter().flatten().collect();
+                    wait_readers_done(&refs, Duration::from_millis(250));
+                    let err = err_reader.as_ref().map(PipeReader::take_bytes).unwrap_or_default();
+                    let tail = tail_chars(&String::from_utf8_lossy(&err), 200);
+                    return Err(if tail.is_empty() {
+                        format!("{} timed out after {}s", program.display(), timeout.as_secs())
+                    } else {
+                        format!("{} timed out after {}s: {}", program.display(), timeout.as_secs(), tail)
+                    });
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
-                terminate_child(&mut child);
-                if let Some(h) = out_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = err_handle {
-                    let _ = h.join();
-                }
+                kill_child_group(&mut child);
                 return Err(format!("could not poll {}: {e}", program.display()));
             }
         }
     };
-    let out = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let err = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let refs: Vec<&PipeReader> = [&out_reader, &err_reader].into_iter().flatten().collect();
+    // Once the direct child exits, any real output in the kernel pipe buffer drains immediately;
+    // cap the grace so a background grandchild still holding the pipe cannot stall the caller.
+    wait_readers_done(&refs, Duration::from_millis(400));
+    let out = out_reader.as_ref().map(PipeReader::take_bytes).unwrap_or_default();
+    let err = err_reader.as_ref().map(PipeReader::take_bytes).unwrap_or_default();
     Ok((status, out, err))
 }
 
@@ -532,7 +607,9 @@ mod tests {
 
     #[test]
     fn probe_accepts_exit_code_one_when_stdout_is_valid_report_and_kills_hung_procs() {
-        let dir = std::env::temp_dir().join(format!("pi-rune-mcplive-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pi-rune-mcplive-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let script = dir.join("fake-pi");
@@ -556,6 +633,38 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "timeout kill returns promptly");
         }
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn timeout_and_exit_do_not_wait_for_grandchild_holding_pipe() {
+        #[cfg(unix)]
+        {
+            // Background `sleep` inherits stdout and shell `wait` builtin prevents `exec`:
+            // killing only the shell would leave `sleep` holding the pipe for 30s.
+            for _ in 0..5 {
+                let start = Instant::now();
+                let res = run_capped_child(
+                    Path::new("/bin/sh"),
+                    &["-c".into(), "sleep 30 & wait".into()],
+                    None,
+                    Duration::from_millis(200),
+                );
+                assert!(res.is_err(), "hung command reports timeout");
+                assert!(start.elapsed() < Duration::from_secs(4), "timeout path returns promptly, took {:?}", start.elapsed());
+            }
+            // Normal shell exit while background child keeps stdout open: also bounded.
+            let start = Instant::now();
+            let (status, out, _) = run_capped_child(
+                Path::new("/bin/sh"),
+                &["-c".into(), "sleep 30 & printf done".into()],
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("shell exits cleanly");
+            assert!(status.success());
+            assert_eq!(String::from_utf8_lossy(&out), "done");
+            assert!(start.elapsed() < Duration::from_secs(5), "normal exit pipe drain bounded, took {:?}", start.elapsed());
+        }
     }
 
     #[test]

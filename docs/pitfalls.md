@@ -1660,3 +1660,14 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
   - `.github/workflows/ci.yml` 的 checkout `ref` 曾写成 `${ env.OPENCODE_REF }`（单花括号+空格），被原样传给 git refspec 报 `fatal: invalid refspec` 退出 128（这也是 v0.0.15 CI 就失败的原因），改为 `${{ env.OPENCODE_REF }}`。
 - **守卫**：单测 `project_action_rows_split_switch_create_forget_and_delete_semantics`、`all_project_menu_labels_translate_to_chinese`、`new_session_in_project_targets_requested_project_not_previous_active`、`session_files_in_dir_lists_only_jsonl_files`；集成测试更新旧 welcome/chip/new-session 断言，新增 `project_plus_button_creates_lazy_draft_in_that_project`、`project_row_option1_toggle_only_collapses_and_name_switches_project`；`--scene demo` / `--scene project-menu` / `--scene home` 截图肉眼核对 Logo、打开项目 Ctrl+O、中文右键菜单与无项目默认会话视图。
 
+### 211. Release macOS ARM 因 GitHub 容量排队未获取 runner 被取消；MCP 超时硬期限与 ETXTBSY flake
+- **Release `v0.0.16` 失败原因**：6 个平台构建中 linux-x64、linux-arm64、windows-x64、windows-arm64、macos-x64 **5 个全部成功**，`macos-arm64` 显示 `cancelled` 导致 `Publish GitHub Release` 跳过。API `jobs` 与 `check-runs/.../annotations` 查明：`runner_name` 为空、`steps: []`（一步没跑），官方注解为 `The job was not acquired by Runner of type hosted even after multiple attempts` 和 `Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times`——纯 GitHub macOS ARM 容量紧缺排队约 15 分钟未获取 runner 被自动取消，**不是代码编译失败**。处理：用 `gh run rerun <run-id> --failed` **只重跑失败/未获取的任务**，已成功 5 个平台直接复用原产物，无需整轮重编。
+- **CI 反复失败的 MCP 测试（`probe_accepts_exit_code_one_...`）两个独立根因**：
+  1. **临时脚本并行 ETXTBSY**：多线程测试进程中刚 `fs::write` 完的脚本文件执行 `spawn` 时，兄弟线程 fork 出的子进程在 exec 前短暂继承了它未关闭的写 fd，Linux 报 `Text file busy (os error 26)`。修法：spawn 循环遇到 `raw_os_error() == Some(26)` 时短睡 10ms 有限重试（最多 30 次），测试临时目录再叠加 `AtomicU64` 序号隔离。
+  2. **硬超时被管道 EOF 架空（真实超时逻辑 bug）**：旧 `run_capped_child` 超时 kill 后直接 `.join()` 两个 `read_to_end` 读取线程；而 `sh -c "sleep 30 & wait"` 这类孙进程继承了 stdout/stderr 写端且只杀直接 shell 不会退时，管道一直没 EOF，`join()` 会阻塞几十秒，使硬超时失效（CI 上 `<5s` 断言偶发失败）。改成：
+     - 读取线程分块读入 `Arc<Mutex<Vec<u8>>>` 并置 `AtomicBool` done 标记（读到字节立刻进共享缓冲，不等 EOF）；
+     - 调用方用 `wait_readers_done` 按极短 grace（正常 400ms / 超时 250ms）轮询 done 标志后取快照返回，**永不 `.join()` 等 EOF**；
+     - Unix spawn 设 `command.process_group(0)`，超时时 `kill_child_group` 先 `/bin/kill -KILL -<pgid>` 杀整组再 `child.kill()+wait()`，连孙进程一起清掉。
+  - 顺带加测试覆盖：「孙进程持管道时超时返回 <4s」和「shell 已正常退出但后台孙进程持 stdout 时仍能拿到已输出的 `done` 且返回有界（<5s）」。
+- **守卫**：新测试 `timeout_and_exit_do_not_wait_for_grandchild_holding_pipe` 与原 `probe_accepts...` 连续 8 轮并行运行全绿。
+
