@@ -1478,6 +1478,52 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
         return;
     }
 
+    if req.path == "/api/desktop/sync-session" && req.method == "POST" {
+        let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+        let raw_path = body.get("sessionPath").and_then(Value::as_str).unwrap_or("");
+        let canon = match validate_resume_session_path(raw_path) {
+            Ok(c) => c,
+            Err(e) => { write_json(&mut stream, 400, json!({ "error": e })); return; }
+        };
+        let gui_ready = LIVE_BRIDGE_ACTIVE.load(Ordering::Relaxed)
+            && live_waker_cell().lock().map(|g| g.is_some()).unwrap_or(false);
+        if !gui_ready {
+            write_json(&mut stream, 503, json!({ "error": "桌面实时桥未运行（仅在桌面客户端内支持合并到桌面会话）" }));
+            return;
+        }
+        LIVE_DESK_TICK_UNTIL.store(epoch_ms() + 5000, Ordering::Relaxed);
+        if !send_live_cmd(LiveCmd::OpenDesktopSession(canon.clone())) {
+            write_json(&mut stream, 503, json!({ "error": "无法通知桌面线程切换会话" }));
+            return;
+        }
+        // Wait until desktop's active session hint reflects the target file (up to 3.5s).
+        let t0 = Instant::now();
+        let mut matched_cwd = shared.default_cwd.to_string_lossy().into_owned();
+        while t0.elapsed() < Duration::from_millis(3500) {
+            std::thread::sleep(Duration::from_millis(50));
+            let hint = shared.desktop_hint.lock().ok().and_then(|h| h.clone());
+            if let Some((hf, hc)) = hint
+                && fs::canonicalize(&hf).ok().as_ref() == Some(&canon) {
+                    matched_cwd = hc;
+                    let title = fs::metadata(&canon).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                    let t = session_file_meta(&canon, title).get("title").and_then(Value::as_str).unwrap_or("桌面当前会话").to_owned();
+                    write_json(&mut stream, 200, json!({
+                        "ok": true, "sessionId": LIVE_SESSION_ID, "live": true,
+                        "sessionFile": canon.to_string_lossy(), "cwd": matched_cwd,
+                        "title": t, "desktopSwitched": true,
+                    }));
+                    return;
+                }
+        }
+        // Still report live target (desktop may be finishing child spawn); Web live bridge follows.
+        write_json(&mut stream, 200, json!({
+            "ok": true, "sessionId": LIVE_SESSION_ID, "live": true,
+            "sessionFile": canon.to_string_lossy(), "cwd": matched_cwd,
+            "title": "桌面当前会话（实时同步）", "desktopSwitched": true,
+        }));
+        return;
+    }
+
     if req.path == "/api/sessions" && req.method == "POST" {
         let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
         let cwd = body
@@ -1574,9 +1620,10 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
                     let mc = Arc::clone(&session.msg_cache);
                     let fl = Arc::clone(&session.http_tail_inflight);
                     let sup_ref = Arc::clone(&session.sup);
+                    let sess_busy_arc = Arc::clone(&session);
                     write_json(&mut stream, 200, http_tail_json(&mc, &fl, limit_q.clamp(1, 60), move || {
                         if let Ok(mut s) = sup_ref.lock() { s.send("http_tail", &Command::GetMessages); }
-                    }));
+                    }, move || sess_busy_arc.busy.load(Ordering::Relaxed)));
                     return;
                 }
                 let before = query_param(&req.query, "before").and_then(|s| s.parse::<u64>().ok());
@@ -1657,6 +1704,7 @@ pub enum LiveReply {
 pub enum LiveCmd {
     Command(Command),
     ReplyUi { id: String, reply: LiveReply },
+    OpenDesktopSession(PathBuf),
     Sync,
 }
 
@@ -1688,8 +1736,15 @@ pub fn live_bridge_active() -> bool {
 }
 
 /// True while any phone SSE subscriber is attached to desktop-live (keeps GUI poll timer alive).
+static LIVE_DESK_TICK_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIVE_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 pub fn live_bridge_needs_tick() -> bool {
-    LIVE_COUNT.load(Ordering::Relaxed) > 0
+    LIVE_COUNT.load(Ordering::Relaxed) > 0 || epoch_ms() < LIVE_DESK_TICK_UNTIL.load(Ordering::Relaxed)
 }
 
 pub fn send_live_cmd(cmd: LiveCmd) -> bool {
@@ -1718,8 +1773,22 @@ fn live_msg_cache() -> &'static Mutex<MsgSnap> {
 }
 static LIVE_HTTP_INFLIGHT: AtomicBool = AtomicBool::new(false);
 
+fn live_busy_signal(v: &Value) -> Option<bool> {
+    match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        "agent_start" | "turn_start" => Some(true),
+        "agent_end" | "agent_settled" => Some(false),
+        "response" if v.get("command").and_then(Value::as_str) == Some("get_state") => {
+            v.get("data").and_then(|d| d.get("isStreaming")).and_then(Value::as_bool)
+        }
+        _ => None,
+    }
+}
+
 pub fn broadcast_live_record(rec: &Record) {
     let Some(v) = record_to_json(rec) else { return };
+    if let Some(b) = live_busy_signal(&v) {
+        LIVE_BUSY.store(b, Ordering::Relaxed);
+    }
     if v.get("type").and_then(Value::as_str) == Some("response")
         && v.get("command").and_then(Value::as_str) == Some("get_messages")
             && let Some(arr) = v.get("data").and_then(|d| d.get("messages")).and_then(Value::as_array)
@@ -1839,6 +1908,17 @@ pub fn pump_live_bridge(state: &mut State) -> bool {
                 }
                 notify_ui_resolved(&id);
             }
+            LiveCmd::OpenDesktopSession(path) => {
+                // Native desktop session activation: parks background runtimes and loads this file
+                // into desktop's OWN pi process so desktop UI and live bridge share one session state.
+                crate::pi::open_session_path(state, &path);
+                if let Some(sup) = state.supervisor.as_mut() {
+                    sup.send("livemsg", &Command::GetMessages);
+                    sup.send("livestate", &Command::GetState);
+                }
+                sync_desktop_hint(state);
+                changed = true;
+            }
         }
     }
     changed
@@ -1862,7 +1942,7 @@ fn handle_live_route(req: &HttpRequest, mut stream: TcpStream, action: &str, ser
             if query_param(&req.query, "rpc") == Some("1") {
                 write_json(&mut stream, 200, http_tail_json(live_msg_cache(), &LIVE_HTTP_INFLIGHT, limit_q.clamp(1, 60), || {
                     send_live_cmd(LiveCmd::Command(Command::GetMessages));
-                }));
+                }, || LIVE_BUSY.load(Ordering::Relaxed)));
                 return;
             }
             let before = query_param(&req.query, "before").and_then(|s| s.parse::<u64>().ok());
@@ -2118,9 +2198,9 @@ fn search_workspace_files(shared: &Shared, root: &Path, query: &str, limit: usiz
 }
 
 
-fn http_tail_json(cache: &Mutex<MsgSnap>, inflight: &AtomicBool, limit: usize, kick: impl FnOnce()) -> Value {
+fn http_tail_json(cache: &Mutex<MsgSnap>, inflight: &AtomicBool, limit: usize, kick: impl FnOnce(), busy_fn: impl Fn() -> bool) -> Value {
     let limit = limit.clamp(1, 80);
-    let (gen0, fresh_enough) = match cache.lock() {
+    let (seq0, fresh_enough) = match cache.lock() {
         Ok(c) => (c.seq, !c.items.is_empty() && c.at.elapsed() < Duration::from_millis(1100)),
         Err(_) => (0, false),
     };
@@ -2132,25 +2212,24 @@ fn http_tail_json(cache: &Mutex<MsgSnap>, inflight: &AtomicBool, limit: usize, k
             }
             let _guard = ResetOnDrop(inflight);
             kick();
-            // Poll server-side cache for the fresh get_messages response (<=1.65s max), independent of browser SSE.
             for _ in 0..55 {
-                if cache.lock().map(|c| c.seq > gen0).unwrap_or(false) {
+                if cache.lock().map(|c| c.seq > seq0).unwrap_or(false) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(30));
             }
         }
+    let busy_now = busy_fn();
     match cache.lock() {
         Ok(c) => {
             let total = c.items.len();
             let skip = total.saturating_sub(limit);
             let slice: Vec<Value> = c.items[skip..].to_vec();
-            json!({ "messages": slice, "rpcGen": c.seq, "total": total })
+            json!({ "messages": slice, "rpcGen": c.seq, "total": total, "busy": busy_now })
         }
-        Err(_) => json!({ "messages": [], "rpcGen": 0, "total": 0 }),
+        Err(_) => json!({ "messages": [], "rpcGen": 0, "total": 0, "busy": busy_now }),
     }
 }
-
 /// Reads at most `limit` Pi message objects (`type:"message"` entries' `message` field) from the
 /// END of a `.jsonl` session file ending before byte offset `before` (default EOF), via backward
 /// window reads (never reads whole file). Returns `startOffset` of the first returned message line
@@ -2507,6 +2586,33 @@ mod tests {
         // Steady settled state afterwards -> false so frames go back to sleep (zero idle CPU).
         assert!(!link_transition_needs_commit(Some(PublicReady), PublicReady, false));
         assert!(!link_transition_needs_commit(Some(LanReady), LanReady, false));
+    }
+
+    #[test]
+    fn live_busy_signal_and_desktop_sync_endpoint_guards() {
+        assert_eq!(live_busy_signal(&json!({"type":"agent_start"})), Some(true));
+        assert_eq!(live_busy_signal(&json!({"type":"turn_start"})), Some(true));
+        assert_eq!(live_busy_signal(&json!({"type":"agent_settled"})), Some(false));
+        assert_eq!(live_busy_signal(&json!({"type":"agent_end"})), Some(false));
+        assert_eq!(live_busy_signal(&json!({"type":"response","command":"get_state","data":{"isStreaming":true}})), Some(true));
+        assert_eq!(live_busy_signal(&json!({"type":"response","command":"get_state","data":{"isStreaming":false}})), Some(false));
+        assert_eq!(live_busy_signal(&json!({"type":"message_update"})), None);
+
+        let _g = global_server_test_lock();
+        stop_server();
+        let info = start_server(ServeOptions {
+            bind: "127.0.0.1".into(), port: 0, token: "sync-tok".into(), default_cwd: std::env::temp_dir(),
+        }).unwrap();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", info.port).parse().unwrap();
+        let (s_bad, _) = http_call(addr, "POST", "/api/desktop/sync-session", "Cookie: pw_token=sync-tok\r\n", r#"{"sessionPath":"/nonexistent/evil.jsonl"}"#);
+        assert_eq!(s_bad, 400, "invalid path rejected 400 before bridge check");
+        let tmpf = std::env::temp_dir().join(format!("sync-valid-{}.jsonl", random_token()));
+        fs::write(&tmpf, "{\"type\":\"session\",\"id\":\"x\"}\n").unwrap();
+        let body = json!({ "sessionPath": tmpf.to_string_lossy() }).to_string();
+        let (s_503, _) = http_call(addr, "POST", "/api/desktop/sync-session", "Cookie: pw_token=sync-tok\r\n", &body);
+        assert_eq!(s_503, 503, "without GUI live bridge endpoint refuses 503 cleanly");
+        let _ = fs::remove_file(&tmpf);
+        stop_server();
     }
 
     #[test]

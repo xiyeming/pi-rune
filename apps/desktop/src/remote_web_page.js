@@ -117,6 +117,7 @@
     historyItems: [], historyCursor: null, historyHasMore: false, liveTail: [], loadingOlder: false, lastTailReq: 0,
     historyLoading: true, diskInitDone: false, rpcMsgDone: false,
     pendingEcho: [], sendingPrompt: false, lastSendAt: 0, lastHttpPollAt: 0, httpPollInflight: false,
+    sessionFile: null, mergingToLive: false,
     sug: { show: false, type: null, items: [], index: 0, start: 0, end: 0, dismissed: '' },
     fileReqSeq: 0,
   };
@@ -236,14 +237,14 @@
       }
       const openWeb = (ov.sessions || []).find(s => s.sessionFile && s.sessionFile === path && !s.live);
       if (openWeb) {
-        openSession(openWeb.id, openWeb.title, openWeb.cwd);
+        openSession(openWeb.id, openWeb.title, openWeb.cwd, openWeb.sessionFile || path);
         return true;
       }
     }
     flashStatus('正在恢复历史会话…');
     try {
       const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd: cwd || undefined, sessionPath: path }) });
-      openSession(r.sessionId, r.live ? (r.title || '桌面当前会话（实时同步）') : (r.title || path.split('/').pop()), r.cwd || cwd);
+      openSession(r.sessionId, r.live ? (r.title || '桌面当前会话（实时同步）') : (r.title || path.split('/').pop()), r.cwd || cwd, r.sessionFile || path);
       refreshOverview();
       flashStatus('');
       return true;
@@ -259,6 +260,7 @@
       state.overview = ov;
       if (ov.badge) updateSecurityBar(ov.badge);
       renderSessionList();
+      updateDeskSyncBanner();
     } catch {}
   }
 
@@ -443,6 +445,47 @@
     if ($('drawer').classList.contains('open')) renderSessionList();
   }
 
+  function updateDeskSyncBanner() {
+    let bn = document.getElementById('deskSyncBanner');
+    if (!bn) {
+      bn = document.createElement('div');
+      bn.id = 'deskSyncBanner';
+      const perm = document.getElementById('perm');
+      perm.parentNode.insertBefore(bn, perm);
+    }
+    const df = state.overview?.activeDesktop?.sessionFile;
+    const curSf = state.sessionFile;
+    const liveAvailable = (state.overview?.sessions || []).some(s => s.live || s.id === LIVE_ID_CONST);
+    const shouldShow = !state.mergingToLive && state.sessionId !== LIVE_ID_CONST && curSf && df && curSf === df && liveAvailable;
+    bn.classList.toggle('show', !!shouldShow);
+    if (shouldShow) {
+      bn.textContent = '🔁 电脑桌面也打开了这个会话（目前网页与桌面各走独立进程不同步） · 点击合并为「桌面实时同步」';
+      bn.onclick = mergeCurrentSessionIntoDesktop;
+    }
+  }
+
+  async function mergeCurrentSessionIntoDesktop() {
+    if (state.mergingToLive || !state.sessionFile) return;
+    state.mergingToLive = true;
+    updateDeskSyncBanner();
+    flashStatus('正在让电脑切换到该会话并建立实时同步…');
+    try {
+      const r = await api('/api/desktop/sync-session', {
+        method: 'POST',
+        body: JSON.stringify({ sessionPath: state.sessionFile }),
+      });
+      const sf = r.sessionFile || state.sessionFile;
+      state.mergingToLive = false;
+      openSession(LIVE_ID_CONST, '桌面当前会话（实时同步）', r.cwd || state.sessionCwd, sf);
+      refreshOverview(200);
+      flashStatus('已合并为桌面实时同步：电脑与手机现在共用同一个会话，双向实时更新');
+    } catch (e) {
+      state.mergingToLive = false;
+      updateDeskSyncBanner();
+      flashStatus('切换实时同步失败：' + (e.message || e), true);
+    }
+  }
+
   function updatePermBanner() {
     let bn = document.getElementById('permBanner');
     if (!bn) {
@@ -494,8 +537,10 @@
     } catch (e) { flashStatus('新建会话失败：' + e.message, true); }
   };
 
-  function openSession(id, title, cwd) {
+  function openSession(id, title, cwd, sFile) {
     state.sessionId = id;
+    const metaSess = (state.overview?.sessions || []).find(x => x.id === id);
+    state.sessionFile = sFile || (metaSess && metaSess.sessionFile) || null;
     state.msgLoadedFor = null;
     if (cwd) state.sessionCwd = cwd;
     state.messages = [];
@@ -561,6 +606,7 @@
       handleRecord(rec, sid);
     };
     $('curSessName').textContent = title || sessionDisplayTitle(id) || id;
+    updateDeskSyncBanner();
     if ($('drawer').classList.contains('open')) renderSessionList();
     setTimeout(() => {
       if (state.sessionId !== sid || state.msgLoadedFor === sid) return;
@@ -1025,6 +1071,16 @@
       if (Array.isArray(page.messages) && page.messages.length) {
         state.rpcMsgDone = true;
         applyAuthoritativeMessages(page.messages);
+      }
+      // Authoritative busy flag via HTTP (independent of SSE agent_settled delivery): stop spinner/send button when done.
+      if (typeof page.busy === 'boolean') {
+        if (page.busy) {
+          setStreaming(true);
+        } else if (state.pendingEcho.length === 0) {
+          setStreaming(false);
+          if (state.historyLoading) { state.historyLoading = false; state.lastRenderSig = ''; renderMessages(); }
+          if ((document.getElementById('statusline')?.textContent || '').includes('已发送')) flashStatus('');
+        }
       }
     }).catch(() => {}).finally(() => { state.httpPollInflight = false; });
   }

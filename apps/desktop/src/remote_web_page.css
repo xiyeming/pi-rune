@@ -207,3 +207,6 @@
 .skel-bar{height:44px;border-radius:14px;background:#262630;animation:piruneSkel 1.5s ease-in-out infinite}
 .skel-bar.left{width:78%;background:#1f2230}
 .skel-bar.right{width:46%;background:#2b2c36}
+
+#deskSyncBanner{display:none;margin:0 12px 6px;padding:9px 12px;border-radius:10px;border:1px solid rgba(96,165,250,.45);background:rgba(96,165,250,.12);color:#bfdbfe;font-size:12px;line-height:1.4;cursor:pointer;flex-shrink:0}
+#deskSyncBanner.show{display:block}
