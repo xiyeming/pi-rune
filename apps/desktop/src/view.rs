@@ -2058,7 +2058,7 @@ fn remote_toggle(state: &State, p: &Pal) -> El {
 
     let tip = match kind {
         Preparing if tun_st.installing => "远程准备中：正在安装 cloudflared 组件…就绪后变为蓝色（点击取消）".to_owned(),
-        Preparing if tun_st.running && tun_st.public_base.is_none() => "公网隧道准备中：正在分配域名（约 5~15 秒），变蓝即已连接（点击取消）".to_owned(),
+        Preparing if tun_st.running && tun_st.public_base.is_none() => "公网隧道准备中：正在分配域名并验证公网可访问性，变蓝后即可正常打开（点击取消）".to_owned(),
         Preparing => "远程服务启动准备中…就绪后变为绿色（点击取消）".to_owned(),
         PublicReady => "公网远程已连接（域名已就绪，图标静止为蓝）· 点击关闭全部（右键复制外网链接）".to_owned(),
         LanReady => "局域网远程已连接（已就绪，图标静止为绿）· 点击关闭（右键复制链接 / 开公网隧道）".to_owned(),

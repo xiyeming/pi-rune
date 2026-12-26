@@ -26,6 +26,7 @@ pub struct TunnelStatus {
     pub running: bool,
     pub mode: String,
     pub public_base: Option<String>,
+    pub candidate_base: Option<String>,
     pub error: Option<String>,
     pub log_tail: String,
 }
@@ -35,6 +36,9 @@ struct Runtime {
     mode: String,
     log: Arc<Mutex<Vec<String>>>,
     found_url: Arc<Mutex<Option<String>>>,
+    /// Public base URL that has passed a real public HTTPS /api/health probe returning our marker.
+    verified_url: Arc<Mutex<Option<String>>>,
+    probe_stop: Arc<AtomicBool>,
     named_public: Option<String>,
 }
 
@@ -357,6 +361,7 @@ pub fn start_quick(port: u16) -> Result<(), String> {
     }
     let bin = binary_path().ok_or("未找到 cloudflared：请先点「下载安装 cloudflared」或用包管理器安装")?;
     stop_tunnel();
+    reap_orphan_cloudflared();
     let mut cmd = Command::new(&bin);
     cmd.args([
         "tunnel",
@@ -377,6 +382,7 @@ pub fn start_named(token: &str, public_base: &str) -> Result<(), String> {
     let public = normalize_public_url(public_base)?;
     let bin = binary_path().ok_or("未找到 cloudflared：请先点「下载安装 cloudflared」或用包管理器安装")?;
     stop_tunnel();
+    reap_orphan_cloudflared();
     let mut cmd = Command::new(&bin);
     cmd.args(["tunnel", "--no-autoupdate", "run"]);
     // Token via env keeps it out of `ps` argv listings.
@@ -409,16 +415,163 @@ fn spawn_managed(mut cmd: Command, mode: &str, named_public: Option<String>) -> 
         });
     }
 
+    let verified_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let probe_stop = Arc::new(AtomicBool::new(false));
     let rt = Arc::new(Mutex::new(Runtime {
         child,
         mode: mode.to_owned(),
-        log,
+        log: Arc::clone(&log),
         found_url,
+        verified_url,
+        probe_stop,
         named_public,
     }));
-    let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
-    m.runtime = Some(rt);
+    {
+        let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = m.runtime.take()
+            && let Ok(mut r) = old.lock() {
+                r.probe_stop.store(true, Ordering::Relaxed);
+                let _ = r.child.kill();
+                let _ = r.child.wait();
+            }
+        m.runtime = Some(Arc::clone(&rt));
+    }
+    spawn_readiness_probe(&rt, &log);
     Ok(())
+}
+
+fn body_proves_pi_rune(body: &str) -> bool {
+    body.contains("\"pi-rune-remote\"")
+}
+
+/// Public HTTPS readiness probe: only succeeds when the real public URL returns pi-rune's
+/// unauthenticated `/api/health` JSON marker (not Cloudflare 1016/530 HTML error pages).
+pub fn probe_public_ready(base: &str) -> bool {
+    let url = format!("{}/api/health", base.trim_end_matches('/'));
+    if !url.starts_with("https://") {
+        return false;
+    }
+    let out = Command::new("curl")
+        .args(["-sS", "--max-time", "5", "-w", "\n%{http_code}", &url])
+        .stdin(Stdio::null())
+        .output();
+    let Ok(out) = out else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim_end();
+    let http_ok = trimmed.ends_with("\n200");
+    let body = trimmed.strip_suffix("\n200").unwrap_or(trimmed);
+    http_ok && body_proves_pi_rune(body)
+}
+
+fn spawn_readiness_probe(rt: &Arc<Mutex<Runtime>>, log: &Arc<Mutex<Vec<String>>>) {
+    let weak = Arc::downgrade(rt);
+    let log = Arc::clone(log);
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let mut announced = false;
+        while start.elapsed() < Duration::from_secs(180) {
+            std::thread::sleep(Duration::from_millis(1500));
+            let Some(arc) = weak.upgrade() else { return };
+            let (base, cancelled, exited) = {
+                let Ok(mut r) = arc.lock() else { return };
+                if r.probe_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let dead = matches!(r.child.try_wait(), Ok(Some(_)) | Err(_));
+                let b = r.named_public.clone().or_else(|| r.found_url.lock().ok().and_then(|u| u.clone()));
+                (b, r.probe_stop.load(Ordering::Relaxed), dead)
+            };
+            if cancelled || exited {
+                return;
+            }
+            let Some(base) = base else { continue };
+            if probe_public_ready(&base) {
+                if let Some(arc2) = weak.upgrade()
+                    && let Ok(r) = arc2.lock()
+                        && !r.probe_stop.load(Ordering::Relaxed)
+                            && let Ok(mut v) = r.verified_url.lock() {
+                                *v = Some(base);
+                            }
+                if let Ok(mut l) = log.lock() {
+                    l.push("公网 HTTPS 健康检查已通过：域名可正常打开，链接已就绪".into());
+                    while l.len() > 60 { l.remove(0); }
+                }
+                return;
+            }
+            if !announced {
+                announced = true;
+                if let Ok(mut l) = log.lock() {
+                    l.push("cloudflared 已给出地址，正在等待边缘 DNS 传播并验证公网连通…（变蓝前请勿打开链接）".into());
+                }
+            }
+        }
+    });
+}
+
+fn is_managed_orphan(ppid: u32, parent_comm: &str, exe_name: &str, args: &str) -> bool {
+    // A cloudflared still owned by a live pi-client has that pi-client as its parent (by comm name).
+    // If its parent is now init (1), systemd --user subreaper (e.g. pid 1091 comm "systemd"), or anything
+    // not a pi-client, the launching client died and this tunnel is an orphan.
+    let parent_alive_piclient = ppid != 1 && parent_comm.trim().starts_with("pi-client");
+    !parent_alive_piclient
+        && exe_name.starts_with("cloudflared")
+        && args.contains("--no-autoupdate")
+        && (args.contains("--url http://127.0.0.1:") || args.contains(" tunnel "))
+}
+
+/// Kills cloudflared children whose parent pi-client has died (now parented to init or a
+/// subreaper such as systemd --user). Never kills cloudflared still parented to a live pi-client.
+pub fn reap_orphan_cloudflared() {
+    let self_pid = std::process::id();
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(rd) = std::fs::read_dir("/proc") else { return };
+        for entry in rd.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else { continue };
+            let Ok(pid_num) = pid_str.parse::<u32>() else { continue };
+            if pid_num == self_pid { continue; }
+            let base = entry.path();
+            let Ok(stat) = std::fs::read_to_string(base.join("stat")) else { continue };
+            let Some(after) = stat.rfind(')').map(|k| &stat[k + 1..]) else { continue };
+            let fields: Vec<&str> = after.split_whitespace().collect();
+            let Some(ppid) = fields.get(1).and_then(|s| s.parse::<u32>().ok()) else { continue };
+            let exe_name = std::fs::read_link(base.join("exe"))
+                .ok()
+                .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            if !exe_name.starts_with("cloudflared") { continue; }
+            let parent_comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).unwrap_or_default().trim().to_owned();
+            if parent_comm.starts_with("pi-client") { continue; }
+            let Ok(cmdline) = std::fs::read(base.join("cmdline")) else { continue };
+            let args = cmdline.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect::<Vec<_>>().join(" ");
+            if is_managed_orphan(ppid, &parent_comm, &exe_name, &args) {
+                let _ = Command::new("kill").args(["-9", &pid_num.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        if let Ok(out) = Command::new("ps").args(["-Ao", "pid=,ppid=,comm=,args="]).output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 4 { continue; }
+                let (Ok(pid_n), Ok(ppid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) else { continue };
+                if pid_n == self_pid { continue; }
+                let exe_name = Path::new(parts[2]).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                if !exe_name.starts_with("cloudflared") { continue; }
+                let parent_comm = Command::new("ps").args(["-o", "comm=", "-p", &ppid.to_string()]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default();
+                if parent_comm.starts_with("pi-client") { continue; }
+                let args = parts[3..].join(" ");
+                if is_managed_orphan(ppid, &parent_comm, &exe_name, &args) {
+                    let _ = Command::new("kill").args(["-9", parts[0]]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                }
+            }
+        }
+    }
 }
 
 fn record_log(log: &Arc<Mutex<Vec<String>>>, found: &Arc<Mutex<Option<String>>>, line: &str) {
@@ -438,6 +591,7 @@ pub fn stop_tunnel() {
     let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rt) = m.runtime.take()
         && let Ok(mut r) = rt.lock() {
+            r.probe_stop.store(true, Ordering::Relaxed);
             let _ = r.child.kill();
             let _ = r.child.wait();
         }
@@ -454,6 +608,7 @@ pub fn status() -> TunnelStatus {
         running: false,
         mode: String::new(),
         public_base: None,
+        candidate_base: None,
         error: install_err,
         log_tail: String::new(),
     };
@@ -469,7 +624,8 @@ pub fn status() -> TunnelStatus {
                 Ok(None) => {
                     out.running = true;
                     out.mode = r.mode.clone();
-                    out.public_base = if let Some(named) = &r.named_public {
+                    out.public_base = r.verified_url.lock().ok().and_then(|u| u.clone());
+                    out.candidate_base = if let Some(named) = &r.named_public {
                         Some(named.clone())
                     } else {
                         r.found_url.lock().ok().and_then(|u| u.clone())
@@ -497,6 +653,10 @@ fn status_signature(st: &TunnelStatus) -> String {
 
 /// Keeps the two settings TextEdits synced from prefs and wakes UI when tunnel status changes.
 pub fn poll_ui(state: &mut State) -> bool {
+    static ORPHAN_REAP_ON_BOOT: AtomicBool = AtomicBool::new(false);
+    if !ORPHAN_REAP_ON_BOOT.swap(true, Ordering::Relaxed) {
+        reap_orphan_cloudflared();
+    }
     // Only touch state / report redraws while the Security settings page is visible so idle
     // `pi::poll` behavior (and other pages' frames) stays unchanged.
     if state.settings_page != Some(crate::settings::Page::Security) {
@@ -530,6 +690,31 @@ pub fn poll_ui(state: &mut State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orphan_filter_only_matches_orphaned_managed_cloudflared() {
+        assert!(is_managed_orphan(1, "", "cloudflared", "/home/u/.config/pi-rune/bin/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:4179"));
+        assert!(is_managed_orphan(1091, "systemd", "cloudflared", "/opt/cloudflared tunnel --no-autoupdate run"));
+        assert!(!is_managed_orphan(12345, "pi-client", "cloudflared", "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:4179"));
+        assert!(!is_managed_orphan(12345, "pi-client-bin", "cloudflared", "cloudflared tunnel --no-autoupdate run"));
+        assert!(!is_managed_orphan(1091, "systemd", "cloudflared", "/usr/bin/cloudflared --config /etc/cloudflared/config.yml run"));
+        assert!(!is_managed_orphan(1091, "systemd", "bash", "cloudflared --no-autoupdate --url http://127.0.0.1:4179"));
+    }
+
+    #[test]
+    fn readiness_marker_rejects_cloudflare_error_pages() {
+        assert!(body_proves_pi_rune("{\"ok\":true,\"name\":\"pi-rune-remote\",\"version\":\"0.0.19\"}"));
+        assert!(!body_proves_pi_rune("<html><title>Error 1016</title>Origin DNS error</html>"));
+        assert!(!body_proves_pi_rune(""));
+    }
+
+    #[test]
+    #[ignore = "live network check; pass PI_RUNE_LIVE_TUN_URL via env"]
+    fn live_public_probe_accepts_real_tunnel_and_rejects_1016() {
+        let u = std::env::var("PI_RUNE_LIVE_TUN_URL").expect("PI_RUNE_LIVE_TUN_URL set");
+        assert!(probe_public_ready(&u), "live URL must pass readiness probe: {u}");
+        assert!(!probe_public_ready("https://pi-rune-definitely-nonexistent-83920147.trycloudflare.com"), "bogus URL returning 1016 must NOT pass probe");
+    }
 
     #[test]
     fn official_asset_matrix_covers_windows_macos_linux() {
@@ -595,24 +780,25 @@ mod tests {
         let mut got_quick = false;
         for _ in 0..50 {
             let st = status();
-            if st.running && st.public_base.as_deref() == Some("https://unit-test-quick.trycloudflare.com") {
+            if st.running && st.candidate_base.as_deref() == Some("https://unit-test-quick.trycloudflare.com") {
                 got_quick = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(30));
         }
         assert!(got_quick, "quick url parsed: {:?}", status());
-        assert_eq!(
-            external_pairing_url("tok123").as_deref(),
-            Some("https://unit-test-quick.trycloudflare.com/#token=tok123")
-        );
+        // Fake domain is unreachable -> candidate is parsed, but public_base stays unverified
+        // and external_pairing_url refuses to hand out a link that could 1016.
+        assert_eq!(status().public_base, None, "unverified URL must not become ready public_base");
+        assert_eq!(external_pairing_url("tok123"), None, "pairing URL withheld until public health probe passes");
 
         // Switch to named tunnel via start_named -> stops quick automatically.
         let r2 = start_named("eyJhIjoiZmFrZV90b2tlbl90ZXN0XzEyMzQ1Njc4OQ", "https://pi.example.com/");
         assert!(r2.is_ok(), "{r2:?}");
         let st = status();
         assert!(st.running && st.mode == "named");
-        assert_eq!(st.public_base.as_deref(), Some("https://pi.example.com"));
+        assert_eq!(st.candidate_base.as_deref(), Some("https://pi.example.com"));
+        assert_eq!(st.public_base, None, "named tunnel also waits for public verification");
         let mut saw_env = false;
         for _ in 0..50 {
             if status().log_tail.contains("named token present: yes") {
@@ -643,14 +829,14 @@ mod tests {
         .port;
         start_quick(port_srv).expect("start real quick tunnel");
         let mut base = None;
-        for _ in 0..80 {
+        for _ in 0..300 {
             if let Some(u) = status().public_base {
                 base = Some(u);
                 break;
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(200));
         }
-        let base = base.expect("got real trycloudflare URL");
+        let base = base.expect("verified public trycloudflare URL (probe passed)");
         println!("LIVE public base: {base}");
         // Give edge routing a couple seconds to converge.
         std::thread::sleep(Duration::from_secs(3));

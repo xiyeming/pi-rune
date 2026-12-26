@@ -174,8 +174,23 @@ pub fn remote_link_state(state: &State) -> RemoteLinkState {
     )
 }
 
-pub fn remote_preparing(state: &State) -> bool {
-    matches!(remote_link_state(state), RemoteLinkState::Preparing)
+pub fn remote_preparing(_state: &State) -> bool {
+    #[cfg(test)]
+    if !TEST_REMOTE_PREP_TICK.load(Ordering::Relaxed) {
+        return false;
+    }
+    // Continuous animation only while a real async tunnel phase (binary download or domain
+    // allocation/public HTTPS verification) is in progress — a failed local bind must not spin CPU.
+    let tun = crate::cf_tunnel::status();
+    tun.installing || (tun.running && tun.public_base.is_none())
+}
+
+#[cfg(test)]
+static TEST_REMOTE_PREP_TICK: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub fn set_test_remote_prep_tick(on: bool) {
+    TEST_REMOTE_PREP_TICK.store(on, Ordering::Relaxed);
 }
 
 pub fn random_token() -> String {

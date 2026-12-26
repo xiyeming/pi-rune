@@ -1787,7 +1787,7 @@ fn cf_status_desc() -> String {
         if let Some(base) = &st.public_base {
             return format!("{mode_cn}：{base}");
         }
-        return format!("{mode_cn}：cloudflared 已启动，正在与 Cloudflare 边缘建连并分配临时域名（约 5~15 秒）…");
+        return "公网隧道准备中：cloudflared 已启动，正在分配域名并做公网 HTTPS 连通验证（图标变蓝即验证通过，可放心打开链接）…".to_string();
     }
     if let Some(err) = &st.error {
         let tail = if st.log_tail.is_empty() { String::new() } else { format!(" · 日志：{}", st.log_tail.chars().take(90).collect::<String>()) };
