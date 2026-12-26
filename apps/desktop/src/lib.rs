@@ -56,6 +56,7 @@ pub mod diff_notes;
 pub mod docs;
 pub mod ssh;
 pub mod remote_web;
+pub mod cf_tunnel;
 pub mod term;
 pub mod tmux;
 pub mod toggle;
@@ -496,6 +497,15 @@ pub fn run(dir: Option<PathBuf>) {
                 token: s.prefs.remote_token.clone(),
                 default_cwd: std::env::temp_dir(),
             });
+        }),
+        ("settings-remote-docs", |s| {
+            projects_scene(s);
+            s.settings_page = Some(crate::settings::Page::Security);
+            s.prefs.remote_enabled = true;
+            s.prefs.remote_token = "demo-token-123456".into();
+            s.prefs.remote_cf_domain = "https://pi.example.com".into();
+            s.remote_docs_open = true;
+            s.remote_cf_synced = false;
         }),
         ("settings-appearance", |s| {
             projects_scene(s);

@@ -664,6 +664,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::background::poll_still(state);
     crate::remote_web::auto_boot_once(state);
+    changed |= crate::cf_tunnel::poll_ui(state);
     changed |= crate::plugin_ui_nodes::sync_input_edits(state);
     changed |= crate::ssh::poll_remote_sessions(state);
     changed |= crate::timeline_images::poll(state);

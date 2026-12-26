@@ -286,6 +286,8 @@ pub struct Prefs {
     pub remote_bind: String,
     pub remote_port: u16,
     pub remote_token: String,
+    pub remote_cf_domain: String,
+    pub remote_cf_token: String,
     /// Terminal character size in points (independent of whole-window zoom).
     pub terminal_font_size: f32,
     /// `--system-prompt` replacement (empty = pi default).
@@ -872,6 +874,8 @@ impl Default for Prefs {
             remote_bind: "127.0.0.1".to_owned(),
             remote_port: crate::remote_web::DEFAULT_PORT,
             remote_token: String::new(),
+            remote_cf_domain: String::new(),
+            remote_cf_token: String::new(),
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),
             system_prompt_append: String::new(),
@@ -1098,6 +1102,8 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         remote_bind: value.get("remote_bind").and_then(serde_json::Value::as_str).unwrap_or("127.0.0.1").to_owned(),
         remote_port: value.get("remote_port").and_then(serde_json::Value::as_u64).map(|p| (p as u16).clamp(1024, 65535)).unwrap_or(crate::remote_web::DEFAULT_PORT),
         remote_token: value.get("remote_token").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+        remote_cf_domain: value.get("remote_cf_domain").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+        remote_cf_token: value.get("remote_cf_token").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         ui_font: value.get("ui_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         code_font: value.get("code_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         terminal_font: value.get("terminal_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
@@ -1212,6 +1218,8 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "remote_bind": prefs.remote_bind,
         "remote_port": prefs.remote_port,
         "remote_token": prefs.remote_token,
+        "remote_cf_domain": prefs.remote_cf_domain,
+        "remote_cf_token": prefs.remote_cf_token,
         "terminal_font_size": prefs.terminal_font_size,
         "system_prompt_override": prefs.system_prompt_override,
         "system_prompt_append": prefs.system_prompt_append,
@@ -1693,39 +1701,256 @@ fn remote_web_rows(state: &State, p: &Pal) -> Vec<El> {
         .child(action(p, "remote-new-token", &t("重新生成"), |s, _tx| {
             crate::remote_web::regenerate_token(s);
         }));
-    let url_label = if st.running {
+    let lan_label = if st.running {
         st.pairing_url()
     } else {
         t("未开启（开启后生成含令牌的配对链接）").to_owned()
     };
-    let url_copy = url_label.clone();
-    let url_open = url_label.clone();
-    let url_actions = row().gap(6.0).center_y()
-        .child(text(url_label).font(opencode_ui::style::UI).color(if st.running { p.text } else { p.muted }))
+    let lan_copy = lan_label.clone();
+    let lan_open = lan_label.clone();
+    let lan_actions = row().gap(6.0).center_y()
         .child(action(p, "remote-copy-url", &t("复制地址"), move |s, tx| {
-            tx.copy(url_copy.clone());
+            tx.copy(lan_copy.clone());
             s.touch_chrome();
         }))
         .child(action(p, "remote-open-url", &t("打开预览"), move |s, tx| {
-            let _ = tx.open_url(&url_open);
+            let _ = tx.open_url(&lan_open);
             s.touch_chrome();
         }));
-    vec![
+
+    let mut rows = vec![
         setting(
             p,
             "remote-enabled",
             "启用远程 Web 服务",
-            "开启后手机浏览器可通过局域网或 Tailscale 地址访问独立网页（带令牌密码保护），可发消息、打断和批权限申请。关闭或退出 pi-rune 后服务停止。",
+            "开启后手机浏览器可通过局域网或 Cloudflare 隧道访问独立网页（带令牌密码保护），可发消息、打断和批权限申请。关闭或退出 pi-rune 后服务停止。",
             switch(p, "remote-enabled-switch", state.prefs.remote_enabled, move |s| {
                 let next = !s.prefs.remote_enabled;
                 crate::remote_web::set_gui_enabled(s, next);
             }),
         ),
-        setting(p, "remote-bind", "监听地址", "手机访问需选「局域网 (0.0.0.0)」。仅本机模式只能本机浏览器预览。改动会重启远程服务。", bind_chips),
-        setting(p, "remote-port", "监听端口", "固定端口方便手机收藏；指定任意端口也可用命令行 `pi-client --serve --port <端口>`。", port_chips),
+        setting(p, "remote-bind", "监听地址", "手机同一 Wi-Fi 局域网直连选「局域网 (0.0.0.0)」；走 Cloudflare 外网隧道用「仅本机」即可。改动会重启远程服务。", bind_chips),
+        setting(p, "remote-port", "监听端口", "固定端口方便手机收藏；指定任意端口可用命令行 `pi-client --serve --port <端口>`。Cloudflare Public Hostname 端口要与此一致。", port_chips),
         setting(p, "remote-token", "访问令牌（密码）", "手机打开地址后输入该令牌登录（Cookie 会话保存）。非本机监听强制校验令牌。", token_actions),
-        setting(p, "remote-url", "手机连接地址", "这是含令牌的配对链接，手机同一 Wi-Fi 打开即自动登录；复制地址发给家人/自己微信传链接也行。也可按 Ctrl+K 搜索「远程访问」一键开关。", url_actions),
-    ]
+        setting(p, "remote-url", "局域网配对链接", "这是含令牌的局域网链接，同一 Wi-Fi 手机直接打开。外网链接见下方「外网配对链接」。", lan_actions),
+        setting(p, "cf-status", "外网公网连接（Cloudflare Tunnel）", &cf_status_desc(), cf_status_actions(p)),
+        external_link_row(state, p),
+        setting(p, "cf-named-domain", "自有域名（固定公网地址）", "填命名隧道绑定的完整公网 HTTPS 域名（如 https://pi.example.com），与下方 Token 配合启动固定地址隧道。",
+            opencode_ui::style::field(&state.remote_cf_domain_edit, opencode_ui::widgets::BODY).w(220.0).color(p.text).caret(p.text, p.selection).placeholder("https://pi.example.com", p.faint).on_edit(|s: &mut State| &mut s.remote_cf_domain_edit)),
+        setting(p, "cf-named-token", "命名隧道 Token", "从 Cloudflare Zero Trust → Networks → Tunnels 复制（eyJ... 长串）。保存在本机 settings.json，以环境变量传给 cloudflared 而非命令行参数。",
+            row().gap(6.0).center_y()
+                .child(opencode_ui::style::field(&state.remote_cf_token_edit, opencode_ui::widgets::BODY).w(200.0).color(p.text).caret(p.text, p.selection).placeholder("eyJhIjoi…", p.faint).on_edit(|s: &mut State| &mut s.remote_cf_token_edit))
+                .child(action(p, "cf-start-named", &t("启动命名隧道"), |s, _tx| start_named_from_state(s)))),
+        setting(
+            p,
+            "cf-docs-toggle",
+            "内置操作文档（临时域名 & 自有域名）",
+            "包含两种外网方案的分步操作、控制台位置说明、config.yml 示例、安全须知与常见问题排查。",
+            action(p, "cf-docs-toggle-btn", if state.remote_docs_open { "收起文档 ▴" } else { "展开详细文档 ▾" }, |s, _tx| {
+                s.remote_docs_open = !s.remote_docs_open;
+                s.touch_chrome();
+            }),
+        ),
+    ];
+    if state.remote_docs_open {
+        rows.push(remote_docs_panel(p));
+    }
+    rows
+}
+
+fn cf_status_desc() -> String {
+    use crate::cf_tunnel as cf;
+    let st = cf::status();
+    if !st.available {
+        if st.installing {
+            return "正在后台从 Cloudflare 官方 GitHub 下载 cloudflared 到 ~/.config/pi-rune/bin/，完成后按钮自动变化…".into();
+        }
+        if let Some(err) = &st.error {
+            return format!("未安装 cloudflared。自动下载上次失败：{err}。可点右侧重试下载，或手动执行包管理器安装。展开下方文档有详细方法。");
+        }
+        return "未安装 cloudflared。点击右侧「下载安装 cloudflared」一键装到本机用户目录（无需 sudo），或用系统包管理器安装。".into();
+    }
+    if st.running {
+        let mode_cn = if st.mode == "quick" { "临时域名隧道运行中" } else { "自有域名命名隧道运行中" };
+        if let Some(base) = &st.public_base {
+            return format!("{mode_cn}：{base}");
+        }
+        return format!("{mode_cn}：cloudflared 已启动，正在与 Cloudflare 边缘建连并分配临时域名（约 5~15 秒）…");
+    }
+    if let Some(err) = &st.error {
+        let tail = if st.log_tail.is_empty() { String::new() } else { format!(" · 日志：{}", st.log_tail.chars().take(90).collect::<String>()) };
+        return format!("cloudflared 未在运行（{err}）{tail}");
+    }
+    "已安装 cloudflared。点击右侧「启动临时隧道」一键获取公网临时 HTTPS 域名，或按下方配置「自有域名」命名隧道。无需开放路由器公网端口。".into()
+}
+
+fn cf_status_actions(p: &Pal) -> El {
+    let st = crate::cf_tunnel::status();
+    let mut r = row().gap(6.0).center_y();
+    if !st.available {
+        r = r.child(action(p, "cf-install-bin", if st.installing { "下载中…" } else { "下载安装 cloudflared" }, |s, _tx| {
+            match crate::cf_tunnel::install_cloudflared_async() {
+                Ok(()) => s.note_said("正在下载 cloudflared", "从官方 Release 下载约 40MB，完成后此处自动刷新"),
+                Err(e) => s.note_fault(e, None),
+            }
+        }));
+        return r;
+    }
+    if st.running {
+        r = r.child(action(p, "cf-stop-tunnel", "停止外网隧道", |s, _tx| {
+            crate::cf_tunnel::stop_tunnel();
+            s.note_said("已停止外网隧道", "外网临时/域名链接立即失效，本地服务不受影响");
+        }));
+    } else {
+        r = r.child(action(p, "cf-start-quick", "启动临时隧道", |s, _tx| {
+            start_quick_from_state(s);
+        }));
+    }
+    r
+}
+
+fn start_quick_from_state(state: &mut State) {
+    if !crate::remote_web::status().running {
+        crate::remote_web::set_gui_enabled(state, true);
+    }
+    let web_st = crate::remote_web::status();
+    let port = web_st.urls.first().and_then(|u| u.rsplit(':').next()).and_then(|p| p.parse::<u16>().ok()).unwrap_or(state.prefs.remote_port);
+    match crate::cf_tunnel::start_quick(port) {
+        Ok(()) => state.note_said("正在启动临时公网隧道", "Cloudflare 分配临时域名约需 5~15 秒，下方会自动出现外网配对链接"),
+        Err(e) => state.note_fault(e, None),
+    }
+}
+
+fn start_named_from_state(state: &mut State) {
+    if !crate::remote_web::status().running {
+        crate::remote_web::set_gui_enabled(state, true);
+    }
+    let domain = state.remote_cf_domain_edit.text.trim().to_owned();
+    let token = state.remote_cf_token_edit.text.trim().to_owned();
+    match crate::cf_tunnel::start_named(&token, &domain) {
+        Ok(()) => {
+            if let Ok(norm) = crate::cf_tunnel::normalize_public_url(&domain) {
+                state.prefs.remote_cf_domain = norm;
+            }
+            state.prefs.remote_cf_token = token;
+            crate::settings::save_prefs(state);
+            state.note_said("正在启动自有域名隧道", "确认 Cloudflare Public Hostname 已指向 127.0.0.1:端口");
+            state.touch_chrome();
+        }
+        Err(e) => state.note_fault(e, None),
+    }
+}
+
+fn external_link_row(state: &State, p: &Pal) -> El {
+    use crate::i18n::t;
+    match crate::cf_tunnel::external_pairing_url(&state.prefs.remote_token) {
+        Some(url) => {
+            let copy_url = url.clone();
+            let open_url = url.clone();
+            let ctrl = row().gap(6.0).center_y()
+                .child(action(p, "cf-copy-ext-link", &t("复制外网链接"), move |s, tx| {
+                    tx.copy(copy_url.clone());
+                    s.note_said("已复制外网配对链接", "可发到手机直接打开");
+                }))
+                .child(action(p, "cf-open-ext-link", &t("打开"), move |s, tx| {
+                    let _ = tx.open_url(&open_url);
+                    s.touch_chrome();
+                }));
+            let mut row_el = setting(
+                p,
+                "cf-external-link",
+                "外网配对链接（手机直接打开）",
+                "已拼好访问令牌的完整公网 HTTPS 链接。临时域名每次启动会变，自有域名固定不变。",
+                ctrl,
+            );
+            row_el = row_el.child(col().w_full().child(text(url).font(opencode_ui::style::UI_SMALL).color(p.muted).w_full().wrap()));
+            row_el
+        }
+        None => setting(
+            p,
+            "cf-external-none",
+            "外网配对链接（手机直接打开）",
+            "启动上方「临时隧道」后此处自动生成公网配对链接；或在下方填写自有域名与 Token 点「启动命名隧道」获得固定链接。",
+            text("等待隧道启动").font(opencode_ui::style::UI_SMALL).color(p.muted),
+        ),
+    }
+}
+
+fn doc_h(text_str: &str, p: &Pal) -> El {
+    text(text_str).font(opencode_ui::style::UI_MED).color(p.accent).w_full().wrap()
+}
+
+fn doc_p(text_str: &str, p: &Pal) -> El {
+    text(text_str).font(opencode_ui::style::UI).color(p.muted).w_full().wrap()
+}
+
+fn doc_cmd(code: &str, key: &str, p: &Pal) -> El {
+    let copy_s = code.to_owned();
+    row()
+        .w_full()
+        .gap(8.0)
+        .padding(8.0)
+        .radius(6.0)
+        .fill(p.layer2)
+        .border(1.0, p.border)
+        .child(
+            text(code.to_owned())
+                .font(rune::TextStyle::new(12.0, 400.0).mono().lh(18.0))
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(action(p, key, "复制", move |_s, tx| {
+            tx.copy(copy_s.clone());
+        }))
+}
+
+fn remote_docs_panel(p: &Pal) -> El {
+    let inner = col()
+        .w_full()
+        .gap(10.0)
+        .padding(12.0)
+        .child(doc_h("远程外网访问操作手册（Cloudflare Tunnel 方案）", p))
+        .child(doc_p("原理：cloudflared 在你的电脑上主动向外建立一条到 Cloudflare 加密边缘节点的隧道，把公网 HTTPS 请求转发到本机 `127.0.0.1:4179` 的 pi-rune 远程服务。因此：不需要公网 IP、不需要在路由器做端口映射，且全程 HTTPS 加密。你的远程页面不校验 Host 域名，任何域名访问都可以，只认访问令牌。", p))
+
+        .child(doc_h("第 0 步：先打开 pi-rune 本地远程服务", p))
+        .child(doc_p("1. 在本页上方确认「启用远程 Web 服务」已打开（点「启动临时隧道」时若未开启也会自动帮你开启）。\n2. 走 Cloudflare 隧道时监听地址用默认 `127.0.0.1` 即可（不需要 `0.0.0.0`，因为 cloudflared 就在本机访问回环端口），记下监听端口（默认 4179）。\n3. 确认访问令牌非空（开启时会自动生成）。", p))
+
+        .child(doc_h("方式一：临时域名（快速体验，无需自己的域名）", p))
+        .child(doc_p("第 1 步 · 安装 cloudflared（只需装一次）：\n· 最简单：点上方「下载安装 cloudflared」按钮，自动从 Cloudflare 官方 GitHub Release 下载到 `~/.config/pi-rune/bin/cloudflared`（约 40MB，无需 sudo，已装 PATH 里也可自动识别）。\n· 或用系统包管理器：`sudo pacman -S cloudflared`（Arch），或安装官方 deb/rpm 包。", p))
+        .child(doc_p("第 2 步 · 启动隧道：点上方「启动临时隧道」。程序使用 `cloudflared tunnel --protocol http2`（默认选用对防火墙/国内网络更友好的 HTTP/2 协议）拉起进程。稍等 5~15 秒，上方状态会显示 `https://xxxx-xxxx.trycloudflare.com`。", p))
+        .child(doc_p("第 3 步 · 手机打开：复制下方自动生成的「外网配对链接」（形如 `https://xxxx.trycloudflare.com/#token=<你的令牌>`），通过微信文件传输助手/备忘录/邮件发给自己，在手机浏览器直接点开即自动登录。", p))
+        .child(doc_p("临时域名注意事项：\n· 域名是 Cloudflare 随机分配的英文词组合，每次重新启动隧道都会换一个；停止隧道后旧域名立即失效。\n· 适合临时出门查看、演示、短期使用；链接里已带令牌，切勿转发给陌生人。", p))
+
+        .child(doc_h("方式二：自己的域名（命名隧道，固定公网地址长期使用）", p))
+        .child(doc_p("前置条件：你拥有一个域名（例如 `example.com`），并且把域名的 DNS 服务器（NS）改成了 Cloudflare 分配的两个地址（在域名注册商后台修改，Cloudflare 免费套餐即可，生效时间几分钟到几小时）。", p))
+        .child(doc_p("【推荐：网页控制台操作，无需敲命令】\n1. 打开 Cloudflare Zero Trust 控制台：https://one.dash.cloudflare.com/ 并登录。\n2. 左侧菜单找到 Networks（网络）→ Tunnels（隧道）→ 点 Create a tunnel。\n3. 连接器类型选 Cloudflared → 起个名字（如 `pi-rune`）→ Save tunnel。\n4. 页面会给出安装连接器指引：在命令示例中找到 `--token eyJ...` 那一长串（通常以 `eyJ` 开头）。复制这串 Token。", p))
+        .child(doc_p("5. 配置公网域名解析到本地端口：进入隧道详情页的 Public Hostname（公开主机名）标签页 → Add a public hostname（添加公开主机名）：\n   · Subdomain（子域）：填 `pi`（也可以填 `pirune` 等任意想要的子域名前缀）；\n   · Domain（域名）：下拉选择你自己的域名，右侧拼出的完整地址例如 `pi.example.com`；\n   · Type：选 `HTTP`；URL：填 `127.0.0.1:4179`（端口必须与 pi-rune 的监听端口完全一致！）；\n   · 点 Save public hostname 保存。", p))
+        .child(doc_p("6. 回到 pi-rune 设置页：把 `https://pi.example.com` 填进上方「自有域名」框（带 `https://`），把 `eyJ...` 粘贴进「命名隧道 Token」框，点「启动命名隧道」。\n7. 等 5~10 秒后下方出现固定外网配对链接 `https://pi.example.com/#token=<你的令牌>`。这个地址固定不变，重启隧道、重启电脑后重新启动隧道依然是它，手机可以收藏书签。", p))
+        .child(doc_p("【备选：纯命令行方式（不通过 pi-rune 按钮启动，Token 不经过设置页）】\n如果你更习惯自己在终端管理 cloudflared 进程或装成系统服务，可以自己在电脑终端执行：", p))
+        .child(doc_cmd("cloudflared tunnel login\ncloudflared tunnel create pi-rune\ncloudflared tunnel route dns pi-rune pi.example.com", "doc-copy-cf-cli", p))
+        .child(doc_p("接着编辑 `~/.cloudflared/config.yml`（UUID 替换为上面 `create` 命令输出的真实 UUID）：", p))
+        .child(doc_cmd("tunnel: <你的隧道UUID>\ncredentials-file: ~/.cloudflared/<你的隧道UUID>.json\ningress:\n  - hostname: pi.example.com\n    service: http://127.0.0.1:4179\n  - service: http_status:404", "doc-copy-cf-yml", p))
+        .child(doc_p("然后在终端运行 `cloudflared tunnel run pi-rune`（Linux 也可执行 `sudo cloudflared service install <你的Token>` 装成开机自启系统服务）。此时**不需要点 pi-rune 的「启动命名隧道」按钮**，只要 pi-rune 本地远程 Web 服务开着，手机直接用 `https://pi.example.com/#token=<访问令牌>` 就能访问。", p))
+
+        .child(doc_h("安全须知（外网使用必读）", p))
+        .child(doc_p("· 任何拿到完整配对链接的人都能驱动你的 Pi（执行 shell 命令、读写项目文件）！链接只发给你自己的手机，不要发公开群、论坛或公网文档。\n· 怀疑泄露时：回 pi-rune 本页点「重新生成」令牌——旧链接（含已登录 Cookie）会立即失效，所有已登录浏览器需要重新验证新令牌。\n· 若把 Token 填进了命名隧道 Token 框并启动，它会以明文保存在本机 `~/.config/pi-rune/settings.json`，不要把这个文件分享给别人。\n· 不需要外网访问时随时点「停止外网隧道」或直接关掉「启用远程 Web 服务」，外网入口立即断开。", p))
+
+        .child(doc_h("常见问题排查（FAQ）", p))
+        .child(doc_p("Q1：手机打开提示 502 Bad Gateway？\n① pi-rune「启用远程 Web 服务」没开，或服务被关了；② Cloudflare Public Hostname 里的 URL 端口不是当前监听端口（例如你改成了 8080，Cloudflare 里还写 4179）；③ 隧道刚启动 5 秒内边缘还没就绪，稍等刷新。", p))
+        .child(doc_p("Q2：一直显示临时域名正在分配中 / 隧道退出？\n看上方状态栏错误和日志尾部提示。可能是网络无法直连 Cloudflare 边缘，本模块默认已强制 `--protocol http2`（TCP 443）通常能绕过；若公司网络拦截，可换 Tailscale 组网方案。", p))
+        .child(doc_p("Q3：手机提示未授权 / 要求重新输入令牌？\n令牌被重新生成过，或者你复制链接时漏掉了 `#token=` 后面的内容。完整链接应以 `https://` 开头、中间是 `/#token=`（无空格），回设置重新复制一次即可。", p))
+        .child(doc_p("Q4：为什么外网连不上，但本机预览可以？\n走 Cloudflare 隧道外网不经过路由器端口映射，监听地址保持 127.0.0.1 反而最安全。重点检查 Public Hostname URL 里的端口和域名拼写。", p))
+        .child(doc_p("Q5：能不能同时开临时隧道和自有域名隧道？\n内置管理器一次托管一个 cloudflared 进程（点启动新隧道会自动停旧隧道）；如需两个并存，其中一个可按上面「纯命令行方式」单独在终端运行。", p));
+    col().key("remote-docs-card").w_full().radius(8.0).border(1.0, p.border).fill(p.bg_base).padding(4.0).child(
+        opencode_ui::scroller::scroller("remote-docs-scroller")
+            .bar(opencode_ui::scroller::Bar::ScrollView)
+            .always_visible()
+            .build::<State>(p, col().w_full(), inner)
+            .w_full()
+            .h(420.0),
+    )
 }
 
 fn general(state: &State, p: &Pal) -> El {
@@ -3108,6 +3333,8 @@ mod tests {
             remote_bind: "127.0.0.1".to_owned(),
             remote_port: crate::remote_web::DEFAULT_PORT,
             remote_token: String::new(),
+            remote_cf_domain: String::new(),
+            remote_cf_token: String::new(),
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),
             system_prompt_append: String::new(),
