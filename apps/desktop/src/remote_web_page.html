@@ -661,6 +661,16 @@
     }
   }
 
+  function renderThinkingFold(text) {
+    const th = document.createElement('details'); th.className = 'think-box';
+    const s2 = document.createElement('summary');
+    const a2 = document.createElement('span'); a2.className = 't-arrow'; a2.textContent = '▸';
+    s2.append(a2, document.createTextNode('思考过程'));
+    const tb = document.createElement('div'); tb.className = 'think-body'; tb.textContent = text;
+    th.append(s2, tb);
+    return th;
+  }
+
   function renderToolGroup(tools, thinkingTexts, groupKey, wasOpen) {
     const det = document.createElement('details');
     det.className = 'tool-group';
@@ -668,7 +678,7 @@
     if (wasOpen) det.open = true;
     const sum = document.createElement('summary');
     const ar = document.createElement('span'); ar.className = 't-arrow'; ar.textContent = '▸';
-    const label = tools.length ? `已运行 ${tools.length} 条命令` : '思考过程';
+    const label = `已运行 ${tools.length} 条命令`;
     const txt = document.createElement('span'); txt.className = 'tg-title'; txt.textContent = label;
     sum.append(ar, txt);
     det.appendChild(sum);
@@ -680,13 +690,7 @@
       if (filled) return;
       filled = true;
       if (thinkingTexts.length) {
-        const th = document.createElement('details'); th.className = 'think-box';
-        const s2 = document.createElement('summary');
-        const a2 = document.createElement('span'); a2.className = 't-arrow'; a2.textContent = '▸';
-        s2.append(a2, document.createTextNode(' 思考过程'));
-        const tb = document.createElement('div'); tb.className = 'think-body'; tb.textContent = thinkingTexts.join('\n\n');
-        th.append(s2, tb);
-        inner.appendChild(th);
+        inner.appendChild(renderThinkingFold(thinkingTexts.join('\n\n')));
       }
       for (let idx = 0; idx < tools.length; idx++) {
         const { b, result } = tools[idx];
@@ -822,10 +826,12 @@
       const container = document.createElement('div'); container.className = 'turn-block';
       items.forEach((it, idx) => {
         if (it.kind === 'group') {
-          if (it.tools.length || it.think.length) {
+          if (it.tools.length > 0) {
             const gkey = segIdx + '-' + idx;
-            const g = renderToolGroup(it.tools, it.think, gkey, openGroups.has(gkey));
-            container.appendChild(g);
+            container.appendChild(renderToolGroup(it.tools, it.think, gkey, openGroups.has(gkey)));
+          } else if (it.think.length > 0) {
+            // Thinking-only segment: single slim fold, never a group box wrapping another 思考过程 box.
+            container.appendChild(renderThinkingFold(it.think.join('\n\n')));
           }
         } else {
           container.appendChild(renderMarkdown(it.text));
