@@ -179,3 +179,11 @@
 .empty-cta-btn{width:100%;padding:12px 14px;border-radius:12px;font-size:14px;font-weight:600;text-align:center;cursor:pointer;touch-action:manipulation}
 .empty-cta-btn.primary{background:#7dd3fc;color:#0b1220;border:1px solid #7dd3fc}
 .empty-cta-btn.ghost{background:#1b2130;color:#e4e4e7;border:1px solid rgba(125,162,255,.35)}
+
+#app{width:100%;min-width:0;overflow-x:hidden}
+#sessbar{min-width:0;overflow:hidden}
+#sessbar span.name{min-width:0}
+#sessKind{flex-shrink:0}
+#sessCaret{cursor:pointer}
+#secHelpBtn{font-size:10px;padding:2px 6px}
+#secbar{gap:6px;padding:4px 12px}

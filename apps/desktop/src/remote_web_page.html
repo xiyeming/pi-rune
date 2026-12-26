@@ -34,10 +34,10 @@
     <span id="secProto">检查连接…</span>
     <span id="secBadge">🛡 防伪盾：…</span>
     <span style="flex:1"></span>
-    <button class="btn-sm" id="secHelpBtn" type="button">手机防劫持</button>
+    <button class="btn-sm" id="secHelpBtn" type="button" title="手机防劫持自查清单">防护</button>
   </div>
   <div id="secGuide" class="hidden"></div>
-  <div id="sessbar"><span class="name clickable-name" id="curSessName" title="点击切换会话">正在加载…</span><span class="sess-kind" id="sessKind" style="display:none"></span><button class="btn-sm switch-pill-btn" id="switchSessBtn" type="button">切换 ▾</button><button class="btn-sm refresh-mini" id="syncBtn" title="刷新当前会话">刷新</button></div>
+  <div id="sessbar"><span id="sessTitleWrap" title="点击切换会话" style="flex:1;min-width:0;display:flex;align-items:center;gap:4px;cursor:pointer"><span class="name clickable-name" id="curSessName" style="flex:0 1 auto;min-width:0">正在加载…</span><span id="sessCaret" style="color:var(--muted);font-size:12px;flex-shrink:0">▾</span></span><span class="sess-kind" id="sessKind" style="display:none;flex-shrink:0"></span><button class="btn-sm refresh-mini" id="syncBtn" title="刷新当前会话">刷新</button></div>
   <div id="msgs"><div class="empty">正在加载会话与历史消息…</div></div>
   <div id="statusline"></div>
   <div id="perm"></div>

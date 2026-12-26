@@ -468,9 +468,9 @@
     refreshOverview(200);
   }
   $('sessBtn').onclick = openSessionDrawer;
-  const swBtn = $('switchSessBtn');
-  if (swBtn) swBtn.onclick = openSessionDrawer;
-  $('curSessName').onclick = openSessionDrawer;
+  const caretEl = $('sessCaret');
+  if (caretEl) caretEl.onclick = openSessionDrawer;
+  $('sessTitleWrap').onclick = openSessionDrawer;
   $('closeDrawer').onclick = () => $('drawer').classList.remove('open');
   $('drawer').onclick = (e) => { if (e.target === $('drawer')) $('drawer').classList.remove('open'); };
   const cwdSel = $('newCwdSelect');
