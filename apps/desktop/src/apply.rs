@@ -512,6 +512,10 @@ pub fn history(state: &mut State, messages: &[Value]) -> bool {
                 let (tokens, cost) = usage_of(message);
                 assistant.set_tokens(tokens);
                 assistant.cost = cost;
+                // Match live `message_end`: preserve stopReason error/aborted markers across reloads.
+                let (error, failure) = step_outcome(message);
+                assistant.set_error(error);
+                assistant.set_failure(failure);
                 out.push(Message::Assistant(assistant));
             }
             // Our tool rows own tool output; a `toolResult` message would duplicate it.

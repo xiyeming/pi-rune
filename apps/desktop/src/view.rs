@@ -2238,54 +2238,90 @@ fn compact_token_count(n: u64) -> String {
     }
 }
 
-/// Below-composer context status row (`[icon] [bar] 678K/1M  命中 NN%  $0.00`), matching the
-/// reference strip. Clicking still opens the full context & cost modal.
-fn context_meter(state: &State, p: &Pal) -> El {
+fn context_meter_values(state: &State) -> (String, String, String, f64, bool, String) {
     let cu = state.session_stats.as_ref().and_then(|s| s.context_usage);
     let used = cu.and_then(|c| c.tokens);
     let window = cu.and_then(|c| c.context_window);
-    let percent = cu
-        .and_then(|c| c.percent)
-        .or(state.identity.context_percent)
-        .unwrap_or_else(|| match (used, window) {
-            (Some(u), Some(w)) if w > 0 => u as f64 * 100.0 / w as f64,
-            _ => 0.0,
-        });
-    let filled = (percent as f32 / 100.0).clamp(0.0, 1.0);
-    let bar_ink = if percent >= 95.0 {
-        p.danger
-    } else if percent >= 80.0 {
-        p.warning
+    // Right after compaction Pi returns tokens/percent = null until a fresh post-compaction
+    // assistant response (Pi's own TUI footer renders "?" there, NOT 0%). Never fall back to a
+    // stale pre-compaction percent in that case.
+    let known_percent = if used.is_none() {
+        cu.and_then(|c| c.percent)
     } else {
-        p.accent
+        cu.and_then(|c| c.percent)
+            .or(state.identity.context_percent)
+            .or_else(|| match (used, window) {
+                (Some(u), Some(w)) if w > 0 => Some(u as f64 * 100.0 / w as f64),
+                _ => None,
+            })
     };
+    let percent = known_percent.unwrap_or(0.0);
     let tokens_text = match (used, window) {
         (Some(u), Some(w)) if w > 0 => format!("{}/{}", compact_token_count(u), compact_token_count(w)),
-        (_, Some(w)) if w > 0 => format!("{:.0}% · {}", percent, compact_token_count(w)),
-        _ => format!("{percent:.0}%"),
+        (None, Some(w)) if w > 0 => format!("?/{}", compact_token_count(w)),
+        (Some(u), _) => compact_token_count(u),
+        _ => known_percent.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "?".into()),
     };
-    let hit = crate::usage::last_turn_cache_hit(state).or_else(|| {
+    // Primary label is last valid turn's cache hit (denominator input+cacheRead+cacheWrite is
+    // correct because Pi's usage.input excludes cache tokens). Only when transcript has no valid
+    // assistant usage yet (e.g. history not loaded) fall back to session totals and label it in tip.
+    let last_turn_hit = crate::usage::last_turn_cache_hit(state);
+    let hit = last_turn_hit.or_else(|| {
         state.session_stats.as_ref().and_then(|s| {
             let t = s.tokens;
             let denom = t.input + t.cache_read + t.cache_write;
             (denom > 0).then(|| t.cache_read as f64 * 100.0 / denom as f64)
         })
     });
-    let hit_label = match hit {
-        Some(h) if state.prefs.language.id() == "zh-CN" => format!("命中 {h:.0}%"),
-        Some(h) => format!("hit {h:.0}%"),
-        None if state.prefs.language.id() == "zh-CN" => "命中 --".into(),
-        None => "hit --".into(),
+    let is_zh = state.prefs.language.id() == "zh-CN";
+    let hit_label = match (hit, last_turn_hit.is_some()) {
+        (Some(h), _) if is_zh => format!("命中 {h:.0}%"),
+        (Some(h), _) => format!("hit {h:.0}%"),
+        (None, _) if is_zh => "命中 --".into(),
+        (None, _) => "hit --".into(),
     };
     let cost = state.identity.cost.unwrap_or_else(|| state.session_stats.as_ref().map(|s| s.cost).unwrap_or(0.0));
     let cost_text = format!("${cost:.2}");
+    let scope_tip = if last_turn_hit.is_some() {
+        "last-turn cache hit".into()
+    } else if is_zh {
+        "缓存命中率（会话累计口径，尚无有效单轮用量）".into()
+    } else {
+        "session-wide cache hit (no valid single-turn usage yet)".into()
+    };
+    (tokens_text, hit_label, cost_text, percent, known_percent.is_some(), scope_tip)
+}
+
+/// Below-composer context status row (`[icon] [bar] 678K/1M  命中 NN%  $0.00`), matching the
+/// reference strip. Clicking still opens the full context & cost modal.
+fn context_meter(state: &State, p: &Pal) -> El {
+    let (tokens_text, hit_label, cost_text, percent, known, scope_tip) = context_meter_values(state);
+    let filled = if known { (percent as f32 / 100.0).clamp(0.0, 1.0) } else { 0.0 };
+    let bar_ink = if !known {
+        p.muted
+    } else if percent >= 95.0 {
+        p.danger
+    } else if percent >= 80.0 {
+        p.warning
+    } else {
+        p.accent
+    };
     let font = rune::TextStyle::new(12.0, 440.0).lh(16.0);
+    let tip = format!(
+        "{} · {}% · {} · {}\n{}\n{}",
+        tokens_text,
+        format_args!("{percent:.1}"),
+        hit_label,
+        cost_text,
+        scope_tip,
+        crate::i18n::t("Context & cost details")
+    );
 
     row()
         .key("context-meter")
         .role("button")
-        .label(format!("{tokens_text} ({percent:.0}%) · {hit_label} · {cost_text}"))
-        .help(crate::i18n::t("Context & cost details"))
+        .label(tip.clone())
+        .help(tip)
         .h(22.0)
         .px(4.0)
         .gap(10.0)
@@ -2328,6 +2364,49 @@ fn context_meter(state: &State, p: &Pal) -> El {
                 .font(font)
                 .color(p.muted),
         )
+}
+
+#[cfg(test)]
+mod context_meter_unit_tests {
+    use super::*;
+
+    #[test]
+    fn compaction_unknown_usage_shows_question_mark_not_zero_percent() {
+        let mut state = State::default();
+        state.prefs.language = crate::i18n::Language::SimplifiedChinese;
+        // Simulate stale pre-compaction identity percent lingering: must NOT be used.
+        state.identity.context_percent = Some(80.0);
+        state.session_stats = Some(pi_protocol::response::SessionStats {
+            context_usage: Some(pi_protocol::response::ContextUsage {
+                tokens: None,
+                context_window: Some(200_000),
+                percent: None,
+            }),
+            ..Default::default()
+        });
+        let (tokens, _hit, _cost, _pct, known, _tip) = context_meter_values(&state);
+        assert_eq!(tokens, "?/200K");
+        assert!(!known, "unknown post-compaction usage is not treated as 0% known bar");
+    }
+
+    #[test]
+    fn normal_usage_formats_compact_tokens_and_exact_cost() {
+        let mut state = State::default();
+        state.prefs.language = crate::i18n::Language::SimplifiedChinese;
+        state.identity.cost = Some(0.42);
+        state.session_stats = Some(pi_protocol::response::SessionStats {
+            context_usage: Some(pi_protocol::response::ContextUsage {
+                tokens: Some(678_000),
+                context_window: Some(1_000_000),
+                percent: Some(67.8),
+            }),
+            ..Default::default()
+        });
+        let (tokens, _hit, cost, pct, known, _) = context_meter_values(&state);
+        assert_eq!(tokens, "678K/1M");
+        assert_eq!(cost, "$0.42");
+        assert!(known && (pct - 67.8).abs() < 1e-9);
+    }
 }
 
 /// Prompts pi has queued behind the running turn.

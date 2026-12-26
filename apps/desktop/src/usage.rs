@@ -489,7 +489,10 @@ pub fn turn_deltas(state: &State) -> Vec<u64> {
 /// matching `plugins/context/analyze.js` rather than the whole-session sum.
 pub fn last_turn_cache_hit(state: &State) -> Option<f64> {
     for msg in state.transcript.messages.iter().rev() {
+        // Skip aborted/errored replies with partial usage, matching Pi's getAssistantUsage filter.
         if let opencode_kit::model::Message::Assistant(a) = msg
+            && !a.has_error()
+            && a.failure().is_none()
             && let Some(t) = a.tokens()
         {
             let denom = t.input + t.cache_read + t.cache_write;
@@ -851,6 +854,33 @@ fn ledger_section(p: &Pal, title: &str, blocks: &[Block], setup: bool) -> El {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn last_turn_cache_hit_skips_errored_or_aborted_partial_messages() {
+        let mut state = crate::state::State::default();
+        crate::apply::history(
+            &mut state,
+            &[
+                serde_json::json!({
+                    "role":"assistant",
+                    "stopReason":"stop",
+                    "content":[{"type":"text","text":"valid turn"}],
+                    "usage":{"input":100,"output":20,"cacheRead":900,"cacheWrite":0,"totalTokens":1020,"cost":{"total":0.01}},
+                    "timestamp":1
+                }),
+                serde_json::json!({
+                    "role":"assistant",
+                    "stopReason":"error",
+                    "content":[{"type":"text","text":"partial failed"}],
+                    "usage":{"input":500,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":505,"cost":{"total":0.002}},
+                    "timestamp":2
+                }),
+            ],
+        );
+        let hit = super::last_turn_cache_hit(&state).expect("valid earlier turn hit found");
+        // 900 / (100 + 900) = 90% (NOT polluted by failed 0-cache-read partial turn).
+        assert!((hit - 90.0).abs() < 1e-6, "hit={hit}");
+    }
+
     #[test]
     fn estimates_ascii_and_cjk_tokens() {
         assert_eq!(super::estimate_tokens("abcd"), 1);
