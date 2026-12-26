@@ -481,6 +481,20 @@ pub fn run(dir: Option<PathBuf>) {
             });
             s.touch_chrome();
         }),
+        ("context-bar", |s| {
+            projects_scene(s);
+            s.identity.context_percent = Some(69.0);
+            s.identity.cost = Some(0.0);
+            s.session_stats = Some(pi_protocol::response::SessionStats {
+                context_usage: Some(pi_protocol::response::ContextUsage {
+                    tokens: Some(694_000),
+                    context_window: Some(1_000_000),
+                    percent: Some(69.4),
+                }),
+                ..Default::default()
+            });
+            s.touch_chrome();
+        }),
         ("settings", |s| {
             projects_scene(s);
             s.settings_page = Some(crate::settings::Page::General);

@@ -156,7 +156,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .key("composer-dock")
         .w_full()
         .px(12.0)
-        .pb(12.0)
+        .pb(8.0)
         .gap(8.0)
         .child(
             col()
@@ -212,7 +212,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                                     composer
                                 }
                             },
-                        ),
+                        )
+                        .child(context_meter(state, p)),
                 ),
         )
         .children(widget_block(state, p, pi_protocol::ui::WidgetPlacement::BelowEditor));
@@ -1606,7 +1607,6 @@ fn file_tab_strip(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
     }
     info = info
         .children(trouble.map(|trouble| trouble_bits(p, trouble)))
-        .child(context_meter(state, p))
         .child(status_chips(state, p))
         .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
         .children((state.evicted > 0).then(|| {
@@ -1643,7 +1643,7 @@ fn file_tab_strip(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
                 .child(info)
                 .child(el().w(1.0).h(14.0).fill(p.border))
                 .child(terminal_toggle(state, p))
-                .child(remote_toggle(state, p))
+            .child(remote_toggle(state, p))
                 .child(session_tree_toggle(state, p))
                 .child(right_sidebar_toggle(state, p)),
         )
@@ -1829,10 +1829,9 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             }))
             .children(trouble.map(|trouble| trouble_bits(p, trouble)))
             .child(status_chips(state, p))
-            .child(context_meter(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
             .child(terminal_toggle(state, p))
-                .child(remote_toggle(state, p))
+            .child(remote_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p));
     } else {
@@ -1845,11 +1844,10 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             }))
             .children(trouble.map(|trouble| trouble_bits(p, trouble)))
             .child(el().grow(1.0))
-            .child(context_meter(state, p))
             .child(status_chips(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
             .child(terminal_toggle(state, p))
-                .child(remote_toggle(state, p))
+            .child(remote_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p))
             .child(if hidden > 0 {
@@ -2220,10 +2218,39 @@ fn sidebar_toggle(state: &State, p: &Pal, narrow: bool) -> El {
         .child(rune::icon(glyph, 16.0).color(p.icon_muted))
 }
 
+static CONTEXT_MONITOR_ICON: rune::Icon = rune::Icon {
+    name: "pi-context-monitor",
+    view: 24.0,
+    body: r#"<rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8 20h8M12 16v4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+};
+
+fn compact_token_count(n: u64) -> String {
+    fn trim_one(v: f64) -> String {
+        let s = format!("{v:.1}");
+        s.strip_suffix(".0").map(str::to_owned).unwrap_or(s)
+    }
+    if n >= 1_000_000 {
+        format!("{}M", trim_one(n as f64 / 1_000_000.0))
+    } else if n >= 1_000 {
+        format!("{}K", trim_one(n as f64 / 1_000.0))
+    } else {
+        n.to_string()
+    }
+}
+
+/// Below-composer context status row (`[icon] [bar] 678K/1M  命中 NN%  $0.00`), matching the
+/// reference strip. Clicking still opens the full context & cost modal.
 fn context_meter(state: &State, p: &Pal) -> El {
-    // Always visible, even before the first turn or right after compaction (`None` usage). A
-    // compact pill keeps the 0% state readable instead of looking like a stray divider.
-    let percent = state.identity.context_percent.unwrap_or(0.0);
+    let cu = state.session_stats.as_ref().and_then(|s| s.context_usage);
+    let used = cu.and_then(|c| c.tokens);
+    let window = cu.and_then(|c| c.context_window);
+    let percent = cu
+        .and_then(|c| c.percent)
+        .or(state.identity.context_percent)
+        .unwrap_or_else(|| match (used, window) {
+            (Some(u), Some(w)) if w > 0 => u as f64 * 100.0 / w as f64,
+            _ => 0.0,
+        });
     let filled = (percent as f32 / 100.0).clamp(0.0, 1.0);
     let bar_ink = if percent >= 95.0 {
         p.danger
@@ -2232,60 +2259,75 @@ fn context_meter(state: &State, p: &Pal) -> El {
     } else {
         p.accent
     };
-    let text_ink = if percent >= 95.0 {
-        p.danger
-    } else if percent >= 80.0 {
-        p.warning
-    } else {
-        p.text
+    let tokens_text = match (used, window) {
+        (Some(u), Some(w)) if w > 0 => format!("{}/{}", compact_token_count(u), compact_token_count(w)),
+        (_, Some(w)) if w > 0 => format!("{:.0}% · {}", percent, compact_token_count(w)),
+        _ => format!("{percent:.0}%"),
     };
-    let cost = format!("${:.2}", state.identity.cost.unwrap_or(0.0));
-    let mut meter = row()
+    let hit = crate::usage::last_turn_cache_hit(state).or_else(|| {
+        state.session_stats.as_ref().and_then(|s| {
+            let t = s.tokens;
+            let denom = t.input + t.cache_read + t.cache_write;
+            (denom > 0).then(|| t.cache_read as f64 * 100.0 / denom as f64)
+        })
+    });
+    let hit_label = match hit {
+        Some(h) if state.prefs.language.id() == "zh-CN" => format!("命中 {h:.0}%"),
+        Some(h) => format!("hit {h:.0}%"),
+        None if state.prefs.language.id() == "zh-CN" => "命中 --".into(),
+        None => "hit --".into(),
+    };
+    let cost = state.identity.cost.unwrap_or_else(|| state.session_stats.as_ref().map(|s| s.cost).unwrap_or(0.0));
+    let cost_text = format!("${cost:.2}");
+    let font = rune::TextStyle::new(12.0, 440.0).lh(16.0);
+
+    row()
         .key("context-meter")
         .role("button")
-        .label(format!("Context {percent:.0}% — {cost} — click for context & cost details"))
+        .label(format!("{tokens_text} ({percent:.0}%) · {hit_label} · {cost_text}"))
         .help(crate::i18n::t("Context & cost details"))
-        .h(26.0)
-        .px(8.0)
-        .gap(6.0)
+        .h(22.0)
+        .px(4.0)
+        .gap(10.0)
         .center_y()
-        .radius(7.0)
-        .fill(p.layer2.alpha(0.55))
-        .hover(p.hover)
+        .radius(5.0)
+        .hover(p.hover.alpha(0.35))
         .hit()
         .on_press(|s: &mut State| crate::usage::open(s))
+        .child(rune::icon(&CONTEXT_MONITOR_ICON, 15.0).color(p.icon_muted))
         .child(
             el()
                 .key("context-meter-bar")
-                .w(38.0)
+                .w(34.0)
                 .h(4.0)
                 .radius(2.0)
                 .fill(p.layer2)
                 .child(
                     el()
-                        .w((38.0 * filled).max(0.0))
+                        .w((34.0 * filled).max(0.0))
                         .h(4.0)
                         .radius(2.0)
                         .fill(bar_ink),
                 ),
         )
         .child(
-            text(format!("{percent:.0}%"))
+            text(tokens_text)
                 .key("context-meter-percent")
-                .font(opencode_ui::style::UI_MED)
-                .color(text_ink),
-        )
-        .child(el().size(2.0, 2.0).radius(1.0).fill(p.faint.alpha(0.7)))
-        .child(
-            text(cost)
-                .key("context-meter-cost")
-                .font(LABEL)
+                .font(font)
                 .color(p.muted),
-        );
-    if percent >= 80.0 {
-        meter = meter.border(1.0, text_ink.alpha(0.55));
-    }
-    meter
+        )
+        .child(
+            text(hit_label)
+                .key("context-meter-hit")
+                .font(font)
+                .color(p.muted),
+        )
+        .child(
+            text(cost_text)
+                .key("context-meter-cost")
+                .font(font)
+                .color(p.muted),
+        )
 }
 
 /// Prompts pi has queued behind the running turn.

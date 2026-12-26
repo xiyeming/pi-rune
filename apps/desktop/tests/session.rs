@@ -899,7 +899,7 @@ fn a_long_command_name_keeps_its_row_one_line() {
 }
 
 #[test]
-fn the_header_shows_context_and_cost_from_session_stats() {
+fn context_and_cost_show_below_composer_from_session_stats() {
     let mut state = state_with(Vec::new());
     let response = serde_json::from_value::<pi_protocol::record::Response>(json!({
         "id":"stats-1","type":"response","command":"get_session_stats","success":true,
@@ -912,9 +912,12 @@ fn the_header_shows_context_and_cost_from_session_stats() {
     .expect("a response");
     pi_client_desktop::apply::apply(&mut state, pi_protocol::record::Record::Response(response));
 
-    let rt = runtime(state);
+    let mut rt = runtime_at(state, (1200.0, 820.0));
+    rt.frame(0.05);
+    let (rect, _) = rt.presented("context-meter").expect("context meter rendered");
+    assert!(rect[1] > 700.0, "context meter moved out of header below composer: {rect:?}");
     let shown = texts(&rt);
-    assert!(shown.contains("31%"), "the context percent is missing:\n{shown}");
+    assert!(shown.contains("62K/200K"), "used/window tokens from stats shown below composer:\n{shown}");
     assert!(shown.contains("$0.42"), "the session cost is missing:\n{shown}");
 }
 
@@ -2434,6 +2437,29 @@ fn with_no_project_the_window_is_the_default_session_shell() {
     let shown = texts(&rt);
     assert!(shown.contains("Open a project to start chatting"), "{shown}");
     assert!(shown.contains("Ctrl+O"), "shortcut shown: {shown}");
+}
+
+#[test]
+fn context_meter_lives_below_composer_as_token_hit_cost_strip() {
+    let mut state = project_state();
+    state.identity_loaded = true;
+    state.identity.context_percent = Some(69.0);
+    state.identity.cost = Some(0.0);
+    state.session_stats = Some(pi_protocol::response::SessionStats {
+        context_usage: Some(pi_protocol::response::ContextUsage {
+            tokens: Some(694_000),
+            context_window: Some(1_000_000),
+            percent: Some(69.4),
+        }),
+        ..Default::default()
+    });
+    let mut rt = runtime_at(state, (1200.0, 820.0));
+    rt.frame(0.05);
+    let (rect, _) = rt.presented("context-meter").expect("context meter strip rendered");
+    assert!(rect[1] > 700.0 && rect[1] + rect[3] <= 820.0, "strip sits just under composer near bottom: {rect:?}");
+    let shown = texts(&rt);
+    assert!(shown.contains("694K/1M"), "compact used/window tokens shown: {shown}");
+    assert!(shown.contains("$0.00"), "cost shown: {shown}");
 }
 
 #[test]
