@@ -254,7 +254,23 @@ struct WebSession {
     bus: Arc<Mutex<BusState>>,
     stop: Arc<AtomicBool>,
     pending_dialogs: Arc<Mutex<HashSet<String>>>,
+    msg_cache: Arc<Mutex<MsgSnap>>,
+    http_tail_inflight: Arc<AtomicBool>,
 }
+
+struct MsgSnap {
+    seq: u64,
+    at: Instant,
+    items: Vec<Value>,
+}
+
+impl Default for MsgSnap {
+    fn default() -> Self {
+        Self { seq: 0, at: Instant::now(), items: Vec::new() }
+    }
+}
+
+
 
 impl Drop for WebSession {
     fn drop(&mut self) {
@@ -402,6 +418,8 @@ fn session_spawn(shared: &Arc<Shared>, cwd: PathBuf, resume: Option<String>) -> 
         bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new() })),
         stop: Arc::new(AtomicBool::new(false)),
         pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
+        msg_cache: Arc::new(Mutex::new(MsgSnap::default())),
+        http_tail_inflight: Arc::new(AtomicBool::new(false)),
     });
     shared.sessions.lock().map_err(|_| "会话锁异常".to_owned())?.insert(id.clone(), Arc::clone(&session));
     shared.order.lock().map_err(|_| "会话顺序锁异常".to_owned())?.push(id);
@@ -417,6 +435,13 @@ fn track_session_meta(weak: &std::sync::Weak<WebSession>, v: &Value) {
         "agent_settled" | "agent_end" => sess.busy.store(false, Ordering::Relaxed),
         "response" => {
             let cmd = v.get("command").and_then(Value::as_str).unwrap_or("");
+            if cmd == "get_messages"
+                && let Some(arr) = v.get("data").and_then(|d| d.get("messages")).and_then(Value::as_array)
+                    && let Ok(mut c) = sess.msg_cache.lock() {
+                        c.seq += 1;
+                        c.at = Instant::now();
+                        c.items = arr.clone();
+                    }
             if cmd == "get_state"
                 && let Some(data) = v.get("data") {
                     if let Some(sf) = data.get("sessionFile").and_then(Value::as_str).filter(|s| s.ends_with(".jsonl"))
@@ -1544,6 +1569,16 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
                 }
             }
             ("messages", "GET") => {
+                let limit_q = query_param(&req.query, "limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
+                if query_param(&req.query, "rpc") == Some("1") {
+                    let mc = Arc::clone(&session.msg_cache);
+                    let fl = Arc::clone(&session.http_tail_inflight);
+                    let sup_ref = Arc::clone(&session.sup);
+                    write_json(&mut stream, 200, http_tail_json(&mc, &fl, limit_q.clamp(1, 60), move || {
+                        if let Ok(mut s) = sup_ref.lock() { s.send("http_tail", &Command::GetMessages); }
+                    }));
+                    return;
+                }
                 let before = query_param(&req.query, "before").and_then(|s| s.parse::<u64>().ok());
                 let limit = query_param(&req.query, "limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
                 let path = session.session_file.lock().ok().and_then(|g| g.clone());
@@ -1677,13 +1712,26 @@ pub fn broadcast_live(val: Value) {
     }
 }
 
+fn live_msg_cache() -> &'static Mutex<MsgSnap> {
+    static CELL: std::sync::OnceLock<Mutex<MsgSnap>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(MsgSnap::default()))
+}
+static LIVE_HTTP_INFLIGHT: AtomicBool = AtomicBool::new(false);
+
 pub fn broadcast_live_record(rec: &Record) {
+    let Some(v) = record_to_json(rec) else { return };
+    if v.get("type").and_then(Value::as_str) == Some("response")
+        && v.get("command").and_then(Value::as_str) == Some("get_messages")
+            && let Some(arr) = v.get("data").and_then(|d| d.get("messages")).and_then(Value::as_array)
+                && let Ok(mut c) = live_msg_cache().lock() {
+                    c.seq += 1;
+                    c.at = Instant::now();
+                    c.items = arr.clone();
+                }
     if LIVE_COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
-    if let Some(v) = record_to_json(rec) {
-        broadcast_live(v);
-    }
+    broadcast_live(v);
 }
 
 pub fn notify_ui_resolved(id: &str) {
@@ -1810,6 +1858,13 @@ fn handle_live_route(req: &HttpRequest, mut stream: TcpStream, action: &str, ser
             }
         }
         ("messages", "GET") => {
+            let limit_q = query_param(&req.query, "limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
+            if query_param(&req.query, "rpc") == Some("1") {
+                write_json(&mut stream, 200, http_tail_json(live_msg_cache(), &LIVE_HTTP_INFLIGHT, limit_q.clamp(1, 60), || {
+                    send_live_cmd(LiveCmd::Command(Command::GetMessages));
+                }));
+                return;
+            }
             let before = query_param(&req.query, "before").and_then(|s| s.parse::<u64>().ok());
             let limit = query_param(&req.query, "limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
             let path = global().lock().ok().and_then(|g| {
@@ -2062,6 +2117,39 @@ fn search_workspace_files(shared: &Shared, root: &Path, query: &str, limit: usiz
         .collect()
 }
 
+
+fn http_tail_json(cache: &Mutex<MsgSnap>, inflight: &AtomicBool, limit: usize, kick: impl FnOnce()) -> Value {
+    let limit = limit.clamp(1, 80);
+    let (gen0, fresh_enough) = match cache.lock() {
+        Ok(c) => (c.seq, !c.items.is_empty() && c.at.elapsed() < Duration::from_millis(1100)),
+        Err(_) => (0, false),
+    };
+    if !fresh_enough
+        && inflight.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            struct ResetOnDrop<'a>(&'a AtomicBool);
+            impl Drop for ResetOnDrop<'_> {
+                fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+            }
+            let _guard = ResetOnDrop(inflight);
+            kick();
+            // Poll server-side cache for the fresh get_messages response (<=1.65s max), independent of browser SSE.
+            for _ in 0..55 {
+                if cache.lock().map(|c| c.seq > gen0).unwrap_or(false) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    match cache.lock() {
+        Ok(c) => {
+            let total = c.items.len();
+            let skip = total.saturating_sub(limit);
+            let slice: Vec<Value> = c.items[skip..].to_vec();
+            json!({ "messages": slice, "rpcGen": c.seq, "total": total })
+        }
+        Err(_) => json!({ "messages": [], "rpcGen": 0, "total": 0 }),
+    }
+}
 
 /// Reads at most `limit` Pi message objects (`type:"message"` entries' `message` field) from the
 /// END of a `.jsonl` session file ending before byte offset `before` (default EOF), via backward
@@ -2372,6 +2460,8 @@ mod tests {
             bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new() })),
             stop: Arc::new(AtomicBool::new(false)),
             pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
+            msg_cache: Arc::new(Mutex::new(MsgSnap::default())),
+            http_tail_inflight: Arc::new(AtomicBool::new(false)),
         });
         {
             let g = global().lock().unwrap_or_else(|e| e.into_inner());
@@ -2417,6 +2507,63 @@ mod tests {
         // Steady settled state afterwards -> false so frames go back to sleep (zero idle CPU).
         assert!(!link_transition_needs_commit(Some(PublicReady), PublicReady, false));
         assert!(!link_transition_needs_commit(Some(LanReady), LanReady, false));
+    }
+
+    #[test]
+    fn http_rpc_tail_endpoint_returns_fresh_messages_without_sse() {
+        let _g = global_server_test_lock();
+        stop_server();
+        start_server(ServeOptions {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: "tail-tok".into(),
+            default_cwd: std::env::temp_dir(),
+        }).unwrap();
+        let info = status();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", info.urls[0].rsplit(':').next().unwrap().parse::<u16>().unwrap()).parse().unwrap();
+        // Scripted child answers every get_messages with a counter-bearing message (proves fresh gen each call).
+        let script = r#"n=0; while IFS= read -r line; do n=$((n+1)); printf '{"type":"response","command":"get_messages","success":true,"data":{"messages":[{"role":"user","content":"msg-%s"}]}}\n' "$n"; done"#;
+        let sup = pi_supervisor::Supervisor::spawn(
+            pi_supervisor::Config { program: PathBuf::from("sh"), args: vec!["-c".into(), script.into()], cwd: Some(std::env::temp_dir()), env: Vec::new() },
+            || {},
+        );
+        let sess = Arc::new(WebSession {
+            id: "tail-ws".into(),
+            cwd: std::env::temp_dir(),
+            title: "tail".into(),
+            custom_title: Mutex::new(None),
+            session_file: Mutex::new(None),
+            busy: AtomicBool::new(false),
+            sup: Arc::new(Mutex::new(sup)),
+            bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new() })),
+            stop: Arc::new(AtomicBool::new(false)),
+            pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
+            msg_cache: Arc::new(Mutex::new(MsgSnap::default())),
+            http_tail_inflight: Arc::new(AtomicBool::new(false)),
+        });
+        {
+            let g = global().lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().unwrap().shared.sessions.lock().unwrap().insert("tail-ws".into(), Arc::clone(&sess));
+        }
+        spawn_pump(&sess);
+
+        // Pure HTTP GET ?rpc=1 — NO SSE connection opened at all!
+        let (st, raw1) = http_call(addr, "GET", "/api/sessions/tail-ws/messages?rpc=1&limit=30", "Cookie: pw_token=tail-tok\r\n", "");
+        assert_eq!(st, 200, "raw={raw1}");
+        let body1 = raw1.split_once("\r\n\r\n").map(|x| x.1).unwrap_or(&raw1);
+        let v1: Value = serde_json::from_str(body1).unwrap();
+        let m1 = v1["messages"][0]["content"].as_str().unwrap().to_owned();
+        assert!(m1.starts_with("msg-"), "got message over plain HTTP: {m1}");
+        // Force cache to age beyond 1.1s by sleeping 1.2s then call again -> triggers fresh RPC & returns newer msg.
+        std::thread::sleep(Duration::from_millis(1200));
+        let (st2, raw2) = http_call(addr, "GET", "/api/sessions/tail-ws/messages?rpc=1&limit=30", "Cookie: pw_token=tail-tok\r\n", "");
+        assert_eq!(st2, 200);
+        let body2 = raw2.split_once("\r\n\r\n").map(|x| x.1).unwrap_or(&raw2);
+        let v2: Value = serde_json::from_str(body2).unwrap();
+        let m2 = v2["messages"].as_array().and_then(|a| a.last()).and_then(|m| m["content"].as_str()).unwrap_or("");
+        assert_ne!(m2, m1, "second aged fetch got a NEWER RPC message over HTTP without SSE ({m1} -> {m2})");
+        assert!(v2["rpcGen"].as_u64().unwrap_or(0) > v1["rpcGen"].as_u64().unwrap_or(0));
+        stop_server();
     }
 
     #[test]
@@ -2743,6 +2890,8 @@ mod tests {
             busy: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
             pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
+            msg_cache: Arc::new(Mutex::new(MsgSnap::default())),
+            http_tail_inflight: Arc::new(AtomicBool::new(false)),
         });
         {
             let guard = global().lock().unwrap_or_else(|e| e.into_inner());

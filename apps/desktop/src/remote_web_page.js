@@ -116,6 +116,7 @@
     msgLoadedFor: null, userPicked: false, autoFallbackDone: false,
     historyItems: [], historyCursor: null, historyHasMore: false, liveTail: [], loadingOlder: false, lastTailReq: 0,
     historyLoading: true, diskInitDone: false, rpcMsgDone: false,
+    pendingEcho: [], sendingPrompt: false, lastSendAt: 0, lastHttpPollAt: 0, httpPollInflight: false,
     sug: { show: false, type: null, items: [], index: 0, start: 0, end: 0, dismissed: '' },
     fileReqSeq: 0,
   };
@@ -225,17 +226,18 @@
     // Fast client-side reuse: never open a second child on a file already open in a web session or desktop.
     const ov = state.overview;
     if (ov) {
-      const openWeb = (ov.sessions || []).find(s => s.sessionFile && s.sessionFile === path);
-      if (openWeb) {
-        openSession(openWeb.id, openWeb.title, openWeb.cwd);
-        return true;
-      }
+      // Desktop's currently open file ALWAYS uses desktop-live (single process, true two-way live sync).
       if (ov.activeDesktop?.sessionFile === path) {
         const liveS = (ov.sessions || []).find(s => s.live || s.id === 'desktop-live');
         if (liveS) {
           openSession(liveS.id, liveS.title || '桌面当前会话（实时同步）', liveS.cwd || cwd);
           return true;
         }
+      }
+      const openWeb = (ov.sessions || []).find(s => s.sessionFile && s.sessionFile === path && !s.live);
+      if (openWeb) {
+        openSession(openWeb.id, openWeb.title, openWeb.cwd);
+        return true;
       }
     }
     flashStatus('正在恢复历史会话…');
@@ -402,7 +404,10 @@
     // Map canonical sessionFile -> running session id for 1-tap instant switch
     const fileMap = new Map();
     for (const s of (ov.sessions || [])) {
-      if (s.sessionFile) fileMap.set(s.sessionFile, s.id);
+      if (s.sessionFile && !s.live) fileMap.set(s.sessionFile, s.id);
+    }
+    for (const s of (ov.sessions || [])) {
+      if (s.sessionFile && s.live) fileMap.set(s.sessionFile, s.id);
     }
     for (const f of files) {
       const runningId = fileMap.get(f.path);
@@ -498,6 +503,9 @@
     state.historyCursor = null;
     state.historyHasMore = false;
     state.liveTail = [];
+    state.pendingEcho = [];
+    state.sendingPrompt = false;
+    setSendBusy(false);
     state.loadingOlder = false;
     state.historyLoading = true;
     state.diskInitDone = false;
@@ -634,22 +642,13 @@
           autoFallbackHistory();
           return;
         }
-        state.liveTail = rec.data.messages.slice(-30);
         state.rpcMsgDone = true;
-        if (state.historyItems.length && overlapLen(state.historyItems, state.liveTail) === 0 && !state.realignPending) {
-          state.realignPending = true;
-          const realignSid = state.sessionId;
-          setTimeout(() => { state.realignPending = false; if (state.sessionId === realignSid) loadInitialDiskPage(realignSid); }, 250);
-        }
+        applyAuthoritativeMessages(rec.data.messages);
+      } else if (!rec.success && rec.command === 'prompt') {
+        if (state.pendingEcho && state.pendingEcho.length) state.pendingEcho.pop();
         recomputeDisplayed();
-        // Content visible -> done loading. Empty only clears loading once disk init also finished.
-        if (state.messages.length > 0 || (state.diskInitDone && !state.loadingOlder)) {
-          state.historyLoading = false;
-        }
         state.lastRenderSig = '';
         renderMessages();
-        flashStatus(state.historyLoading ? '加载会话消息中…' : '');
-      } else if (!rec.success && rec.command === 'prompt') {
         flashStatus('发送被拒绝：' + (rec.error || ''), true);
       }
       return;
@@ -979,8 +978,67 @@
   }
 
   function recomputeDisplayed() {
-    state.messages = stitchMessages(state.historyItems, state.liveTail);
+    const base = stitchMessages(state.historyItems, state.liveTail);
+    state.messages = base.concat(state.pendingEcho || []);
   }
+
+  function reconcilePendingEcho(allMsgs) {
+    const pend = state.pendingEcho || [];
+    if (!pend.length) return;
+    const recentUsers = (allMsgs || []).filter(m => m && m.role === 'user').slice(-(pend.length + 12));
+    const used = new Set();
+    state.pendingEcho = pend.filter(e => {
+      const t = msgTextOnly(e);
+      for (let i = 0; i < recentUsers.length; i++) {
+        if (used.has(i)) continue;
+        if (msgTextOnly(recentUsers[i]) === t) { used.add(i); return false; }
+      }
+      return true;
+    });
+  }
+
+  function applyAuthoritativeMessages(list) {
+    state.liveTail = (list || []).slice(-30);
+    reconcilePendingEcho(list || []);
+    if (state.historyItems.length && state.liveTail.length && overlapLen(state.historyItems, state.liveTail) === 0 && !state.realignPending) {
+      state.realignPending = true;
+      const realignSid = state.sessionId;
+      setTimeout(() => { state.realignPending = false; if (state.sessionId === realignSid) loadInitialDiskPage(realignSid); }, 250);
+    }
+    recomputeDisplayed();
+    if (state.messages.length > 0 || (state.diskInitDone && !state.loadingOlder)) {
+      state.historyLoading = false;
+    }
+    state.lastRenderSig = '';
+    renderMessages();
+    flashStatus(state.historyLoading ? '加载会话消息中…' : '');
+  }
+
+  // Pure-HTTP message pull: never depends on SSE delivery. Works even when公网 SSE stalls/drops.
+  function fetchMessagesOverHttp(sid, forceRpc) {
+    if (!sid || state.sessionId !== sid || state.httpPollInflight) return Promise.resolve();
+    state.httpPollInflight = true;
+    state.lastHttpPollAt = Date.now();
+    const url = '/api/sessions/' + encodeURIComponent(sid) + '/messages?limit=30' + (forceRpc !== false ? '&rpc=1' : '');
+    return api(url).then(page => {
+      if (state.sessionId !== sid) return;
+      if (Array.isArray(page.messages) && page.messages.length) {
+        state.rpcMsgDone = true;
+        applyAuthoritativeMessages(page.messages);
+      }
+    }).catch(() => {}).finally(() => { state.httpPollInflight = false; });
+  }
+
+  // Adaptive HTTP safety-net poller: fast while streaming / just sent, gentle when idle; only when tab visible.
+  setInterval(() => {
+    if (!state.sessionId || document.visibilityState !== 'visible') return;
+    const now = Date.now();
+    const recent = state.streaming || now - (state.lastSendAt || 0) < 25000 || (state.pendingEcho && state.pendingEcho.length > 0);
+    const interval = recent ? 1500 : 7000;
+    if (now - (state.lastHttpPollAt || 0) >= interval) {
+      fetchMessagesOverHttp(state.sessionId, true);
+    }
+  }, 1000);
 
   async function loadInitialDiskPage(sid) {
     try {
@@ -1538,36 +1596,87 @@
     input.focus();
   });
 
+  function setSendBusy(b) {
+    const btn = $('sendBtn');
+    if (!btn) return;
+    btn.disabled = !!b;
+    btn.style.opacity = b ? '0.6' : '';
+  }
+
   async function submitInput() {
+    if (state.sendingPrompt) return; // synchronous double/triple-click lock
     const text = input.value.trim();
     if (!text && !state.attachments.length) return;
     if (state.sug.show) { applySuggestion(state.sug.index); return; }
-    if (!state.sessionId) {
-      try {
-        const cwd = $('newCwd').value.trim() || state.overview?.defaultCwd || '';
-        const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd }) });
-        openSession(r.sessionId, r.title, r.cwd);
-      } catch (e) { flashStatus('无法创建会话：' + e.message, true); return; }
-    }
-    const msgTextOut = text || '请查看并分析这张图片';
-    const cmd = { type: 'prompt', message: msgTextOut };
-    if (state.streaming) cmd.streamingBehavior = 'steer';
-    if (state.attachments.length) cmd.images = state.attachments.map(a => a.content);
+
+    state.sendingPrompt = true;
+    setSendBusy(true);
     try {
-      await sendCommand(cmd, 'prompt');
+      if (!state.sessionId) {
+        try {
+          const cwd = $('newCwd').value.trim() || state.overview?.defaultCwd || '';
+          const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd }) });
+          openSession(r.sessionId, r.title, r.cwd);
+        } catch (e) { flashStatus('无法创建会话：' + e.message, true); return; }
+      }
+      const targetSid = state.sessionId;
+      const msgTextOut = text || '请查看并分析这张图片';
+      const echoAttachments = state.attachments.map(a => a.content);
+      const cmd = { type: 'prompt', message: msgTextOut };
+      if (state.streaming) cmd.streamingBehavior = 'steer';
+      if (echoAttachments.length) cmd.images = echoAttachments;
+
+      // Clear composer SYNCHRONOUSLY before network POST (zero input lag on public HTTPS).
       input.value = '';
       autoGrow();
       state.attachments = [];
       renderAttachments();
       hideSuggest();
+
+      // Optimistic local user bubble shown at 0ms without waiting for SSE.
+      const echoMsg = { role: 'user', content: [{ type: 'text', text: msgTextOut }], timestamp: Date.now(), _echo: true };
+      if (echoAttachments.length) {
+        echoMsg.content = echoMsg.content.concat(echoAttachments);
+      }
+      state.pendingEcho.push(echoMsg);
+      state.lastSendAt = Date.now();
+      state.historyLoading = false;
+      recomputeDisplayed();
+      state.lastRenderSig = '';
+      renderMessages();
+      scrollInstant($('msgs'), $('msgs').scrollHeight);
       setStreaming(true);
-      flashStatus('已发送…');
-    } catch (e) { flashStatus('发送失败：' + e.message, true); }
+      flashStatus('已发送，正在拉取回复…');
+
+      try {
+        // Use captured targetSid so switching session mid-flight never misroutes the prompt.
+        await api('/api/sessions/' + encodeURIComponent(targetSid) + '/command', {
+          method: 'POST',
+          body: JSON.stringify({ tag: 'prompt', command: cmd }),
+        });
+        // HTTP direct pulls (independent of SSE) so公网 even with flaky SSE gets prompt ack & reply quickly.
+        setTimeout(() => fetchMessagesOverHttp(targetSid, true), 200);
+        setTimeout(() => fetchMessagesOverHttp(targetSid, true), 1000);
+        setTimeout(() => fetchMessagesOverHttp(targetSid, true), 2500);
+      } catch (e) {
+        // Send failed: roll back optimistic echo and restore user's draft text so nothing is lost.
+        const idx = state.pendingEcho.lastIndexOf(echoMsg);
+        if (idx >= 0) state.pendingEcho.splice(idx, 1);
+        if (!input.value) { input.value = text; autoGrow(); }
+        recomputeDisplayed();
+        state.lastRenderSig = '';
+        renderMessages();
+        flashStatus('发送失败，已退回输入框：' + e.message, true);
+      }
+    } finally {
+      state.sendingPrompt = false;
+      setSendBusy(false);
+    }
   }
 
   $('sendBtn').onclick = submitInput;
   $('stopBtn').onclick = () => { sendCommand({ type: 'abort' }, 'abort').catch(() => {}); };
-  $('syncBtn').onclick = () => { requestMessages(true); refreshOverview(); };
+  $('syncBtn').onclick = () => { fetchMessagesOverHttp(state.sessionId, true); loadInitialDiskPage(state.sessionId); refreshOverview(200); };
 
   function updateSecurityBar(badge) {
     const isHttps = location.protocol === 'https:';
