@@ -393,6 +393,16 @@ pub fn start_named(token: &str, public_base: &str) -> Result<(), String> {
 fn spawn_managed(mut cmd: Command, mode: &str, named_public: Option<String>) -> Result<(), String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("启动 cloudflared 失败: {e}"))?;
+    // Pure-safe parent-death watchdog: if this pi-client process dies for ANY reason (clean exit,
+    // SIGTERM, SIGKILL/crash), the watchdog kills cloudflared within ~0.4s and exits. A background
+    // thread waits on the watchdog so even the watchdog itself never becomes a zombie.
+    #[cfg(unix)]
+    if let Some(wchild) = spawn_death_watchdog(std::process::id(), child.id()) {
+        std::thread::spawn(move || {
+            let mut w = wchild;
+            let _ = w.wait();
+        });
+    }
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
     let found_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -438,6 +448,26 @@ fn spawn_managed(mut cmd: Command, mode: &str, named_public: Option<String>) -> 
     }
     spawn_readiness_probe(&rt, &log);
     Ok(())
+}
+
+/// Spawns a tiny POSIX-sh watcher (no unsafe code needed): while `watch_pid` is alive AND `victim_pid`
+/// is still present it sleeps 0.4s; as soon as either dies it kills `victim_pid` and exits.
+/// Both PIDs are passed as positional parameters ($1/$2), never interpolated into shell text.
+#[cfg(unix)]
+fn spawn_death_watchdog(watch_pid: u32, victim_pid: u32) -> Option<Child> {
+    Command::new("sh")
+        .args([
+            "-c",
+            "while kill -0 \"$1\" 2>/dev/null && kill -0 \"$2\" 2>/dev/null; do sleep 0.4; done; if ! kill -0 \"$1\" 2>/dev/null; then kill -9 \"$2\" 2>/dev/null || true; fi",
+            "pi-rune-watchdog",
+            &watch_pid.to_string(),
+            &victim_pid.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
 }
 
 fn body_proves_pi_rune(body: &str) -> bool {
@@ -691,6 +721,53 @@ pub fn poll_ui(state: &mut State) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn death_watchdog_kills_victim_when_watched_parent_dies_and_self_terminates() {
+        use std::process::Command as PCommand;
+        // Victim sleeps 60s unless watchdog kills it.
+        let mut victim = PCommand::new("sh").args(["-c", "sleep 60"]).spawn().unwrap();
+        // Watched "parent" exits on its own after 0.5s (simulates client process dying).
+        let mut fake_parent = PCommand::new("sh").args(["-c", "sleep 0.5"]).spawn().unwrap();
+        let wd = spawn_death_watchdog(fake_parent.id(), victim.id()).expect("watchdog spawned");
+        let _ = fake_parent.wait();
+
+        // Wait for watchdog itself to exit cleanly (bounded 4s so a bug fails fast).
+        let mut wchild = wd;
+        let mut wd_exited = false;
+        for _ in 0..40 {
+            if matches!(wchild.try_wait(), Ok(Some(_))) { wd_exited = true; break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(wd_exited, "watchdog self-terminates shortly after watched parent exits");
+        let _ = wchild.wait();
+
+        // Victim must now be dead (killed by watchdog) and reaped cleanly.
+        let mut victim_dead = false;
+        for _ in 0..30 {
+            if matches!(victim.try_wait(), Ok(Some(_))) { victim_dead = true; break; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(victim_dead, "victim child killed automatically after parent death");
+        let _ = victim.kill();
+        let _ = victim.wait();
+
+        // Normal stop case: if victim dies FIRST while parent still alive, watchdog also exits cleanly.
+        let mut victim2 = PCommand::new("sh").args(["-c", "sleep 0.2"]).spawn().unwrap();
+        let mut parent2 = PCommand::new("sh").args(["-c", "sleep 5"]).spawn().unwrap();
+        let mut wd2 = spawn_death_watchdog(parent2.id(), victim2.id()).unwrap();
+        let _ = victim2.wait();
+        let mut wd2_done = false;
+        for _ in 0..40 {
+            if matches!(wd2.try_wait(), Ok(Some(_))) { wd2_done = true; break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(wd2_done, "watchdog does not linger after normal child stop");
+        let _ = wd2.wait();
+        let _ = parent2.kill();
+        let _ = parent2.wait();
+    }
+
     #[test]
     fn orphan_filter_only_matches_orphaned_managed_cloudflared() {
         assert!(is_managed_orphan(1, "", "cloudflared", "/home/u/.config/pi-rune/bin/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:4179"));
@@ -813,6 +890,26 @@ mod tests {
         assert!(!status().running);
         set_test_binary(None);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "kills its own host process with SIGKILL via external harness"]
+    fn sigkill_harness_spawns_real_tunnel_and_reports_pids() {
+        let port = crate::remote_web::start_server(crate::remote_web::ServeOptions {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: "sigkill-tok".into(),
+            default_cwd: std::env::temp_dir(),
+        }).unwrap().port;
+        start_quick(port).expect("start quick tunnel");
+        let cf_pid = {
+            let m = mgr().lock().unwrap();
+            let rt = m.runtime.as_ref().unwrap();
+            let r = rt.lock().unwrap();
+            r.child.id()
+        };
+        println!("HARNESS_PIDS host={} cf={cf_pid}", std::process::id());
+        std::thread::sleep(Duration::from_secs(30));
     }
 
     #[test]
