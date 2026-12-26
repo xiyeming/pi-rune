@@ -2265,29 +2265,31 @@ fn context_meter_values(state: &State) -> (String, String, String, f64, bool, St
     // Primary label is last valid turn's cache hit (denominator input+cacheRead+cacheWrite is
     // correct because Pi's usage.input excludes cache tokens). Only when transcript has no valid
     // assistant usage yet (e.g. history not loaded) fall back to session totals and label it in tip.
+    // Use the EXACT same session-wide cache-hit figure and two-decimal precision as the usage
+    // modal ("Prompt cache hit"), so the strip and popup can never disagree or pin at rounded 100%.
+    let session_hit = crate::usage::session_cache_hit_pct(state);
     let last_turn_hit = crate::usage::last_turn_cache_hit(state);
-    let hit = last_turn_hit.or_else(|| {
-        state.session_stats.as_ref().and_then(|s| {
-            let t = s.tokens;
-            let denom = t.input + t.cache_read + t.cache_write;
-            (denom > 0).then(|| t.cache_read as f64 * 100.0 / denom as f64)
-        })
-    });
+    let hit = session_hit.or(last_turn_hit);
     let is_zh = state.prefs.language.id() == "zh-CN";
-    let hit_label = match (hit, last_turn_hit.is_some()) {
-        (Some(h), _) if is_zh => format!("命中 {h:.0}%"),
-        (Some(h), _) => format!("hit {h:.0}%"),
-        (None, _) if is_zh => "命中 --".into(),
-        (None, _) => "hit --".into(),
+    let hit_label = match hit {
+        Some(h) if is_zh => format!("命中 {h:.2}%"),
+        Some(h) => format!("hit {h:.2}%"),
+        None if is_zh => "命中 --".into(),
+        None => "hit --".into(),
     };
     let cost = state.identity.cost.unwrap_or_else(|| state.session_stats.as_ref().map(|s| s.cost).unwrap_or(0.0));
     let cost_text = format!("${cost:.2}");
-    let scope_tip = if last_turn_hit.is_some() {
-        "last-turn cache hit".into()
+    let last_tip = last_turn_hit.map(|h| format!("{h:.2}%")).unwrap_or_else(|| "—".into());
+    let scope_tip = if session_hit.is_some() {
+        if is_zh {
+            format!("命中率 = 会话平均缓存命中率（与弹窗一致）；上一轮单轮命中率：{last_tip}")
+        } else {
+            format!("Cache hit = session average (matches popup); last-turn rate: {last_tip}")
+        }
     } else if is_zh {
-        "缓存命中率（会话累计口径，尚无有效单轮用量）".into()
+        format!("暂用最近单轮命中率（会话统计未加载）；{last_tip}")
     } else {
-        "session-wide cache hit (no valid single-turn usage yet)".into()
+        format!("Using last-turn hit (session stats not loaded yet); {last_tip}")
     };
     (tokens_text, hit_label, cost_text, percent, known_percent.is_some(), scope_tip)
 }
@@ -2387,6 +2389,28 @@ mod context_meter_unit_tests {
         let (tokens, _hit, _cost, _pct, known, _tip) = context_meter_values(&state);
         assert_eq!(tokens, "?/200K");
         assert!(!known, "unknown post-compaction usage is not treated as 0% known bar");
+    }
+
+    #[test]
+    fn strip_cache_hit_matches_usage_modal_value_to_two_decimals() {
+        let mut state = State::default();
+        state.prefs.language = crate::i18n::Language::SimplifiedChinese;
+        state.session_stats = Some(pi_protocol::response::SessionStats {
+            tokens: pi_protocol::response::Tokens {
+                input: 2_512_006,
+                cache_read: 109_995_727,
+                cache_write: 0,
+                output: 1000,
+                total: 113_508_733,
+            },
+            ..Default::default()
+        });
+        let (_t, hit, _c, _p, _k, tip) = context_meter_values(&state);
+        // Popup computes identical value and formats {:.2}%.
+        let popup_val = crate::usage::session_cache_hit_pct(&state).unwrap();
+        assert_eq!(hit, format!("命中 {popup_val:.2}%"));
+        assert_eq!(hit, "命中 97.77%");
+        assert!(tip.contains("上一轮单轮命中率") || tip.contains("last-turn rate"));
     }
 
     #[test]

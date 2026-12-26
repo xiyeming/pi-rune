@@ -491,8 +491,17 @@ pub fn run(dir: Option<PathBuf>) {
                     context_window: Some(1_000_000),
                     percent: Some(69.4),
                 }),
+                tokens: pi_protocol::response::Tokens {
+                    input: 251_201,
+                    cache_read: 2_419_803,
+                    cache_write: 0,
+                    output: 50_000,
+                    total: 2_721_004,
+                },
+                cost: 0.0,
                 ..Default::default()
             });
+            s.usage.open = true;
             s.touch_chrome();
         }),
         ("settings", |s| {

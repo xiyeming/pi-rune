@@ -487,6 +487,14 @@ pub fn turn_deltas(state: &State) -> Vec<u64> {
 
 /// Cache hit rate of the most recent assistant turn (`lastRead / (lastIn + lastRead + lastWrite)`),
 /// matching `plugins/context/analyze.js` rather than the whole-session sum.
+/// Session-wide prompt cache hit rate (`cacheRead / (input + cacheRead + cacheWrite)`) — the
+/// exact figure shown in the usage modal's "Prompt cache hit" row and the below-composer strip.
+pub fn session_cache_hit_pct(state: &State) -> Option<f64> {
+    let t = state.session_stats.as_ref()?.tokens;
+    let denom = t.input + t.cache_read + t.cache_write;
+    (denom > 0).then(|| t.cache_read as f64 * 100.0 / denom as f64)
+}
+
 pub fn last_turn_cache_hit(state: &State) -> Option<f64> {
     for msg in state.transcript.messages.iter().rev() {
         // Skip aborted/errored replies with partial usage, matching Pi's getAssistantUsage filter.
@@ -591,8 +599,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         if window == 0 { 0.0 } else { used as f64 * 100.0 / window as f64 }
     });
     let bar_ink = if percent >= 80.0 { p.warning } else { p.accent };
-    let cache_total = s.tokens.input + s.tokens.cache_read + s.tokens.cache_write;
-    let cache_hit = if cache_total == 0 { 0.0 } else { s.tokens.cache_read as f64 * 100.0 / cache_total as f64 };
+    let cache_hit = session_cache_hit_pct(state).unwrap_or(0.0);
 
     let blocks = build_blocks(state, used, window);
     let totals = category_totals(&blocks);
