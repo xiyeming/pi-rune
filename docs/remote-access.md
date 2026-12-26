@@ -110,6 +110,7 @@ pi-client --serve [--bind <addr>] [--port <port>] [--token <secret>] [--dir <def
 | M6 SSH sessions & SSH terminal | ✅ | ✅ | ✅ | Win OpenSSH built in; pure-Rust local child timeout; **remote target host must be Linux/macOS** |
 | M1 tmux persistent terminals & `term_*` | ⚠️ falls back | ✅ | ✅ | Native Windows has no tmux: falls back to plain PTY, hides tmux menu items and returns clear guidance from `term_*`; works inside WSL with tmux |
 
+- **Client-style rendering**: assistant replies use open prose + Markdown-lite (headings, bold, inline code, lists, safe links) + syntax-highlighted code cards with copy buttons + `toolCallId`-paired collapsible tool cards with nested arguments/output + thinking folds; `/` and `@` use compact OpenCode-style single-row popovers with badges.
 ## 8. Mobile Web Interaction Features
 
 - **Auto history load**: opens last active web session → desktop's active session → latest project `.jsonl` automatically; drawer supports history keyword search and new-session cwd creation.

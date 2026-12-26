@@ -932,6 +932,10 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
         write_json(&mut stream, 200, json!({ "ok": true, "name": "pi-rune-remote", "version": env!("CARGO_PKG_VERSION") }));
         return;
     }
+    if req.path == "/favicon.ico" {
+        write_response(&mut stream, 204, "image/x-icon", b"", &[]);
+        return;
+    }
     if (req.path == "/" || req.path == "/index.html") && req.method == "GET" {
         write_response(&mut stream, 200, "text/html; charset=utf-8", HTML_PAGE.as_bytes(), &[]);
         return;

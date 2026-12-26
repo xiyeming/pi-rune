@@ -1762,3 +1762,8 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **CLI `--serve` 没有 GUI `pi::poll`**：`sync_desktop_hint` 只在桌面 GUI 内跑，独立 `--serve` 下 `activeDesktop` 为 `null` 属于正常情况（自动回退到最近 `.jsonl`）。测试时若要把真实 `.jsonl` 拷进临时目录，注意 Pi **懒落盘**：只 `new_session` 或 `set_session_name` 都未必立即写文件，复制一份已有真实 `.jsonl` 最稳妥。
 - **文件补全列表的性能与安全**：浏览器 `encodeURIComponent` 传 `cwd`/`q`，后端手写 `url_decode` 处理 `%XX` UTF-8 字节（含中文目录）；用 `ignore::WalkBuilder` 遵守 `.gitignore` 并 `filter_entry` 在遍历阶段就剪掉 `.git`/`node_modules`/`target`/`dist` 等目录，上限 25000 文件、8 秒缓存按目录隔离，避免每次敲 `@` 都扫盘。路径拼接插入用纯 DOM `textContent` 构建，拒绝任何 `innerHTML` 拼接模型/文件名内容。
 - **图片显示与发送格式**：Pi 图片块和 `ImageContent` 都是 `{ "type": "image", "data": "<base64>", "mimeType": "image/..." }`（`type: "image"` 字段漏掉会被 serde 拒绝！）。上传时前端 canvas 压缩至 ≤1568px JPEG（GIF 保留原 dataURL），避免手机原图几 MB 撑爆请求；`renderMessages` 用长度+时间戳签名跳过无变化刷新，防止节流拉取 `get_messages` 时每 600ms 重建 DOM 导致图片闪烁和 `<details>` 收起。
+
+### 227. 网页端视觉对齐客户端与嵌套工具卡懒渲染细节
+- **助手回复不要包大灰框**：客户端助手回复是直接排在底色上的正文（用户气泡才右对齐卡片），工具调用从文本流里拆成独立可折叠行。重构渲染时保留了 open 状态集合（按 `data-tid` 记录用户展开的卡）以防 600ms 节流重绘把用户刚展开的工具输出收起——重开后调用挂在 `El._fillResult` 上的闭包回填输出（或交给 toggle 事件触发，避免既手动调又触发 toggle 造成重复填充，`resultFilled` 布尔位保证幂等）。
+- **DOM 语法高亮防 XSS**：代码高亮只用 `RegExp` 命名分组匹配后用 `createElement('span')` + `textContent` 建 DOM，绝不把含代码原文的高亮 HTML 字符串赋给 `innerHTML`（代码里含 `<script>` 也不会执行）。链接仅允许 `https?://` 正则命中并设 `rel="noopener noreferrer"`。
+- **替换多函数块后检查遗留引用参数**：上一轮重构删除了 `consumed` 变量但调用处 `toolCard(..., consumed)` 忘了改，JS `node --check`（只做语法检查）**抓不到运行期 `ReferenceError`**，页面一半消息后中断渲染——必须靠 Playwright 断言完整尾条文本 + `pageerror` 监听为 0 才能兜住这类错误。浏览器默认请求 `/favicon.ico` 会刷 404 console 噪声，后端直接返回 `204` 空响应即可消除。
