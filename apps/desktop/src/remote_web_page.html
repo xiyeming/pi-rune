@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#18181b">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>pi-rune 远程</title>
 <link rel="stylesheet" href="/app.css">
 </head>
@@ -12,7 +14,7 @@
   <form class="login-box" id="loginForm">
     <div style="font-weight:700;font-size:16px">连接 pi-rune 远程服务</div>
     <div style="font-size:12px;color:var(--muted);margin-top:6px">输入电脑「设置 → 安全 → 远程访问」里的访问令牌，或直接右键表头地球复制配对链接。</div>
-    <input id="tokenInput" type="password" placeholder="访问令牌 / 密码" autocomplete="current-password" required>
+    <input id="tokenInput" type="password" placeholder="访问令牌 / 密码" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
     <button class="primary" style="width:100%" type="submit">连接</button>
     <div id="loginErr" style="color:var(--danger);font-size:12px;margin-top:8px"></div>
   </form>
@@ -28,6 +30,13 @@
     <span style="flex:1"></span>
     <button class="btn-sm" id="sessBtn">会话</button>
   </header>
+  <div id="secbar">
+    <span id="secProto">检查连接…</span>
+    <span id="secBadge">🛡 防伪盾：…</span>
+    <span style="flex:1"></span>
+    <button class="btn-sm" id="secHelpBtn" type="button">手机防劫持</button>
+  </div>
+  <div id="secGuide" class="hidden"></div>
   <div id="sessbar"><span class="name" id="curSessName">正在加载…</span><button class="btn-sm" id="syncBtn">刷新</button></div>
   <div id="msgs"><div class="empty">正在加载会话与历史消息…</div></div>
   <div id="statusline"></div>

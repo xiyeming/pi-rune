@@ -141,3 +141,12 @@ pi-client --serve [--bind <addr>] [--port <port>] [--token <secret>] [--dir <def
 - **DNS rebinding & CSRF defense**: Host allowlist (loopback, local NIC IPs, tunnel hosts, saved custom domain, `*.trycloudflare.com`; extra hosts via Settings or `PI_RUNE_REMOTE_HOSTS`) + POST `Origin` check; `HttpOnly; SameSite=Strict` cookies with `Secure` added automatically on forwarded HTTPS.
 - **No tokens in URLs/logs**: `?token=` query auth removed; pairing tokens travel only in the `#token=` fragment.
 - **Command allowlist**: remote `/command` refuses `Bash` direct shell execution, `ExportHtml` arbitrary-path writes, `NewSession`/`SwitchSession` etc.; model command execution goes through `Prompt` and `guard` permission prompts.
+
+### 10.1 Phone-Side Anti-Hijacking Hardening
+
+- **Anti-phish visual badge**: a persistent machine-local secret (`remote_server_secret`, `0600` on Unix, never transmitted) derives a stable emoji + hex badge shown both on the desktop Settings remote card and the phone's `#secbar`. A phishing server cannot compute the same badge.
+- **Zero-window fragment wipe**: `#token=` is stripped via `history.replaceState` synchronously *before* `/api/login` starts; `window.opener` cleared; token input uses `autocomplete="off"`.
+- **Tapjacking-resistant approvals**: allow/approve buttons require a 700ms press-and-hold (deny/cancel stay single-tap, fail-safe); Android long-press context menu & selection suppressed; permission buttons verify `event.isTrusted` (scripted `.click()` rejected); hidden or framed pages cannot submit approvals.
+- **CSPRNG tokens**: tokens come from OS CSPRNG via `getrandom` (128-bit entropy), replacing clock/PID hash tokens.
+- **Live security strip on phone**: shows `🔒 HTTPS` vs `⚠ HTTP` status, the badge, and a one-tap on-phone checklist covering Android overlay/accessibility permissions and iOS configuration profiles / rogue root CAs.
+

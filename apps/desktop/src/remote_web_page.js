@@ -1,5 +1,107 @@
 (() => {
   const $ = (id) => document.getElementById(id);
+
+  if (window.opener) { try { window.opener = null; } catch {} }
+
+  function isEmbeddedOrHidden() {
+    try { if (window.top !== window.self) return true; } catch { return true; }
+    return !!document.hidden;
+  }
+
+  function isDenyOption(label) {
+    return /拒绝|Block|取消|Cancel|否\b|不允许/i.test(String(label || ''));
+  }
+
+  // Hold-to-confirm (700ms) for allow/approve actions on mobile: defeats 1-tap overlay tapjacking,
+  // accidental pocket taps and untrusted script-simulated clicks (event.isTrusted is checked).
+  // Deny/cancel actions never use this (single tap, fail-safe direction).
+  function bindHoldConfirm(btn, onConfirm, durationMs) {
+    const holdMs = durationMs || 700;
+    const orig = btn.textContent || '';
+    btn.classList.add('hold-btn');
+    btn.setAttribute('data-hold-label', orig);
+    const fill = document.createElement('i');
+    fill.className = 'hold-fill';
+    const lab = document.createElement('span');
+    lab.className = 'hold-label';
+    lab.textContent = orig;
+    btn.textContent = '';
+    btn.append(fill, lab);
+    btn.addEventListener('contextmenu', e => e.preventDefault());
+
+    let raf = 0, t0 = 0, pid = null, suppressClickUntil = 0, restoreTimer = 0, twoStepUntil = 0;
+
+    const resetVisual = () => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      fill.style.width = '0%';
+      lab.textContent = orig;
+    };
+    const flash = (msg, ms) => {
+      clearTimeout(restoreTimer);
+      fill.style.width = '0%';
+      lab.textContent = msg;
+      restoreTimer = setTimeout(() => { lab.textContent = orig; }, ms || 1100);
+    };
+    const finish = () => {
+      resetVisual();
+      suppressClickUntil = performance.now() + 900;
+      if (isEmbeddedOrHidden()) { flash('隐藏或嵌入页面禁止批准', 1600); return; }
+      lab.textContent = '已确认';
+      onConfirm();
+    };
+    const cancelHold = (hint) => {
+      if (!raf) return;
+      cancelAnimationFrame(raf);
+      raf = 0;
+      fill.style.width = '0%';
+      lab.textContent = orig;
+      if (hint) flash('请长按 0.7 秒确认允许', 1000);
+    };
+    const step = () => {
+      const el = performance.now() - t0;
+      const pct = Math.min(100, (el / holdMs) * 100);
+      fill.style.width = pct + '%';
+      lab.textContent = orig + ' (' + (el / 1000).toFixed(1) + 's)';
+      if (el >= holdMs) { raf = 0; finish(); return; }
+      raf = requestAnimationFrame(step);
+    };
+
+    btn.addEventListener('pointerdown', e => {
+      if (btn.disabled) return;
+      e.preventDefault();
+      if (!e.isTrusted) { flash('已拦截非真实点击', 1200); return; }
+      if (raf || pid !== null) return;
+      pid = e.pointerId;
+      try { btn.setPointerCapture(e.pointerId); } catch {}
+      t0 = performance.now();
+      raf = requestAnimationFrame(step);
+    });
+    const endPointer = (e, cancelled) => {
+      if (pid !== e.pointerId) return;
+      pid = null;
+      try { btn.releasePointerCapture(e.pointerId); } catch {}
+      cancelHold(!cancelled);
+    };
+    btn.addEventListener('pointerup', e => endPointer(e, false));
+    btn.addEventListener('pointercancel', e => endPointer(e, true));
+    btn.addEventListener('lostpointercapture', e => { if (pid === e.pointerId) { pid = null; cancelHold(false); } });
+
+    // Keyboard accessibility (Enter/Space twice within 2s); synthetic click (isTrusted=false) is always rejected.
+    btn.addEventListener('click', e => {
+      e.preventDefault();
+      if (performance.now() < suppressClickUntil || btn.disabled) return;
+      if (!e.isTrusted) { flash('已拦截非真实点击', 1200); return; }
+      if (isEmbeddedOrHidden()) { flash('隐藏或嵌入页面禁止批准', 1600); return; }
+      const now = performance.now();
+      if (now < twoStepUntil) { twoStepUntil = 0; finish(); }
+      else { twoStepUntil = now + 2000; flash('再按一次键盘确认（防误触）', 1900); }
+    });
+  }
+
+  // Expose only stateless UI guard helpers (no token/secret/API access) for browser verification.
+  window.PiRuneSecurity = { bindHoldConfirm, isDenyOption, isEmbeddedOrHidden };
+
   const input = $('input');
   const BUILTIN_CMDS = [
     { name: 'compact', description: '压缩当前上下文' },
@@ -57,6 +159,7 @@
       $('newCwd').value = ov.defaultCwd || '';
       $('connPill').textContent = '已连接';
       $('connPill').className = 'pill on';
+      updateSecurityBar(ov.badge);
       renderSessionList();
 
       // Priority 1: last open web session if still alive in this server.
@@ -696,6 +799,10 @@
     }
     if (req.message) { const m = document.createElement('div'); m.className = 'pmsg'; m.textContent = req.message; box.appendChild(m); }
 
+    const hint = document.createElement('div');
+    hint.style.cssText = 'font-size:11px;color:#a1a1aa;margin:4px 0';
+    hint.textContent = '🛡 防劫持：允许类需长按 0.7 秒确认；拒绝/取消单击立即生效';
+    box.appendChild(hint);
     const btns = document.createElement('div'); btns.className = 'pbtns';
     const sendReply = (payload) => {
       const all = btns.querySelectorAll('button'); all.forEach(b => b.disabled = true);
@@ -714,14 +821,18 @@
       (req.options || []).forEach((opt, idx) => {
         const b = document.createElement('button');
         b.className = idx === 0 ? 'primary' : '';
-        if (/拒绝|Block/i.test(opt)) b.style.borderColor = '#7f1d1d';
+        const isDeny = isDenyOption(opt);
+        if (isDeny) b.style.borderColor = '#7f1d1d';
         b.textContent = opt;
-        b.onclick = () => sendReply({ value: opt });
+        if (isDeny) b.onclick = (ev) => { if (ev.isTrusted) sendReply({ value: opt }); };
+        else bindHoldConfirm(b, () => sendReply({ value: opt }));
         btns.appendChild(b);
       });
     } else if (req.method === 'confirm') {
-      const yes = document.createElement('button'); yes.className = 'primary'; yes.textContent = '允许'; yes.onclick = () => sendReply({ confirmed: true });
-      const no = document.createElement('button'); no.textContent = '拒绝'; no.onclick = () => sendReply({ confirmed: false });
+      const yes = document.createElement('button'); yes.className = 'primary'; yes.textContent = '允许';
+      bindHoldConfirm(yes, () => sendReply({ confirmed: true }));
+      const no = document.createElement('button'); no.textContent = '拒绝';
+      no.onclick = (ev) => { if (ev.isTrusted) sendReply({ confirmed: false }); };
       btns.append(yes, no);
     } else {
       const inp = document.createElement('input');
@@ -730,13 +841,13 @@
       inp.value = req.prefill || '';
       box.appendChild(inp);
       const ok = document.createElement('button'); ok.className = 'primary'; ok.textContent = '提交';
-      ok.onclick = () => sendReply({ value: inp.value });
+      ok.onclick = (ev) => { if (ev.isTrusted && !isEmbeddedOrHidden()) sendReply({ value: inp.value }); };
       btns.appendChild(ok);
     }
     const hasDeny = req.method === 'select' && (req.options || []).some(o => /拒绝|Block/i.test(o));
     if (!hasDeny) {
       const cancel = document.createElement('button'); cancel.textContent = '取消';
-      cancel.onclick = () => sendReply({ cancelled: true });
+      cancel.onclick = (ev) => { if (ev.isTrusted) sendReply({ cancelled: true }); };
       btns.appendChild(cancel);
     }
     box.appendChild(btns);
@@ -971,13 +1082,40 @@
   $('stopBtn').onclick = () => { sendCommand({ type: 'abort' }, 'abort').catch(() => {}); };
   $('syncBtn').onclick = () => { requestMessages(true); refreshOverview(); };
 
+  function updateSecurityBar(badge) {
+    const isHttps = location.protocol === 'https:';
+    const sp = $('secProto');
+    sp.textContent = isHttps ? '🔒 HTTPS 加密' : '⚠ HTTP 明文（仅限可信Wi-Fi）';
+    sp.className = isHttps ? 'sec-ok' : 'sec-warn';
+    if (badge) $('secBadge').textContent = '🛡 防伪盾 ' + badge;
+  }
+  $('secProto').addEventListener('click', () => {
+    $('secGuide').classList.toggle('hidden');
+  });
+  $('secHelpBtn').addEventListener('click', () => {
+    const g = $('secGuide');
+    if (g.childElementCount === 0) {
+      g.innerHTML = '<b>📱 手机端防劫持核对清单</b><br>'
+        + '1. <b>核对防伪盾</b>：本行「🛡 防伪盾」后的图案+4位字符，必须与电脑「设置 → 安全 → 远程访问」卡片里显示的完全一致。不一致说明连到了假冒服务器，立即关掉页面。<br>'
+        + '2. <b>不可信 Wi-Fi 不用 HTTP</b>：CSP 能防外部脚本注入，但防不了 Wi-Fi 中间人篡改 HTTP 明文网页本身。外出或公共 Wi-Fi 只点电脑右键地球菜单里的<b>公网隧道 HTTPS 链接</b>（或用 Tailscale 私网）。<br>'
+        + '3. <b>查安卓悬浮窗与无障碍</b>：安卓「设置 → 应用 → 特殊应用权限 → 显示在其他应用上层」和「无障碍」里，关掉所有不信任 App 的权限——木马常靠这两样盖假「允许」按钮或模拟点击。<br>'
+        + '4. <b>查 iOS 描述文件与根证书</b>：iPhone 打开「设置 → 通用 → VPN与设备管理」，删掉来路不明的配置描述文件（恶意根证书能让攻击者解密 HTTPS 流量）。<br>'
+        + '5. <b>不装来路不明的远程 APK</b>：直接用手机自带浏览器打开配对链接，「添加到主屏幕」即可。Chrome/Safari 保持最新。<br>'
+        + '6. <b>令牌即权限</b>：配对链接不要发到微信群/QQ群留存，不要扫陌生人给的二维码；怀疑泄露立即回电脑点「重新生成令牌」，所有已登录设备 Cookie 立即失效。';
+    }
+    g.classList.toggle('hidden');
+  });
+
   // Pairing fragment (#token=...) never leaves the browser over HTTP.
   const hashMatch = location.hash.match(/token=([^&]+)/);
   if (hashMatch) {
     const fragToken = decodeURIComponent(hashMatch[1]);
+    // Wipe URL fragment synchronously BEFORE any async network request (zero exposure window in screenshots/history).
+    try { history.replaceState(null, '', location.pathname); } catch {}
+    updateSecurityBar(null);
     api('/api/login', { method: 'POST', body: JSON.stringify({ token: fragToken }) })
       .then(() => {
-        history.replaceState(null, '', location.pathname);
+        try { history.replaceState(null, '', location.pathname); } catch {}
         $('login').classList.add('hidden');
         boot();
       })

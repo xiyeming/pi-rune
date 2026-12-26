@@ -1785,3 +1785,8 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **Host 白名单别把合法自建隧道误杀**：Host 校验允许 loopback、`local_ips`（服务器启动时枚举缓存一次，避免每请求 spawn `ip` 子进程）、`*.trycloudflare.com`、`cf_tunnel::status().public_base`、`prefs.remote_cf_domain` 和环境变量 `PI_RUNE_REMOTE_HOSTS`。用户若自己在终端跑命名隧道而不点内置启动按钮，需要设置页「保存白名单」按钮只把域名写进 `prefs.remote_cf_domain`（不启动内置隧道）才能过 Host 白名单。
 - **Origin 校验模型**：浏览器的跨站 fetch/form POST 必带 `Origin`（且 `null` 来源如沙箱 iframe 必须拒绝）；非浏览器客户端（curl/Termux 脚本）不带 `Origin` 放行（它们本就没有浏览器同源策略，仍需有效令牌/Bearer）。同源判定优先比较 `Origin` authority 与 `Host` 头完全相等，再退到 `host_is_allowed` 兼容反代改端口。
 - **限速状态测试隔离**：`login_guard` 放在每次 `start_server` 新建的 `Shared` 实例里而不是全局静态，避免前一个测试触发的 60s IP 锁定污染后一个测试（锁定期内连正确密码也拦是预期行为，测试要验证别的分支需重启干净 server 实例）。
+
+### 231. 手机端防劫持：CSP 挡不住 HTTP 同源篡改，点击劫持要按「失误偏向拒绝」设计
+- **CSP `script-src 'self'` 防不了 HTTP 中间人改 `/app.js`**：CSP 只限制脚本来源不能是别的域，公共 Wi-Fi 下攻击者若劫持明文 HTTP 响应把 `/app.js` 替换成恶意脚本，该脚本属于同源 `'self'`，CSP 会放行！所以文档和手机页必须明确提醒「HTTP 仅限可信局域网，外出用 HTTPS 隧道或 Tailscale」，不能给用户「有 CSP 就绝对安全」的错觉。同理，纯网页代码无法 100% 挡住拥有系统级无障碍权限的木马模拟真实触摸事件，必须同时给出系统权限清理指引。
+- **防伪盾秘密绝不能放进 `/api/health` 或未登录 HTML**：防伪徽章来自持久化本机密钥（`remote_server_secret` 以 `OpenOptions::mode(0o600)` 直接创建，避免先默认权限写入再 chmod 的窗口期）的 FNV 指纹；只在已鉴权的 `/api/overview` 返回，且 API 响应里绝不返回密钥本身。读取用 `OnceLock` 缓存，避免桌面 UI 每帧重绘时反复读磁盘。
+- **长按确认按钮在移动端会被原生 `contextmenu` 抢走**：手指按住 500ms 左右安卓 Chrome 会弹文本选择/右键菜单，打断 `pointerup`/`pointercancel` 序列导致长按失败。必须在按钮上 `contextmenu` 事件 `preventDefault()`，CSS 加 `user-select:none; -webkit-touch-callout:none; touch-action:manipulation`，并在长按完成后设置 `suppressClickUntil` 忽略浏览器随后补发的 `click` 事件防二次触发。判定以 `pointerdown` 时间戳为准而非 `click` 延迟，实测鼠标按住 800ms 松开后 `confirm` 只触发一次。

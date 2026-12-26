@@ -63,20 +63,91 @@ impl GuiStatus {
     }
 }
 
+fn load_or_create_secret_at(path: &std::path::Path) -> String {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let t = existing.trim();
+        if t.len() >= 32 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            return t.to_ascii_lowercase();
+        }
+    }
+    let mut bytes = [0u8; 32];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        // Fallback: two CSPRNG-style random tokens hashed into bytes
+        let seed = format!("{}{}", random_token(), random_token());
+        return format!("{:0>64}", seed.repeat(2).chars().take(64).collect::<String>());
+    }
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // Create with 0600 on Unix from the start (avoid a window with world-readable permissions).
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path) {
+            let _ = f.write_all(hex.as_bytes());
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(path, hex.as_bytes());
+    }
+    hex
+}
+
+fn cached_server_secret() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| load_or_create_secret_at(&crate::projects::config_dir().join("remote_server_secret"))).as_str()
+}
+
+pub fn compute_badge(secret: &str) -> String {
+    const EMOJIS: [&str; 40] = [
+        "🦊", "🐼", "🦉", "🐳", "🦋", "🐢", "🦁", "🐸", "🦄", "🐙",
+        "🐝", "🦀", "🐠", "🐬", "🦜", "🦚", "🌊", "🔥", "🌈", "⭐",
+        "🍀", "🍎", "🍋", "🍇", "🍓", "🥝", "🍒", "🥑", "🍄", "🌵",
+        "🎯", "🎨", "🎲", "🎸", "🎺", "🚀", "✈️", "⛵", "🚲", "🛸",
+    ];
+    let mut out = String::new();
+    for salt in [11u64, 37, 91] {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in secret.as_bytes().iter().copied().chain(salt.to_le_bytes()) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        out.push_str(EMOJIS[(h % EMOJIS.len() as u64) as usize]);
+    }
+    let mut h2: u64 = 0xcbf29ce484222325;
+    for b in secret.as_bytes().iter().rev() {
+        h2 ^= *b as u64;
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    out.push_str(&format!(" · {:04X}", (h2 & 0xFFFF) as u16));
+    out
+}
+
+/// Human-verifiable anti-phishing badge derived from a machine-local secret that NEVER leaves this computer.
+pub fn anti_phish_badge() -> String {
+    compute_badge(cached_server_secret())
+}
+
 pub fn random_token() -> String {
+    // CSPRNG-backed 128-bit token via OS RNG (getrandom). Never derive tokens from clock/pid hashes.
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    // Fallback only if the OS RNG fails unexpectedly (still randomized SipHash keys + time + seq).
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let mut out = String::new();
     for i in 0..2u64 {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        nanos.hash(&mut h);
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).hash(&mut h);
         std::process::id().hash(&mut h);
         SEQ.fetch_add(1, Ordering::Relaxed).hash(&mut h);
         i.hash(&mut h);
-        (std::time::Instant::now().elapsed().subsec_nanos() as u64).hash(&mut h);
         out.push_str(&format!("{:016x}", h.finish()));
     }
     out
@@ -1185,6 +1256,7 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
                 "sessions": sessions,
                 "recentFiles": recent_session_files(60),
                 "activeDesktop": desktop,
+                "badge": anti_phish_badge(),
             }),
         );
         return;
@@ -1908,6 +1980,36 @@ mod tests {
     }
 
     #[test]
+    fn csprng_tokens_and_anti_phish_badge_secret_are_sound() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..128 {
+            let tok = random_token();
+            assert_eq!(tok.len(), 32);
+            assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(seen.insert(tok), "tokens must be unique");
+        }
+        let dir = std::env::temp_dir().join(format!("pirune-badge-test-{}", random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("remote_server_secret");
+        let s1 = load_or_create_secret_at(&p);
+        assert_eq!(s1.len(), 64);
+        // Reload from disk returns exact same secret (persistent across restarts).
+        let s2 = load_or_create_secret_at(&p);
+        assert_eq!(s1, s2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret file must be private 0600");
+        }
+        let b1 = compute_badge(&s1);
+        assert!(b1.contains(" · ") && b1.chars().count() >= 6);
+        assert_ne!(b1, compute_badge("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), "different secret -> different badge");
+        assert!(!b1.contains(&s1[..8]), "badge never exposes raw secret");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn security_host_origin_command_allowlist_rules() {
         let local = vec!["192.168.101.55".to_owned()];
         let extra = vec!["pi.example.com".to_owned()];
@@ -1966,6 +2068,14 @@ mod tests {
         assert!(html.contains("X-Frame-Options: DENY"), "anti-clickjacking header: {html}");
         let (s_js, _) = http_call(addr2, "GET", "/app.js", "", "");
         assert_eq!(s_js, 200);
+        let badge = anti_phish_badge();
+        assert!(!html.contains(&badge) && !html.contains("server_secret"), "unauth HTML never contains badge or secret");
+        let (s_hl, hl_body) = http_call(addr2, "GET", "/api/health", "", "");
+        assert_eq!(s_hl, 200);
+        assert!(!hl_body.contains(&badge), "health endpoint never leaks badge");
+        let (s_ov, ov_body) = http_call(addr2, "GET", "/api/overview", "Cookie: pw_token=right-password-token\r\n", "");
+        assert_eq!(s_ov, 200);
+        assert!(ov_body.contains(&badge), "authenticated overview includes anti-phish badge");
         // Evil Host header rejected (overrides Host line in http_call extra block).
         let (s_host, _) = http_call(addr2, "GET", "/api/health", "Host: evil.com\r\n", "");
         assert_eq!(s_host, 403, "evil Host header rejected");

@@ -1732,6 +1732,7 @@ fn remote_web_rows(state: &State, p: &Pal) -> Vec<El> {
         setting(p, "remote-bind", "监听地址", "手机同一 Wi-Fi 局域网直连选「局域网 (0.0.0.0)」；走 Cloudflare 外网隧道用「仅本机」即可。改动会重启远程服务。", bind_chips),
         setting(p, "remote-port", "监听端口", "固定端口方便手机收藏；指定任意端口可用命令行 `pi-client --serve --port <端口>`。Cloudflare Public Hostname 端口要与此一致。", port_chips),
         setting(p, "remote-token", "访问令牌（密码）", "手机打开地址后输入该令牌登录（Cookie 会话保存）。非本机监听强制校验令牌。", token_actions),
+        setting(p, "remote-badge", "本机防伪盾标识（防钓鱼核对）", "由仅存于本机的密钥算出，密钥永不上网。手机页面顶栏下方显示的「🛡 防伪盾」必须与此完全一致；不一致说明连到了假冒服务器。", text(crate::remote_web::anti_phish_badge()).font(opencode_ui::style::UI_MED).color(p.text)),
         setting(p, "remote-url", "局域网配对链接", "这是含令牌的局域网链接，同一 Wi-Fi 手机直接打开。外网链接见下方「外网配对链接」。", lan_actions),
         setting(p, "cf-status", "外网公网连接（Cloudflare Tunnel）", &cf_status_desc(), cf_status_actions(p)),
         external_link_row(state, p),
@@ -1940,6 +1941,8 @@ fn remote_docs_panel(p: &Pal) -> El {
         .child(doc_cmd("tunnel: <你的隧道UUID>\ncredentials-file: ~/.cloudflared/<你的隧道UUID>.json\ningress:\n  - hostname: pi.example.com\n    service: http://127.0.0.1:4179\n  - service: http_status:404", "doc-copy-cf-yml", p))
         .child(doc_p("然后在终端运行 `cloudflared tunnel run pi-rune`（Linux 也可执行 `sudo cloudflared service install <你的Token>` 装成开机自启系统服务）。此时**不需要点 pi-rune 的「启动命名隧道」按钮**，只需把 `https://pi.example.com` 填进上方「自有域名」框并点「保存白名单」（防 DNS 重绑定需要域名在白名单里），手机即可用 `https://pi.example.com/#token=<访问令牌>` 访问。", p))
 
+        .child(doc_h("手机端防劫持指南（防伪盾、防点击劫持、系统权限检查）", p))
+        .child(doc_p("手机端被劫持通常有 4 类途径，对应防护与自查方法：\n1. 假链接/假二维码钓鱼骗令牌：用手机伪造一个和 pi-rune 一模一样的页面骗你输入访问令牌。核对法：看本页上方「本机防伪盾标识」（由仅存于本机且永不上网的密钥算出），与手机页面顶部「🛡 防伪盾」显示的图案+4位字符是否完全一致；不一致立即退出，对方就是假服务器。\n2. 公共 Wi-Fi 中间人篡改网页：CSP 能防外部域名脚本注入，但 HTTP 明文连接下黑客若劫持路由器可直接改写 /app.js 本身。外出或不可信 Wi-Fi 一律使用「公网隧道」HTTPS 链接（或 Tailscale 私网），并在手机顶部确认显示绿色「🔒 HTTPS 加密」而不是「⚠ HTTP 明文」。\n3. 恶意 APK 盖假按钮（点击劫持/悬浮窗）或无障碍自动点：安卓「设置 → 应用 → 特殊应用权限 → 显示在其他应用上层」和「设置 → 无障碍」中，关闭一切不信任 App 的权限；软件内已提供三重缓解——允许类按钮需长按 0.7 秒（拒绝单击立即生效，失误永远偏向拒绝）、校验真实物理输入（拦截脚本模拟点击）、隐藏或嵌入页面禁止批准。iPhone 检查「设置 → 通用 → VPN与设备管理」没有来路不明的配置描述文件/根证书（恶意根证书可让攻击者解密 HTTPS）。\n4. 手机装来路不明的「远程客户端 APK」或浏览器过旧：不要装任何第三方打包的 APK，直接用手机自带 Chrome/Safari 打开配对链接「添加到主屏幕」即可，系统与浏览器保持自动更新。", p))
         .child(doc_h("内置安全加固（防链接劫持与本地被控）", p))
         .child(doc_p("软件已默认开启以下防护层：\n1. 令牌与暴力破解防护：自动生成 128 位随机令牌，非 127.0.0.1 监听禁止空令牌；同一来源 IP 登录失败 6 次锁定 60 秒（返回 429），防弱密码被暴力猜解。\n2. 防点击劫持与 XSS：页面启用严格内容安全策略 CSP（script-src 'self'，只执行本站外置脚本，禁止内联脚本执行）、X-Frame-Options: DENY 与 frame-ancestors 'none'（黑客网页无法把你的权限审批页嵌进透明 iframe 骗你点击）、Referrer-Policy: no-referrer。\n3. 防 DNS 重绑定与跨站伪造（CSRF）：校验 HTTP Host 头白名单（仅允许本机/本机网卡 IP、隧道域名、自有域名）与 POST Origin 一致性；Cookie 带 HttpOnly + SameSite=Strict，经 HTTPS 隧道访问时自动附加 Secure（Cookie 只走加密连接）。\n4. 令牌不进 URL 日志：禁用 ?token= 查询参数鉴权，防止令牌被 Cloudflare/反代访问日志记录；配对令牌放在 #token= 片段里，不经过 HTTP 发送。\n5. 远程命令白名单：远程 HTTP 接口禁止直接下发 Bash 直执行 shell、ExportHtml 任意路径写文件、NewSession/SwitchSession 等协议命令；模型跑命令必须通过 Prompt 对话并受本机 guard 权限审批拦截。", p))
         .child(doc_h("安全须知（外网使用必读）", p))

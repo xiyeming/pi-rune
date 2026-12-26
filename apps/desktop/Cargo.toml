@@ -15,6 +15,7 @@ name = "pi-client"
 path = "src/main.rs"
 
 [dependencies]
+getrandom = "0.2"
 rune = { workspace = true }
 rune-kit = { workspace = true, features = ["code-editor", "syntax", "extra-widgets"] }
 rune-theme-opencode = { workspace = true }

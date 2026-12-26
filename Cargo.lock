@@ -1298,6 +1298,7 @@ version = "0.0.19"
 dependencies = [
  "base64 0.22.1",
  "fontique",
+ "getrandom 0.2.17",
  "ignore",
  "net-trust",
  "opencode-code-view",

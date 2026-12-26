@@ -127,3 +127,14 @@
   #lightbox { background:rgba(0,0,0,.93); cursor:zoom-out; }
   #lightbox img { max-width:96vw; max-height:92vh; object-fit:contain; border-radius:10px; }
   .hidden { display:none !important; }
+
+#secbar{display:flex;align-items:center;gap:10px;padding:5px 12px;font-size:11px;color:var(--muted);border-bottom:1px solid var(--border);background:#141418;flex-wrap:wrap}
+#secbar .btn-sm{font-size:11px;padding:3px 8px;min-height:0}
+#secProto.sec-ok{color:#4ade80}
+#secProto.sec-warn{color:#fbbf24;cursor:pointer;font-weight:600}
+#secBadge{color:#d4d4d8;font-weight:600;letter-spacing:.3px}
+#secGuide{margin:0;padding:10px 14px;background:#171c28;border-bottom:1px solid #2e3a52;font-size:12px;line-height:1.65;color:#d4d4d8;max-height:38vh;overflow:auto}
+#secGuide b{color:#fff}
+.hold-btn{position:relative;overflow:hidden;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:manipulation}
+.hold-btn .hold-fill{position:absolute;left:0;top:0;bottom:0;width:0;background:rgba(74,222,128,.28);pointer-events:none;z-index:0}
+.hold-btn .hold-label{position:relative;z-index:1;pointer-events:none}
