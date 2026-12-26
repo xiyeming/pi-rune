@@ -1937,6 +1937,8 @@ fn remote_docs_panel(p: &Pal) -> El {
         .child(doc_h("安全须知（外网使用必读）", p))
         .child(doc_p("· 任何拿到完整配对链接的人都能驱动你的 Pi（执行 shell 命令、读写项目文件）！链接只发给你自己的手机，不要发公开群、论坛或公网文档。\n· 怀疑泄露时：回 pi-rune 本页点「重新生成」令牌——旧链接（含已登录 Cookie）会立即失效，所有已登录浏览器需要重新验证新令牌。\n· 若把 Token 填进了命名隧道 Token 框并启动，它会以明文保存在本机 `~/.config/pi-rune/settings.json`，不要把这个文件分享给别人。\n· 不需要外网访问时随时点「停止外网隧道」或直接关掉「启用远程 Web 服务」，外网入口立即断开。", p))
 
+        .child(doc_h("跨平台支持说明（Windows / macOS / Linux）", p))
+        .child(doc_p("以下功能在 Windows 10/11、macOS、Linux 桌面三平台代码路径一致、均支持：远程 Web 服务（纯 std 网络库）、Cloudflare 临时/命名隧道（macOS 自动下载 .tgz 并用系统 tar 解压，Windows 下载 .exe 并重命名为 cloudflared.exe）、M2 上下文自查与 Handoff、M3 原生 ui 控件与卡片回传、M4 Diff 行批注、M5 协作 Markdown 文档、M6 SSH 会话与交互式 SSH 终端（Windows 10/11 系统自带 OpenSSH 客户端）。\n唯一与操作系统绑定的依赖是 M1 的 tmux 持久终端：Linux/macOS 装有 tmux 即可用；Windows 原生没有 tmux，未安装 tmux 时终端自动回退为普通本地 PTY 标签页（右键不显示 tmux 专属菜单，AI 的 term_* 工具也会返回明确提示而不是报错码）。在 WSL 环境中自带 tmux 时可正常使用。SSH 远端目标主机要求为 Linux 或 macOS（远端脚本使用 POSIX 命令，本机 Windows 客户端可作为发起方正常连接）。", p))
         .child(doc_h("常见问题排查（FAQ）", p))
         .child(doc_p("Q1：手机打开提示 502 Bad Gateway？\n① pi-rune「启用远程 Web 服务」没开，或服务被关了；② Cloudflare Public Hostname 里的 URL 端口不是当前监听端口（例如你改成了 8080，Cloudflare 里还写 4179）；③ 隧道刚启动 5 秒内边缘还没就绪，稍等刷新。", p))
         .child(doc_p("Q2：一直显示临时域名正在分配中 / 隧道退出？\n看上方状态栏错误和日志尾部提示。可能是网络无法直连 Cloudflare 边缘，本模块默认已强制 `--protocol http2`（TCP 443）通常能绕过；若公司网络拦截，可换 Tailscale 组网方案。", p))

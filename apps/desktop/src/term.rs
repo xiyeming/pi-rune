@@ -925,10 +925,12 @@ fn open_tab_menu(state: &mut crate::state::State, index: usize, at: [f32; 2], tx
         menu = menu.item(Item::new("kill-current", "Terminate persistent session (kill shell)").danger(true));
         menu = menu.separator();
     }
-    menu = menu.item(Item::new("attach-sessions", "Attach persistent terminal…"));
-    if !is_persistent {
-        menu = menu.item(Item::new("new-persistent", "New persistent terminal (tmux)"));
-        menu = menu.separator();
+    if crate::tmux::available() {
+        menu = menu.item(Item::new("attach-sessions", "Attach persistent terminal…"));
+        if !is_persistent {
+            menu = menu.item(Item::new("new-persistent", "New persistent terminal (tmux)"));
+            menu = menu.separator();
+        }
     }
     menu = menu.item(Item::new("close-current", crate::i18n::t("Close current")));
     menu = menu.item(Item::new("close-others", crate::i18n::t("Close others")).enabled(len > 1));

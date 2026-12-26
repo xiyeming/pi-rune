@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use opencode_ui::dialog::DialogSize;
 use opencode_ui::palette::{Pal, kit};
@@ -463,30 +464,96 @@ pub fn parse_remote_session_lines(raw: &str) -> Vec<RemoteSessionInfo> {
 /// files, emitting header JSON and the first user message line separated by tabs.
 pub const REMOTE_SESSION_LIST_CMD: &str = r#"d="$HOME/.pi/agent/sessions"; [ -d "$d" ] || exit 0; find "$d" -type f -name '*.jsonl' 2>/dev/null | sort -r | head -n 80 | while IFS= read -r f; do h=$(head -n 1 "$f" | tr '\n' ' '); u=$(grep -m 1 '"role":"user"' "$f" 2>/dev/null | cut -c 1-800 | tr '\n' ' '); printf '%s\t%s\t%s\n' "$f" "$h" "$u"; done"#;
 
+/// Cross-platform child runner with hard timeout (no external GNU `timeout` binary needed on
+/// macOS/Windows). Reads stdout/stderr on helper threads so pipes never fill, polls `try_wait`.
+pub fn run_with_timeout(mut cmd: Command, timeout: std::time::Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let out_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let err_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let out_done = Arc::new(AtomicBool::new(false));
+    let err_done = Arc::new(AtomicBool::new(false));
+
+    if let Some(mut out) = child.stdout.take() {
+        let b = Arc::clone(&out_buf);
+        let d = Arc::clone(&out_done);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut tmp = [0u8; 8192];
+            while let Ok(n) = out.read(&mut tmp) {
+                if n == 0 { break; }
+                if let Ok(mut g) = b.lock() { g.extend_from_slice(&tmp[..n]); }
+            }
+            d.store(true, Ordering::Relaxed);
+        });
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let b = Arc::clone(&err_buf);
+        let d = Arc::clone(&err_done);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut tmp = [0u8; 8192];
+            while let Ok(n) = err.read(&mut tmp) {
+                if n == 0 { break; }
+                if let Ok(mut g) = b.lock() { g.extend_from_slice(&tmp[..n]); }
+            }
+            d.store(true, Ordering::Relaxed);
+        });
+    }
+
+    let start = std::time::Instant::now();
+    let mut timed_out = false;
+    let status_ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("ssh 等待失败: {e}")),
+        }
+    };
+    // Bounded grace for reader threads to flush remaining pipe bytes (never block on grandchildren holding pipes).
+    let grace_deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while start.elapsed() < timeout || !timed_out {
+        if (out_done.load(Ordering::Relaxed) && err_done.load(Ordering::Relaxed)) || std::time::Instant::now() >= grace_deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let stdout = out_buf.lock().map(|v| v.clone()).unwrap_or_default();
+    let stderr = err_buf.lock().map(|v| v.clone()).unwrap_or_default();
+    if timed_out {
+        return Err("SSH 读取超时（已终止连接）".into());
+    }
+    Ok((status_ok, stdout, stderr))
+}
+
 pub fn fetch_remote_sessions(remote: &SshRemote) -> Result<Vec<RemoteSessionInfo>, String> {
-    let output = Command::new("timeout")
-        .args([
-            "20",
-            "ssh",
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=6",
-            &remote.host,
-            REMOTE_SESSION_LIST_CMD,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("无法启动 ssh: {e}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=6",
+        &remote.host,
+        REMOTE_SESSION_LIST_CMD,
+    ]);
+    let (ok, stdout, stderr) = run_with_timeout(cmd, std::time::Duration::from_secs(20))
+        .map_err(|e| format!("无法执行 ssh: {e}"))?;
+    if !ok {
+        let err = String::from_utf8_lossy(&stderr);
         let msg = err.lines().last().unwrap_or("SSH 连接失败").trim().to_owned();
         return Err(format!("读取远端会话失败：{msg}"));
     }
-    Ok(parse_remote_session_lines(&String::from_utf8_lossy(&output.stdout)))
+    Ok(parse_remote_session_lines(&String::from_utf8_lossy(&stdout)))
 }
 
 pub fn open_sessions_modal(state: &mut State, project: &Path) {
@@ -699,6 +766,22 @@ fn sessions_modal(state: &State, p: &Pal, win: [f32; 2]) -> El {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_kills_hung_child_and_captures_output() {
+        let mut fast = Command::new("sh");
+        fast.args(["-c", "printf 'hello-out'; printf 'hello-err' >&2"]);
+        let (ok, out, err) = run_with_timeout(fast, std::time::Duration::from_secs(5)).unwrap();
+        assert!(ok && String::from_utf8_lossy(&out).contains("hello-out") && String::from_utf8_lossy(&err).contains("hello-err"));
+
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 30"]);
+        let start = std::time::Instant::now();
+        let res = run_with_timeout(slow, std::time::Duration::from_millis(250));
+        assert!(res.is_err(), "hung child timed out");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "timeout returned promptly");
+    }
+
     #[cfg(unix)]
     #[test]
     fn remote_list_shell_command_parses_fixture_sessions_via_sh() {

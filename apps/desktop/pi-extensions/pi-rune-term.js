@@ -25,7 +25,11 @@ function tmux(args, allowError = false) {
     });
   } catch (error) {
     if (allowError) return String(error?.stdout ?? "") || String(error?.stderr ?? "") || "";
-    throw new Error(`tmux failed: ${String(error?.stderr ?? error?.message ?? error).slice(0, 400)}`);
+    const raw = String(error?.stderr ?? error?.message ?? error).slice(0, 400);
+    if (error?.code === "ENOENT" || /ENOENT|not found/i.test(raw)) {
+      throw new Error("tmux is not installed on this host. Shared persistent terminals need tmux (Linux/macOS or WSL on Windows); use the standard bash tool or local terminal instead.");
+    }
+    throw new Error(`tmux failed: ${raw}`);
   }
 }
 
@@ -73,7 +77,7 @@ export default function (pi) {
     name: "term_list",
     label: "Terminals (shared)",
     description:
-      "List persistent shared terminal sessions (tmux sessions named pirune-*) shared between you and the user in pi-rune. Sessions with attached > 0 are visible in the user's terminal panel.",
+      "List persistent shared terminal sessions (tmux sessions named pirune-*) shared between you and the user in pi-rune. Sessions with attached > 0 are visible in the user's terminal panel. Requires tmux on the host running pi.",
     promptSnippet: "List shared tmux terminals (pirune-*) visible to both you and the user",
     parameters: { type: "object", properties: {} },
     async execute() {

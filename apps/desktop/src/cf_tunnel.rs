@@ -73,8 +73,41 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+pub fn managed_binary_name() -> String {
+    format!("cloudflared{}", std::env::consts::EXE_SUFFIX)
+}
+
 pub fn managed_binary_path() -> PathBuf {
-    crate::projects::config_dir().join("bin").join("cloudflared")
+    crate::projects::config_dir().join("bin").join(managed_binary_name())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssetKind {
+    BareBinary,
+    TarGz,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetSpec {
+    pub file_name: String,
+    pub kind: AssetKind,
+}
+
+/// Pure platform→official GitHub asset mapping (verified against cloudflare/cloudflared release assets).
+pub fn asset_for(os: &str, arch: &str) -> Result<AssetSpec, String> {
+    let (name, kind) = match (os, arch) {
+        ("linux", "x86_64") => ("cloudflared-linux-amd64", AssetKind::BareBinary),
+        ("linux", "aarch64") => ("cloudflared-linux-arm64", AssetKind::BareBinary),
+        ("linux", "arm") => ("cloudflared-linux-arm", AssetKind::BareBinary),
+        ("windows", "x86_64") => ("cloudflared-windows-amd64.exe", AssetKind::BareBinary),
+        // Official release has no windows-arm64 binary; Windows on ARM runs x64 via built-in emulation.
+        ("windows", "aarch64") => ("cloudflared-windows-amd64.exe", AssetKind::BareBinary),
+        ("windows", "x86") => ("cloudflared-windows-386.exe", AssetKind::BareBinary),
+        ("macos", "x86_64") => ("cloudflared-darwin-amd64.tgz", AssetKind::TarGz),
+        ("macos", "aarch64") => ("cloudflared-darwin-arm64.tgz", AssetKind::TarGz),
+        _ => return Err(format!("暂不支持自动下载 `{os}/{arch}`，请手动安装 cloudflared")),
+    };
+    Ok(AssetSpec { file_name: name.to_owned(), kind })
 }
 
 #[cfg(test)]
@@ -103,7 +136,7 @@ pub fn binary_path() -> Option<PathBuf> {
     // Common user-local install location outside PATH in non-login desktop sessions.
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if let Some(h) = home {
-        let local = h.join(".local/bin/cloudflared");
+        let local = h.join(".local/bin").join(managed_binary_name());
         if local.is_file() {
             return Some(local);
         }
@@ -176,13 +209,11 @@ pub fn install_cloudflared_async() -> Result<(), String> {
         return Err("cloudflared 正在后台下载中".into());
     }
     let dest = managed_binary_path();
-    let arch = std::env::consts::ARCH;
-    let pkg = match arch {
-        "x86_64" => "cloudflared-linux-amd64",
-        "aarch64" => "cloudflared-linux-arm64",
-        other => {
+    let spec = match asset_for(std::env::consts::OS, std::env::consts::ARCH) {
+        Ok(s) => s,
+        Err(e) => {
             INSTALLING.store(false, Ordering::SeqCst);
-            return Err(format!("暂不支持自动下载该 CPU 架构 `{other}`，请手动安装 cloudflared"));
+            return Err(e);
         }
     };
     if let Ok(mut e) = install_err_slot().lock() {
@@ -191,7 +222,7 @@ pub fn install_cloudflared_async() -> Result<(), String> {
     std::thread::Builder::new()
         .name("pi-cloudflared-install".into())
         .spawn(move || {
-            let result = run_install(&dest, pkg);
+            let result = run_install(&dest, &spec);
             if let Err(ref msg) = result
                 && let Ok(mut e) = install_err_slot().lock() {
                     *e = Some(msg.clone());
@@ -205,15 +236,36 @@ pub fn install_cloudflared_async() -> Result<(), String> {
     Ok(())
 }
 
-fn run_install(dest: &Path, pkg: &str) -> Result<(), String> {
+fn find_extracted_binary(root: &Path, depth: usize) -> Option<PathBuf> {
+    if depth > 4 {
+        return None;
+    }
+    let names = [format!("cloudflared{}", std::env::consts::EXE_SUFFIX), "cloudflared".to_owned()];
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.filter_map(Result::ok) {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(found) = find_extracted_binary(&p, depth + 1) {
+                    return Some(found);
+                }
+            } else if let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                && names.iter().any(|n| n == fname) {
+                    return Some(p);
+                }
+        }
+    }
+    None
+}
+
+fn run_install(dest: &Path, spec: &AssetSpec) -> Result<(), String> {
     let dir = dest.parent().ok_or("安装目录无效")?;
     fs::create_dir_all(dir).map_err(|e| format!("创建安装目录失败: {e}"))?;
     let staging = dir.join(format!(".staging-{}", std::process::id()));
     fs::remove_dir_all(&staging).ok();
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
 
+    let pkg = &spec.file_name;
     let proxy = local_proxy();
-    // Prefer `gh release download` when gh is installed (handles GitHub S3 redirects reliably).
     let gh = find_on_path("gh");
     let mut ok = false;
     if let Some(gh_bin) = gh {
@@ -230,7 +282,7 @@ fn run_install(dest: &Path, pkg: &str) -> Result<(), String> {
     }
     if !ok {
         let url = format!("https://github.com/cloudflare/cloudflared/releases/latest/download/{pkg}");
-        let tmp_file = staging.join("cloudflared.bin");
+        let tmp_file = staging.join(pkg);
         let mut cmd = Command::new("curl");
         cmd.args(["-fL", "--retry", "2", "--connect-timeout", "20", "--max-time", "240", "-o"])
             .arg(&tmp_file)
@@ -238,24 +290,53 @@ fn run_install(dest: &Path, pkg: &str) -> Result<(), String> {
         if let Some(p) = &proxy {
             cmd.env("https_proxy", p).env("HTTPS_PROXY", p);
         }
-        let out = cmd.output().map_err(|e| format!("curl 不可用: {e}（可改用 `sudo pacman -S cloudflared`）"))?;
+        let out = cmd.output().map_err(|e| {
+            let _ = fs::remove_dir_all(&staging);
+            format!("curl 不可用: {e}（可改用系统包管理器安装 cloudflared）")
+        })?;
         if out.status.success() && tmp_file.is_file() {
             ok = true;
         }
     }
     if !ok {
         fs::remove_dir_all(&staging).ok();
-        return Err("下载 cloudflared 失败：网络连接 GitHub 超时，请手动下载后放入 ~/.config/pi-rune/bin/ 或执行包管理器安装".into());
+        return Err("下载 cloudflared 失败：连接 GitHub 超时。可手动下载官方安装包，或执行包管理器安装 cloudflared".into());
     }
-    let bin_file = if staging.join(pkg).is_file() {
-        staging.join(pkg)
-    } else {
-        staging.join("cloudflared.bin")
+
+    let bin_file = match spec.kind {
+        AssetKind::BareBinary => staging.join(pkg),
+        AssetKind::TarGz => {
+            // macOS / Windows 10+ built-in tar handles .tgz natively.
+            let unpack = staging.join("unpacked");
+            fs::create_dir_all(&unpack).map_err(|e| e.to_string())?;
+            let status = Command::new("tar")
+                .arg("-xzf")
+                .arg(staging.join(pkg))
+                .arg("-C")
+                .arg(&unpack)
+                .status();
+            match status {
+                Ok(st) if st.success() => find_extracted_binary(&unpack, 0).ok_or_else(|| {
+                    let _ = fs::remove_dir_all(&staging);
+                    "解压后未找到 cloudflared 二进制".to_owned()
+                })?,
+                _ => {
+                    fs::remove_dir_all(&staging).ok();
+                    return Err("解压 cloudflared .tgz 失败（系统缺少 tar 命令）".into());
+                }
+            }
+        }
     };
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&bin_file, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Remove quarantine attr if present (CLI downloads normally do not set it).
+        let _ = Command::new("xattr").arg("-d").arg("com.apple.quarantine").arg(&bin_file).status();
     }
     let ver = Command::new(&bin_file).arg("--version").output();
     match ver {
@@ -449,6 +530,22 @@ pub fn poll_ui(state: &mut State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn official_asset_matrix_covers_windows_macos_linux() {
+        assert_eq!(asset_for("linux", "x86_64").unwrap().file_name, "cloudflared-linux-amd64");
+        assert_eq!(asset_for("linux", "aarch64").unwrap().file_name, "cloudflared-linux-arm64");
+        let win = asset_for("windows", "x86_64").unwrap();
+        assert_eq!(win.file_name, "cloudflared-windows-amd64.exe");
+        assert_eq!(win.kind, AssetKind::BareBinary);
+        let mac = asset_for("macos", "aarch64").unwrap();
+        assert_eq!(mac.file_name, "cloudflared-darwin-arm64.tgz");
+        assert_eq!(mac.kind, AssetKind::TarGz);
+        assert_eq!(asset_for("macos", "x86_64").unwrap().kind, AssetKind::TarGz);
+        assert!(asset_for("linux", "riscv128").is_err());
+        // Managed binary path carries .exe suffix on Windows via EXE_SUFFIX semantics.
+        assert!(managed_binary_name().starts_with("cloudflared"));
+    }
 
     #[test]
     fn extracts_trycloudflare_origin_from_real_log_lines() {
