@@ -98,7 +98,7 @@ pi-client --serve [--bind <addr>] [--port <port>] [--token <secret>] [--dir <def
 
 ## 6. Mobile UI & Security Model
 
-- Cookie `pw_token` is `HttpOnly; SameSite=Strict` with no CORS headers (prevents cross-site CSRF); Bearer header and `?token=` are also accepted for API calls.
+- Cookie `pw_token` is `HttpOnly; SameSite=Strict` with no CORS headers (prevents cross-site CSRF); Bearer header only (`?token=` disabled) are also accepted for API calls.
 - SSE sends a 400-frame ring snapshot followed by an authoritative `get_messages` response; runtime streaming refreshes are throttled (~600ms). Tool progress appears in a status strip.
 - Permission dialogs render clean parsed `pi-rune:permission:v1` titles, code blocks and risk badges. Buttons disable on click; `/reply` broadcasts `web_ui_resolved` over SSE so all tabs close that card.
 - **Token leak response**: click **重新生成** (Regenerate token) in Settings — every issued cookie and old pairing link is invalidated immediately. Or stop the tunnel / turn off the Web service.
@@ -133,3 +133,11 @@ pi-client --serve [--bind <addr>] [--port <port>] [--token <secret>] [--dir <def
 - Endpoints: `GET /api/health` (public), `POST /api/login`, `GET /api/overview`, `POST /api/sessions`, `POST /api/sessions/:id/command`, `POST /api/sessions/:id/reply`, `POST /api/sessions/:id/close`, `GET /api/sessions/:id/events` (SSE with 15s `: ping` keepalive and `X-Accel-Buffering: no`).
 - Tests: default `cargo test --workspace` is fully offline (temp config dir override, port 0, fake `cloudflared` script with a shared cross-module global lock). Opt-in real public smoke test:
   `cargo test -p pi-client-desktop --lib live_cloudflared_quick_reaches_local_server_over_public_https -- --ignored --nocapture`
+
+## 10. Built-in Hardening Against Hijacking
+
+- **Brute-force defense**: 128-bit random tokens; empty tokens forbidden on non-loopback binds; per-IP login lockout (60s) after 6 failed attempts.
+- **Anti-clickjacking & XSS**: strict CSP `script-src 'self'` (external `/app.js`, inline scripts blocked), `X-Frame-Options: DENY` + `frame-ancestors 'none'`, `Referrer-Policy: no-referrer`.
+- **DNS rebinding & CSRF defense**: Host allowlist (loopback, local NIC IPs, tunnel hosts, saved custom domain, `*.trycloudflare.com`; extra hosts via Settings or `PI_RUNE_REMOTE_HOSTS`) + POST `Origin` check; `HttpOnly; SameSite=Strict` cookies with `Secure` added automatically on forwarded HTTPS.
+- **No tokens in URLs/logs**: `?token=` query auth removed; pairing tokens travel only in the `#token=` fragment.
+- **Command allowlist**: remote `/command` refuses `Bash` direct shell execution, `ExportHtml` arbitrary-path writes, `NewSession`/`SwitchSession` etc.; model command execution goes through `Prompt` and `guard` permission prompts.

@@ -1735,8 +1735,19 @@ fn remote_web_rows(state: &State, p: &Pal) -> Vec<El> {
         setting(p, "remote-url", "局域网配对链接", "这是含令牌的局域网链接，同一 Wi-Fi 手机直接打开。外网链接见下方「外网配对链接」。", lan_actions),
         setting(p, "cf-status", "外网公网连接（Cloudflare Tunnel）", &cf_status_desc(), cf_status_actions(p)),
         external_link_row(state, p),
-        setting(p, "cf-named-domain", "自有域名（固定公网地址）", "填命名隧道绑定的完整公网 HTTPS 域名（如 https://pi.example.com），与下方 Token 配合启动固定地址隧道。",
-            opencode_ui::style::field(&state.remote_cf_domain_edit, opencode_ui::widgets::BODY).w(220.0).color(p.text).caret(p.text, p.selection).placeholder("https://pi.example.com", p.faint).on_edit(|s: &mut State| &mut s.remote_cf_domain_edit)),
+        setting(p, "cf-named-domain", "自有域名（固定公网地址）", "填命名隧道绑定的完整公网 HTTPS 域名（如 https://pi.example.com）。点「启动命名隧道」自动保存并加入 Host 白名单；若自己在终端跑隧道只点「保存白名单」即可。",
+            row().gap(6.0).center_y()
+                .child(opencode_ui::style::field(&state.remote_cf_domain_edit, opencode_ui::widgets::BODY).w(180.0).color(p.text).caret(p.text, p.selection).placeholder("https://pi.example.com", p.faint).on_edit(|s: &mut State| &mut s.remote_cf_domain_edit))
+                .child(action(p, "cf-save-domain-only", &t("保存白名单"), |s, _tx| {
+                    if let Ok(norm) = crate::cf_tunnel::normalize_public_url(&s.remote_cf_domain_edit.text) {
+                        s.prefs.remote_cf_domain = norm;
+                        crate::settings::save_prefs(s);
+                        s.note_said("已加入 Host 白名单", "外部自建隧道域名访问不再被防重绑定拦截");
+                        s.touch_chrome();
+                    } else {
+                        s.note_fault("自有域名格式需为 https://你的域名".to_owned(), None);
+                    }
+                }))),
         setting(p, "cf-named-token", "命名隧道 Token", "从 Cloudflare Zero Trust → Networks → Tunnels 复制（eyJ... 长串）。保存在本机 settings.json，以环境变量传给 cloudflared 而非命令行参数。",
             row().gap(6.0).center_y()
                 .child(opencode_ui::style::field(&state.remote_cf_token_edit, opencode_ui::widgets::BODY).w(200.0).color(p.text).caret(p.text, p.selection).placeholder("eyJhIjoi…", p.faint).on_edit(|s: &mut State| &mut s.remote_cf_token_edit))
@@ -1927,8 +1938,10 @@ fn remote_docs_panel(p: &Pal) -> El {
         .child(doc_cmd("cloudflared tunnel login\ncloudflared tunnel create pi-rune\ncloudflared tunnel route dns pi-rune pi.example.com", "doc-copy-cf-cli", p))
         .child(doc_p("接着编辑 `~/.cloudflared/config.yml`（UUID 替换为上面 `create` 命令输出的真实 UUID）：", p))
         .child(doc_cmd("tunnel: <你的隧道UUID>\ncredentials-file: ~/.cloudflared/<你的隧道UUID>.json\ningress:\n  - hostname: pi.example.com\n    service: http://127.0.0.1:4179\n  - service: http_status:404", "doc-copy-cf-yml", p))
-        .child(doc_p("然后在终端运行 `cloudflared tunnel run pi-rune`（Linux 也可执行 `sudo cloudflared service install <你的Token>` 装成开机自启系统服务）。此时**不需要点 pi-rune 的「启动命名隧道」按钮**，只要 pi-rune 本地远程 Web 服务开着，手机直接用 `https://pi.example.com/#token=<访问令牌>` 就能访问。", p))
+        .child(doc_p("然后在终端运行 `cloudflared tunnel run pi-rune`（Linux 也可执行 `sudo cloudflared service install <你的Token>` 装成开机自启系统服务）。此时**不需要点 pi-rune 的「启动命名隧道」按钮**，只需把 `https://pi.example.com` 填进上方「自有域名」框并点「保存白名单」（防 DNS 重绑定需要域名在白名单里），手机即可用 `https://pi.example.com/#token=<访问令牌>` 访问。", p))
 
+        .child(doc_h("内置安全加固（防链接劫持与本地被控）", p))
+        .child(doc_p("软件已默认开启以下防护层：\n1. 令牌与暴力破解防护：自动生成 128 位随机令牌，非 127.0.0.1 监听禁止空令牌；同一来源 IP 登录失败 6 次锁定 60 秒（返回 429），防弱密码被暴力猜解。\n2. 防点击劫持与 XSS：页面启用严格内容安全策略 CSP（script-src 'self'，只执行本站外置脚本，禁止内联脚本执行）、X-Frame-Options: DENY 与 frame-ancestors 'none'（黑客网页无法把你的权限审批页嵌进透明 iframe 骗你点击）、Referrer-Policy: no-referrer。\n3. 防 DNS 重绑定与跨站伪造（CSRF）：校验 HTTP Host 头白名单（仅允许本机/本机网卡 IP、隧道域名、自有域名）与 POST Origin 一致性；Cookie 带 HttpOnly + SameSite=Strict，经 HTTPS 隧道访问时自动附加 Secure（Cookie 只走加密连接）。\n4. 令牌不进 URL 日志：禁用 ?token= 查询参数鉴权，防止令牌被 Cloudflare/反代访问日志记录；配对令牌放在 #token= 片段里，不经过 HTTP 发送。\n5. 远程命令白名单：远程 HTTP 接口禁止直接下发 Bash 直执行 shell、ExportHtml 任意路径写文件、NewSession/SwitchSession 等协议命令；模型跑命令必须通过 Prompt 对话并受本机 guard 权限审批拦截。", p))
         .child(doc_h("安全须知（外网使用必读）", p))
         .child(doc_p("· 任何拿到完整配对链接的人都能驱动你的 Pi（执行 shell 命令、读写项目文件）！链接只发给你自己的手机，不要发公开群、论坛或公网文档。\n· 怀疑泄露时：回 pi-rune 本页点「重新生成」令牌——旧链接（含已登录 Cookie）会立即失效，所有已登录浏览器需要重新验证新令牌。\n· 若把 Token 填进了命名隧道 Token 框并启动，它会以明文保存在本机 `~/.config/pi-rune/settings.json`，不要把这个文件分享给别人。\n· 不需要外网访问时随时点「停止外网隧道」或直接关掉「启用远程 Web 服务」，外网入口立即断开。", p))
 

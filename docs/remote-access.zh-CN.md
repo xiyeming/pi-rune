@@ -162,3 +162,12 @@ pi-client --serve [--bind <地址>] [--port <端口>] [--token <令牌>] [--dir 
   - 默认 `cargo test --workspace` 全部离线（使用临时配置目录 `set_config_dir_override`、端口 `0` 随机绑定、假 `cloudflared` 脚本验证生命周期，跨模块共享 `global_server_test_lock` 互斥锁串行操作全局服务/隧道单例）。
   - 真实公网冒烟测试（需本机联网与 cloudflared）单独运行：
     `cargo test -p pi-client-desktop --lib live_cloudflared_quick_reaches_local_server_over_public_https -- --ignored --nocapture`
+
+## 10. 安全加固与防劫持说明
+
+- **防暴力破解**：128 位随机令牌；非 loopback 禁空令牌；同源 IP 登录失败 6 次锁定 60 秒（HTTP 429）。
+- **防点击劫持与 XSS**：严格 CSP `script-src 'self'`（JS 外置为 `/app.js`，禁内联脚本）、`X-Frame-Options: DENY` + `frame-ancestors 'none'`、`Referrer-Policy: no-referrer`。
+- **防 DNS 重绑定与 CSRF**：Host 头白名单（本机 IP/网卡 IP、隧道域名、已保存自有域名、`*.trycloudflare.com`，外部自建域名可用「保存白名单」按钮或环境变量 `PI_RUNE_REMOTE_HOSTS` 加入）+ POST `Origin` 同源校验；Cookie `HttpOnly; SameSite=Strict`，经 HTTPS 隧道自动加 `Secure`。
+- **令牌不进日志**：禁用 `?token=` 查询参数鉴权；配对令牌仅放在 `#token=` URL 片段（不随 HTTP 请求发送）。
+- **命令白名单**：远程 `/command` 禁止 `Bash` 直执行 shell、`ExportHtml` 任意路径写文件、`NewSession`/`SwitchSession` 等协议命令；模型执行命令必须走 `Prompt` 并受 `guard` 权限审批。
+- **使用提醒**：局域网 HTTP 明文链路仅建议在可信 Wi-Fi 使用；不可信网络请只用 HTTPS 隧道链接。

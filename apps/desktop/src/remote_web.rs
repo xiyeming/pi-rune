@@ -122,6 +122,14 @@ struct Shared {
     next_id: AtomicU64,
     desktop_hint: Mutex<Option<(String, String)>>,
     files_cache: Mutex<HashMap<PathBuf, (Instant, Vec<WorkspaceFile>)>>,
+    local_ips: Vec<String>,
+    login_guard: Mutex<HashMap<std::net::IpAddr, LoginFails>>,
+}
+
+struct LoginFails {
+    count: u32,
+    window_start: Instant,
+    locked_until: Option<Instant>,
 }
 
 fn push_frame(bus: &Arc<Mutex<BusState>>, frame: Value) {
@@ -341,7 +349,7 @@ pub fn pick_best_lan_ip(candidates: &[String]) -> Option<String> {
 }
 
 /// Local IPv4 for phones on the same LAN — explicitly avoids proxy TUN (198.18.x.x) routes.
-pub fn lan_ipv4() -> Option<String> {
+fn local_ipv4_candidates() -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
     #[cfg(target_os = "linux")]
     {
@@ -392,7 +400,15 @@ pub fn lan_ipv4() -> Option<String> {
             && let Ok(a) = sock.local_addr() {
                 candidates.push(a.ip().to_string());
             }
-    pick_best_lan_ip(&candidates)
+    candidates
+}
+
+fn collect_local_ipv4s() -> Vec<String> {
+    local_ipv4_candidates()
+}
+
+pub fn lan_ipv4() -> Option<String> {
+    pick_best_lan_ip(&local_ipv4_candidates())
 }
 
 /// Toast with one-click copy buttons: primary copies the full pairing link (`#token=` auto-login),
@@ -470,6 +486,8 @@ pub fn start_server(opts: ServeOptions) -> Result<RunningInfo, String> {
         next_id: AtomicU64::new(1),
         desktop_hint: Mutex::new(None),
         files_cache: Mutex::new(HashMap::new()),
+        local_ips: collect_local_ipv4s(),
+        login_guard: Mutex::new(HashMap::new()),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -479,13 +497,13 @@ pub fn start_server(opts: ServeOptions) -> Result<RunningInfo, String> {
         .spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _peer)) => {
+                    Ok((stream, peer)) => {
                         let sh = Arc::clone(&shared_thread);
                         let st = Arc::clone(&stop_thread);
                         std::thread::spawn(move || {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-                            handle_conn(stream, sh, st);
+                            handle_conn(stream, sh, st, peer.ip());
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -856,6 +874,136 @@ fn parse_http(stream: &mut TcpStream) -> Option<HttpRequest> {
     Some(HttpRequest { method, path, query, headers, body })
 }
 
+fn bare_host(hostport: &str) -> String {
+    let s = hostport.trim().to_ascii_lowercase();
+    if s.starts_with('[') {
+        return s.split(']').next().unwrap_or("").trim_start_matches('[').to_owned();
+    }
+    if s.matches(':').count() == 1 {
+        return s.split_once(':').map(|(h, _)| h.to_owned()).unwrap_or(s);
+    }
+    s
+}
+
+fn extra_allowed_domains() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(base) = crate::cf_tunnel::status().public_base {
+        out.push(bare_host(&base));
+    }
+    if let Ok(envs) = std::env::var("PI_RUNE_REMOTE_HOSTS") {
+        for item in envs.split(',') {
+            let t = item.trim();
+            if !t.is_empty() {
+                out.push(bare_host(t));
+            }
+        }
+    }
+    let prefs = crate::settings::load(&crate::projects::config_dir());
+    if !prefs.remote_cf_domain.trim().is_empty() {
+        out.push(bare_host(&prefs.remote_cf_domain));
+    }
+    out
+}
+
+pub fn host_is_allowed(host_header: &str, local_ips: &[String], extra_domains: &[String]) -> bool {
+    let h = bare_host(host_header);
+    if h.is_empty() || h.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+        return true;
+    }
+    if h.ends_with(".trycloudflare.com") && h.len() > ".trycloudflare.com".len() {
+        return true;
+    }
+    local_ips.iter().any(|ip| bare_host(ip) == h) || extra_domains.iter().any(|d| bare_host(d) == h)
+}
+
+pub fn origin_is_allowed(method: &str, origin_header: Option<&str>, host_header: &str, local_ips: &[String], extra_domains: &[String]) -> bool {
+    if method != "POST" {
+        return true;
+    }
+    let Some(origin) = origin_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if origin == "null" {
+        return false;
+    }
+    let Some(after) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else {
+        return false;
+    };
+    let auth = after.split('/').next().unwrap_or("").to_ascii_lowercase();
+    if auth.is_empty() {
+        return false;
+    }
+    auth == host_header.trim().to_ascii_lowercase() || host_is_allowed(&auth, local_ips, extra_domains)
+}
+
+/// Only interactive/read RPC commands are accepted over remote HTTP. Direct shell execution
+/// (`Bash`), arbitrary file write (`ExportHtml`), session replacement/fork etc. are refused.
+pub fn remote_command_allowed(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Prompt { .. }
+            | Command::Steer { .. }
+            | Command::FollowUp { .. }
+            | Command::Abort
+            | Command::ClearQueue
+            | Command::GetState
+            | Command::GetMessages
+            | Command::SetModel { .. }
+            | Command::GetAvailableModels
+            | Command::SetThinkingLevel { .. }
+            | Command::GetAvailableThinkingLevels
+            | Command::SetSteeringMode { .. }
+            | Command::SetFollowUpMode { .. }
+            | Command::Compact { .. }
+            | Command::AbortRetry
+            | Command::GetSessionStats
+            | Command::GetTree
+            | Command::GetLastAssistantText
+            | Command::GetCommands
+    )
+}
+
+fn login_lock_remaining(shared: &Shared, ip: std::net::IpAddr) -> Option<u64> {
+    let g = shared.login_guard.lock().ok()?;
+    let f = g.get(&ip)?;
+    let until = f.locked_until?;
+    if until > Instant::now() {
+        Some(until.saturating_duration_since(Instant::now()).as_secs().max(1))
+    } else {
+        None
+    }
+}
+
+fn login_record_failure(shared: &Shared, ip: std::net::IpAddr) -> bool {
+    if let Ok(mut g) = shared.login_guard.lock() {
+        if g.len() > 512 {
+            g.retain(|_, f| f.window_start.elapsed() < Duration::from_secs(120));
+        }
+        let now = Instant::now();
+        let entry = g.entry(ip).or_insert(LoginFails { count: 0, window_start: now, locked_until: None });
+        if now.duration_since(entry.window_start) > Duration::from_secs(60) {
+            entry.count = 0;
+            entry.window_start = now;
+            entry.locked_until = None;
+        }
+        entry.count += 1;
+        if entry.count >= 6 {
+            entry.locked_until = Some(now + Duration::from_secs(60));
+            return true;
+        }
+    }
+    false
+}
+
+fn login_clear(shared: &Shared, ip: std::net::IpAddr) {
+    if let Ok(mut g) = shared.login_guard.lock() {
+        g.remove(&ip);
+    }
+}
+
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
@@ -882,6 +1030,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn authorized(req: &HttpRequest, expected: &str) -> bool {
+    // URL query `?token=` is intentionally NOT accepted: tokens must never land in proxy/tunnel URLs or logs.
     if expected.is_empty() {
         return false;
     }
@@ -899,12 +1048,9 @@ fn authorized(req: &HttpRequest, expected: &str) -> bool {
                 }
         }
     }
-    if let Some(q) = query_param(&req.query, "token")
-        && constant_time_eq(q.as_bytes(), exp) {
-            return true;
-        }
     false
 }
+
 
 fn reason(code: u16) -> &'static str {
     match code {
@@ -927,12 +1073,15 @@ fn write_response(
     extra: &[(String, String)],
 ) {
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n",
         code,
         reason(code),
         content_type,
         body.len()
     );
+    if content_type.starts_with("application/json") {
+        head.push_str("Content-Security-Policy: default-src 'none'\r\n");
+    }
     for (k, v) in extra {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -942,13 +1091,33 @@ fn write_response(
     let _ = stream.flush();
 }
 
+
 fn write_json(stream: &mut TcpStream, code: u16, value: Value) {
     write_response(stream, code, "application/json; charset=utf-8", value.to_string().as_bytes(), &[]);
 }
 
-fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<AtomicBool>) {
+fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<AtomicBool>, peer_ip: std::net::IpAddr) {
     let Some(req) = parse_http(&mut stream) else { return };
 
+    let extras = extra_allowed_domains();
+    if !host_is_allowed(req.headers.get("host").map(String::as_str).unwrap_or(""), &shared.local_ips, &extras) {
+        write_json(&mut stream, 403, json!({ "error": "forbidden host header" }));
+        return;
+    }
+    if !origin_is_allowed(&req.method, req.headers.get("origin").map(String::as_str), req.headers.get("host").map(String::as_str).unwrap_or(""), &shared.local_ips, &extras) {
+        write_json(&mut stream, 403, json!({ "error": "forbidden cross-site origin" }));
+        return;
+    }
+
+    const CSP_HTML: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+    if req.path == "/app.css" {
+        write_response(&mut stream, 200, "text/css; charset=utf-8", include_str!("remote_web_page.css").as_bytes(), &[]);
+        return;
+    }
+    if req.path == "/app.js" {
+        write_response(&mut stream, 200, "application/javascript; charset=utf-8", include_str!("remote_web_page.js").as_bytes(), &[]);
+        return;
+    }
     if req.path == "/api/health" {
         write_json(&mut stream, 200, json!({ "ok": true, "name": "pi-rune-remote", "version": env!("CARGO_PKG_VERSION") }));
         return;
@@ -958,10 +1127,14 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
         return;
     }
     if (req.path == "/" || req.path == "/index.html") && req.method == "GET" {
-        write_response(&mut stream, 200, "text/html; charset=utf-8", HTML_PAGE.as_bytes(), &[]);
+        write_response(&mut stream, 200, "text/html; charset=utf-8", HTML_PAGE.as_bytes(), &[("Content-Security-Policy".to_owned(), CSP_HTML.to_owned())]);
         return;
     }
     if req.path == "/api/login" && req.method == "POST" {
+        if let Some(rem) = login_lock_remaining(&shared, peer_ip) {
+            write_response(&mut stream, 429, "application/json; charset=utf-8", json!({ "error": "too many attempts" }).to_string().as_bytes(), &[("Retry-After".to_owned(), rem.to_string())]);
+            return;
+        }
         let expected = shared.token.lock().ok().map(|t| t.clone()).unwrap_or_default();
         let ok = serde_json::from_slice::<Value>(&req.body)
             .ok()
@@ -969,10 +1142,21 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
             .map(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
             .unwrap_or(false);
         if ok {
-            let cookie = format!("pw_token={expected}; Path=/; HttpOnly; SameSite=Strict");
-            write_response(&mut stream, 200, "application/json", b"{\"ok\":true}", &[("Set-Cookie".to_owned(), cookie)]);
+            login_clear(&shared, peer_ip);
+            let secure = req.headers.get("x-forwarded-proto").map(|v| v.eq_ignore_ascii_case("https")).unwrap_or(false);
+            let mut cookie = format!("pw_token={expected}; Path=/; HttpOnly; SameSite=Strict");
+            if secure {
+                cookie.push_str("; Secure");
+            }
+            write_response(&mut stream, 200, "application/json", json!({ "ok": true }).to_string().as_bytes(), &[("Set-Cookie".to_owned(), cookie)]);
         } else {
-            write_json(&mut stream, 401, json!({ "error": "invalid token" }));
+            let locked = login_record_failure(&shared, peer_ip);
+            std::thread::sleep(Duration::from_millis(120));
+            if locked {
+                write_json(&mut stream, 429, json!({ "error": "too many attempts" }));
+            } else {
+                write_json(&mut stream, 401, json!({ "error": "invalid token" }));
+            }
         }
         return;
     }
@@ -1061,7 +1245,19 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
             ("command", "POST") => {
                 let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
                 let cmd_val = body.get("command").cloned().unwrap_or(body);
-                match serde_json::from_value::<Command>(cmd_val) {
+                                if let Ok(pre_c) = serde_json::from_value::<Command>(cmd_val.clone())
+                    && !remote_command_allowed(&pre_c)
+                {
+                    write_json(&mut stream, 403, json!({ "error": "command type not allowed over remote HTTP" }));
+                    return;
+                }
+                            if let Ok(pre_c) = serde_json::from_value::<Command>(cmd_val.clone())
+                && !remote_command_allowed(&pre_c)
+            {
+                write_json(&mut stream, 403, json!({ "error": "command type not allowed over remote HTTP" }));
+                return;
+            }
+            match serde_json::from_value::<Command>(cmd_val) {
                     Ok(cmd) => {
                         let tag = serde_json::from_slice::<Value>(&req.body)
                             .ok()
@@ -1712,6 +1908,71 @@ mod tests {
     }
 
     #[test]
+    fn security_host_origin_command_allowlist_rules() {
+        let local = vec!["192.168.101.55".to_owned()];
+        let extra = vec!["pi.example.com".to_owned()];
+        assert!(host_is_allowed("192.168.101.55:4179", &local, &extra));
+        assert!(host_is_allowed("127.0.0.1:4179", &local, &extra));
+        assert!(host_is_allowed("pi.example.com", &local, &extra));
+        assert!(host_is_allowed("random-words.trycloudflare.com", &local, &extra));
+        assert!(!host_is_allowed("evil.com", &local, &extra));
+        assert!(!host_is_allowed("evil.com:4179", &local, &extra));
+        assert!(origin_is_allowed("POST", Some("http://192.168.101.55:4179"), "192.168.101.55:4179", &local, &extra));
+        assert!(!origin_is_allowed("POST", Some("https://evil.com"), "192.168.101.55:4179", &local, &extra));
+        assert!(!origin_is_allowed("POST", Some("null"), "192.168.101.55:4179", &local, &extra));
+        assert!(remote_command_allowed(&Command::Prompt { message: "hi".into(), images: None, streaming_behavior: None }));
+        assert!(remote_command_allowed(&Command::Abort));
+        let bash: Command = serde_json::from_value(json!({"type":"bash","command":"id"})).unwrap();
+        assert!(!remote_command_allowed(&bash), "direct Bash RPC refused over web HTTP");
+        let exp: Command = serde_json::from_value(json!({"type":"export_html","output":"/tmp/evil.html"})).unwrap();
+        assert!(!remote_command_allowed(&exp), "arbitrary-path export_html refused over web HTTP");
+    }
+
+    #[test]
+    fn login_rate_limit_and_csp_secure_cookie_and_query_token_disabled() {
+        let _g = global_server_test_lock();
+        let info = start_server(ServeOptions {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: "right-password-token".into(),
+            default_cwd: std::env::temp_dir(),
+        }).unwrap();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", info.port).parse().unwrap();
+        for i in 1..=5 {
+            let (s, _) = http_call(addr, "POST", "/api/login", "", r#"{"token":"wrong"}"#);
+            assert_eq!(s, 401, "attempt {i} returns 401");
+        }
+        let (s6, _) = http_call(addr, "POST", "/api/login", "", r#"{"token":"wrong"}"#);
+        assert_eq!(s6, 429, "6th wrong attempt triggers 429 lockout");
+        let (s_lock, _) = http_call(addr, "POST", "/api/login", "", r#"{"token":"right-password-token"}"#);
+        assert_eq!(s_lock, 429, "even correct token refused while locked");
+
+        stop_server();
+        let info2 = start_server(ServeOptions {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: "right-password-token".into(),
+            default_cwd: std::env::temp_dir(),
+        }).unwrap();
+        let addr2: std::net::SocketAddr = format!("127.0.0.1:{}", info2.port).parse().unwrap();
+        let (s_ok, body) = http_call(addr2, "POST", "/api/login", "X-Forwarded-Proto: https\r\n", r#"{"token":"right-password-token"}"#);
+        assert_eq!(s_ok, 200);
+        assert!(body.contains("HttpOnly") && body.contains("Secure"), "Secure cookie over forwarded HTTPS: {body}");
+        let (s_q, _) = http_call(addr2, "GET", "/api/overview?token=right-password-token", "", "");
+        assert_eq!(s_q, 401, "?token= query auth disabled");
+        let (s_h, html) = http_call(addr2, "GET", "/", "", "");
+        assert_eq!(s_h, 200);
+        assert!(html.contains("script-src 'self'") && html.contains("/app.js"), "strict CSP + external script");
+        assert!(html.contains("X-Frame-Options: DENY"), "anti-clickjacking header: {html}");
+        let (s_js, _) = http_call(addr2, "GET", "/app.js", "", "");
+        assert_eq!(s_js, 200);
+        // Evil Host header rejected (overrides Host line in http_call extra block).
+        let (s_host, _) = http_call(addr2, "GET", "/api/health", "Host: evil.com\r\n", "");
+        assert_eq!(s_host, 403, "evil Host header rejected");
+        stop_server();
+    }
+
+    #[test]
     fn url_decode_and_image_command_serde_accept_expected_shapes() {
         assert_eq!(url_decode("src%2Fmy%20file%2F%E4%B8%AD%E6%96%87.rs"), "src/my file/中文.rs");
         let cmd: Command = serde_json::from_value(json!({
@@ -1740,6 +2001,8 @@ mod tests {
             next_id: AtomicU64::new(1),
             desktop_hint: Mutex::new(None),
             files_cache: Mutex::new(HashMap::new()),
+            local_ips: Vec::new(),
+            login_guard: Mutex::new(HashMap::new()),
         };
         let found = search_workspace_files(&shared, &tmp, "main", 30);
         assert_eq!(found.len(), 1);

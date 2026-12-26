@@ -1,0 +1,988 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const input = $('input');
+  const BUILTIN_CMDS = [
+    { name: 'compact', description: '压缩当前上下文' },
+    { name: 'handoff', description: '交接上下文到新会话' },
+    { name: 'model', description: '切换模型' },
+    { name: 'thinking', description: '切换思考档位' },
+    { name: 'review', description: '代码审查' },
+  ];
+  const state = {
+    sessionId: null, sessionCwd: '', es: null, streaming: false, lastMsgFetch: 0, lastRenderSig: '',
+    messages: [], commands: [], permQueue: new Map(), overview: null, attachments: [],
+    sug: { show: false, type: null, items: [], index: 0, start: 0, end: 0, dismissed: '' },
+    fileReqSeq: 0,
+  };
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+      ...opts,
+    });
+    if (res.status === 401) { showLogin(); throw new Error('unauthorized'); }
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+    if (!res.ok) throw new Error(data?.error || res.statusText || String(res.status));
+    return data;
+  }
+
+  function showLogin() {
+    if (state.es) { state.es.close(); state.es = null; }
+    $('login').classList.remove('hidden');
+  }
+
+  $('loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('loginErr').textContent = '';
+    try {
+      await api('/api/login', { method: 'POST', body: JSON.stringify({ token: $('tokenInput').value.trim() }) });
+      $('login').classList.add('hidden');
+      $('tokenInput').value = '';
+      boot();
+    } catch (err) {
+      $('loginErr').textContent = err.message === 'unauthorized' ? '令牌不正确' : ('连接失败：' + err.message);
+    }
+  });
+
+  let booted = false;
+  async function boot() {
+    if (booted) return;
+    booted = true;
+    try {
+      const ov = await api('/api/overview');
+      state.overview = ov;
+      $('newCwd').value = ov.defaultCwd || '';
+      $('connPill').textContent = '已连接';
+      $('connPill').className = 'pill on';
+      renderSessionList();
+
+      // Priority 1: last open web session if still alive in this server.
+      const saved = localStorage.getItem('pirune_web_session');
+      const liveSess = ov.sessions.find(s => s.live || s.id === 'desktop-live');
+      const savedObj = saved && ov.sessions.find(s => s.id === saved);
+      if (liveSess) {
+        openSession(liveSess.id, liveSess.title, liveSess.cwd);
+        return;
+      }
+      if (savedObj) {
+        openSession(savedObj.id, savedObj.title, savedObj.cwd);
+        return;
+      }
+      // Priority 2: session currently open in desktop GUI (restored into independent pi child).
+      if (ov.activeDesktop && ov.activeDesktop.sessionFile) {
+        if (await openSessionPath(ov.activeDesktop.sessionFile, ov.activeDesktop.cwd || ov.defaultCwd)) return;
+      }
+      // Priority 3: most recent history file for default project (or overall newest).
+      const recs = ov.recentFiles || [];
+      const pref = recs.filter(f => f.cwd === ov.defaultCwd);
+      const pick = pref[0] || recs[0];
+      if (pick && await openSessionPath(pick.path, pick.cwd || ov.defaultCwd)) return;
+      // Priority 4: any already active web session, else friendly idle prompt.
+      if (ov.sessions.length) {
+        const last = ov.sessions[ov.sessions.length - 1];
+        openSession(last.id, last.title, last.cwd);
+      } else {
+        $('curSessName').textContent = '未选择会话（输入消息即可新建）';
+        $('msgs').innerHTML = '';
+        const e = document.createElement('div');
+        e.className = 'empty';
+        e.textContent = '可直接在下方输入问题开始新会话；或点右上角「会话」选择历史记录。';
+        $('msgs').appendChild(e);
+      }
+    } catch (err) {
+      booted = false;
+      if (err.message !== 'unauthorized') flashStatus('连接失败：' + (err.message || err), true);
+    }
+  }
+
+  async function openSessionPath(path, cwd) {
+    try {
+      const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd: cwd || path, sessionPath: path }) });
+      openSession(r.sessionId, r.title || path.split('/').pop(), r.cwd || cwd);
+      refreshOverview();
+      return true;
+    } catch (e) {
+      console.warn('openSessionPath failed', e);
+      return false;
+    }
+  }
+
+  async function refreshOverview() {
+    try { state.overview = await api('/api/overview'); renderSessionList(); } catch {}
+  }
+
+  function renderSessionList() {
+    const ov = state.overview;
+    if (!ov) return;
+    const box = $('sessList');
+    box.textContent = '';
+    const fq = $('sessFilter').value.trim().toLowerCase();
+    const match = (s) => !fq || (s.title || '').toLowerCase().includes(fq) || (s.name || '').toLowerCase().includes(fq) || (s.cwd || '').toLowerCase().includes(fq);
+    const mk = (title, sub, onClick) => {
+      const d = document.createElement('div');
+      d.className = 'row';
+      const b = document.createElement('div'); b.textContent = title;
+      const s = document.createElement('small'); s.textContent = sub || '';
+      d.append(b, s);
+      d.onclick = onClick;
+      box.appendChild(d);
+    };
+    const act = (ov.sessions || []).filter(s => match({ title: s.title, cwd: s.cwd }));
+    if (act.length) {
+      const h = document.createElement('div'); h.style.cssText = 'margin-top:12px;color:var(--muted);font-size:12px'; h.textContent = '远程服务中的活动会话';
+      box.appendChild(h);
+      for (const s of act) mk((s.live ? '【实时同步】' : '') + (s.title || ('会话 ' + s.id)), s.cwd, () => { openSession(s.id, s.title, s.cwd); $('drawer').classList.remove('open'); });
+    }
+    const h2 = document.createElement('div'); h2.style.cssText = 'margin-top:14px;color:var(--muted);font-size:12px'; h2.textContent = '历史对话（点击加载全部消息）';
+    box.appendChild(h2);
+    const files = (ov.recentFiles || []).filter(match);
+    for (const f of files) {
+      mk(f.title || f.name, (f.cwd || '') + ' · ' + f.name, () => { openSessionPath(f.path, f.cwd); $('drawer').classList.remove('open'); });
+    }
+    if (!files.length) {
+      const d = document.createElement('div'); d.className = 'empty'; d.style.marginTop = '16px'; d.textContent = fq ? '没有匹配的历史记录' : '没有找到历史 .jsonl 会话文件';
+      box.appendChild(d);
+    }
+  }
+
+  $('sessFilter').addEventListener('input', renderSessionList);
+  setInterval(() => { if ($('drawer').classList.contains('open')) refreshOverview(); }, 5000);
+  $('sessBtn').onclick = () => { refreshOverview().then(() => $('drawer').classList.add('open')); };
+  $('closeDrawer').onclick = () => $('drawer').classList.remove('open');
+  $('drawer').onclick = (e) => { if (e.target === $('drawer')) $('drawer').classList.remove('open'); };
+  $('createSess').onclick = async () => {
+    const cwd = $('newCwd').value.trim();
+    if (!cwd) return;
+    try {
+      const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd }) });
+      openSession(r.sessionId, r.title, r.cwd);
+      $('drawer').classList.remove('open');
+      refreshOverview();
+    } catch (e) { alert('新建会话失败：' + e.message); }
+  };
+
+  function openSession(id, title, cwd) {
+    state.sessionId = id;
+    if (cwd) state.sessionCwd = cwd;
+    state.messages = [];
+    state.lastRenderSig = '';
+    state.permQueue.clear();
+    hideSuggest();
+    renderPerm();
+    renderAttachments();
+    renderMessages();
+    localStorage.setItem('pirune_web_session', id);
+    if (state.es) state.es.close();
+    flashStatus('加载会话消息中…');
+    const es = new EventSource('/api/sessions/' + encodeURIComponent(id) + '/events');
+    state.es = es;
+    es.onopen = () => {
+      $('connPill').textContent = '已连接';
+      $('connPill').className = 'pill on';
+      requestMessages(true);
+      sendCommand({ type: 'get_commands' }, 'commands').catch(() => {});
+    };
+    es.onerror = () => { $('connPill').textContent = '重连中…'; $('connPill').className = 'pill'; };
+    es.onmessage = (ev) => {
+      let rec; try { rec = JSON.parse(ev.data); } catch { return; }
+      handleRecord(rec);
+    };
+    $('curSessName').textContent = title || (state.overview?.sessions.find(s => s.id === id)?.title) || id;
+  }
+
+  function sendCommand(cmd, tag = 'web') {
+    if (!state.sessionId) return Promise.resolve();
+    return api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/command', {
+      method: 'POST',
+      body: JSON.stringify({ tag, command: cmd }),
+    });
+  }
+
+  function requestMessages(force = false) {
+    if (!state.sessionId) return;
+    const now = Date.now();
+    if (!force && now - state.lastMsgFetch < 600) return;
+    state.lastMsgFetch = now;
+    sendCommand({ type: 'get_messages' }, 'webmsg').catch(() => {});
+  }
+
+  function handleRecord(rec) {
+    if (rec.type === 'web_ui_resolved') {
+      state.permQueue.delete(rec.id);
+      renderPerm();
+      return;
+    }
+    if (rec.type === 'extension_ui_request') {
+      if (['select', 'confirm', 'input', 'editor'].includes(rec.method)) {
+        state.permQueue.set(rec.id, rec);
+        renderPerm();
+      } else if (rec.method === 'notify') {
+        flashStatus(rec.message || '');
+      }
+      return;
+    }
+    if (rec.type === 'response') {
+      if (rec.command === 'get_commands' && rec.success && rec.data && Array.isArray(rec.data.commands)) {
+        const map = new Map();
+        for (const c of [...BUILTIN_CMDS, ...rec.data.commands]) {
+          if (c && c.name) map.set(c.name, c);
+        }
+        state.commands = Array.from(map.values());
+        updateSuggest();
+      }
+      if (rec.command === 'get_messages' && rec.success && rec.data && Array.isArray(rec.data.messages)) {
+        state.messages = rec.data.messages;
+        renderMessages();
+        flashStatus('');
+      } else if (!rec.success && rec.command === 'prompt') {
+        flashStatus('发送被拒绝：' + (rec.error || ''), true);
+      }
+      return;
+    }
+    const t = rec.type;
+    if (t === 'agent_start' || t === 'turn_start') setStreaming(true);
+    if (t === 'tool_execution_start') { flashStatus('正在执行工具：' + (rec.toolName || rec.name || 'tool')); setStreaming(true); }
+    if (t === 'tool_execution_end') { flashStatus(''); requestMessages(true); }
+    if (t === 'message_update' || t === 'message_end') requestMessages();
+    if (t === 'agent_end' || t === 'agent_settled') { setStreaming(false); requestMessages(true); }
+    if (t === 'extension_error') flashStatus('扩展错误：' + (rec.error || ''), true);
+  }
+
+  function setStreaming(on) {
+    state.streaming = on;
+    $('statePill').textContent = on ? '生成中' : '空闲';
+    $('statePill').className = on ? 'pill busy' : 'pill';
+    $('stopBtn').classList.toggle('hidden', !on);
+    $('sendBtn').textContent = on ? '插队' : '发送';
+  }
+
+  function flashStatus(text, bad = false) {
+    const el = $('statusline');
+    el.textContent = text || '';
+    el.style.color = bad ? 'var(--danger)' : 'var(--accent)';
+  }
+
+  function openLightbox(src) {
+    $('lbImg').src = src;
+    $('lightbox').classList.remove('hidden');
+  }
+  $('lightbox').onclick = () => $('lightbox').classList.add('hidden');
+
+  function msgImages(m) {
+    const out = [];
+    if (!m || !Array.isArray(m.content)) return out;
+    for (const b of m.content) {
+      if (b && b.type === 'image' && typeof b.data === 'string' && b.data.length > 16) {
+        const mime = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(b.mimeType || '') ? b.mimeType : 'image/png';
+        out.push('data:' + mime + ';base64,' + b.data);
+      }
+    }
+    return out;
+  }
+
+  function msgTextOnly(m) {
+    if (!m) return '';
+    if (typeof m.content === 'string') return m.content;
+    const parts = [];
+    if (Array.isArray(m.content)) {
+      for (const b of m.content) if (b && b.type === 'text' && b.text) parts.push(b.text);
+    }
+    return parts.join('\n');
+  }
+
+  // Inline spans: multi-backtick code (` ```` ``), [label](https://...), bare URL, **bold**
+  function appendInline(el, line) {
+    const re = /(`+)([\s\S]*?)\1(?!`)|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s)<>]+)|\*\*([^*]+)\*\*/g;
+    let last = 0, m;
+    while ((m = re.exec(line)) !== null) {
+      if (m.index > last) el.appendChild(document.createTextNode(line.slice(last, m.index)));
+      if (m[1]) {
+        const c = document.createElement('code'); c.className = 'inline-code'; c.textContent = m[2].trim();
+        el.appendChild(c);
+      } else if (m[3] && m[4]) {
+        const a = document.createElement('a'); a.className = 'md-link'; a.href = m[4]; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = m[3];
+        el.appendChild(a);
+      } else if (m[5]) {
+        const a = document.createElement('a'); a.className = 'md-link'; a.href = m[5]; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = m[5];
+        el.appendChild(a);
+      } else if (m[6]) {
+        const b = document.createElement('b'); b.className = 'md-b'; b.textContent = m[6];
+        el.appendChild(b);
+      }
+      last = re.lastIndex;
+    }
+    if (last < line.length) el.appendChild(document.createTextNode(line.slice(last)));
+  }
+
+  function isFenceOpen(line) {
+    // CommonMark: up to 3 spaces indent, run of >=3 backticks or tildes; info string for backtick fences cannot contain backticks.
+    const m = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) return null;
+    const ch = m[2][0], len = m[2].length, info = m[3].trim();
+    if (ch === '`' && info.includes('`')) return null;
+    return { ch, len, lang: info.split(/\s+/)[0].toLowerCase() };
+  }
+
+  function isFenceClose(line, fence) {
+    if (!fence) return false;
+    const trimmed = line.replace(/^ {0,3}/, '');
+    let run = 0;
+    while (run < trimmed.length && trimmed[run] === fence.ch) run++;
+    return run >= fence.len && trimmed.slice(run).trim() === '';
+  }
+
+  function highlightInto(codeEl, code) {
+    const re = /(?<com>#.*$|\/\/.*$)|(?<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(?<num>\b\d+(?:\.\d+)?\b)|(?<kw>\b(?:fn|let|mut|pub|const|function|return|if|else|for|while|async|await|use|mod|struct|enum|impl|import|export|from|class|def|print|echo|cargo|git|sudo|true|false|null|None|Some)\b)/gm;
+    let last = 0, m;
+    while ((m = re.exec(code)) !== null) {
+      if (m.index > last) codeEl.appendChild(document.createTextNode(code.slice(last, m.index)));
+      const g = m.groups || {};
+      const span = document.createElement('span');
+      span.className = g.com ? 'tok-com' : g.str ? 'tok-str' : g.num ? 'tok-num' : 'tok-kw';
+      span.textContent = m[0];
+      codeEl.appendChild(span);
+      last = re.lastIndex;
+    }
+    if (last < code.length) codeEl.appendChild(document.createTextNode(code.slice(last)));
+  }
+
+  function codeCard(code, lang) {
+    const card = document.createElement('div'); card.className = 'code-card';
+    const head = document.createElement('div'); head.className = 'code-head';
+    const ls = document.createElement('span'); ls.textContent = lang || 'code';
+    const btn = document.createElement('button'); btn.className = 'code-copy'; btn.textContent = '复制';
+    btn.onclick = () => {
+      const done = () => { btn.textContent = '已复制'; setTimeout(() => { btn.textContent = '复制'; }, 1400); };
+      if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(code).then(done).catch(done);
+      else { const ta = document.createElement('textarea'); ta.value = code; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch {} ta.remove(); done(); }
+    };
+    head.append(ls, btn);
+    const pre = document.createElement('pre'); pre.className = 'code-body';
+    const ce = document.createElement('code');
+    highlightInto(ce, code);
+    pre.appendChild(ce);
+    card.append(head, pre);
+    return card;
+  }
+
+  // Line-based CommonMark-lite renderer: strict fence state machine, 1-6 headings, nested lists.
+  function renderMarkdown(text) {
+    const wrap = document.createElement('div');
+    const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const f = isFenceOpen(line);
+      if (f) {
+        const buf = [];
+        i++;
+        while (i < lines.length && !isFenceClose(lines[i], f)) {
+          buf.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++; // consume closing fence line
+        wrap.appendChild(codeCard(buf.join('\n'), f.lang));
+        continue;
+      }
+      const t = line.trim();
+      if (!t) { i++; continue; }
+      const hm = /^(#{1,6})\s+(.*)$/.exec(t);
+      if (hm) {
+        const h = document.createElement('div');
+        const lvl = Math.min(3, hm[1].length);
+        h.className = 'md-h md-h' + lvl;
+        appendInline(h, hm[2]);
+        wrap.appendChild(h);
+        i++; continue;
+      }
+      const ul = /^(\s*)[-*+]\s+(.*)$/.exec(line);
+      if (ul) {
+        const indent = ul[1].replace(/\t/g, '  ').length;
+        const depth = Math.min(4, Math.floor(indent / 2));
+        const li = document.createElement('div'); li.className = 'md-li';
+        li.style.paddingLeft = (4 + depth * 18) + 'px';
+        if (depth > 0) li.classList.add('md-sub');
+        const b = document.createElement('span'); b.className = 'md-bullet'; b.textContent = depth > 0 ? '◦' : '•';
+        const body = document.createElement('div'); body.className = 'md-li-body'; appendInline(body, ul[2]);
+        li.append(b, body); wrap.appendChild(li); i++; continue;
+      }
+      const ol = /^(\s*)(\d+)[.)]\s+(.*)$/.exec(line);
+      if (ol) {
+        const indent = ol[1].replace(/\t/g, '  ').length;
+        const depth = Math.min(4, Math.floor(indent / 2));
+        const li = document.createElement('div'); li.className = 'md-li';
+        li.style.paddingLeft = (4 + depth * 18) + 'px';
+        const b = document.createElement('span'); b.className = 'md-bullet'; b.textContent = ol[2] + '.';
+        const body = document.createElement('div'); body.className = 'md-li-body'; appendInline(body, ol[3]);
+        li.append(b, body); wrap.appendChild(li); i++; continue;
+      }
+      // Merge consecutive plain lines into a paragraph separated by line breaks.
+      const p = document.createElement('div'); p.className = 'md-p';
+      appendInline(p, line);
+      i++;
+      while (i < lines.length && lines[i].trim() && !isFenceOpen(lines[i]) && !/^(#{1,6}\s|\s*[-*+]\s|\s*\d+[.)]\s)/.test(lines[i])) {
+        p.appendChild(document.createElement('br'));
+        appendInline(p, lines[i]);
+        i++;
+      }
+      wrap.appendChild(p);
+    }
+    return wrap;
+  }
+
+  function makeImg(src) {
+    const img = document.createElement('img');
+    img.className = 'chat-img'; img.src = src; img.alt = '图片'; img.loading = 'lazy';
+    img.onclick = () => openLightbox(src);
+    return img;
+  }
+
+  function argSummary(name, args) {
+    if (!args || typeof args !== 'object') return String(args || '').slice(0, 80);
+    if (typeof args.command === 'string') return args.command.split('\n')[0].slice(0, 110);
+    if (typeof args.path === 'string') return args.path;
+    if (typeof args.filePath === 'string') return args.filePath;
+    if (typeof args.query === 'string') return args.query;
+    if (typeof args.pattern === 'string') return args.pattern;
+    if (typeof args.prompt === 'string') return args.prompt.slice(0, 80);
+    try { return JSON.stringify(args).slice(0, 90); } catch { return ''; }
+  }
+
+  function fillToolDetails(body, b, result) {
+    const lbl = document.createElement('div'); lbl.className = 't-sec-label'; lbl.textContent = '参数';
+    const pre = document.createElement('pre'); pre.className = 't-pre';
+    try { pre.textContent = typeof b.arguments === 'string' ? b.arguments : JSON.stringify(b.arguments, null, 2); } catch { pre.textContent = String(b.arguments); }
+    body.append(lbl, pre);
+    if (result) {
+      const l2 = document.createElement('div'); l2.className = 't-sec-label'; l2.textContent = result.isError ? '输出（出错）' : '输出';
+      body.appendChild(l2);
+      const txt = msgTextOnly(result).trim();
+      if (txt) { const p2 = document.createElement('pre'); p2.className = 't-pre'; p2.textContent = txt.slice(0, 12000); body.appendChild(p2); }
+      for (const src of msgImages(result)) body.appendChild(makeImg(src));
+    }
+  }
+
+  function renderThinkingFold(text) {
+    const th = document.createElement('details'); th.className = 'think-box';
+    const s2 = document.createElement('summary');
+    const a2 = document.createElement('span'); a2.className = 't-arrow'; a2.textContent = '▸';
+    s2.append(a2, document.createTextNode('思考过程'));
+    const tb = document.createElement('div'); tb.className = 'think-body'; tb.textContent = text;
+    th.append(s2, tb);
+    return th;
+  }
+
+  function renderToolGroup(tools, thinkingTexts, groupKey, wasOpen) {
+    const det = document.createElement('details');
+    det.className = 'tool-group';
+    det.setAttribute('data-gkey', groupKey);
+    if (wasOpen) det.open = true;
+    const sum = document.createElement('summary');
+    const ar = document.createElement('span'); ar.className = 't-arrow'; ar.textContent = '▸';
+    const label = `已运行 ${tools.length} 条命令`;
+    const txt = document.createElement('span'); txt.className = 'tg-title'; txt.textContent = label;
+    sum.append(ar, txt);
+    det.appendChild(sum);
+
+    const inner = document.createElement('div'); inner.className = 'tg-inner';
+    det.appendChild(inner);
+    let filled = wasOpen;
+    const fill = () => {
+      if (filled) return;
+      filled = true;
+      if (thinkingTexts.length) {
+        inner.appendChild(renderThinkingFold(thinkingTexts.join('\n\n')));
+      }
+      for (let idx = 0; idx < tools.length; idx++) {
+        const { b, result } = tools[idx];
+        const sub = document.createElement('details'); sub.className = 'tool-sub';
+        const s = document.createElement('summary');
+        const dot = document.createElement('span'); dot.className = 't-dot' + (result && result.isError ? ' err' : '');
+        const nm = document.createElement('span'); nm.className = 't-name'; nm.textContent = b.name || 'tool';
+        const sm = document.createElement('span'); sm.className = 't-sum'; sm.textContent = argSummary(b.name, b.arguments);
+        const a = document.createElement('span'); a.className = 't-arrow'; a.textContent = '▸';
+        s.append(dot, nm, sm, a);
+        const bd = document.createElement('div'); bd.className = 't-body';
+        let bfilled = false;
+        sub.addEventListener('toggle', () => {
+          if (sub.open && !bfilled) { bfilled = true; fillToolDetails(bd, b, result); }
+        });
+        sub.append(s, bd);
+        inner.appendChild(sub);
+      }
+    };
+    det._fill = fill;
+    det.addEventListener('toggle', () => { if (det.open) fill(); });
+    if (wasOpen) fill();
+    return det;
+  }
+
+  function usageInfo(u) {
+    if (!u) return null;
+    const tokens = u.totalTokens || (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+    const cost = (u.cost && typeof u.cost.total === 'number') ? u.cost.total : (typeof u.cost === 'number' ? u.cost : 0);
+    return { tokens, cost };
+  }
+
+  function renderMessages() {
+    const box = $('msgs');
+    const openGroups = new Set();
+    box.querySelectorAll('details.tool-group[data-gkey]').forEach(d => { if (d.open) openGroups.add(d.getAttribute('data-gkey')); });
+
+    // Split into user rows and assistant-turn groups (each run until next user message).
+    const segments = [];
+    let curTurn = null;
+    for (const m of state.messages) {
+      if (!m || !m.role || m.role === 'system') continue;
+      if (m.role === 'user') {
+        segments.push({ kind: 'user', msg: m });
+        curTurn = { kind: 'turn', msgs: [] };
+        segments.push(curTurn);
+      } else {
+        if (!curTurn) { curTurn = { kind: 'turn', msgs: [] }; segments.push(curTurn); }
+        curTurn.msgs.push(m);
+      }
+    }
+
+    const sigParts = [String(segments.length), String(state.sessionId || '')];
+    const lastM = state.messages[state.messages.length - 1];
+    sigParts.push(lastM ? (typeof lastM.content === 'string' ? lastM.content.length : JSON.stringify(lastM.content || '').length) : 0, lastM?.timestamp || 0);
+    const sig = sigParts.join(':');
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 200;
+    if (sig === state.lastRenderSig) return;
+    state.lastRenderSig = sig;
+
+    box.textContent = '';
+    if (!segments.length) {
+      const d = document.createElement('div'); d.className = 'empty'; d.textContent = state.sessionId ? '该会话暂无文本消息，在下方输入开始。' : '选择一个会话或点「会话」新建。';
+      box.appendChild(d);
+      return;
+    }
+
+    let segIdx = 0;
+    for (const seg of segments) {
+      if (seg.kind === 'user') {
+        const row = document.createElement('div'); row.className = 'msg-row user';
+        const b = document.createElement('div'); b.className = 'bubble-user';
+        const t = msgTextOnly(seg.msg).trim();
+        if (t) { const el = document.createElement('div'); el.className = 'txt'; el.textContent = t; b.appendChild(el); }
+        for (const src of msgImages(seg.msg)) b.appendChild(makeImg(src));
+        row.appendChild(b);
+        box.appendChild(row);
+        segIdx++;
+        continue;
+      }
+      // Assistant turn: merge thinking + tool steps into tool groups between text blocks.
+      const msgs = seg.msgs;
+      if (!msgs.length) { segIdx++; continue; }
+      const resultsMap = {};
+      for (const m of msgs) if (m.role === 'toolResult' && m.toolCallId) resultsMap[m.toolCallId] = m;
+
+      const items = []; // { kind: 'group'|'text', tools:[], think:[], text:'' }
+      let lastUsage = null, turnCost = 0;
+      for (const m of msgs) {
+        if (m.role === 'assistant') {
+          if (m.usage) {
+            lastUsage = usageInfo(m.usage);
+            turnCost += (m.usage.cost && typeof m.usage.cost.total === 'number') ? m.usage.cost.total : (typeof m.usage.cost === 'number' ? m.usage.cost : 0);
+          }
+        }
+      }
+
+      const emitText = (txt) => {
+        if (!txt || !txt.trim()) return;
+        const prev = items[items.length - 1];
+        if (prev && prev.kind === 'text') prev.text += '\n\n' + txt;
+        else items.push({ kind: 'text', text: txt });
+      };
+      const emitToolActivity = (thinking, call) => {
+        const prev = items[items.length - 1];
+        if (prev && prev.kind === 'group') {
+          if (thinking) prev.think.push(thinking);
+          if (call) prev.tools.push(call);
+        } else {
+          items.push({ kind: 'group', tools: call ? [call] : [], think: thinking ? [thinking] : [] });
+        }
+      };
+
+      for (const m of msgs) {
+        if (m.role !== 'assistant') continue;
+        const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: String(m.content || '') }];
+        for (const b of blocks) {
+          if (!b || typeof b !== 'object') continue;
+          if (b.type === 'thinking' && b.thinking && b.thinking.trim()) emitToolActivity(b.thinking, null);
+          else if (b.type === 'toolCall') emitToolActivity(null, { b, result: b.id ? resultsMap[b.id] : null });
+          else if (b.type === 'text' && b.text) emitText(b.text);
+        }
+      }
+      for (const m of msgs) {
+        if (m.role === 'toolResult' && m.toolCallId) {
+          const hasCall = msgs.some(x => x.role === 'assistant' && Array.isArray(x.content) && x.content.some(p => p && p.type === 'toolCall' && p.id === m.toolCallId));
+          if (!hasCall) {
+            items.push({ kind: 'group', tools: [{ b: { name: m.toolName || 'tool', arguments: {} }, result: m }], think: [] });
+          }
+        }
+      }
+
+      const container = document.createElement('div'); container.className = 'turn-block';
+      items.forEach((it, idx) => {
+        if (it.kind === 'group') {
+          if (it.tools.length > 0) {
+            const gkey = segIdx + '-' + idx;
+            container.appendChild(renderToolGroup(it.tools, it.think, gkey, openGroups.has(gkey)));
+          } else if (it.think.length > 0) {
+            // Thinking-only segment: single slim fold, never a group box wrapping another 思考过程 box.
+            container.appendChild(renderThinkingFold(it.think.join('\n\n')));
+          }
+        } else {
+          container.appendChild(renderMarkdown(it.text));
+        }
+      });
+
+      // Footer like client: copy icon + duration + tokens · $cost (only when cost/tokens known).
+      if (lastUsage && (lastUsage.tokens > 0 || turnCost > 0)) {
+        const foot = document.createElement('div'); foot.className = 'turn-foot';
+        const cp = document.createElement('button'); cp.className = 'foot-copy'; cp.textContent = '⧉';
+        cp.title = '复制回复';
+        const allText = msgs.map(msgTextOnly).filter(Boolean).join('\n\n');
+        cp.onclick = () => {
+          const done = () => { cp.textContent = '✓'; setTimeout(() => { cp.textContent = '⧉'; }, 1200); };
+          if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(allText).then(done).catch(done);
+          else done();
+        };
+        const info = document.createElement('span'); info.className = 'foot-text';
+        info.textContent = `${Math.round(lastUsage.tokens).toLocaleString('en-US')} tokens · $${turnCost.toFixed(4)}`;
+        foot.append(cp, info);
+        container.appendChild(foot);
+      }
+      box.appendChild(container);
+      segIdx++;
+    }
+    if (nearBottom || state.streaming) box.scrollTop = box.scrollHeight;
+  }
+
+  // ---------- Permission dock ----------
+  function renderPerm() {
+    const box = $('perm');
+    box.textContent = '';
+    const first = state.permQueue.values().next();
+    if (first.done) { box.classList.remove('show'); return; }
+    const req = first.value;
+    box.classList.add('show');
+    let titleText = req.title || req.method, detailText = '', metaBadges = '';
+    if (typeof titleText === 'string' && titleText.includes('pi-rune:permission:v1')) {
+      const parts = titleText.split('pi-rune:permission:v1');
+      titleText = parts[0].trim() || titleText;
+      try {
+        const info = JSON.parse(parts.slice(1).join('pi-rune:permission:v1').trim());
+        detailText = info.command || info.path || (typeof info.input === 'string' ? info.input : JSON.stringify(info.input || '', null, 2));
+        const flags = [];
+        if (info.outside) flags.push('⚠ 工作区外');
+        if (info.sensitive) flags.push('⚠ 敏感位置');
+        if (flags.length) metaBadges = flags.join('  ');
+      } catch {}
+    }
+    const t = document.createElement('div'); t.className = 'ptitle'; t.textContent = titleText;
+    box.appendChild(t);
+    if (metaBadges) { const mb = document.createElement('div'); mb.style.cssText = 'color:#f87171;font-size:12px;margin-bottom:6px'; mb.textContent = metaBadges; box.appendChild(mb); }
+    if (detailText) {
+      const pre = document.createElement('pre');
+      pre.style.cssText = 'font:12px/1.45 ui-monospace,monospace;background:#11141d;border:1px solid #303a52;border-radius:8px;padding:8px;margin:0 0 8px;max-height:130px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:#e4e4e7';
+      pre.textContent = detailText;
+      box.appendChild(pre);
+    }
+    if (req.message) { const m = document.createElement('div'); m.className = 'pmsg'; m.textContent = req.message; box.appendChild(m); }
+
+    const btns = document.createElement('div'); btns.className = 'pbtns';
+    const sendReply = (payload) => {
+      const all = btns.querySelectorAll('button'); all.forEach(b => b.disabled = true);
+      api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/reply', {
+        method: 'POST',
+        body: JSON.stringify({ id: req.id, ...payload }),
+      }).then(() => {
+        state.permQueue.delete(req.id);
+        renderPerm();
+      }).catch(err => {
+        all.forEach(b => b.disabled = false);
+        flashStatus('回复失败：' + err.message, true);
+      });
+    };
+    if (req.method === 'select') {
+      (req.options || []).forEach((opt, idx) => {
+        const b = document.createElement('button');
+        b.className = idx === 0 ? 'primary' : '';
+        if (/拒绝|Block/i.test(opt)) b.style.borderColor = '#7f1d1d';
+        b.textContent = opt;
+        b.onclick = () => sendReply({ value: opt });
+        btns.appendChild(b);
+      });
+    } else if (req.method === 'confirm') {
+      const yes = document.createElement('button'); yes.className = 'primary'; yes.textContent = '允许'; yes.onclick = () => sendReply({ confirmed: true });
+      const no = document.createElement('button'); no.textContent = '拒绝'; no.onclick = () => sendReply({ confirmed: false });
+      btns.append(yes, no);
+    } else {
+      const inp = document.createElement('input');
+      inp.style.cssText = 'width:100%;padding:9px;border-radius:8px;border:1px solid var(--border);background:#111;color:var(--text);font-size:15px';
+      inp.placeholder = req.placeholder || '输入内容';
+      inp.value = req.prefill || '';
+      box.appendChild(inp);
+      const ok = document.createElement('button'); ok.className = 'primary'; ok.textContent = '提交';
+      ok.onclick = () => sendReply({ value: inp.value });
+      btns.appendChild(ok);
+    }
+    const hasDeny = req.method === 'select' && (req.options || []).some(o => /拒绝|Block/i.test(o));
+    if (!hasDeny) {
+      const cancel = document.createElement('button'); cancel.textContent = '取消';
+      cancel.onclick = () => sendReply({ cancelled: true });
+      btns.appendChild(cancel);
+    }
+    box.appendChild(btns);
+  }
+
+  // ---------- Slash & @ suggestions ----------
+  function hideSuggest() {
+    state.sug.show = false;
+    state.sug.type = null;
+    $('suggest').classList.remove('show');
+  }
+
+  function updateSuggest() {
+    const pos = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const before = input.value.slice(0, pos);
+    if (state.sug.dismissed === input.value) { hideSuggest(); return; }
+    const slash = /^\/([^\s]*)$/.exec(before);
+    if (slash) {
+      const q = slash[1].toLowerCase();
+      const pool = state.commands.length ? state.commands : BUILTIN_CMDS;
+      const scored = [];
+      for (const c of pool) {
+        if (!c || !c.name) continue;
+        const nl = c.name.toLowerCase(), dl = (c.description || '').toLowerCase();
+        const rank = !q ? 3 : nl.startsWith(q) ? 0 : nl.includes(q) ? 1 : dl.includes(q) ? 2 : -1;
+        if (rank >= 0) scored.push({ rank, c });
+      }
+      scored.sort((a, b) => a.rank - b.rank || a.c.name.length - b.c.name.length);
+      const items = scored.slice(0, 8).map(x => ({ label: '/' + x.c.name, sub: x.c.description || '', insert: '/' + x.c.name + ' ' }));
+      showSuggestBox('slash', items, 0, pos);
+      return;
+    }
+    const at = /(?:^|[\s\n])@([^\s@]*)$/.exec(before);
+    if (at) {
+      const q = at[1];
+      const start = pos - q.length - 1;
+      state.sug.type = 'files-loading';
+      state.sug.start = start;
+      state.sug.end = pos;
+      const seq = ++state.fileReqSeq;
+      const cwd = state.sessionCwd || state.overview?.defaultCwd || '';
+      if (!cwd) { hideSuggest(); return; }
+      fetch('/api/files?cwd=' + encodeURIComponent(cwd) + '&q=' + encodeURIComponent(q), { credentials: 'same-origin' })
+        .then(r => r.json())
+        .then(data => {
+          if (seq !== state.fileReqSeq) return;
+          const curPos = input.selectionStart == null ? input.value.length : input.selectionStart;
+          const curBefore = input.value.slice(0, curPos);
+          const curAt = /(?:^|[\s\n])@([^\s@]*)$/.exec(curBefore);
+          if (!curAt || curBefore.slice(0, curPos - curAt[1].length - 1) !== before.slice(0, start)) return;
+          const items = (data.files || []).map(f => ({
+            label: f.name,
+            sub: f.dir ? (f.isImage ? '[图片] ' : '') + f.dir : (f.isImage ? '[图片] 根目录' : '根目录'),
+            badge: f.isImage,
+            insert: '@' + (f.path.includes(' ') ? '`' + f.path + '`' : f.path) + ' ',
+            extTag: (f.name.split('.').pop() || '').slice(0, 3).toLowerCase(),
+          }));
+          showSuggestBox('files', items, start, curPos);
+        })
+        .catch(() => {});
+      return;
+    }
+    hideSuggest();
+  }
+
+  function showSuggestBox(type, items, start, end) {
+    if (!items.length) { hideSuggest(); return; }
+    state.sug.show = true;
+    state.sug.type = type;
+    state.sug.items = items;
+    state.sug.start = start;
+    state.sug.end = end;
+    state.sug.index = Math.min(state.sug.index, items.length - 1);
+    renderSuggest();
+  }
+
+  function renderSuggest() {
+    const box = $('suggest');
+    if (!state.sug.show) { box.classList.remove('show'); return; }
+    box.classList.add('show');
+    box.textContent = '';
+    const head = document.createElement('div'); head.className = 's-head';
+    const ht = document.createElement('span'); ht.textContent = state.sug.type === 'files' ? '文件引用 (@)' : '命令 (/)';
+    const hc = document.createElement('span'); hc.className = 'cnt'; hc.textContent = String(state.sug.items.length);
+    head.append(ht, hc);
+    box.appendChild(head);
+    state.sug.items.forEach((it, idx) => {
+      const row = document.createElement('div');
+      row.className = 'srow' + (idx === state.sug.index ? ' active' : '');
+      const ic = document.createElement('div');
+      ic.className = 's-icon' + (state.sug.type === 'files' ? (it.badge ? ' img' : '') : ' cmd');
+      ic.textContent = state.sug.type === 'files' ? (it.badge ? 'IMG' : it.extTag || '·') : '/';
+      const main = document.createElement('div'); main.className = 's-main';
+      const st = document.createElement('span'); st.className = 'st'; st.textContent = it.label;
+      const sd = document.createElement('span'); sd.className = 'sd'; sd.textContent = it.sub || '';
+      main.append(st, sd);
+      row.append(ic, main);
+      row.onmousedown = (e) => e.preventDefault();
+      row.ontouchstart = (e) => { e.preventDefault(); applySuggestion(idx); };
+      row.onclick = () => applySuggestion(idx);
+      box.appendChild(row);
+      if (idx === state.sug.index) row.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function applySuggestion(idx) {
+    const it = state.sug.items[idx == null ? state.sug.index : idx];
+    if (!it) return;
+    const start = state.sug.start, end = input.selectionStart == null ? state.sug.end : input.selectionStart;
+    const val = input.value;
+    input.value = val.slice(0, start) + it.insert + val.slice(end);
+    const caret = start + it.insert.length;
+    input.focus();
+    try { input.setSelectionRange(caret, caret); } catch {}
+    state.sug.dismissed = '';
+    hideSuggest();
+    autoGrow();
+  }
+
+  let fileDebounce = null;
+  input.addEventListener('input', () => {
+    state.sug.dismissed = '';
+    autoGrow();
+    clearTimeout(fileDebounce);
+    fileDebounce = setTimeout(updateSuggest, 90);
+  });
+  input.addEventListener('click', () => { state.sug.dismissed = ''; updateSuggest(); });
+  input.addEventListener('keyup', (e) => {
+    if (!['ArrowUp', 'ArrowDown', 'Enter', 'Escape'].includes(e.key)) {
+      state.sug.dismissed = '';
+      updateSuggest();
+    }
+  });
+
+  input.addEventListener('keydown', (e) => {
+    if (state.sug.show && state.sug.items.length) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); state.sug.index = (state.sug.index + 1) % state.sug.items.length; renderSuggest(); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); state.sug.index = (state.sug.index - 1 + state.sug.items.length) % state.sug.items.length; renderSuggest(); return; }
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); applySuggestion(state.sug.index); return; }
+      if (e.key === 'Escape') { e.preventDefault(); state.sug.dismissed = input.value; hideSuggest(); return; }
+    }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitInput(); }
+  });
+
+  function autoGrow() {
+    input.style.height = 'auto';
+    input.style.height = Math.min(130, input.scrollHeight) + 'px';
+  }
+
+  // ---------- Image attachments ----------
+  function renderAttachments() {
+    const bar = $('attbar');
+    bar.textContent = '';
+    bar.classList.toggle('show', state.attachments.length > 0);
+    state.attachments.forEach((a, i) => {
+      const w = document.createElement('div'); w.className = 'att';
+      const img = document.createElement('img'); img.src = a.preview;
+      const del = document.createElement('div'); del.className = 'del'; del.textContent = '×';
+      del.onclick = () => { state.attachments.splice(i, 1); renderAttachments(); };
+      w.append(img, del);
+      bar.appendChild(w);
+    });
+  }
+
+  function readAsDataURL(file) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = reject;
+      r.readAsDataURL(file);
+    });
+  }
+
+  async function compressImage(file) {
+    const raw = await readAsDataURL(file);
+    if (file.type === 'image/gif') {
+      return { preview: raw, content: { type: 'image', data: raw.split(',')[1] || '', mimeType: file.type || 'image/gif' } };
+    }
+    const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = raw; });
+    const maxDim = 1568;
+    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+    const w = Math.max(1, Math.round(img.width * scale)), h = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, w, h);
+    const out = canvas.toDataURL('image/jpeg', 0.85);
+    return { preview: out, content: { type: 'image', data: out.split(',')[1] || '', mimeType: 'image/jpeg' } };
+  }
+
+  $('imgBtn').onclick = () => $('filePick').click();
+  $('filePick').addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files || []);
+    for (const f of files) {
+      if (state.attachments.length >= 6) { flashStatus('每条消息最多 6 张图片', true); break; }
+      if (!f.type.startsWith('image/')) continue;
+      try { state.attachments.push(await compressImage(f)); } catch (err) { flashStatus('图片读取失败：' + err, true); }
+    }
+    e.target.value = '';
+    renderAttachments();
+    input.focus();
+  });
+
+  async function submitInput() {
+    const text = input.value.trim();
+    if (!text && !state.attachments.length) return;
+    if (state.sug.show) { applySuggestion(state.sug.index); return; }
+    if (!state.sessionId) {
+      try {
+        const cwd = $('newCwd').value.trim() || state.overview?.defaultCwd || '';
+        const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd }) });
+        openSession(r.sessionId, r.title, r.cwd);
+      } catch (e) { flashStatus('无法创建会话：' + e.message, true); return; }
+    }
+    const msgTextOut = text || '请查看并分析这张图片';
+    const cmd = { type: 'prompt', message: msgTextOut };
+    if (state.streaming) cmd.streamingBehavior = 'steer';
+    if (state.attachments.length) cmd.images = state.attachments.map(a => a.content);
+    try {
+      await sendCommand(cmd, 'prompt');
+      input.value = '';
+      autoGrow();
+      state.attachments = [];
+      renderAttachments();
+      hideSuggest();
+      setStreaming(true);
+      flashStatus('已发送…');
+    } catch (e) { flashStatus('发送失败：' + e.message, true); }
+  }
+
+  $('sendBtn').onclick = submitInput;
+  $('stopBtn').onclick = () => { sendCommand({ type: 'abort' }, 'abort').catch(() => {}); };
+  $('syncBtn').onclick = () => { requestMessages(true); refreshOverview(); };
+
+  // Pairing fragment (#token=...) never leaves the browser over HTTP.
+  const hashMatch = location.hash.match(/token=([^&]+)/);
+  if (hashMatch) {
+    const fragToken = decodeURIComponent(hashMatch[1]);
+    api('/api/login', { method: 'POST', body: JSON.stringify({ token: fragToken }) })
+      .then(() => {
+        history.replaceState(null, '', location.pathname);
+        $('login').classList.add('hidden');
+        boot();
+      })
+      .catch(() => showLogin());
+  } else {
+    boot();
+  }
+})();
