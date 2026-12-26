@@ -113,6 +113,7 @@
   const state = {
     sessionId: null, sessionCwd: '', es: null, streaming: false, lastMsgFetch: 0, lastRenderSig: '',
     messages: [], commands: [], permsBySess: new Map(), overview: null, attachments: [], projFilter: '',
+    msgLoadedFor: null, userPicked: false, autoFallbackDone: false,
     sug: { show: false, type: null, items: [], index: 0, start: 0, end: 0, dismissed: '' },
     fileReqSeq: 0,
   };
@@ -212,6 +213,7 @@
   }
 
   function switchToSessionId(id) {
+    state.userPicked = true;
     const s = (state.overview?.sessions || []).find(x => x.id === id);
     openSession(id, s ? s.title : sessionDisplayTitle(id), s ? s.cwd : state.sessionCwd);
     $('drawer').classList.remove('open');
@@ -417,7 +419,7 @@
           $('drawer').classList.remove('open');
           if (runningId) switchToSessionId(runningId);
           else if (isDesktopCur) switchToSessionId(LIVE_ID_CONST);
-          else { openSessionPath(f.path, f.cwd); }
+          else { state.userPicked = true; openSessionPath(f.path, f.cwd); }
         },
       });
     }
@@ -460,7 +462,15 @@
 
   $('sessFilter').addEventListener('input', renderSessionList);
   setInterval(() => { if ($('drawer').classList.contains('open')) refreshOverview(200); }, 5000);
-  $('sessBtn').onclick = () => { $('drawer').classList.add('open'); renderSessionList(); refreshOverview(200); };
+  function openSessionDrawer() {
+    $('drawer').classList.add('open');
+    renderSessionList();
+    refreshOverview(200);
+  }
+  $('sessBtn').onclick = openSessionDrawer;
+  const swBtn = $('switchSessBtn');
+  if (swBtn) swBtn.onclick = openSessionDrawer;
+  $('curSessName').onclick = openSessionDrawer;
   $('closeDrawer').onclick = () => $('drawer').classList.remove('open');
   $('drawer').onclick = (e) => { if (e.target === $('drawer')) $('drawer').classList.remove('open'); };
   const cwdSel = $('newCwdSelect');
@@ -469,6 +479,7 @@
     const cwd = $('newCwd').value.trim();
     if (!cwd) { flashStatus('请先填写或选择工作目录', true); return; }
     try {
+      state.userPicked = true;
       const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd }) });
       openSession(r.sessionId, r.title, r.cwd);
       $('drawer').classList.remove('open');
@@ -478,6 +489,7 @@
 
   function openSession(id, title, cwd) {
     state.sessionId = id;
+    state.msgLoadedFor = null;
     if (cwd) state.sessionCwd = cwd;
     state.messages = [];
     state.lastRenderSig = '';
@@ -522,6 +534,29 @@
     };
     $('curSessName').textContent = title || sessionDisplayTitle(id) || id;
     if ($('drawer').classList.contains('open')) renderSessionList();
+    setTimeout(() => {
+      if (state.sessionId !== sid || state.msgLoadedFor === sid) return;
+      // No get_messages snapshot arrived in 4s: never leave the page blank forever.
+      if (sid === 'desktop-live' && !state.userPicked) {
+        autoFallbackHistory();
+      } else {
+        requestMessages(true);
+      }
+    }, 4000);
+  }
+
+  function autoFallbackHistory() {
+    if (state.userPicked || state.autoFallbackDone) return;
+    state.autoFallbackDone = true;
+    const ov = state.overview || {};
+    const recs = (ov.recentFiles || []).filter(f => f.path && f.title && f.title !== '未命名会话' && f.path !== ov.activeDesktop?.sessionFile);
+    if (!recs.length) {
+      flashStatus('当前没有已加载对话，可点顶部「切换会话」选择或新建', true);
+      return;
+    }
+    const pick = recs.find(f => f.cwd === ov.defaultCwd) || recs[0];
+    flashStatus('桌面当前还没有已打开的对话，已自动为你打开最近的历史会话（点顶部「切换 ▾」可换）');
+    openSessionPath(pick.path, pick.cwd);
   }
 
   function sendCommand(cmd, tag = 'web') {
@@ -573,6 +608,12 @@
         updateSuggest();
       }
       if (rec.command === 'get_messages' && rec.success && rec.data && Array.isArray(rec.data.messages)) {
+        state.msgLoadedFor = sid;
+        // Auto-landing on an EMPTY desktop-live session hides real history — fall back once automatically.
+        if (sid === 'desktop-live' && !state.userPicked && !state.autoFallbackDone && rec.data.messages.length === 0) {
+          autoFallbackHistory();
+          return;
+        }
         state.messages = rec.data.messages;
         renderMessages();
         flashStatus('');
@@ -896,8 +937,29 @@
 
     box.textContent = '';
     if (!segments.length) {
-      const d = document.createElement('div'); d.className = 'empty'; d.textContent = state.sessionId ? '该会话暂无文本消息，在下方输入开始。' : '选择一个会话或点「会话」新建。';
-      box.appendChild(d);
+      const wrap = document.createElement('div'); wrap.className = 'empty-cta-wrap';
+      const title = document.createElement('div'); title.className = 'empty-cta-title';
+      title.textContent = state.sessionId ? '当前会话还没有对话内容' : '还没有选择会话';
+      const sub = document.createElement('div'); sub.className = 'empty-cta-sub';
+      sub.textContent = '可以直接在下方输入消息开始新对话，或者从最近的历史会话里挑一个继续聊：';
+      const btns = document.createElement('div'); btns.className = 'empty-cta-btns';
+      const b1 = document.createElement('button'); b1.type = 'button'; b1.className = 'empty-cta-btn primary';
+      b1.textContent = '📂 选择 / 切换历史会话';
+      b1.onclick = () => openSessionDrawer();
+      const b2 = document.createElement('button'); b2.type = 'button'; b2.className = 'empty-cta-btn ghost';
+      b2.textContent = '＋ 在当前项目新建会话';
+      b2.onclick = async () => {
+        state.userPicked = true;
+        try {
+          const cwd = state.sessionCwd || state.overview?.defaultCwd || '';
+          const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd: cwd || undefined }) });
+          openSession(r.sessionId, r.title, r.cwd);
+          refreshOverview(200);
+        } catch (e) { flashStatus('新建失败：' + (e.message || e), true); }
+      };
+      btns.append(b1, b2);
+      wrap.append(title, sub, btns);
+      box.appendChild(wrap);
       return;
     }
 
@@ -1326,7 +1388,8 @@
   function updateSecurityBar(badge) {
     const isHttps = location.protocol === 'https:';
     const sp = $('secProto');
-    sp.textContent = isHttps ? '🔒 HTTPS 加密' : '⚠ HTTP 明文（仅限可信Wi-Fi）';
+    sp.textContent = isHttps ? '🔒 HTTPS 加密' : '⚠ HTTP 明文';
+    sp.title = isHttps ? 'HTTPS 加密链路' : 'HTTP 明文仅限可信局域网，外出建议用 HTTPS 隧道';
     sp.className = isHttps ? 'sec-ok' : 'sec-warn';
     if (badge) $('secBadge').textContent = '🛡 防伪盾 ' + badge;
   }

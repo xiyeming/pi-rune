@@ -156,4 +156,4 @@ pi-client --serve [--bind <addr>] [--port <port>] [--token <secret>] [--dir <def
 - **Process deduplication**: opening an `.jsonl` that is already open switches to the existing child; opening the desktop's current `.jsonl` switches to `desktop-live` instead of spawning a competing process. Resume paths must live inside the Pi session store.
 - **Per-session permission queues**: permission cards are bucketed by session id and SSE handlers bind their session id, so background sessions never overwrite the visible transcript; a tap-to-jump banner alerts you when a background session needs approval.
 - **Sticky choice**: reloading restores your last selected session first.
-
+- **Auto-fallback & focus-free live bridge**: if desktop has no opened conversation, Web automatically opens the most recent real history session instead of an empty screen; the live bridge wakes and ticks via GUI waker + 50ms `wake_after`, so phone sync never requires focusing the desktop window. Top-right "切换会话" and title-row "切换 ▾" both open the switcher.

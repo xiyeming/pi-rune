@@ -690,6 +690,7 @@ pub fn stop_server() {
     // Wake live SSE loops immediately so server_stop is observed without waiting for keepalive timeout.
     broadcast_live(json!({ "type": "web_server_stopping" }));
     LIVE_BRIDGE_ACTIVE.store(false, Ordering::Relaxed);
+    LIVE_HAS_SUPERVISOR.store(false, Ordering::Relaxed);
     let running = global().lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Ok(mut h) = live_hub().lock() {
         h.subs.clear();
@@ -1536,6 +1537,12 @@ struct LiveHub {
 static LIVE_HUB: OnceLock<Mutex<LiveHub>> = OnceLock::new();
 static LIVE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LIVE_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LIVE_HAS_SUPERVISOR: AtomicBool = AtomicBool::new(false);
+static LIVE_WAKER: std::sync::OnceLock<Mutex<Option<rune::Waker>>> = std::sync::OnceLock::new();
+
+fn live_waker_cell() -> &'static Mutex<Option<rune::Waker>> {
+    LIVE_WAKER.get_or_init(|| Mutex::new(None))
+}
 
 fn live_hub() -> &'static Mutex<LiveHub> {
     LIVE_HUB.get_or_init(|| {
@@ -1545,11 +1552,22 @@ fn live_hub() -> &'static Mutex<LiveHub> {
 }
 
 pub fn live_bridge_active() -> bool {
-    LIVE_BRIDGE_ACTIVE.load(Ordering::Relaxed)
+    LIVE_BRIDGE_ACTIVE.load(Ordering::Relaxed) && LIVE_HAS_SUPERVISOR.load(Ordering::Relaxed)
+}
+
+/// True while any phone SSE subscriber is attached to desktop-live (keeps GUI poll timer alive).
+pub fn live_bridge_needs_tick() -> bool {
+    LIVE_COUNT.load(Ordering::Relaxed) > 0
 }
 
 pub fn send_live_cmd(cmd: LiveCmd) -> bool {
-    live_hub().lock().ok().map(|h| h.cmd_tx.send(cmd).is_ok()).unwrap_or(false)
+    let ok = live_hub().lock().ok().map(|h| h.cmd_tx.send(cmd).is_ok()).unwrap_or(false);
+    if ok
+        && let Ok(g) = live_waker_cell().lock()
+            && let Some(w) = g.as_ref() {
+                w();
+            }
+    ok
 }
 
 pub fn broadcast_live(val: Value) {
@@ -1621,6 +1639,10 @@ fn handle_live_sse(mut stream: TcpStream, server_stop: &Arc<AtomicBool>) {
 /// dispatches them to the desktop's own supervisor (and open dialog).
 pub fn pump_live_bridge(state: &mut State) -> bool {
     LIVE_BRIDGE_ACTIVE.store(true, Ordering::Relaxed);
+    LIVE_HAS_SUPERVISOR.store(state.supervisor.is_some(), Ordering::Relaxed);
+    if let Ok(mut g) = live_waker_cell().lock() {
+        *g = state.pi_waker.clone();
+    }
     let cmds: Vec<LiveCmd> = match live_hub().lock() {
         Ok(h) => h.cmd_rx.try_iter().collect(),
         Err(_) => Vec::new(),
@@ -1637,6 +1659,7 @@ pub fn pump_live_bridge(state: &mut State) -> bool {
                     sup.send("livemsg", &Command::GetMessages);
                     sup.send("livestate", &Command::GetState);
                     sup.send("webcmd", &Command::GetCommands);
+                    changed = true;
                 }
                 if let Some(d) = state.dialog.as_ref() {
                     let v = ui_request_json(&d.request);
@@ -1644,13 +1667,14 @@ pub fn pump_live_bridge(state: &mut State) -> bool {
                 }
             }
             LiveCmd::Command(cmd) => {
-                if state.supervisor.is_none() && matches!(cmd, Command::Prompt { .. }) {
+                if state.supervisor.is_none() {
+                    // Only an explicit user prompt may lazily start desktop's child. Read-only
+                    // queries never spawn a desktop session behind the user's back.
                     if let Command::Prompt { message, .. } = cmd {
                         changed |= crate::pi::send_prompt_text(state, message);
                     }
                     continue;
                 }
-                let _ = crate::pi::ensure_started(state);
                 if let Some(sup) = state.supervisor.as_mut()
                     && sup.send("web_live", &cmd).is_some() {
                         changed = true;

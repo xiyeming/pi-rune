@@ -163,3 +163,19 @@
 .sess-close:active{background:rgba(248,113,113,.18);color:#f87171}
 #permBanner{display:none;margin:0 12px 6px;padding:9px 12px;border-radius:10px;border:1px solid rgba(251,191,36,.4);background:rgba(251,191,36,.1);color:#fcd34d;font-size:12px;cursor:pointer;flex-shrink:0}
 #permBanner.show{display:flex;align-items:center;justify-content:space-between;gap:8px}
+
+#secbar{flex-wrap:nowrap;white-space:nowrap;overflow:hidden;gap:8px;padding:4px 12px}
+#secProto{flex-shrink:0;white-space:nowrap}
+#secBadge{flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
+#secbar .btn-sm{flex-shrink:0;font-size:10px;padding:2px 7px}
+.switch-top-btn{border-color:rgba(96,165,250,.45)!important;color:#bfdbfe!important;background:rgba(96,165,250,.14)!important;font-weight:600}
+.switch-pill-btn{border-color:rgba(96,165,250,.45)!important;color:#93c5fd!important;background:rgba(96,165,250,.12)!important;flex-shrink:0;font-size:12px;padding:4px 9px}
+.refresh-mini{flex-shrink:0;font-size:11px;padding:4px 7px;opacity:.85}
+.clickable-name{cursor:pointer}
+.empty-cta-wrap{display:flex;flex-direction:column;align-items:center;gap:12px;padding:34px 18px;text-align:center;color:var(--muted)}
+.empty-cta-title{font-size:14px;color:#d4d4d8;font-weight:600}
+.empty-cta-sub{font-size:12px;color:var(--muted);line-height:1.6;max-width:300px}
+.empty-cta-btns{display:flex;flex-direction:column;gap:10px;width:100%;max-width:270px;margin-top:4px}
+.empty-cta-btn{width:100%;padding:12px 14px;border-radius:12px;font-size:14px;font-weight:600;text-align:center;cursor:pointer;touch-action:manipulation}
+.empty-cta-btn.primary{background:#7dd3fc;color:#0b1220;border:1px solid #7dd3fc}
+.empty-cta-btn.ghost{background:#1b2130;color:#e4e4e7;border:1px solid rgba(125,162,255,.35)}

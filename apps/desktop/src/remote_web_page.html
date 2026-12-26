@@ -28,7 +28,7 @@
     <span class="pill" id="connPill">连接中…</span>
     <span class="pill" id="statePill">空闲</span>
     <span style="flex:1"></span>
-    <button class="btn-sm" id="sessBtn">会话</button>
+    <button class="btn-sm switch-top-btn" id="sessBtn">切换会话</button>
   </header>
   <div id="secbar">
     <span id="secProto">检查连接…</span>
@@ -37,7 +37,7 @@
     <button class="btn-sm" id="secHelpBtn" type="button">手机防劫持</button>
   </div>
   <div id="secGuide" class="hidden"></div>
-  <div id="sessbar"><span class="name" id="curSessName">正在加载…</span><span class="sess-kind" id="sessKind" style="display:none"></span><button class="btn-sm" id="syncBtn">刷新</button></div>
+  <div id="sessbar"><span class="name clickable-name" id="curSessName" title="点击切换会话">正在加载…</span><span class="sess-kind" id="sessKind" style="display:none"></span><button class="btn-sm switch-pill-btn" id="switchSessBtn" type="button">切换 ▾</button><button class="btn-sm refresh-mini" id="syncBtn" title="刷新当前会话">刷新</button></div>
   <div id="msgs"><div class="empty">正在加载会话与历史消息…</div></div>
   <div id="statusline"></div>
   <div id="perm"></div>

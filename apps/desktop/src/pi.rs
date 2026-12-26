@@ -664,6 +664,12 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::background::poll_still(state);
     crate::remote_web::auto_boot_once(state);
+    // While a phone is subscribed to the desktop-live SSE stream, keep stepping the poll pump
+    // even if the desktop window itself is unfocused/occluded and receiving no paint events.
+    if crate::remote_web::live_bridge_needs_tick() {
+        tx.wake_after(std::time::Duration::from_millis(50));
+        changed = true;
+    }
     changed |= crate::remote_web::pump_live_bridge(state);
     crate::remote_web::sync_desktop_hint(state);
     changed |= crate::cf_tunnel::poll_ui(state);
