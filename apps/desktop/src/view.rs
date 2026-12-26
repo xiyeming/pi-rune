@@ -1643,6 +1643,7 @@ fn file_tab_strip(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
                 .child(info)
                 .child(el().w(1.0).h(14.0).fill(p.border))
                 .child(terminal_toggle(state, p))
+                .child(remote_toggle(state, p))
                 .child(session_tree_toggle(state, p))
                 .child(right_sidebar_toggle(state, p)),
         )
@@ -1831,6 +1832,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(context_meter(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
             .child(terminal_toggle(state, p))
+                .child(remote_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p));
     } else {
@@ -1847,6 +1849,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(status_chips(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
             .child(terminal_toggle(state, p))
+                .child(remote_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p))
             .child(if hidden > 0 {
@@ -2013,6 +2016,106 @@ fn diagnostics_badge(state: &State, p: &Pal) -> El {
         .on_press(|s: &mut State| crate::diagnostics::open(s))
         .child(text("⚠").font(UI).color(p.danger))
         .child(text(state.faults.len().to_string()).font(LABEL).color(p.danger))
+}
+
+
+static REMOTE_GLOBE_ICON: rune::Icon = rune::Icon {
+    name: "pi-remote-globe",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 12h18M12 3c2.8 2.6 4 5.6 4 9s-1.2 6.4-4 9c-2.8-2.6-4-5.6-4-9s1.2-6.4 4-9z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+};
+
+/// Conversation header real-time remote switch: left-click toggles live connect/disconnect;
+/// right-click opens link copy & public tunnel menu. Indicator always reflects live server state.
+fn remote_toggle(state: &State, p: &Pal) -> El {
+    let web_st = crate::remote_web::status();
+    let tun_st = crate::cf_tunnel::status();
+    let server_on = web_st.running || state.prefs.remote_enabled;
+    let tunnel_on = tun_st.running;
+    let tip = if tunnel_on {
+        "公网远程已连接 · 点击立即关闭全部（右键：复制外网链接 / 更多）"
+    } else if server_on {
+        "手机远程已连接 · 点击立即关闭（右键：复制配对链接 / 公网隧道）"
+    } else {
+        "开启手机远程连接（点击立即开启；右键更多选项）"
+    };
+    let ink = if tunnel_on { p.accent } else if server_on { p.success } else { p.icon_muted };
+    el()
+        .key("remote-quick-toggle")
+        .role("button")
+        .label(tip)
+        .help(tip)
+        .size(28.0, 28.0)
+        .radius(6.0)
+        .center()
+        .fill(if server_on { p.row_active.alpha(0.45) } else { rune::Color::TRANSPARENT })
+        .hover(p.hover)
+        .hit()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            crate::remote_web::toggle_chat_connection(s);
+        })
+        .on_secondary_press(|s: &mut State, press, tx: &mut Tx| {
+            open_remote_quick_menu(s, [press.x, press.y], tx);
+        })
+        .child(rune::icon(&REMOTE_GLOBE_ICON, 16.0).color(ink))
+}
+
+fn open_remote_quick_menu(state: &mut State, at: [f32; 2], tx: &mut Tx) {
+    use opencode_ui::popup::{Item, Menu, PopupAnchor};
+    let server_on = crate::remote_web::status().running || state.prefs.remote_enabled;
+    let web_running = crate::remote_web::status().running;
+    let ext_url = crate::cf_tunnel::external_pairing_url(&state.prefs.remote_token);
+    let lan_url = if web_running { crate::remote_web::status().pairing_url() } else { String::new() };
+    let tunnel_on = crate::cf_tunnel::status().running;
+
+    let mut menu = Menu::new("手机远程连接");
+    menu = menu.item(Item::new("toggle", if server_on { "立即关闭远程连接" } else { "立即开启远程连接（局域网可访问）" }));
+    menu = menu.separator();
+    menu = menu.item(Item::new("copy-lan", "复制局域网配对链接").enabled(web_running && !lan_url.is_empty()));
+    menu = menu.item(Item::new("copy-public", "复制公网配对链接").enabled(ext_url.is_some()));
+    menu = menu.separator();
+    if tunnel_on {
+        menu = menu.item(Item::new("stop-tunnel", "停止公网隧道（保留局域网服务）"));
+    } else {
+        menu = menu.item(Item::new("start-tunnel", "启动公网临时隧道（Cloudflare）"));
+    }
+    menu = menu.separator();
+    menu = menu.item(Item::new("open-docs", "打开设置与详细操作文档"));
+
+    opencode_ui::popup::open_drawn(state, menu, PopupAnchor::Point(at[0], at[1]), tx, move |s, picked, tx| {
+        match picked {
+            Some("toggle") => crate::remote_web::toggle_chat_connection(s),
+            Some("copy-lan") => {
+                let u = crate::remote_web::status().pairing_url();
+                if !u.is_empty() {
+                    tx.copy(u);
+                    s.note_said("已复制局域网配对链接", "手机同一 Wi-Fi 打开即自动登录");
+                }
+            }
+            Some("copy-public") => {
+                if let Some(u) = crate::cf_tunnel::external_pairing_url(&s.prefs.remote_token) {
+                    tx.copy(u);
+                    s.note_said("已复制公网配对链接", "可直接发到手机浏览器打开");
+                }
+            }
+            Some("start-tunnel") => match crate::remote_web::start_quick_public_tunnel(s) {
+                Ok(()) => s.note_said("正在启动公网临时隧道", "约 5~15 秒分配域名，之后右键表头图标复制公网链接"),
+                Err(e) => s.note_fault(e, None),
+            },
+            Some("stop-tunnel") => {
+                crate::cf_tunnel::stop_tunnel();
+                s.note_said("已停止公网隧道", "局域网远程连接仍保留");
+            }
+            Some("open-docs") => {
+                s.settings_page = Some(crate::settings::Page::Security);
+                s.remote_docs_open = true;
+                s.touch_chrome();
+            }
+            _ => {}
+        }
+        s.touch_chrome();
+    });
 }
 
 fn terminal_toggle(state: &State, p: &Pal) -> El {

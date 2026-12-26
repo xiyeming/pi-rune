@@ -164,6 +164,7 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
             for (name, note) in [
                 ("compact", crate::i18n::t("Compact the current context")),
                 ("handoff", "Handoff 交接上下文到新会话".into()),
+                ("remote", "手机远程连接：开启/关闭".into()),
                 ("reload", crate::i18n::t("Reload pi resources")),
             ] {
                 let builtin_matches = needle.is_empty()
@@ -646,7 +647,7 @@ mod tests {
         ];
         let menu = open(&state).unwrap();
         let groups: Vec<String> = items(&state, &menu).into_iter().map(|i| i.group).collect();
-        assert_eq!(groups, vec!["builtin", "builtin", "builtin", "extension", "prompt", "skill"]);
+        assert_eq!(groups, vec!["builtin", "builtin", "builtin", "builtin", "extension", "prompt", "skill"]);
     }
 
     #[test]

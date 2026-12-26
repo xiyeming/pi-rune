@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::state::State;
 use pi_protocol::command::Command;
 use pi_protocol::record::Record;
 use pi_protocol::ui::{UiBody, UiMethod, UiRequest, UiResponse};
@@ -546,6 +547,97 @@ pub fn toggle_from_palette(state: &mut crate::state::State) {
     }
 }
 
+
+/// True when either the Web server is actually listening or remote_enabled is latched on.
+pub fn chat_connected(state: &State) -> bool {
+    status().running || state.prefs.remote_enabled
+}
+
+/// One-click real-time toggle from the conversation header: turns remote access on (opening LAN
+/// bind so a phone on Wi-Fi can connect immediately) or off (also stopping any public tunnel).
+pub fn toggle_chat_connection(state: &mut State) {
+    let currently_on = status().running || state.prefs.remote_enabled;
+    if currently_on {
+        crate::cf_tunnel::stop_tunnel();
+        set_gui_enabled(state, false);
+        state.note_said("已关闭远程连接", "手机局域网/公网访问与隧道均已停止");
+    } else {
+        // Explicit user click from conversation: make it reachable from phone on LAN.
+        if is_loopback_bind(&state.prefs.remote_bind) {
+            state.prefs.remote_bind = "0.0.0.0".to_owned();
+        }
+        set_gui_enabled(state, true);
+        let st = status();
+        if st.running {
+            let lan = st.urls.iter().find(|u| !u.contains("127.0.0.1")).cloned().unwrap_or_else(|| st.urls.first().cloned().unwrap_or_default());
+            state.note_said("远程连接已实时开启", format!("手机同一 Wi-Fi 打开 {lan}（右键表头按钮可复制含令牌链接）"));
+        }
+    }
+    state.touch_chrome();
+}
+
+pub fn start_quick_public_tunnel(state: &mut State) -> Result<(), String> {
+    if !status().running {
+        ensure_prefs_token(state);
+        state.prefs.remote_enabled = true;
+        crate::settings::save_prefs(state);
+        let opts = current_gui_opts(state);
+        match start_server(opts) {
+            Ok(_) => {}
+            Err(e) => {
+                state.prefs.remote_enabled = false;
+                return Err(e);
+            }
+        }
+    }
+    let st = status();
+    let port = st.urls.first().and_then(|u| u.rsplit(':').next()).and_then(|p| p.parse::<u16>().ok()).unwrap_or(state.prefs.remote_port);
+    crate::cf_tunnel::start_quick(port)
+}
+
+/// Handles `/remote [on|off|public|stop]` typed in the composer.
+pub fn apply_chat_subcommand(state: &mut State, sub: &str) {
+    match sub.trim() {
+        "" => toggle_chat_connection(state),
+        "on" => {
+            if !status().running {
+                toggle_chat_connection(state);
+            } else {
+                state.note_said("远程连接已在运行", status().urls.first().cloned().unwrap_or_default());
+            }
+        }
+        "off" => {
+            crate::cf_tunnel::stop_tunnel();
+            set_gui_enabled(state, false);
+            state.note_said("已关闭远程连接", "局域网与公网入口已停止");
+        }
+        "public" | "tunnel" => {
+            match start_quick_public_tunnel(state) {
+                Ok(()) => state.note_said("正在启动公网临时隧道", "约 5~15 秒后可用；Ctrl+K 选「复制远程配对链接」获取完整链接"),
+                Err(e) => state.note_fault(e, None),
+            }
+            state.touch_chrome();
+        }
+        "stop" | "tunnel-stop" => {
+            crate::cf_tunnel::stop_tunnel();
+            state.note_said("已停止公网隧道", "局域网远程服务（若开启）仍保留，输入 /remote off 可全部关闭");
+            state.touch_chrome();
+        }
+        _ => {
+            state.note_said("远程命令用法", "/remote（开关） · /remote on · /remote off · /remote public（公网） · /remote stop（停公网）");
+            state.touch_chrome();
+        }
+    }
+}
+
+pub fn best_pairing_url(state: &State) -> Option<String> {
+    if let Some(ext) = crate::cf_tunnel::external_pairing_url(&state.prefs.remote_token) {
+        return Some(ext);
+    }
+    let st = status();
+    if st.running { Some(st.pairing_url()) } else { None }
+}
+
 pub fn run_cli(dir: Option<PathBuf>, bind: Option<String>, port: Option<u16>, token: Option<String>) -> ! {
     let prefs = crate::settings::load(&crate::projects::config_dir());
     let bind = bind.unwrap_or(prefs.remote_bind);
@@ -1002,8 +1094,44 @@ fn recent_session_files(limit: usize) -> Vec<Value> {
 }
 
 #[cfg(test)]
+pub(crate) fn global_server_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static SHARED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_toggle_and_slash_subcommands_connect_and_disconnect_live() {
+        let _lock = test_lock();
+        crate::cf_tunnel::stop_tunnel();
+        let tmp = std::env::temp_dir().join(format!("pi-chat-remote-cfg-{}", std::process::id()));
+        fs::remove_dir_all(&tmp).ok();
+        fs::create_dir_all(&tmp).unwrap();
+        crate::projects::set_config_dir_override(Some(tmp.clone()));
+        let mut state = crate::state::State::default();
+        state.prefs.remote_bind = "127.0.0.1".into();
+        state.prefs.remote_port = 0;
+
+        apply_chat_subcommand(&mut state, "on");
+        assert!(status().running, "/remote on starts server");
+        assert_eq!(state.prefs.remote_bind, "0.0.0.0", "chat one-click makes phone LAN reachable");
+        assert!(!state.prefs.remote_token.is_empty());
+        assert!(best_pairing_url(&state).is_some());
+
+        apply_chat_subcommand(&mut state, "off");
+        assert!(!status().running, "/remote off stops server");
+
+        apply_chat_subcommand(&mut state, "");
+        assert!(status().running, "bare /remote toggles back on");
+        toggle_chat_connection(&mut state);
+        assert!(!status().running, "toggle off again");
+
+        crate::projects::set_config_dir_override(None);
+        fs::remove_dir_all(&tmp).ok();
+    }
 
     #[test]
     fn gui_toggle_starts_stops_and_persists_with_temp_config() {
@@ -1029,8 +1157,7 @@ mod tests {
     }
 
     fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        global_server_test_lock()
     }
 
     fn http_call(addr: std::net::SocketAddr, method: &str, path: &str, extra: &str, body: &str) -> (u16, String) {

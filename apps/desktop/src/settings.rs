@@ -1810,12 +1810,7 @@ fn cf_status_actions(p: &Pal) -> El {
 }
 
 fn start_quick_from_state(state: &mut State) {
-    if !crate::remote_web::status().running {
-        crate::remote_web::set_gui_enabled(state, true);
-    }
-    let web_st = crate::remote_web::status();
-    let port = web_st.urls.first().and_then(|u| u.rsplit(':').next()).and_then(|p| p.parse::<u16>().ok()).unwrap_or(state.prefs.remote_port);
-    match crate::cf_tunnel::start_quick(port) {
+    match crate::remote_web::start_quick_public_tunnel(state) {
         Ok(()) => state.note_said("正在启动临时公网隧道", "Cloudflare 分配临时域名约需 5~15 秒，下方会自动出现外网配对链接"),
         Err(e) => state.note_fault(e, None),
     }

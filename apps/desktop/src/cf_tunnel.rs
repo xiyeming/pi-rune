@@ -575,8 +575,7 @@ mod tests {
     #[test]
     fn fake_cloudflared_lifecycle_url_parse_and_env_token() {
         use std::os::unix::fs::PermissionsExt;
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::remote_web::global_server_test_lock();
 
         let dir = std::env::temp_dir().join(format!("pi-fake-cf-{}", std::process::id()));
         fs::remove_dir_all(&dir).ok();
@@ -633,6 +632,7 @@ mod tests {
     #[test]
     #[ignore = "requires internet and cloudflared binary"]
     fn live_cloudflared_quick_reaches_local_server_over_public_https() {
+        let _g = crate::remote_web::global_server_test_lock();
         let port_srv = crate::remote_web::start_server(crate::remote_web::ServeOptions {
             bind: "127.0.0.1".into(),
             port: 0,

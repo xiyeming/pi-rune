@@ -1275,6 +1275,13 @@ pub fn submit(state: &mut State) {
     let Some((tag, command)) = command_for(state) else {
         return;
     };
+    if tag == "remote" {
+        let sub = state.composer.text.trim().strip_prefix("/remote").map(str::trim).unwrap_or("").to_owned();
+        state.composer = rune::TextEdit::default();
+        state.clear_attachments();
+        crate::remote_web::apply_chat_subcommand(state, &sub);
+        return;
+    }
     if tag == "handoff" {
         let raw = state.composer.text.trim();
         let focus = raw.strip_prefix("/handoff").map(str::trim).unwrap_or("").to_owned();
@@ -1443,6 +1450,11 @@ pub fn command_for(state: &State) -> Option<(&'static str, Command)> {
                 Command::Bash { command: command.to_owned(), exclude_from_context: None },
             )
         });
+    }
+    if let Some(rest) = raw.strip_prefix("/remote")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return Some(("remote", Command::GetState));
     }
     if let Some(rest) = raw.strip_prefix("/handoff")
         && (rest.is_empty() || rest.starts_with(char::is_whitespace))
@@ -2142,6 +2154,15 @@ pub fn escape(state: &mut State) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn remote_slash_command_maps() {
+        let mut state = State::default();
+        state.composer = rune::TextEdit::new("/remote off");
+        assert_eq!(command_for(&state).map(|(t, _)| t), Some("remote"));
+        state.composer = rune::TextEdit::new("/remotex");
+        assert_ne!(command_for(&state).map(|(t, _)| t), Some("remote"));
+    }
+
     #[test]
     fn handoff_slash_command_maps_with_optional_focus() {
         let mut state = State::default();

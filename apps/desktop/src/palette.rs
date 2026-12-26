@@ -36,6 +36,8 @@ pub enum Action {
     Command(String),
     NewSession,
     ToggleRemote,
+    StartRemotePublic,
+    CopyRemoteLink,
     Model,
     Thinking,
     AttachFiles,
@@ -138,6 +140,18 @@ pub fn items(state: &State) -> Vec<Item> {
         note: crate::i18n::t("手机浏览器远程控制（查看/切换可在 设置→安全→远程访问）"),
         keywords: "remote web serve phone lan tailscale 远程 手机 网页".into(),
         action: Action::ToggleRemote,
+    });
+    out.push(Item {
+        title: "复制远程配对链接到剪贴板".into(),
+        note: "优先复制公网隧道链接，其次局域网配对链接".into(),
+        keywords: "copy remote link url 复制 远程 链接 配对".into(),
+        action: Action::CopyRemoteLink,
+    });
+    out.push(Item {
+        title: "开启公网临时隧道（Cloudflare）".into(),
+        note: "在外网生成 trycloudflare.com HTTPS 链接给手机访问".into(),
+        keywords: "cloudflare tunnel public wan 公网 外网 隧道".into(),
+        action: Action::StartRemotePublic,
     });
     // pi's built-in TUI commands (`/compact`, etc.) are not part of `get_commands`, so the
     // client offers the ones it can execute over RPC itself.
@@ -359,6 +373,17 @@ pub fn run(state: &mut State, tx: &mut Tx) {
         Action::ToggleRemote => {
             crate::remote_web::toggle_from_palette(state);
         }
+        Action::StartRemotePublic => match crate::remote_web::start_quick_public_tunnel(state) {
+            Ok(()) => state.note_said("正在启动公网隧道", "稍候可再执行「复制远程配对链接」粘贴到手机"),
+            Err(e) => state.note_fault(e, None),
+        },
+        Action::CopyRemoteLink => match crate::remote_web::best_pairing_url(state) {
+            Some(url) => {
+                tx.copy(url);
+                state.note_said("已复制远程配对链接", "可直接粘贴发给手机");
+            }
+            None => state.note_said("远程连接尚未开启", "先在命令面板选「远程访问：开启/关闭 Web 服务」"),
+        },
         Action::NewSession => crate::pi::new_session(state),
         Action::Model => {
             state.pickers.menu = opencode_pickers::menu::State::Model;
@@ -593,6 +618,8 @@ mod tests {
                 "Export session…",
                 "Attach folder…",
                 "远程访问：开启/关闭 Web 服务",
+                "复制远程配对链接到剪贴板",
+                "开启公网临时隧道（Cloudflare）",
                 "/handoff",
                 "/reload",
                 "/compact",
