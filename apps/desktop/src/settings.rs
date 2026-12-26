@@ -1718,7 +1718,7 @@ fn remote_web_rows(state: &State, p: &Pal) -> Vec<El> {
             s.touch_chrome();
         }));
 
-    let mut rows = vec![
+    let rows = vec![
         setting(
             p,
             "remote-enabled",
@@ -1757,17 +1757,14 @@ fn remote_web_rows(state: &State, p: &Pal) -> Vec<El> {
         setting(
             p,
             "cf-docs-toggle",
-            "内置操作文档（临时域名 & 自有域名）",
-            "包含两种外网方案的分步操作、控制台位置说明、config.yml 示例、安全须知与常见问题排查。",
-            action(p, "cf-docs-toggle-btn", if state.remote_docs_open { "收起文档 ▴" } else { "展开详细文档 ▾" }, |s, _tx| {
-                s.remote_docs_open = !s.remote_docs_open;
+            "内置完整操作手册（弹窗展示）",
+            "包含免费 Tailscale 加速、付费穿透（cpolar/花生壳）实核价格与步骤、自建专线模板、Cloudflare 配置与 FAQ。以独立弹窗打开，不挤占设置页。",
+            action(p, "cf-docs-toggle-btn", &t("打开文档弹窗"), |s, _tx| {
+                s.remote_docs_open = true;
                 s.touch_chrome();
             }),
         ),
     ];
-    if state.remote_docs_open {
-        rows.push(remote_docs_panel(p));
-    }
     rows
 }
 
@@ -2078,8 +2075,9 @@ fn doc_cmd(code: &str, key: &str, p: &Pal) -> El {
         }))
 }
 
-fn remote_docs_panel(p: &Pal) -> El {
-    let inner = col()
+fn remote_docs_body(p: &Pal) -> El {
+    
+    col()
         .w_full()
         .gap(10.0)
         .padding(12.0)
@@ -2188,14 +2186,61 @@ remotePort = 18443"#, "hs-frpc-toml", p))
         .child(doc_p("Q2：一直显示临时域名正在分配中 / 隧道退出？\n看上方状态栏错误和日志尾部提示。可能是网络无法直连 Cloudflare 边缘，本模块默认已强制 `--protocol http2`（TCP 443）通常能绕过；若公司网络拦截，可换 Tailscale 组网方案。", p))
         .child(doc_p("Q3：手机提示未授权 / 要求重新输入令牌？\n令牌被重新生成过，或者你复制链接时漏掉了 `#token=` 后面的内容。完整链接应以 `https://` 开头、中间是 `/#token=`（无空格），回设置重新复制一次即可。", p))
         .child(doc_p("Q4：为什么外网连不上，但本机预览可以？\n走 Cloudflare 隧道外网不经过路由器端口映射，监听地址保持 127.0.0.1 反而最安全。重点检查 Public Hostname URL 里的端口和域名拼写。", p))
-        .child(doc_p("Q5：能不能同时开临时隧道和自有域名隧道？\n内置管理器一次托管一个 cloudflared 进程（点启动新隧道会自动停旧隧道）；如需两个并存，其中一个可按上面「纯命令行方式」单独在终端运行。", p));
-    col().key("remote-docs-card").w_full().radius(8.0).border(1.0, p.border).fill(p.bg_base).padding(4.0).child(
-        opencode_ui::scroller::scroller("remote-docs-scroller")
-            .bar(opencode_ui::scroller::Bar::ScrollView)
-            .always_visible()
-            .build::<State>(p, col().w_full(), inner)
+        .child(doc_p("Q5：能不能同时开临时隧道和自有域名隧道？\n内置管理器一次托管一个 cloudflared 进程（点启动新隧道会自动停旧隧道）；如需两个并存，其中一个可按上面「纯命令行方式」单独在终端运行。", p))
+}
+
+/// Root-level modal overlay for the remote high-speed / access manual. Reuses `remote_docs_open`
+/// so Settings button, globe right-click menu and palette actions all open the same modal.
+pub fn docs_layer(state: &State, p: &Pal, win: [f32; 2]) -> Option<El> {
+    use crate::i18n::t;
+    if !state.remote_docs_open {
+        return None;
+    }
+    let w = (win[0] - 32.0).clamp(280.0, 940.0);
+    let h = (win[1] - 48.0).clamp(280.0, 900.0);
+    let body_h = (h - 62.0).max(180.0);
+
+    let header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .padding(12.0)
+        .child(text("高速通道与远程访问操作手册").font(opencode_ui::style::UI_MED).color(p.text))
+        .child(row().w(0.0).grow(1.0))
+        .child(action(p, "remote-docs-modal-close", &t("关闭 ✕"), |s, _tx| {
+            s.remote_docs_open = false;
+            s.touch_chrome();
+        }));
+
+    let body = opencode_ui::scroller::scroller("remote-docs-modal-scroller")
+        .bar(opencode_ui::scroller::Bar::ScrollView)
+        .always_visible()
+        .build::<State>(p, col().w_full(), remote_docs_body(p))
+        .w_full()
+        .h(body_h);
+
+    let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::Form)
+        .key("remote-docs-modal")
+        .w(w)
+        .h(h)
+        .border(1.0, p.border)
+        .modal_tx(true, |s: &mut State, _tx: &mut rune::Tx| {
+            s.remote_docs_open = false;
+            s.touch_chrome();
+        })
+        .child(header)
+        .child(body);
+
+    Some(
+        col()
+            .key("remote-docs-modal-overlay")
+            .absolute(0.0, 0.0)
             .w_full()
-            .h(420.0),
+            .h_full()
+            .fill(p.bg_deep.alpha(0.55))
+            .justify_center()
+            .center_y()
+            .child(card),
     )
 }
 
@@ -3529,7 +3574,9 @@ mod tests {
             (),
             move |_, _| {
                 let p = opencode_ui::palette::pal(true);
-                remote_docs_panel(&p)
+                let mut st = State::default();
+                st.remote_docs_open = true;
+                docs_layer(&st, &p, [1100.0, 1200.0]).unwrap()
             },
             (1100.0, 1400.0),
             rune::Env { system_dark: true, scale: 1.0 },
@@ -3564,6 +3611,38 @@ mod tests {
             crate::ts_link::set_test_binary(None);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn docs_modal_dialog_role_and_escape_closes_modal_not_settings_below() {
+        let mut st = State::default();
+        st.remote_docs_open = true;
+        st.settings_page = Some(crate::settings::Page::Security);
+        let mut render_st = State::default();
+        render_st.remote_docs_open = true;
+        let mut rt = rune::Runtime::new(
+            render_st,
+            |s, _| {
+                let p = opencode_ui::palette::pal(true);
+                col().w_full().h_full().children(crate::settings::docs_layer(s, &p, [1000.0, 800.0]))
+            },
+            (1000.0, 800.0),
+            rune::Env { system_dark: true, scale: 1.0 },
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("remote-docs-modal")), "modal card mounted");
+        assert!(rt.elements().iter().any(|e| e.role == "dialog"), "modal has dialog role");
+
+        // Escape closes the modal first and leaves Settings page underneath still open.
+        let mut tx = rune::Tx::default();
+        let esc = rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() };
+        let consumed = crate::keys::on_key(&mut st, &esc, &mut tx);
+        assert!(consumed, "Escape consumed by docs modal");
+        assert!(!st.remote_docs_open, "modal closed on Escape");
+        assert_eq!(st.settings_page, Some(crate::settings::Page::Security), "Settings underneath stays open");
+
+        assert!(docs_layer(&st, &opencode_ui::palette::pal(true), [1000.0, 800.0]).is_none(), "layer None once closed");
     }
 
     #[test]

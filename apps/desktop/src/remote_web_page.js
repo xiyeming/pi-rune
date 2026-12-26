@@ -118,6 +118,7 @@
     historyLoading: true, diskInitDone: false, rpcMsgDone: false,
     pendingEcho: [], sendingPrompt: false, lastSendAt: 0, lastHttpPollAt: 0, httpPollInflight: false,
     sessionFile: null, mergingToLive: false,
+    currentModel: null, models: [], modelModalOpen: false, modelLoading: false, modelSwitching: false, modelsErr: '', lastModelListSig: '',
     sug: { show: false, type: null, items: [], index: 0, start: 0, end: 0, dismissed: '' },
     fileReqSeq: 0,
   };
@@ -590,6 +591,7 @@
       $('connPill').textContent = '已连接';
       $('connPill').className = 'pill on';
       sendCommand({ type: 'get_commands' }, 'commands').catch(() => {});
+      sendCommand({ type: 'get_state' }, 'livestate').catch(() => {});
     };
     es.onerror = () => {
       if (state.es !== es) return;
@@ -606,6 +608,8 @@
       handleRecord(rec, sid);
     };
     $('curSessName').textContent = title || sessionDisplayTitle(id) || id;
+    renderModelPill();
+    prefillModelPill(id);
     updateDeskSyncBanner();
     if ($('drawer').classList.contains('open')) renderSessionList();
     setTimeout(() => {
@@ -673,6 +677,29 @@
     // Transcript / status updates belong ONLY to the session currently on screen.
     if (sid !== state.sessionId) return;
     if (rec.type === 'response') {
+      if (rec.command === 'get_state' && rec.success && rec.data) {
+        if (rec.data.model && typeof rec.data.model === 'object') {
+          state.currentModel = rec.data.model;
+          renderModelPill();
+          if (state.modelModalOpen && !state.modelSwitching) {
+            $('modelCurHint').textContent = '当前模型：' + modelDisplayName(state.currentModel);
+            renderModelList();
+          }
+        }
+      }
+      if (rec.command === 'get_available_models' && rec.success && rec.data && Array.isArray(rec.data.models)) {
+        state.models = rec.data.models;
+        state.modelsErr = '';
+        if (state.modelModalOpen) renderModelList();
+      }
+      if (rec.command === 'set_model') {
+        if (rec.success && rec.data && typeof rec.data === 'object') {
+          state.currentModel = rec.data;
+          renderModelPill();
+        } else if (!rec.success && !state.modelSwitching) {
+          flashStatus('切换模型失败：' + (rec.error || ''), true);
+        }
+      }
       if (rec.command === 'get_commands' && rec.success && rec.data && Array.isArray(rec.data.commands)) {
         const map = new Map();
         for (const c of [...BUILTIN_CMDS, ...rec.data.commands]) {
@@ -1068,6 +1095,10 @@
     const url = '/api/sessions/' + encodeURIComponent(sid) + '/messages?limit=30' + (forceRpc !== false ? '&rpc=1' : '');
     return api(url).then(page => {
       if (state.sessionId !== sid) return;
+      if (page.model && typeof page.model === 'object') {
+        state.currentModel = page.model;
+        renderModelPill();
+      }
       if (Array.isArray(page.messages) && page.messages.length) {
         state.rpcMsgDone = true;
         applyAuthoritativeMessages(page.messages);
@@ -1652,6 +1683,160 @@
     input.focus();
   });
 
+  function modelDisplayName(m) {
+    if (!m) return '选择模型';
+    return m.name || m.id || '选择模型';
+  }
+
+  function formatCtxWindow(n) {
+    const v = Number(n || 0);
+    if (v >= 1000000) return (v / 1000000).toFixed(v % 1000000 === 0 ? 0 : 1) + 'M ctx';
+    if (v >= 1000) return Math.round(v / 1000) + 'K ctx';
+    return v ? v + ' ctx' : '';
+  }
+
+  function renderModelPill() {
+    const el = $('modelPillLabel');
+    if (el) el.textContent = modelDisplayName(state.currentModel);
+  }
+
+  function openModelModal() {
+    if (!state.sessionId) { flashStatus('请先选择一个会话再切换模型', true); return; }
+    state.modelModalOpen = true;
+    $('modelModal').classList.remove('hidden');
+    $('modelCurHint').textContent = '当前模型：' + (state.currentModel ? modelDisplayName(state.currentModel) : '读取中…');
+    $('modelFoot').textContent = '选择后应用到当前会话';
+    renderModelList();
+    loadModelsList();
+  }
+
+  function closeModelModal() {
+    state.modelModalOpen = false;
+    $('modelModal').classList.add('hidden');
+  }
+
+  function prefillModelPill(sid) {
+    api('/api/sessions/' + encodeURIComponent(sid) + '/models').then(r => {
+      if (state.sessionId !== sid || state.modelModalOpen) return;
+      if (Array.isArray(r.models) && r.models.length) state.models = r.models;
+      if (r.currentModel && typeof r.currentModel === 'object') {
+        state.currentModel = r.currentModel;
+        renderModelPill();
+      }
+    }).catch(() => {});
+  }
+
+  async function loadModelsList() {
+    if (state.modelLoading || !state.sessionId) return;
+    state.modelLoading = true;
+    state.modelsErr = '';
+    const sid = state.sessionId;
+    renderModelList();
+    try {
+      const r = await api('/api/sessions/' + encodeURIComponent(sid) + '/models');
+      if (state.sessionId !== sid) return;
+      if (Array.isArray(r.models)) state.models = r.models;
+      if (r.currentModel && typeof r.currentModel === 'object') {
+        state.currentModel = r.currentModel;
+        renderModelPill();
+        $('modelCurHint').textContent = '当前模型：' + modelDisplayName(state.currentModel);
+      }
+      state.modelLoading = false;
+      renderModelList();
+    } catch (e) {
+      state.modelLoading = false;
+      state.modelsErr = '获取模型列表失败：' + (e.message || e) + '（点此重试）';
+      renderModelList();
+    }
+  }
+
+  function renderModelList() {
+    const box = $('modelList');
+    if (!box) return;
+    const q = ($('modelSearch').value || '').trim().toLowerCase();
+    const all = Array.isArray(state.models) ? state.models : [];
+    const items = all.filter(m => {
+      if (!m) return false;
+      if (!q) return true;
+      return [m.name, m.id, m.provider].filter(Boolean).join(' ').toLowerCase().includes(q);
+    });
+    // Idempotent guard: never destroy & recreate row nodes unless displayed data actually changed
+    // (prevents nodes disappearing under the user's finger when background get_state arrives).
+    const curId = state.currentModel ? state.currentModel.id : '';
+    const sig = JSON.stringify([q, items.map(m => m.id), curId, state.modelSwitching, state.modelsErr, state.modelLoading, items.length]);
+    if (sig === state.lastModelListSig) return;
+    state.lastModelListSig = sig;
+    box.textContent = '';
+
+    if (!items.length) {
+      const d = document.createElement('div');
+      d.className = 'm-empty';
+      d.style.cssText = 'padding:18px 8px;text-align:center;color:var(--muted);font-size:13px;cursor:pointer';
+      d.textContent = state.modelsErr || (state.modelLoading ? '正在获取可用模型列表…' : (q ? '没有匹配的模型' : '暂无已配置模型，点击重试加载'));
+      if (state.modelsErr || !state.modelLoading) d.onclick = () => loadModelsList();
+      box.appendChild(d);
+      return;
+    }
+
+    for (const m of items) {
+      const isCur = state.currentModel && state.currentModel.id === m.id && (!state.currentModel.provider || !m.provider || state.currentModel.provider === m.provider);
+      const isSw = state.modelSwitching === m.id;
+      const rowEl = document.createElement('div');
+      rowEl.className = 'm-row' + (isCur ? ' cur' : '') + (isSw ? ' switching' : '');
+      rowEl.setAttribute('data-model-id', m.id || '');
+      const main = document.createElement('div'); main.className = 'm-row-main';
+      const nm = document.createElement('div'); nm.className = 'm-row-name';
+      nm.textContent = modelDisplayName(m) + (m.reasoning ? '  🧠' : '');
+      const sub = document.createElement('div'); sub.className = 'm-row-sub';
+      const ctx = formatCtxWindow(m.contextWindow);
+      sub.textContent = [m.provider, m.id !== m.name ? m.id : '', ctx].filter(Boolean).join(' · ');
+      main.append(nm, sub);
+      const chk = document.createElement('div'); chk.className = 'm-row-check';
+      chk.textContent = isSw ? '…' : (isCur ? '✓' : '');
+      rowEl.append(main, chk);
+      rowEl.onclick = () => chooseModel(m);
+      box.appendChild(rowEl);
+    }
+  }
+
+  async function chooseModel(m) {
+    if (state.modelSwitching || !m || !m.id || !state.sessionId) return;
+    const sid = state.sessionId;
+    const prevModel = state.currentModel;
+    state.modelSwitching = m.id;
+    $('modelFoot').textContent = '正在切换到 ' + modelDisplayName(m) + '…';
+    renderModelList();
+    try {
+      const r = await api('/api/sessions/' + encodeURIComponent(sid) + '/set-model', {
+        method: 'POST',
+        body: JSON.stringify({ provider: m.provider || (prevModel && prevModel.provider) || '', modelId: m.id }),
+      });
+      state.modelSwitching = false;
+      state.currentModel = (r.model && typeof r.model === 'object') ? r.model : { id: m.id, name: m.name || m.id, provider: m.provider };
+      renderModelPill();
+      closeModelModal();
+      flashStatus('已切换模型：' + modelDisplayName(state.currentModel));
+      // Sync live tail & state (also refreshes context window / thinking settings downstream).
+      fetchMessagesOverHttp(sid, true);
+      sendCommand({ type: 'get_state' }, 'livestate').catch(() => {});
+    } catch (e) {
+      state.modelSwitching = false;
+      $('modelFoot').textContent = '切换失败：' + (e.message || e) + '（可换其他模型或重试）';
+      renderModelList();
+      flashStatus('切换模型失败：' + (e.message || e), true);
+    }
+  }
+
+  $('modelPill').onclick = openModelModal;
+  $('modelCloseBtn').onclick = closeModelModal;
+  $('modelModal').onclick = (ev) => { if (ev.target === $('modelModal')) closeModelModal(); };
+  $('modelSearch').addEventListener('input', renderModelList);
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    if (state.modelModalOpen) { closeModelModal(); ev.preventDefault(); }
+    if (!$('secGuide').classList.contains('hidden')) { $('secGuide').classList.add('hidden'); ev.preventDefault(); }
+  });
+
   function setSendBusy(b) {
     const btn = $('sendBtn');
     if (!btn) return;
@@ -1742,13 +1927,14 @@
     sp.className = isHttps ? 'sec-ok' : 'sec-warn';
     if (badge) $('secBadge').textContent = '🛡 防伪盾 ' + badge;
   }
-  $('secProto').addEventListener('click', () => {
-    $('secGuide').classList.toggle('hidden');
-  });
-  $('secHelpBtn').addEventListener('click', () => {
+  $('secProto').addEventListener('click', () => toggleSecGuide(true));
+  function toggleSecGuide(forceOpen) {
     const g = $('secGuide');
-    if (g.childElementCount === 0) {
-      g.innerHTML = '<b>📱 手机端防劫持核对清单</b><br>'
+    const bodyEl = $('secGuideBody');
+    const willOpen = forceOpen !== undefined ? forceOpen : g.classList.contains('hidden');
+    if (!willOpen) { g.classList.add('hidden'); return; }
+    if (bodyEl.childElementCount === 0) {
+      bodyEl.innerHTML = ''
         + '1. <b>核对防伪盾</b>：本行「🛡 防伪盾」后的图案+4位字符，必须与电脑「设置 → 安全 → 远程访问」卡片里显示的完全一致。不一致说明连到了假冒服务器，立即关掉页面。<br>'
         + '2. <b>不可信 Wi-Fi 不用 HTTP</b>：CSP 能防外部脚本注入，但防不了 Wi-Fi 中间人篡改 HTTP 明文网页本身。外出或公共 Wi-Fi 只点电脑右键地球菜单里的<b>公网隧道 HTTPS 链接</b>（或用 Tailscale 私网）。<br>'
         + '3. <b>查安卓悬浮窗与无障碍</b>：安卓「设置 → 应用 → 特殊应用权限 → 显示在其他应用上层」和「无障碍」里，关掉所有不信任 App 的权限——木马常靠这两样盖假「允许」按钮或模拟点击。<br>'
@@ -1756,8 +1942,11 @@
         + '5. <b>不装来路不明的远程 APK</b>：直接用手机自带浏览器打开配对链接，「添加到主屏幕」即可。Chrome/Safari 保持最新。<br>'
         + '6. <b>令牌即权限</b>：配对链接不要发到微信群/QQ群留存，不要扫陌生人给的二维码；怀疑泄露立即回电脑点「重新生成令牌」，所有已登录设备 Cookie 立即失效。';
     }
-    g.classList.toggle('hidden');
-  });
+    g.classList.remove('hidden');
+  }
+  $('secHelpBtn').addEventListener('click', () => toggleSecGuide());
+  $('secGuideClose').addEventListener('click', () => toggleSecGuide(false));
+  $('secGuide').addEventListener('click', (ev) => { if (ev.target === $('secGuide')) toggleSecGuide(false); });
 
   // Pairing fragment (#token=...) never leaves the browser over HTTP.
   const hashMatch = location.hash.match(/token=([^&]+)/);

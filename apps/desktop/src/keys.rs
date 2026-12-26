@@ -226,6 +226,11 @@ pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     // The settings screen is a whole-window layer: Escape leaves it before anything underneath.
     // A confirm card over it (Close project, Remove) answers Escape itself, below.
+    if ev.key == Key::Escape && state.remote_docs_open && state.confirm.is_none() {
+        state.remote_docs_open = false;
+        state.touch_chrome();
+        return true;
+    }
     if ev.key == Key::Escape && state.settings_page.is_some() && state.confirm.is_none() {
         crate::settings::close(state);
         return true;

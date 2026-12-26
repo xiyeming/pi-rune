@@ -488,6 +488,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::session_tree::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::diagnostics::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::usage::layer(state, cx).into_iter().fold(root, El::child);
+    // Remote high-speed / access manual modal (above Settings & palette, below confirmations/notices).
+    let root = crate::settings::docs_layer(state, p, win).into_iter().fold(root, El::child);
     // The client's own confirmation card, over everything but the notices.
     let root = crate::project_ui::confirm_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::trust::layer(state, cx).into_iter().fold(root, El::child);
@@ -2171,7 +2173,7 @@ fn open_remote_quick_menu(state: &mut State, at: [f32; 2], tx: &mut Tx) {
                 s.note_said("已停止公网隧道", "局域网远程连接仍保留");
             }
             Some("open-docs") => {
-                s.settings_page = Some(crate::settings::Page::Security);
+                // Open the manual directly as a modal over the current screen (no page switch needed).
                 s.remote_docs_open = true;
                 s.touch_chrome();
             }

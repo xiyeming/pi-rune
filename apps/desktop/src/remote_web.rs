@@ -256,7 +256,19 @@ struct WebSession {
     pending_dialogs: Arc<Mutex<HashSet<String>>>,
     msg_cache: Arc<Mutex<MsgSnap>>,
     http_tail_inflight: Arc<AtomicBool>,
+    available_models: Arc<Mutex<Vec<Value>>>,
+    current_model: Arc<Mutex<Option<Value>>>,
+    set_model_res: Arc<Mutex<SetModelRes>>,
 }
+
+#[derive(Default)]
+struct SetModelRes {
+    seq: u64,
+    ok: bool,
+    err: Option<String>,
+    model: Option<Value>,
+}
+
 
 struct MsgSnap {
     seq: u64,
@@ -420,6 +432,9 @@ fn session_spawn(shared: &Arc<Shared>, cwd: PathBuf, resume: Option<String>) -> 
         pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
         msg_cache: Arc::new(Mutex::new(MsgSnap::default())),
         http_tail_inflight: Arc::new(AtomicBool::new(false)),
+        available_models: Arc::new(Mutex::new(Vec::new())),
+        current_model: Arc::new(Mutex::new(None)),
+        set_model_res: Arc::new(Mutex::new(SetModelRes::default())),
     });
     shared.sessions.lock().map_err(|_| "会话锁异常".to_owned())?.insert(id.clone(), Arc::clone(&session));
     shared.order.lock().map_err(|_| "会话顺序锁异常".to_owned())?.push(id);
@@ -435,6 +450,25 @@ fn track_session_meta(weak: &std::sync::Weak<WebSession>, v: &Value) {
         "agent_settled" | "agent_end" => sess.busy.store(false, Ordering::Relaxed),
         "response" => {
             let cmd = v.get("command").and_then(Value::as_str).unwrap_or("");
+            if cmd == "get_available_models"
+                && let Some(arr) = v.get("data").and_then(|d| d.get("models")).and_then(Value::as_array)
+                    && let Ok(mut g) = sess.available_models.lock() {
+                        *g = arr.clone();
+                    }
+            if cmd == "set_model" {
+                let ok = v.get("success").and_then(Value::as_bool).unwrap_or(false);
+                let mdl = if ok { v.get("data").filter(|d| d.is_object()).cloned() } else { None };
+                if let Some(m) = &mdl
+                    && let Ok(mut cm) = sess.current_model.lock() {
+                        *cm = Some(m.clone());
+                    }
+                if let Ok(mut r) = sess.set_model_res.lock() {
+                    r.seq += 1;
+                    r.ok = ok;
+                    r.err = v.get("error").and_then(Value::as_str).map(str::to_owned);
+                    r.model = mdl;
+                }
+            }
             if cmd == "get_messages"
                 && let Some(arr) = v.get("data").and_then(|d| d.get("messages")).and_then(Value::as_array)
                     && let Ok(mut c) = sess.msg_cache.lock() {
@@ -455,6 +489,10 @@ fn track_session_meta(weak: &std::sync::Weak<WebSession>, v: &Value) {
                     if let Some(streaming) = data.get("isStreaming").and_then(Value::as_bool) {
                         sess.busy.store(streaming, Ordering::Relaxed);
                     }
+                    if let Some(m) = data.get("model").filter(|m| m.is_object())
+                        && let Ok(mut cm) = sess.current_model.lock() {
+                            *cm = Some(m.clone());
+                        }
                 }
         }
         _ => {}
@@ -1618,6 +1656,28 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
                     Err((code, msg)) => write_json(&mut stream, code, json!({ "error": msg })),
                 }
             }
+            ("models", "GET") => {
+                let mc = Arc::clone(&session.available_models);
+                let fl = Arc::new(AtomicBool::new(false));
+                let cm = Arc::clone(&session.current_model);
+                let sup_ref = Arc::clone(&session.sup);
+                // Use shared per-session inflight via http_tail_inflight (single concurrent model RPC per session)
+                let _ = fl;
+                write_json(&mut stream, 200, http_models_json(&mc, &session.http_tail_inflight, &cm, move || {
+                    if let Ok(mut s) = sup_ref.lock() { s.send("models", &Command::GetAvailableModels); }
+                }));
+            }
+            ("set-model", "POST") => {
+                let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+                let provider = body.get("provider").and_then(Value::as_str).unwrap_or("").to_owned();
+                let model_id = body.get("modelId").and_then(Value::as_str).unwrap_or("").to_owned();
+                let rc = Arc::clone(&session.set_model_res);
+                let sup_ref = Arc::clone(&session.sup);
+                let (code, v) = http_set_model(&rc, provider.clone(), model_id.clone(), move || {
+                    sup_ref.lock().ok().and_then(|mut s| s.send("set-model", &Command::SetModel { provider, model_id })).is_some()
+                });
+                write_json(&mut stream, code, v);
+            }
             ("messages", "GET") => {
                 let limit_q = query_param(&req.query, "limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
                 if query_param(&req.query, "rpc") == Some("1") {
@@ -1625,9 +1685,10 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
                     let fl = Arc::clone(&session.http_tail_inflight);
                     let sup_ref = Arc::clone(&session.sup);
                     let sess_busy_arc = Arc::clone(&session);
+                    let cm_cache = Arc::clone(&session.current_model);
                     write_json(&mut stream, 200, http_tail_json(&mc, &fl, limit_q.clamp(1, 60), move || {
                         if let Ok(mut s) = sup_ref.lock() { s.send("http_tail", &Command::GetMessages); }
-                    }, move || sess_busy_arc.busy.load(Ordering::Relaxed)));
+                    }, move || sess_busy_arc.busy.load(Ordering::Relaxed), move || cm_cache.lock().ok().and_then(|g| g.clone())));
                     return;
                 }
                 let before = query_param(&req.query, "before").and_then(|s| s.parse::<u64>().ok());
@@ -1793,6 +1854,7 @@ pub fn broadcast_live_record(rec: &Record) {
     if let Some(b) = live_busy_signal(&v) {
         LIVE_BUSY.store(b, Ordering::Relaxed);
     }
+    track_live_model_state(&v);
     if v.get("type").and_then(Value::as_str) == Some("response")
         && v.get("command").and_then(Value::as_str) == Some("get_messages")
             && let Some(arr) = v.get("data").and_then(|d| d.get("messages")).and_then(Value::as_array)
@@ -1941,12 +2003,27 @@ fn handle_live_route(req: &HttpRequest, mut stream: TcpStream, action: &str, ser
                 Err((code, msg)) => write_json(&mut stream, code, json!({ "error": msg })),
             }
         }
+        ("models", "GET") => {
+            write_json(&mut stream, 200, http_models_json(live_models_cache(), &LIVE_MODELS_INFLIGHT, live_model_cur(), || {
+                send_live_cmd(LiveCmd::Command(Command::GetAvailableModels));
+            }));
+        }
+        ("set-model", "POST") => {
+            let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+            let provider = body.get("provider").and_then(Value::as_str).unwrap_or("").to_owned();
+            let model_id = body.get("modelId").and_then(Value::as_str).unwrap_or("").to_owned();
+            let rc = Arc::clone(live_set_model_res());
+            let (code, v) = http_set_model(&rc, provider.clone(), model_id.clone(), move || {
+                send_live_cmd(LiveCmd::Command(Command::SetModel { provider, model_id }))
+            });
+            write_json(&mut stream, code, v);
+        }
         ("messages", "GET") => {
             let limit_q = query_param(&req.query, "limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
             if query_param(&req.query, "rpc") == Some("1") {
                 write_json(&mut stream, 200, http_tail_json(live_msg_cache(), &LIVE_HTTP_INFLIGHT, limit_q.clamp(1, 60), || {
                     send_live_cmd(LiveCmd::Command(Command::GetMessages));
-                }, || LIVE_BUSY.load(Ordering::Relaxed)));
+                }, || LIVE_BUSY.load(Ordering::Relaxed), || live_model_cur().lock().ok().and_then(|g| g.clone())));
                 return;
             }
             let before = query_param(&req.query, "before").and_then(|s| s.parse::<u64>().ok());
@@ -2202,7 +2279,111 @@ fn search_workspace_files(shared: &Shared, root: &Path, query: &str, limit: usiz
 }
 
 
-fn http_tail_json(cache: &Mutex<MsgSnap>, inflight: &AtomicBool, limit: usize, kick: impl FnOnce(), busy_fn: impl Fn() -> bool) -> Value {
+fn live_models_cache() -> &'static Arc<Mutex<Vec<Value>>> {
+    static C: std::sync::OnceLock<Arc<Mutex<Vec<Value>>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Arc::new(Mutex::new(Vec::new())))
+}
+fn live_model_cur() -> &'static Arc<Mutex<Option<Value>>> {
+    static C: std::sync::OnceLock<Arc<Mutex<Option<Value>>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Arc::new(Mutex::new(None)))
+}
+fn live_set_model_res() -> &'static Arc<Mutex<SetModelRes>> {
+    static C: std::sync::OnceLock<Arc<Mutex<SetModelRes>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Arc::new(Mutex::new(SetModelRes::default())))
+}
+static LIVE_MODELS_INFLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn track_live_model_state(v: &Value) {
+    if v.get("type").and_then(Value::as_str) != Some("response") { return; }
+    let cmd = v.get("command").and_then(Value::as_str).unwrap_or("");
+    match cmd {
+        "get_available_models" => {
+            if let Some(arr) = v.get("data").and_then(|d| d.get("models")).and_then(Value::as_array)
+                && let Ok(mut g) = live_models_cache().lock() {
+                    *g = arr.clone();
+                }
+        }
+        "get_state" => {
+            if let Some(m) = v.get("data").and_then(|d| d.get("model")).filter(|m| m.is_object())
+                && let Ok(mut g) = live_model_cur().lock() {
+                    *g = Some(m.clone());
+                }
+        }
+        "set_model" => {
+            let ok = v.get("success").and_then(Value::as_bool).unwrap_or(false);
+            let mdl = if ok { v.get("data").filter(|d| d.is_object()).cloned() } else { None };
+            if let Some(m) = &mdl
+                && let Ok(mut g) = live_model_cur().lock() { *g = Some(m.clone()); }
+            if let Ok(mut r) = live_set_model_res().lock() {
+                r.seq += 1;
+                r.ok = ok;
+                r.err = v.get("error").and_then(Value::as_str).map(str::to_owned);
+                r.model = mdl;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Synchronous HTTP models list backed by server-side RPC cache (returns JSON directly in HTTP body).
+fn http_models_json(
+    cache: &Arc<Mutex<Vec<Value>>>,
+    inflight: &AtomicBool,
+    cur_model: &Arc<Mutex<Option<Value>>>,
+    kick: impl FnOnce(),
+) -> Value {
+    let has_items = cache.lock().map(|g| !g.is_empty()).unwrap_or(false);
+    if !has_items
+        && inflight.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            struct ResetOnDrop<'a>(&'a AtomicBool);
+            impl Drop for ResetOnDrop<'_> {
+                fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+            }
+            let _guard = ResetOnDrop(inflight);
+            kick();
+            for _ in 0..55 {
+                if cache.lock().map(|g| !g.is_empty()).unwrap_or(false) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    let models = cache.lock().map(|g| g.clone()).unwrap_or_default();
+    let cm = cur_model.lock().ok().and_then(|g| g.clone()).unwrap_or(Value::Null);
+    json!({ "models": models, "currentModel": cm })
+}
+
+/// Synchronous HTTP model switch: writes SetModel to session child and waits for real RPC result.
+fn http_set_model(
+    res_cache: &Arc<Mutex<SetModelRes>>,
+    provider: String,
+    model_id: String,
+    kick: impl FnOnce() -> bool,
+) -> (u16, Value) {
+    if provider.trim().is_empty() || model_id.trim().is_empty() || model_id.len() > 512 || provider.contains('\n') || model_id.contains('\n') {
+        return (400, json!({ "error": "provider 与 modelId 不能为空" }));
+    }
+    let seq0 = res_cache.lock().map(|r| r.seq).unwrap_or(0);
+    if !kick() {
+        return (503, json!({ "error": "无法向当前会话发送模型切换指令（子进程不可写）" }));
+    }
+    for _ in 0..60 {
+        let ready = res_cache.lock().map(|r| r.seq > seq0).unwrap_or(false);
+        if ready
+            && let Ok(r) = res_cache.lock() {
+                if r.ok {
+                    let model = r.model.clone().unwrap_or_else(|| json!({ "id": model_id, "name": model_id, "provider": provider }));
+                    return (200, json!({ "ok": true, "model": model }));
+                }
+                let msg = r.err.clone().unwrap_or_else(|| "模型切换被拒绝".to_owned());
+                return (400, json!({ "error": msg }));
+            }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    (504, json!({ "error": "切换模型等待响应超时（后台模型可能已切换，稍后点「刷新」核对）" }))
+}
+
+fn http_tail_json(cache: &Mutex<MsgSnap>, inflight: &AtomicBool, limit: usize, kick: impl FnOnce(), busy_fn: impl Fn() -> bool, model_fn: impl Fn() -> Option<Value>) -> Value {
     let limit = limit.clamp(1, 80);
     let (seq0, fresh_enough) = match cache.lock() {
         Ok(c) => (c.seq, !c.items.is_empty() && c.at.elapsed() < Duration::from_millis(1100)),
@@ -2229,9 +2410,9 @@ fn http_tail_json(cache: &Mutex<MsgSnap>, inflight: &AtomicBool, limit: usize, k
             let total = c.items.len();
             let skip = total.saturating_sub(limit);
             let slice: Vec<Value> = c.items[skip..].to_vec();
-            json!({ "messages": slice, "rpcGen": c.seq, "total": total, "busy": busy_now })
+            json!({ "messages": slice, "rpcGen": c.seq, "total": total, "busy": busy_now, "model": model_fn() })
         }
-        Err(_) => json!({ "messages": [], "rpcGen": 0, "total": 0, "busy": busy_now }),
+        Err(_) => json!({ "messages": [], "rpcGen": 0, "total": 0, "busy": busy_now, "model": model_fn() }),
     }
 }
 /// Reads at most `limit` Pi message objects (`type:"message"` entries' `message` field) from the
@@ -2545,6 +2726,9 @@ mod tests {
             pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
             msg_cache: Arc::new(Mutex::new(MsgSnap::default())),
             http_tail_inflight: Arc::new(AtomicBool::new(false)),
+            available_models: Arc::new(Mutex::new(Vec::new())),
+            current_model: Arc::new(Mutex::new(None)),
+            set_model_res: Arc::new(Mutex::new(SetModelRes::default())),
         });
         {
             let g = global().lock().unwrap_or_else(|e| e.into_inner());
@@ -2590,6 +2774,73 @@ mod tests {
         // Steady settled state afterwards -> false so frames go back to sleep (zero idle CPU).
         assert!(!link_transition_needs_commit(Some(PublicReady), PublicReady, false));
         assert!(!link_transition_needs_commit(Some(LanReady), LanReady, false));
+    }
+
+    #[test]
+    fn http_model_list_and_set_model_roundtrip_and_error_without_sse() {
+        let _g = global_server_test_lock();
+        stop_server();
+        let info = start_server(ServeOptions {
+            bind: "127.0.0.1".into(), port: 0, token: "m-tok".into(), default_cwd: std::env::temp_dir(),
+        }).unwrap();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", info.port).parse().unwrap();
+        let script = r#"while IFS= read -r line; do
+case "$line" in
+  *get_available_models*) printf '{"type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"m-one","name":"Model One","provider":"p1","contextWindow":200000},{"id":"m-two","name":"Model Two","provider":"p2"}]}}\n' ;;
+  *bad-model*) printf '{"type":"response","command":"set_model","success":false,"error":"Model not found: bad-model"}\n' ;;
+  *set_model*) printf '{"type":"response","command":"set_model","success":true,"data":{"id":"m-one","name":"Model One","provider":"p1"}}\n' ;;
+  *get_state*) printf '{"type":"response","command":"get_state","success":true,"data":{"model":{"id":"m-one","name":"Model One","provider":"p1"},"isStreaming":false}}\n' ;;
+  *get_messages*) printf '{"type":"response","command":"get_messages","success":true,"data":{"messages":[]}}\n' ;;
+esac
+done"#;
+        let sup = pi_supervisor::Supervisor::spawn(
+            pi_supervisor::Config { program: PathBuf::from("sh"), args: vec!["-c".into(), script.into()], cwd: Some(std::env::temp_dir()), env: Vec::new() },
+            || {},
+        );
+        let sess = Arc::new(WebSession {
+            id: "m-ws".into(),
+            cwd: std::env::temp_dir(),
+            title: "m-test".into(),
+            custom_title: Mutex::new(None),
+            session_file: Mutex::new(None),
+            busy: AtomicBool::new(false),
+            sup: Arc::new(Mutex::new(sup)),
+            bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new() })),
+            stop: Arc::new(AtomicBool::new(false)),
+            pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
+            msg_cache: Arc::new(Mutex::new(MsgSnap::default())),
+            http_tail_inflight: Arc::new(AtomicBool::new(false)),
+            available_models: Arc::new(Mutex::new(Vec::new())),
+            current_model: Arc::new(Mutex::new(None)),
+            set_model_res: Arc::new(Mutex::new(SetModelRes::default())),
+        });
+        {
+            let g = global().lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().unwrap().shared.sessions.lock().unwrap().insert("m-ws".into(), Arc::clone(&sess));
+        }
+        spawn_pump(&sess);
+
+        // 1. Models list over pure HTTP (no SSE).
+        let (st, raw) = http_call(addr, "GET", "/api/sessions/m-ws/models", "Cookie: pw_token=m-tok\r\n", "");
+        assert_eq!(st, 200, "raw={raw}");
+        let b = raw.split_once("\r\n\r\n").map(|x| x.1).unwrap_or(&raw);
+        let v: Value = serde_json::from_str(b).unwrap();
+        assert_eq!(v["models"].as_array().map(Vec::len), Some(2));
+
+        // 2. Successful model switch returns HTTP 200 with Model object synchronously.
+        let (s_ok, raw_ok) = http_call(addr, "POST", "/api/sessions/m-ws/set-model", "Cookie: pw_token=m-tok\r\n", r#"{"provider":"p1","modelId":"m-one"}"#);
+        assert_eq!(s_ok, 200, "raw={raw_ok}");
+        let bo = raw_ok.split_once("\r\n\r\n").map(|x| x.1).unwrap_or(&raw_ok);
+        let vo: Value = serde_json::from_str(bo).unwrap();
+        assert_eq!(vo["ok"], true);
+        assert_eq!(vo["model"]["id"], "m-one");
+
+        // 3. Rejected model returns HTTP 400 with exact Pi error string.
+        let (s_err, raw_err) = http_call(addr, "POST", "/api/sessions/m-ws/set-model", "Cookie: pw_token=m-tok\r\n", r#"{"provider":"p1","modelId":"bad-model"}"#);
+        assert_eq!(s_err, 400, "raw={raw_err}");
+        let be = raw_err.split_once("\r\n\r\n").map(|x| x.1).unwrap_or(&raw_err);
+        assert!(be.contains("Model not found: bad-model"), "exact error surfaced: {be}");
+        stop_server();
     }
 
     #[test]
@@ -2650,6 +2901,9 @@ mod tests {
             pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
             msg_cache: Arc::new(Mutex::new(MsgSnap::default())),
             http_tail_inflight: Arc::new(AtomicBool::new(false)),
+            available_models: Arc::new(Mutex::new(Vec::new())),
+            current_model: Arc::new(Mutex::new(None)),
+            set_model_res: Arc::new(Mutex::new(SetModelRes::default())),
         });
         {
             let g = global().lock().unwrap_or_else(|e| e.into_inner());
@@ -3016,6 +3270,9 @@ mod tests {
             pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
             msg_cache: Arc::new(Mutex::new(MsgSnap::default())),
             http_tail_inflight: Arc::new(AtomicBool::new(false)),
+            available_models: Arc::new(Mutex::new(Vec::new())),
+            current_model: Arc::new(Mutex::new(None)),
+            set_model_res: Arc::new(Mutex::new(SetModelRes::default())),
         });
         {
             let guard = global().lock().unwrap_or_else(|e| e.into_inner());
