@@ -24,6 +24,9 @@ pi-rune can run an embedded **HTTP + SSE Web server** on your machine so a phone
 
 Settings persist in `settings.json` (`remote_*`); when `remote_enabled` is true the desktop restores the local Web service on launch.
 
+
+> **Live desktop ↔ web sync**: in embedded desktop mode, the phone page auto-connects to "桌面当前会话（实时同步）" (`desktop-live`), which shares the **same `pi --mode rpc` child process** as the desktop GUI. Desktop `pi::poll` broadcasts records to live SSE subscribers while web commands/replies are routed into the desktop's own supervisor. Permission dialogs resolve on both ends simultaneously. Picking another history file in the drawer opens it in an independent session instead.
+
 ## 3. LAN Phone Access (Same Wi-Fi)
 
 1. Left-click the **globe icon** (or `/remote on`).

@@ -257,9 +257,14 @@
 
       // Priority 1: last open web session if still alive in this server.
       const saved = localStorage.getItem('pirune_web_session');
-      const aliveSaved = saved && ov.sessions.find(s => s.id === saved);
-      if (aliveSaved) {
-        openSession(aliveSaved.id, aliveSaved.title, aliveSaved.cwd);
+      const liveSess = ov.sessions.find(s => s.live || s.id === 'desktop-live');
+      const savedObj = saved && ov.sessions.find(s => s.id === saved);
+      if (liveSess) {
+        openSession(liveSess.id, liveSess.title, liveSess.cwd);
+        return;
+      }
+      if (savedObj) {
+        openSession(savedObj.id, savedObj.title, savedObj.cwd);
         return;
       }
       // Priority 2: session currently open in desktop GUI (restored into independent pi child).
@@ -325,7 +330,7 @@
     if (act.length) {
       const h = document.createElement('div'); h.style.cssText = 'margin-top:12px;color:var(--muted);font-size:12px'; h.textContent = '远程服务中的活动会话';
       box.appendChild(h);
-      for (const s of act) mk(s.title || ('会话 ' + s.id), s.cwd, () => { openSession(s.id, s.title, s.cwd); $('drawer').classList.remove('open'); });
+      for (const s of act) mk((s.live ? '【实时同步】' : '') + (s.title || ('会话 ' + s.id)), s.cwd, () => { openSession(s.id, s.title, s.cwd); $('drawer').classList.remove('open'); });
     }
     const h2 = document.createElement('div'); h2.style.cssText = 'margin-top:14px;color:var(--muted);font-size:12px'; h2.textContent = '历史对话（点击加载全部消息）';
     box.appendChild(h2);
@@ -397,7 +402,7 @@
     const now = Date.now();
     if (!force && now - state.lastMsgFetch < 600) return;
     state.lastMsgFetch = now;
-    sendCommand({ type: 'get_messages' }, 'messages').catch(() => {});
+    sendCommand({ type: 'get_messages' }, 'webmsg').catch(() => {});
   }
 
   function handleRecord(rec) {

@@ -225,7 +225,7 @@ fn spawn_pump(session: &Arc<WebSession>) {
         .ok();
 }
 
-fn ui_request_json(req: &UiRequest) -> Value {
+pub fn ui_request_json(req: &UiRequest) -> Value {
     let mut value = json!({
         "type": "extension_ui_request",
         "id": req.id,
@@ -266,7 +266,7 @@ fn ui_request_json(req: &UiRequest) -> Value {
     value
 }
 
-fn record_to_json(rec: &Record) -> Option<Value> {
+pub fn record_to_json(rec: &Record) -> Option<Value> {
     match rec {
         Record::Event(e) => Some(e.raw().clone()),
         Record::Unknown(v) => Some(v.clone()),
@@ -510,7 +510,14 @@ pub fn start_server(opts: ServeOptions) -> Result<RunningInfo, String> {
 }
 
 pub fn stop_server() {
+    // Wake live SSE loops immediately so server_stop is observed without waiting for keepalive timeout.
+    broadcast_live(json!({ "type": "web_server_stopping" }));
+    LIVE_BRIDGE_ACTIVE.store(false, Ordering::Relaxed);
     let running = global().lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Ok(mut h) = live_hub().lock() {
+        h.subs.clear();
+    }
+    LIVE_COUNT.store(0, Ordering::Relaxed);
     if let Some(mut r) = running {
         r.stop.store(true, Ordering::Relaxed);
         // Drop all sessions so children get orderly stdin close + kill.
@@ -977,7 +984,11 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
     }
 
     if req.path == "/api/overview" && req.method == "GET" {
-        let sessions = session_summaries(&shared);
+        let mut sessions = session_summaries(&shared);
+        if live_bridge_active() {
+            let hint_cwd = shared.desktop_hint.lock().ok().and_then(|h| h.as_ref().map(|(_, c)| c.clone())).unwrap_or_else(|| shared.default_cwd.to_string_lossy().into_owned());
+            sessions.insert(0, json!({ "id": LIVE_SESSION_ID, "cwd": hint_cwd, "title": "桌面当前会话（实时同步）", "live": true }));
+        }
         let default_cwd = shared.default_cwd.to_string_lossy().into_owned();
         let desktop = shared.desktop_hint.lock().ok().and_then(|h| {
             h.as_ref().map(|(file, cwd)| json!({ "sessionFile": file, "cwd": cwd }))
@@ -1029,6 +1040,14 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
         let mut segs = rest.split('/');
         let id = segs.next().unwrap_or("");
         let action = segs.next().unwrap_or("");
+        if id == LIVE_SESSION_ID {
+            if !live_bridge_active() {
+                write_json(&mut stream, 503, json!({ "error": "desktop live bridge only runs inside desktop GUI" }));
+                return;
+            }
+            handle_live_route(&req, stream, action, &server_stop);
+            return;
+        }
         let session = shared
             .sessions
             .lock()
@@ -1106,6 +1125,211 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
     }
 
     write_json(&mut stream, 404, json!({ "error": "not found" }));
+}
+
+
+// ---------------- Live desktop-session bridge (shared pi child, zero second process) ----------------
+
+pub const LIVE_SESSION_ID: &str = "desktop-live";
+
+#[derive(Clone, Debug)]
+pub enum LiveReply {
+    Value(String),
+    Confirmed(bool),
+    Cancelled,
+}
+
+#[derive(Debug)]
+pub enum LiveCmd {
+    Command(Command),
+    ReplyUi { id: String, reply: LiveReply },
+    Sync,
+}
+
+struct LiveHub {
+    cmd_tx: mpsc::Sender<LiveCmd>,
+    cmd_rx: mpsc::Receiver<LiveCmd>,
+    subs: Vec<mpsc::Sender<Value>>,
+}
+
+static LIVE_HUB: OnceLock<Mutex<LiveHub>> = OnceLock::new();
+static LIVE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LIVE_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn live_hub() -> &'static Mutex<LiveHub> {
+    LIVE_HUB.get_or_init(|| {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        Mutex::new(LiveHub { cmd_tx, cmd_rx, subs: Vec::new() })
+    })
+}
+
+pub fn live_bridge_active() -> bool {
+    LIVE_BRIDGE_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn send_live_cmd(cmd: LiveCmd) -> bool {
+    live_hub().lock().ok().map(|h| h.cmd_tx.send(cmd).is_ok()).unwrap_or(false)
+}
+
+pub fn broadcast_live(val: Value) {
+    if LIVE_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Ok(mut h) = live_hub().lock() {
+        h.subs.retain(|tx| tx.send(val.clone()).is_ok());
+        LIVE_COUNT.store(h.subs.len(), Ordering::Relaxed);
+    }
+}
+
+pub fn broadcast_live_record(rec: &Record) {
+    if LIVE_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Some(v) = record_to_json(rec) {
+        broadcast_live(v);
+    }
+}
+
+pub fn notify_ui_resolved(id: &str) {
+    if LIVE_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    broadcast_live(json!({ "type": "web_ui_resolved", "id": id }));
+}
+
+fn subscribe_live() -> mpsc::Receiver<Value> {
+    let (tx, rx) = mpsc::channel();
+    if let Ok(mut h) = live_hub().lock() {
+        h.subs.push(tx);
+        LIVE_COUNT.store(h.subs.len(), Ordering::Relaxed);
+    }
+    rx
+}
+
+fn handle_live_sse(mut stream: TcpStream, server_stop: &Arc<AtomicBool>) {
+    let rx = subscribe_live();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let _ = stream.flush();
+    send_live_cmd(LiveCmd::Sync);
+    loop {
+        if server_stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(v) => {
+                let frame = format!("data: {}\n\n", v);
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(rx);
+}
+
+/// Runs inside GUI `pi::poll`: drains web commands for the desktop's active session and
+/// dispatches them to the desktop's own supervisor (and open dialog).
+pub fn pump_live_bridge(state: &mut State) -> bool {
+    LIVE_BRIDGE_ACTIVE.store(true, Ordering::Relaxed);
+    let cmds: Vec<LiveCmd> = match live_hub().lock() {
+        Ok(h) => h.cmd_rx.try_iter().collect(),
+        Err(_) => Vec::new(),
+    };
+    if cmds.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for c in cmds {
+        match c {
+            LiveCmd::Sync => {
+                if let Some(sup) = state.supervisor.as_mut() {
+                    // Dedicated tags ("livemsg", "livestate", "webcmd") don't touch desktop history_pending/transcript.
+                    sup.send("livemsg", &Command::GetMessages);
+                    sup.send("livestate", &Command::GetState);
+                    sup.send("webcmd", &Command::GetCommands);
+                }
+                if let Some(d) = state.dialog.as_ref() {
+                    let v = ui_request_json(&d.request);
+                    broadcast_live(v);
+                }
+            }
+            LiveCmd::Command(cmd) => {
+                if state.supervisor.is_none() && matches!(cmd, Command::Prompt { .. }) {
+                    if let Command::Prompt { message, .. } = cmd {
+                        changed |= crate::pi::send_prompt_text(state, message);
+                    }
+                    continue;
+                }
+                let _ = crate::pi::ensure_started(state);
+                if let Some(sup) = state.supervisor.as_mut()
+                    && sup.send("web_live", &cmd).is_some() {
+                        changed = true;
+                    }
+            }
+            LiveCmd::ReplyUi { id, reply } => {
+                if let Some(sup) = state.supervisor.as_mut() {
+                    match &reply {
+                        LiveReply::Value(s) => sup.reply_ui(&id, UiResponse::Value(s)),
+                        LiveReply::Confirmed(b) => sup.reply_ui(&id, UiResponse::Confirmed(*b)),
+                        LiveReply::Cancelled => sup.reply_ui(&id, UiResponse::Cancelled),
+                    }
+                    changed = true;
+                }
+                if crate::dialog::dismiss_by_id(state, &id) {
+                    changed = true;
+                }
+                notify_ui_resolved(&id);
+            }
+        }
+    }
+    changed
+}
+
+fn handle_live_route(req: &HttpRequest, mut stream: TcpStream, action: &str, server_stop: &Arc<AtomicBool>) {
+    match (action, req.method.as_str()) {
+        ("events", "GET") => handle_live_sse(stream, server_stop),
+        ("command", "POST") => {
+            let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+            let cmd_val = body.get("command").cloned().unwrap_or(body);
+            match serde_json::from_value::<Command>(cmd_val) {
+                Ok(cmd) => {
+                    let ok = send_live_cmd(LiveCmd::Command(cmd));
+                    if ok { write_json(&mut stream, 200, json!({ "ok": true, "live": true })); }
+                    else { write_json(&mut stream, 500, json!({ "error": "desktop bridge unavailable" })); }
+                }
+                Err(e) => write_json(&mut stream, 400, json!({ "error": format!("bad command: {e}") })),
+            }
+        }
+        ("reply", "POST") => {
+            let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+            let Some(id) = body.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                write_json(&mut stream, 400, json!({ "error": "missing id" }));
+                return;
+            };
+            let cancelled = body.get("cancelled").and_then(Value::as_bool).unwrap_or(false);
+            let reply = if cancelled {
+                LiveReply::Cancelled
+            } else if let Some(c) = body.get("confirmed").and_then(Value::as_bool) {
+                LiveReply::Confirmed(c)
+            } else {
+                LiveReply::Value(body.get("value").and_then(Value::as_str).unwrap_or("").to_owned())
+            };
+            let ok = send_live_cmd(LiveCmd::ReplyUi { id: id.clone(), reply });
+            broadcast_live(json!({ "type": "web_ui_resolved", "id": id }));
+            if ok { write_json(&mut stream, 200, json!({ "ok": true })); }
+            else { write_json(&mut stream, 500, json!({ "error": "desktop bridge unavailable" })); }
+        }
+        _ => write_json(&mut stream, 404, json!({ "error": "not found" })),
+    }
 }
 
 fn handle_sse(mut stream: TcpStream, session: &Arc<WebSession>, server_stop: &Arc<AtomicBool>) {
@@ -1637,4 +1861,128 @@ mod tests {
         stop_server();
     }
 
+
+    #[test]
+    fn desktop_live_bridge_syncs_two_ways_and_shares_permission_dialogs() {
+        let _g = global_server_test_lock();
+        let info = start_server(ServeOptions {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: "lv-tok".into(),
+            default_cwd: std::env::temp_dir(),
+        })
+        .unwrap();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", info.port).parse().unwrap();
+
+        // Scripted pi child: echoes raw commands (so prompt lines come back as records), answers
+        // get_messages with fixed history, and echoes extension_ui_response frames.
+        let script = r#"while IFS= read -r line; do
+case "$line" in
+  *'"get_messages"'*) printf '%s\n' '{"type":"response","command":"get_messages","success":true,"data":{"messages":[{"role":"user","content":"LIVE-HISTORY-FROM-DESKTOP","timestamp":1}]}}' ;;
+  *) printf '%s\n' "$line" ;;
+esac
+done"#;
+        let sup = pi_supervisor::Supervisor::spawn(
+            pi_supervisor::Config {
+                program: std::path::PathBuf::from("sh"),
+                args: vec!["-c".into(), script.into()],
+                cwd: Some(std::env::temp_dir()),
+                env: Vec::new(),
+            },
+            || {},
+        );
+        let mut state = State::default();
+        state.supervisor = Some(sup);
+
+        // Put an open permission dialog on the desktop side.
+        let req = UiRequest::from_value(&json!({
+            "type": "extension_ui_request", "id": "perm-live-1", "method": "select",
+            "title": "允许执行命令？", "options": ["允许", "拒绝"]
+        })).unwrap();
+        state.dialog = Some(crate::state::Dialog {
+            request: req,
+            answer: rune::TextEdit::new(""),
+            typing: false,
+            rich: None,
+        });
+        pump_live_bridge(&mut state); // sets LIVE_BRIDGE_ACTIVE = true
+
+        // Overview lists desktop-live session as live.
+        let (st, body) = http_call(addr, "GET", "/api/overview", "Authorization: Bearer lv-tok\r\n", "");
+        assert_eq!(st, 200);
+        assert!(body.contains("desktop-live") && body.contains("\"live\":true"), "overview has live desktop session: {body}");
+
+        // SSE reader collecting frames into shared Vec.
+        let frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let frames_reader = Arc::clone(&frames);
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let rs = Arc::clone(&reader_stop);
+        let handle = std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).ok();
+            let req_str = format!("GET /api/sessions/desktop-live/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer lv-tok\r\nConnection: keep-alive\r\n\r\n");
+            s.write_all(req_str.as_bytes()).unwrap();
+            let mut reader = std::io::BufReader::new(s);
+            // Read headers until blank line.
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 { return; }
+                if line == "\r\n" || line == "\n" { break; }
+            }
+            while !rs.load(Ordering::Relaxed) {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 { break; }
+                if let Some(data) = line.trim_end().strip_prefix("data: ")
+                    && let Ok(v) = serde_json::from_str::<Value>(data)
+                        && let Ok(mut f) = frames_reader.lock() { f.push(v); }
+            }
+        });
+
+        let pump_once = |state: &mut State| {
+            pump_live_bridge(state);
+            if let Some(sup) = state.supervisor.as_mut() {
+                let _ = sup.poll(Instant::now());
+                let recs = sup.drain();
+                for r in recs { broadcast_live_record(&r); }
+            }
+        };
+        let wait_frame = |frames: &Arc<Mutex<Vec<Value>>>, pred: &dyn Fn(&Value) -> bool, state: &mut State, ms: u64| -> bool {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                pump_once(state);
+                if frames.lock().map(|f| f.iter().any(pred)).unwrap_or(false) { return true; }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        };
+
+        // 1) Desktop history pushed to Web via SSE Sync
+        let got_hist = wait_frame(&frames, &|v| v.to_string().contains("LIVE-HISTORY-FROM-DESKTOP"), &mut state, 3000);
+        // 2) Desktop pending permission dialog pushed to Web via SSE
+        let got_perm = wait_frame(&frames, &|v| v.get("id") == Some(&json!("perm-live-1")) && v.get("type") == Some(&json!("extension_ui_request")), &mut state, 2000);
+
+        // 3) Web answers permission ("拒绝") -> child gets extension_ui_response, desktop dialog closes
+        let (st, _) = http_call(addr, "POST", "/api/sessions/desktop-live/reply", "Authorization: Bearer lv-tok\r\nContent-Type: application/json\r\n", r#"{"id":"perm-live-1","value":"拒绝"}"#);
+        let reply_st = st;
+        let child_got_resp = wait_frame(&frames, &|v| v.get("type") == Some(&json!("extension_ui_response")) && v.get("id") == Some(&json!("perm-live-1")), &mut state, 3000);
+        let got_resolved = wait_frame(&frames, &|v| v.get("type") == Some(&json!("web_ui_resolved")) && v.get("id") == Some(&json!("perm-live-1")), &mut state, 2000);
+
+        // 4) Web sends prompt command -> forwarded into desktop's supervisor (child echoed it back)
+        let (st2, _) = http_call(addr, "POST", "/api/sessions/desktop-live/command", "Authorization: Bearer lv-tok\r\nContent-Type: application/json\r\n", r#"{"command":{"type":"prompt","message":"FROM-WEB-LIVE-PROMPT"}}"#);
+        let cmd_st = st2;
+        let got_prompt = wait_frame(&frames, &|v| v.get("message") == Some(&json!("FROM-WEB-LIVE-PROMPT")), &mut state, 3000);
+
+        stop_server();
+        reader_stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        assert!(got_hist, "desktop history arrived over live SSE");
+        assert!(got_perm, "desktop open dialog arrived over live SSE");
+        assert_eq!(reply_st, 200);
+        assert!(state.dialog.is_none(), "web reply closed desktop dialog too");
+        assert!(child_got_resp, "web UiResponse written into desktop supervisor child");
+        assert!(got_resolved, "web_ui_resolved broadcast received");
+        assert_eq!(cmd_st, 200);
+        assert!(got_prompt, "web prompt forwarded into desktop supervisor child and streamed back");
+    }
 }

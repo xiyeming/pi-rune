@@ -664,6 +664,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::background::poll_still(state);
     crate::remote_web::auto_boot_once(state);
+    changed |= crate::remote_web::pump_live_bridge(state);
     crate::remote_web::sync_desktop_hint(state);
     changed |= crate::cf_tunnel::poll_ui(state);
     changed |= crate::plugin_ui_nodes::sync_input_edits(state);
@@ -1002,6 +1003,7 @@ fn poll_agent(state: &mut State) -> bool {
     }
 
     for record in records {
+        crate::remote_web::broadcast_live_record(&record);
         changed |= apply::apply(state, record);
     }
 

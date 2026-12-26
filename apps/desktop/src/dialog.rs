@@ -1953,10 +1953,30 @@ pub fn take_answer(state: &mut State, answer: Answer) -> Option<(String, Reply)>
         state.permission_raw_open = false;
         state.menu_index = 0;
     }
+    crate::remote_web::notify_ui_resolved(&dialog.request.id);
     Some((dialog.request.id.clone(), reply))
 }
 
 /// Switches a `select` dock from its list to a field ("Other…"). The caller settles the frame.
+/// Closes an open (or queued) extension dialog by id after the reply was already sent elsewhere
+/// (e.g. answered from the web live mirror), without writing a second response.
+pub fn dismiss_by_id(state: &mut State, id: &str) -> bool {
+    let before_q = state.pending_dialogs.len();
+    state.pending_dialogs.retain(|d| d.request.id != id);
+    if state.dialog.as_ref().map(|d| d.request.id.as_str()) == Some(id) {
+        state.dialog = state.pending_dialogs.pop_front();
+        state.permission_raw_open = false;
+        state.menu_index = 0;
+        state.touch_chrome();
+        return true;
+    }
+    let changed_q = state.pending_dialogs.len() != before_q;
+    if changed_q {
+        state.touch_chrome();
+    }
+    changed_q
+}
+
 pub fn start_typing(state: &mut State) {
     if let Some(dialog) = state.dialog.as_mut() {
         dialog.typing = true;
