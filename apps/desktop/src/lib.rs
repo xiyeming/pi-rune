@@ -55,6 +55,7 @@ pub mod updates;
 pub mod diff_notes;
 pub mod docs;
 pub mod ssh;
+pub mod remote_web;
 pub mod term;
 pub mod tmux;
 pub mod toggle;
@@ -482,6 +483,19 @@ pub fn run(dir: Option<PathBuf>) {
         ("settings", |s| {
             projects_scene(s);
             s.settings_page = Some(crate::settings::Page::General);
+        }),
+        ("settings-remote", |s| {
+            projects_scene(s);
+            s.settings_page = Some(crate::settings::Page::Security);
+            s.prefs.remote_enabled = true;
+            s.prefs.remote_token = "demo-token-123456".into();
+            s.prefs.remote_bind = "127.0.0.1".into();
+            let _ = crate::remote_web::start_server(crate::remote_web::ServeOptions {
+                bind: "127.0.0.1".into(),
+                port: 0,
+                token: s.prefs.remote_token.clone(),
+                default_cwd: std::env::temp_dir(),
+            });
         }),
         ("settings-appearance", |s| {
             projects_scene(s);

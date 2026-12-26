@@ -49,13 +49,24 @@ fn main() {
     pi_client_desktop::FORCE_HOME.store(home, std::sync::atomic::Ordering::Relaxed);
     let mut dir = None;
     let mut selftest = false;
+    let mut serve = false;
+    let mut serve_port = None;
+    let mut serve_bind = None;
+    let mut serve_token = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dir" | "-C" => dir = args.next().map(PathBuf::from),
             "--selftest" => selftest = true,
+            "--serve" => serve = true,
+            "--port" => serve_port = args.next().and_then(|v| v.parse::<u16>().ok()),
+            "--bind" => serve_bind = args.next(),
+            "--token" => serve_token = args.next(),
             _ => {}
         }
+    }
+    if serve {
+        pi_client_desktop::remote_web::run_cli(dir, serve_bind, serve_port, serve_token);
     }
     if selftest {
         match pi_client_desktop::selftest(dir) {

@@ -1,0 +1,1165 @@
+//! Built-in remote access Web server (`--serve` CLI and Settings › Security › Remote access).
+//!
+//! A zero-new-dependency HTTP + SSE server over `std::net`: each remote session runs its own
+//! `pi --mode rpc` supervisor (with the bundled guard/todos extensions, just like the desktop
+//! child) and streams protocol records + `extension_ui_request` permission dialogs to phone
+//! browsers. Replies (`prompt`, `abort`, `UiResponse`) are sent over HTTP POST to the same child.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+use pi_protocol::command::Command;
+use pi_protocol::record::Record;
+use pi_protocol::ui::{UiBody, UiMethod, UiRequest, UiResponse};
+use serde_json::{Value, json};
+
+pub const DEFAULT_PORT: u16 = 4179;
+const HTML_PAGE: &str = include_str!("../web/remote.html");
+
+pub struct ServeOptions {
+    pub bind: String,
+    pub port: u16,
+    pub token: String,
+    pub default_cwd: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningInfo {
+    pub bind: String,
+    pub port: u16,
+    pub urls: Vec<String>,
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GuiStatus {
+    pub running: bool,
+    pub urls: Vec<String>,
+    pub token: String,
+    pub error: Option<String>,
+}
+
+
+impl RunningInfo {
+    pub fn pairing_url(&self) -> String {
+        let base = self.urls.first().cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", self.port));
+        format!("{base}/#token={}", self.token)
+    }
+}
+
+impl GuiStatus {
+    pub fn pairing_url(&self) -> String {
+        let base = self.urls.iter().find(|u| !u.contains("127.0.0.1")).cloned().or_else(|| self.urls.first().cloned()).unwrap_or_default();
+        if base.is_empty() { return String::new(); }
+        format!("{base}/#token={}", self.token)
+    }
+}
+
+pub fn random_token() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut out = String::new();
+    for i in 0..2u64 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        nanos.hash(&mut h);
+        std::process::id().hash(&mut h);
+        SEQ.fetch_add(1, Ordering::Relaxed).hash(&mut h);
+        i.hash(&mut h);
+        (std::time::Instant::now().elapsed().subsec_nanos() as u64).hash(&mut h);
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+struct BusState {
+    history: VecDeque<Value>,
+    subs: Vec<mpsc::Sender<Value>>,
+}
+
+struct WebSession {
+    id: String,
+    cwd: PathBuf,
+    title: String,
+    sup: Arc<Mutex<pi_supervisor::Supervisor>>,
+    bus: Arc<Mutex<BusState>>,
+    stop: Arc<AtomicBool>,
+    pending_dialogs: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for WebSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut sup) = self.sup.lock() {
+            sup.shutdown();
+        }
+    }
+}
+
+struct Shared {
+    token: Mutex<String>,
+    default_cwd: PathBuf,
+    sessions: Mutex<HashMap<String, Arc<WebSession>>>,
+    order: Mutex<Vec<String>>,
+    next_id: AtomicU64,
+}
+
+fn push_frame(bus: &Arc<Mutex<BusState>>, frame: Value) {
+    if let Ok(mut b) = bus.lock() {
+        b.history.push_back(frame.clone());
+        while b.history.len() > 400 {
+            b.history.pop_front();
+        }
+        b.subs.retain(|tx| tx.send(frame.clone()).is_ok());
+    }
+}
+
+fn session_spawn(shared: &Arc<Shared>, cwd: PathBuf, resume: Option<String>) -> Result<Arc<WebSession>, String> {
+    if !cwd.is_dir() {
+        return Err(format!("工作目录不存在：{}", cwd.display()));
+    }
+    let prefs = crate::settings::load(&crate::projects::config_dir());
+    let guard = crate::guard::launch(&prefs);
+    let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
+    args.extend(guard.args);
+    if let Some(file) = resume {
+        if !file.ends_with(".jsonl") || file.contains('\n') {
+            return Err("无效的会话文件路径".into());
+        }
+        args.push("--session".into());
+        args.push(file);
+    }
+    let launch = crate::sandbox::wrap(&prefs, PathBuf::from("pi"), args, guard.env, Some(&cwd));
+    let mut sup = pi_supervisor::Supervisor::spawn(
+        pi_supervisor::Config {
+            program: launch.program,
+            args: launch.args,
+            cwd: Some(cwd.clone()),
+            env: launch.env,
+        },
+        || {},
+    );
+    sup.send("state", &Command::GetState);
+    sup.send("messages", &Command::GetMessages);
+    sup.send("models", &Command::GetAvailableModels);
+    sup.send("commands", &Command::GetCommands);
+
+    let n = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    let id = format!("ws-{n}");
+    let title = cwd
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "会话".into());
+    let session = Arc::new(WebSession {
+        id: id.clone(),
+        cwd,
+        title,
+        sup: Arc::new(Mutex::new(sup)),
+        bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new() })),
+        stop: Arc::new(AtomicBool::new(false)),
+        pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
+    });
+    shared.sessions.lock().map_err(|_| "会话锁异常".to_owned())?.insert(id.clone(), Arc::clone(&session));
+    shared.order.lock().map_err(|_| "会话顺序锁异常".to_owned())?.push(id);
+    spawn_pump(&session);
+    Ok(session)
+}
+
+fn spawn_pump(session: &Arc<WebSession>) {
+    let weak = Arc::downgrade(session);
+    let sup_ref = Arc::clone(&session.sup);
+    let bus = Arc::clone(&session.bus);
+    let stop = Arc::clone(&session.stop);
+    let pending = Arc::clone(&session.pending_dialogs);
+    std::thread::Builder::new()
+        .name("pi-remote-web-pump".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if weak.upgrade().is_none() {
+                    break;
+                }
+                let records = {
+                    if let Ok(mut sup) = sup_ref.lock() {
+                        let _ = sup.poll(Instant::now());
+                        sup.drain()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for rec in records {
+                    if let Record::ExtensionUi(req) = &rec
+                        && req.method.is_dialog()
+                            && let Ok(mut p) = pending.lock() {
+                                p.insert(req.id.clone());
+                            }
+                    if let Some(v) = record_to_json(&rec) {
+                        push_frame(&bus, v);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            if let Ok(mut sup) = sup_ref.lock() {
+                sup.shutdown();
+            }
+        })
+        .ok();
+}
+
+fn ui_request_json(req: &UiRequest) -> Value {
+    let mut value = json!({
+        "type": "extension_ui_request",
+        "id": req.id,
+        "method": req.method,
+        "isDialog": req.method.is_dialog(),
+    });
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(ms) = req.timeout_ms {
+            obj.insert("timeout".into(), json!(ms));
+        }
+        match &req.body {
+            UiBody::Select { title, options } => {
+                obj.insert("title".into(), json!(title));
+                obj.insert("options".into(), json!(options));
+            }
+            UiBody::Confirm { title, message } => {
+                obj.insert("title".into(), json!(title));
+                obj.insert("message".into(), json!(message));
+            }
+            UiBody::Input { title, placeholder } => {
+                obj.insert("title".into(), json!(title));
+                obj.insert("placeholder".into(), json!(placeholder));
+            }
+            UiBody::Editor { title, prefill } => {
+                obj.insert("title".into(), json!(title));
+                obj.insert("prefill".into(), json!(prefill));
+            }
+            UiBody::Notify { message, level } => {
+                obj.insert("message".into(), json!(message));
+                obj.insert("notifyType".into(), json!(format!("{level:?}").to_lowercase()));
+            }
+            UiBody::Status { .. }
+            | UiBody::Widget { .. }
+            | UiBody::Title { .. }
+            | UiBody::EditorText { .. } => {}
+        }
+    }
+    value
+}
+
+fn record_to_json(rec: &Record) -> Option<Value> {
+    match rec {
+        Record::Event(e) => Some(e.raw().clone()),
+        Record::Unknown(v) => Some(v.clone()),
+        Record::Response(r) => Some(json!({
+            "type": "response",
+            "id": r.id,
+            "command": r.command,
+            "success": r.success,
+            "data": r.data,
+            "error": r.error,
+        })),
+        Record::ExtensionUi(req) => {
+            if req.method == UiMethod::SetTitle || matches!(req.method, UiMethod::SetStatus | UiMethod::SetWidget | UiMethod::SetEditorText) {
+                None
+            } else {
+                Some(ui_request_json(req))
+            }
+        }
+    }
+}
+
+struct RunningServer {
+    stop: Arc<AtomicBool>,
+    info: RunningInfo,
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+static SERVER: OnceLock<Mutex<Option<RunningServer>>> = OnceLock::new();
+static LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn global() -> &'static Mutex<Option<RunningServer>> {
+    SERVER.get_or_init(|| Mutex::new(None))
+}
+
+fn last_error_slot() -> &'static Mutex<Option<String>> {
+    LAST_ERROR.get_or_init(|| Mutex::new(None))
+}
+
+/// Primary outbound IPv4 (UDP `connect` does a route lookup without sending packets).
+pub fn lan_ipv4() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("10.255.255.255:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() => Some(v4.to_string()),
+        _ => None,
+    }
+}
+
+fn urls_for(bind: &str, port: u16) -> Vec<String> {
+    let mut out = Vec::new();
+    let loop_only = match bind.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => bind == "localhost",
+    };
+    if !loop_only
+        && let Some(lan) = lan_ipv4() {
+            out.push(format!("http://{lan}:{port}"));
+        }
+    let host = if bind == "0.0.0.0" || bind == "::" { "127.0.0.1" } else { bind };
+    let local = format!("http://{host}:{port}");
+    if !out.contains(&local) {
+        out.push(local);
+    }
+    out
+}
+
+pub fn is_loopback_bind(bind: &str) -> bool {
+    match bind.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => bind == "localhost",
+    }
+}
+
+pub fn start_server(opts: ServeOptions) -> Result<RunningInfo, String> {
+    stop_server();
+    if !is_loopback_bind(&opts.bind) && opts.token.trim().is_empty() {
+        return Err("非本机（非 127.0.0.1）监听必须设置访问令牌 token".into());
+    }
+    let listener = TcpListener::bind((opts.bind.as_str(), opts.port))
+        .map_err(|e| format!("监听 {}:{} 失败: {e}", opts.bind, opts.port))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    let port = bound.port();
+    let info = RunningInfo {
+        bind: opts.bind.clone(),
+        port,
+        urls: urls_for(&opts.bind, port),
+        token: opts.token.clone(),
+    };
+    let default_cwd = if opts.default_cwd.is_dir() {
+        opts.default_cwd.clone()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    };
+    let shared = Arc::new(Shared {
+        token: Mutex::new(opts.token.clone()),
+        default_cwd,
+        sessions: Mutex::new(HashMap::new()),
+        order: Mutex::new(Vec::new()),
+        next_id: AtomicU64::new(1),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let shared_thread = Arc::clone(&shared);
+    let handle = std::thread::Builder::new()
+        .name("pi-remote-web-http".into())
+        .spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        let sh = Arc::clone(&shared_thread);
+                        let st = Arc::clone(&stop_thread);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                            handle_conn(stream, sh, st);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(150)),
+                }
+            }
+        })
+        .map_err(|e| format!("启动 HTTP 线程失败: {e}"))?;
+
+    *global().lock().unwrap_or_else(|e| e.into_inner()) = Some(RunningServer {
+        stop,
+        info: info.clone(),
+        shared,
+        thread: Some(handle),
+    });
+    if let Ok(mut slot) = last_error_slot().lock() {
+        *slot = None;
+    }
+    Ok(info)
+}
+
+pub fn stop_server() {
+    let running = global().lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut r) = running {
+        r.stop.store(true, Ordering::Relaxed);
+        // Drop all sessions so children get orderly stdin close + kill.
+        if let Ok(mut map) = r.shared.sessions.lock() {
+            map.clear();
+        }
+        if let Some(h) = r.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub fn status() -> GuiStatus {
+    let guard = global().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = guard.as_ref() {
+        GuiStatus {
+            running: true,
+            urls: r.info.urls.clone(),
+            token: r.info.token.clone(),
+            error: None,
+        }
+    } else {
+        GuiStatus {
+            running: false,
+            urls: Vec::new(),
+            token: String::new(),
+            error: last_error_slot().lock().ok().and_then(|e| e.clone()),
+        }
+    }
+}
+
+fn ensure_prefs_token(state: &mut crate::state::State) {
+    if state.prefs.remote_token.trim().is_empty() {
+        state.prefs.remote_token = random_token();
+    }
+}
+
+fn current_gui_opts(state: &crate::state::State) -> ServeOptions {
+    let cwd = state
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    ServeOptions {
+        bind: state.prefs.remote_bind.clone(),
+        port: state.prefs.remote_port,
+        token: state.prefs.remote_token.clone(),
+        default_cwd: cwd,
+    }
+}
+
+/// Reconciles the embedded server with `prefs` (called from settings toggles).
+pub fn set_gui_enabled(state: &mut crate::state::State, enabled: bool) {
+    ensure_prefs_token(state);
+    state.prefs.remote_enabled = enabled;
+    crate::settings::save_prefs(state);
+    if enabled {
+        let opts = current_gui_opts(state);
+        match start_server(opts) {
+            Ok(info) => {
+                let primary = info.urls.first().cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", info.port));
+                state.note_said("远程访问已开启", format!("手机可访问 {primary}（访问令牌见下方）"));
+            }
+            Err(e) => {
+                state.prefs.remote_enabled = false;
+                crate::settings::save_prefs(state);
+                if let Ok(mut slot) = last_error_slot().lock() {
+                    *slot = Some(e.clone());
+                }
+                state.note_fault(e, None);
+            }
+        }
+    } else {
+        stop_server();
+        state.note_said("远程访问已关闭", "Web 服务与远程会话已停止");
+    }
+    state.touch_chrome();
+}
+
+pub fn update_bind(state: &mut crate::state::State, bind: &str) {
+    state.prefs.remote_bind = bind.to_owned();
+    crate::settings::save_prefs(state);
+    if state.prefs.remote_enabled {
+        set_gui_enabled(state, true);
+    } else {
+        state.touch_chrome();
+    }
+}
+
+pub fn update_port(state: &mut crate::state::State, port: u16) {
+    state.prefs.remote_port = port;
+    crate::settings::save_prefs(state);
+    if state.prefs.remote_enabled {
+        set_gui_enabled(state, true);
+    } else {
+        state.touch_chrome();
+    }
+}
+
+pub fn regenerate_token(state: &mut crate::state::State) {
+    state.prefs.remote_token = random_token();
+    crate::settings::save_prefs(state);
+    let was_running = state.prefs.remote_enabled;
+    if was_running {
+        set_gui_enabled(state, true);
+    } else {
+        state.note_said("已重新生成令牌", "下次开启远程访问时生效");
+    }
+    state.touch_chrome();
+}
+
+thread_local! {
+    static AUTO_BOOT_DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Called from `pi::poll`: auto-starts the embedded server once at app launch if enabled in prefs.
+pub fn auto_boot_once(state: &mut crate::state::State) {
+    let already = AUTO_BOOT_DONE.with(|c| {
+        let v = c.get();
+        c.set(true);
+        v
+    });
+    if already || !state.prefs.remote_enabled {
+        return;
+    }
+    ensure_prefs_token(state);
+    let opts = current_gui_opts(state);
+    if let Err(e) = start_server(opts) {
+        if let Ok(mut slot) = last_error_slot().lock() {
+            *slot = Some(e.clone());
+        }
+        state.note_fault(format!("远程访问启动失败：{e}"), None);
+    }
+}
+
+pub fn toggle_from_palette(state: &mut crate::state::State) {
+    let next = !state.prefs.remote_enabled;
+    set_gui_enabled(state, next);
+    if next {
+        let st = status();
+        if st.running {
+            let url = st.urls.iter().find(|u| !u.contains("127.0.0.1")).cloned().or_else(|| st.urls.first().cloned()).unwrap_or_default();
+            state.note_said("远程 Web 服务运行中", format!("{url} · 设置 › 安全里查看令牌"));
+        }
+    }
+}
+
+pub fn run_cli(dir: Option<PathBuf>, bind: Option<String>, port: Option<u16>, token: Option<String>) -> ! {
+    let prefs = crate::settings::load(&crate::projects::config_dir());
+    let bind = bind.unwrap_or(prefs.remote_bind);
+    let port = port.unwrap_or(prefs.remote_port);
+    let token = token.filter(|t| !t.trim().is_empty()).unwrap_or(prefs.remote_token);
+    let token = if token.trim().is_empty() { random_token() } else { token };
+    let cwd = dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    match start_server(ServeOptions { bind: bind.clone(), port, token: token.clone(), default_cwd: cwd }) {
+        Ok(info) => {
+            println!("pi-rune 远程 Web 服务已启动（按 Ctrl+C 停止）");
+            for u in &info.urls {
+                println!("  地址: {u}");
+            }
+            println!("  访问令牌: {token}");
+            if is_loopback_bind(&bind) {
+                println!("  当前仅本机可访问；手机同一 Wi-Fi 访问请加 --bind 0.0.0.0");
+            }
+            loop {
+                std::thread::park_timeout(Duration::from_secs(60));
+            }
+        }
+        Err(e) => {
+            eprintln!("pi-client --serve 启动失败: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+// ---------------- HTTP layer ----------------
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn parse_http(stream: &mut TcpStream) -> Option<HttpRequest> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 8192];
+    let header_end;
+    loop {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?;
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), q.to_owned()),
+        None => (target.to_owned(), String::new()),
+    };
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let len = headers.get("content-length").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < len {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(len);
+    Some(HttpRequest { method, path, query, headers, body })
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key {
+                return Some(v);
+            }
+    }
+    None
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn authorized(req: &HttpRequest, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let exp = expected.as_bytes();
+    if let Some(h) = req.headers.get("authorization")
+        && let Some(tok) = h.strip_prefix("Bearer ")
+            && constant_time_eq(tok.trim().as_bytes(), exp) {
+                return true;
+            }
+    if let Some(c) = req.headers.get("cookie") {
+        for part in c.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=')
+                && k == "pw_token" && constant_time_eq(v.as_bytes(), exp) {
+                    return true;
+                }
+        }
+    }
+    if let Some(q) = query_param(&req.query, "token")
+        && constant_time_eq(q.as_bytes(), exp) {
+            return true;
+        }
+    false
+}
+
+fn reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    code: u16,
+    content_type: &str,
+    body: &[u8],
+    extra: &[(String, String)],
+) {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+        code,
+        reason(code),
+        content_type,
+        body.len()
+    );
+    for (k, v) in extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn write_json(stream: &mut TcpStream, code: u16, value: Value) {
+    write_response(stream, code, "application/json; charset=utf-8", value.to_string().as_bytes(), &[]);
+}
+
+fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<AtomicBool>) {
+    let Some(req) = parse_http(&mut stream) else { return };
+
+    if req.path == "/api/health" {
+        write_json(&mut stream, 200, json!({ "ok": true, "name": "pi-rune-remote", "version": env!("CARGO_PKG_VERSION") }));
+        return;
+    }
+    if (req.path == "/" || req.path == "/index.html") && req.method == "GET" {
+        write_response(&mut stream, 200, "text/html; charset=utf-8", HTML_PAGE.as_bytes(), &[]);
+        return;
+    }
+    if req.path == "/api/login" && req.method == "POST" {
+        let expected = shared.token.lock().ok().map(|t| t.clone()).unwrap_or_default();
+        let ok = serde_json::from_slice::<Value>(&req.body)
+            .ok()
+            .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned))
+            .map(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
+            .unwrap_or(false);
+        if ok {
+            let cookie = format!("pw_token={expected}; Path=/; HttpOnly; SameSite=Strict");
+            write_response(&mut stream, 200, "application/json", b"{\"ok\":true}", &[("Set-Cookie".to_owned(), cookie)]);
+        } else {
+            write_json(&mut stream, 401, json!({ "error": "invalid token" }));
+        }
+        return;
+    }
+
+    let token_now = shared.token.lock().ok().map(|t| t.clone()).unwrap_or_default();
+    if !authorized(&req, &token_now) {
+        write_json(&mut stream, 401, json!({ "error": "unauthorized" }));
+        return;
+    }
+
+    if req.path == "/api/overview" && req.method == "GET" {
+        let sessions = session_summaries(&shared);
+        let default_cwd = shared.default_cwd.to_string_lossy().into_owned();
+        write_json(
+            &mut stream,
+            200,
+            json!({
+                "defaultCwd": default_cwd,
+                "sessions": sessions,
+                "recentFiles": recent_session_files(30),
+            }),
+        );
+        return;
+    }
+
+    if req.path == "/api/sessions" && req.method == "POST" {
+        let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+        let cwd = body
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| shared.default_cwd.clone());
+        let resume = body.get("sessionPath").and_then(Value::as_str).map(str::to_owned);
+        match session_spawn(&shared, cwd, resume) {
+            Ok(s) => write_json(&mut stream, 200, json!({ "sessionId": s.id })),
+            Err(e) => write_json(&mut stream, 400, json!({ "error": e })),
+        }
+        return;
+    }
+
+    if let Some(rest) = req.path.strip_prefix("/api/sessions/") {
+        let mut segs = rest.split('/');
+        let id = segs.next().unwrap_or("");
+        let action = segs.next().unwrap_or("");
+        let session = shared
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(id).cloned());
+        let Some(session) = session else {
+            write_json(&mut stream, 404, json!({ "error": "session not found" }));
+            return;
+        };
+        match (action, req.method.as_str()) {
+            ("command", "POST") => {
+                let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+                let cmd_val = body.get("command").cloned().unwrap_or(body);
+                match serde_json::from_value::<Command>(cmd_val) {
+                    Ok(cmd) => {
+                        let tag = serde_json::from_slice::<Value>(&req.body)
+                            .ok()
+                            .and_then(|v| v.get("tag").and_then(Value::as_str).map(str::to_owned))
+                            .unwrap_or_else(|| "web".into());
+                        let sent = session.sup.lock().ok().and_then(|mut s| s.send(&tag, &cmd));
+                        match sent {
+                            Some(rid) => write_json(&mut stream, 200, json!({ "id": rid })),
+                            None => write_json(&mut stream, 500, json!({ "error": "child is not writable" })),
+                        }
+                    }
+                    Err(e) => write_json(&mut stream, 400, json!({ "error": format!("bad command: {e}") })),
+                }
+            }
+            ("reply", "POST") => {
+                let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+                let Some(req_id) = body.get("id").and_then(Value::as_str) else {
+                    write_json(&mut stream, 400, json!({ "error": "missing id" }));
+                    return;
+                };
+                let cancelled = body.get("cancelled").and_then(Value::as_bool).unwrap_or(false);
+                if cancelled {
+                    if let Ok(mut sup) = session.sup.lock() {
+                        sup.reply_ui(req_id, UiResponse::Cancelled);
+                    }
+                } else if let Some(c) = body.get("confirmed").and_then(Value::as_bool) {
+                    if let Ok(mut sup) = session.sup.lock() {
+                        sup.reply_ui(req_id, UiResponse::Confirmed(c));
+                    }
+                } else {
+                    let v = body.get("value").and_then(Value::as_str).unwrap_or("");
+                    if let Ok(mut sup) = session.sup.lock() {
+                        sup.reply_ui(req_id, UiResponse::Value(v));
+                    }
+                }
+                if let Ok(mut p) = session.pending_dialogs.lock() {
+                    p.remove(req_id);
+                }
+                push_frame(&session.bus, json!({ "type": "web_ui_resolved", "id": req_id }));
+                write_json(&mut stream, 200, json!({ "ok": true }));
+            }
+            ("close", "POST") => {
+                if let Ok(mut m) = shared.sessions.lock() {
+                    m.remove(id);
+                }
+                if let Ok(mut ord) = shared.order.lock() {
+                    ord.retain(|x| x != id);
+                }
+                session.stop.store(true, Ordering::Relaxed);
+                if let Ok(mut sup) = session.sup.lock() {
+                    sup.shutdown();
+                }
+                write_json(&mut stream, 200, json!({ "ok": true }));
+            }
+            ("events", "GET") => {
+                handle_sse(stream, &session, &server_stop);
+            }
+            _ => write_json(&mut stream, 404, json!({ "error": "not found" })),
+        }
+        return;
+    }
+
+    write_json(&mut stream, 404, json!({ "error": "not found" }));
+}
+
+fn handle_sse(mut stream: TcpStream, session: &Arc<WebSession>, server_stop: &Arc<AtomicBool>) {
+    let (tx, rx) = mpsc::channel();
+    if let Ok(mut b) = session.bus.lock() {
+        for item in &b.history {
+            let _ = tx.send(item.clone());
+        }
+        b.subs.push(tx);
+    }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let _ = stream.flush();
+    // Ask for fresh authoritative messages so client always ends with an exact snapshot.
+    if let Ok(mut sup) = session.sup.lock() {
+        sup.send("messages", &Command::GetMessages);
+    }
+    loop {
+        if server_stop.load(Ordering::Relaxed) || session.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(v) => {
+                let frame = format!("data: {}\n\n", v);
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn session_summaries(shared: &Shared) -> Vec<Value> {
+    let map = match shared.sessions.lock() {
+        Ok(m) => m,
+        Err(_) => return Vec::new(),
+    };
+    let order = shared.order.lock().map(|o| o.clone()).unwrap_or_default();
+    order
+        .iter()
+        .filter_map(|id| map.get(id))
+        .map(|s| json!({ "id": s.id, "cwd": s.cwd.to_string_lossy(), "title": s.title }))
+        .collect()
+}
+
+fn pi_session_root() -> PathBuf {
+    if let Some(d) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".pi").join("agent").join("sessions")
+}
+
+fn first_user_preview(path: &Path) -> Option<String> {
+    let f = fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(f);
+    use std::io::BufRead;
+    for line in reader.lines().take(40).map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if v.get("type") == Some(&Value::String("message".into()))
+            && v.get("message").and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user")
+        {
+            let c = v.get("message").and_then(|m| m.get("content"));
+            let txt = match c {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => String::new(),
+            };
+            let one = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !one.is_empty() {
+                return Some(one.chars().take(60).collect());
+            }
+        }
+    }
+    None
+}
+
+fn recent_session_files(limit: usize) -> Vec<Value> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for entry in rd.filter_map(Result::ok) {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, depth + 1, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let mt = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                out.push((mt, p));
+            }
+        }
+    }
+    let root = pi_session_root();
+    let mut all = Vec::new();
+    walk(&root, 0, &mut all);
+    all.sort_by_key(|x| std::cmp::Reverse(x.0));
+    all.into_iter()
+        .take(limit)
+        .map(|(_, p)| {
+            let mut cwd = String::new();
+            if let Ok(text) = fs::read_to_string(&p)
+                && let Some(first) = text.lines().next()
+                    && let Ok(h) = serde_json::from_str::<Value>(first) {
+                        cwd = h.get("cwd").and_then(Value::as_str).unwrap_or("").to_owned();
+                    }
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let title = first_user_preview(&p).unwrap_or_else(|| "会话".into());
+            json!({ "path": p.to_string_lossy(), "cwd": cwd, "name": name, "title": title })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_toggle_starts_stops_and_persists_with_temp_config() {
+        let _lock = test_lock();
+        let tmp = std::env::temp_dir().join(format!("pi-remote-cfg-{}", std::process::id()));
+        fs::remove_dir_all(&tmp).ok();
+        fs::create_dir_all(&tmp).unwrap();
+        crate::projects::set_config_dir_override(Some(tmp.clone()));
+        let mut state = crate::state::State::default();
+        state.prefs.remote_bind = "127.0.0.1".into();
+        state.prefs.remote_port = 0;
+        set_gui_enabled(&mut state, true);
+        assert!(state.prefs.remote_enabled);
+        assert!(!state.prefs.remote_token.is_empty(), "token auto-generated on enable");
+        assert!(status().running, "server started by UI toggle");
+        assert!(tmp.join("settings.json").is_file(), "prefs persisted into temp config dir: {:?}", fs::read_dir(&tmp).map(|it| it.count()));
+
+        set_gui_enabled(&mut state, false);
+        assert!(!status().running, "server stopped by UI toggle");
+        assert!(!state.prefs.remote_enabled);
+        crate::projects::set_config_dir_override(None);
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn http_call(addr: std::net::SocketAddr, method: &str, path: &str, extra: &str, body: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("connect local server");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+            addr,
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).unwrap();
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let status = text.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+        (status, text)
+    }
+
+    #[test]
+    fn non_loopback_requires_token_and_urls_format() {
+        let res = start_server(ServeOptions {
+            bind: "0.0.0.0".into(),
+            port: 0,
+            token: "   ".into(),
+            default_cwd: std::env::temp_dir(),
+        });
+        assert!(res.is_err());
+        let urls = urls_for("0.0.0.0", 4179);
+        assert!(urls.iter().any(|u| u == "http://127.0.0.1:4179"));
+    }
+
+    #[test]
+    fn http_server_auth_login_overview_and_stop() {
+        let _guard = test_lock();
+        let tmp = std::env::temp_dir();
+        let info = start_server(ServeOptions {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: "secret-tok-123".into(),
+            default_cwd: tmp.clone(),
+        })
+        .expect("bind ephemeral local server");
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", info.port).parse().unwrap();
+
+        let (s, _) = http_call(addr, "GET", "/api/health", "", "");
+        assert_eq!(s, 200);
+        let (s, _) = http_call(addr, "GET", "/api/overview", "", "");
+        assert_eq!(s, 401, "overview must require auth");
+        let (s, _) = http_call(addr, "POST", "/api/login", "", r#"{"token":"wrong"}"#);
+        assert_eq!(s, 401);
+        let (s, body) = http_call(addr, "POST", "/api/login", "", r#"{"token":"secret-tok-123"}"#);
+        assert_eq!(s, 200);
+        assert!(body.contains("pw_token=secret-tok-123"), "sets cookie: {body}");
+        let (s, body) = http_call(addr, "GET", "/api/overview", "Cookie: pw_token=secret-tok-123\r\n", "");
+        assert_eq!(s, 200);
+        assert!(body.contains("defaultCwd"), "{body}");
+        let (s, body) = http_call(addr, "GET", "/", "", "");
+        assert_eq!(s, 200);
+        assert!(body.contains("pi-rune"));
+        stop_server();
+        assert!(!status().running);
+        // Port released cleanly: a fresh server can bind the exact same port right away.
+        let info2 = start_server(ServeOptions {
+            bind: "127.0.0.1".into(),
+            port: info.port,
+            token: "tok-again".into(),
+            default_cwd: std::env::temp_dir(),
+        }).expect("rebind released port");
+        stop_server();
+        assert_eq!(info2.port, info.port);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scripted_session_pump_and_reply_flow() {
+        let _guard = test_lock();
+        let info = start_server(ServeOptions {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: "tok2".into(),
+            default_cwd: std::env::temp_dir(),
+        })
+        .unwrap();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", info.port).parse().unwrap();
+
+        // Insert a scripted supervisor session (no real pi needed).
+        let script = r#"while IFS= read -r line; do printf '{"type":"response","command":"prompt","success":true}\n'; done"#;
+        let sup = pi_supervisor::Supervisor::spawn(
+            pi_supervisor::Config {
+                program: PathBuf::from("sh"),
+                args: vec!["-c".into(), script.into()],
+                cwd: Some(std::env::temp_dir()),
+                env: Vec::new(),
+            },
+            || {},
+        );
+        let session = Arc::new(WebSession {
+            id: "test-ws".into(),
+            cwd: std::env::temp_dir(),
+            title: "test".into(),
+            sup: Arc::new(Mutex::new(sup)),
+            bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new() })),
+            stop: Arc::new(AtomicBool::new(false)),
+            pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
+        });
+        {
+            let guard = global().lock().unwrap_or_else(|e| e.into_inner());
+            let running = guard.as_ref().expect("server running");
+            running.shared.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert("test-ws".into(), Arc::clone(&session));
+        }
+        spawn_pump(&session);
+
+        let (s, body) = http_call(
+            addr,
+            "POST",
+            "/api/sessions/test-ws/command",
+            "Authorization: Bearer tok2\r\n",
+            r#"{"command":{"type":"get_state"}}"#,
+        );
+        assert_eq!(s, 200, "{body}");
+
+        let mut ok = false;
+        for _ in 0..40 {
+            let has = session.bus.lock().ok().map(|b| b.history.iter().any(|v| v.get("type") == Some(&json!("response")))).unwrap_or(false);
+            if has { ok = true; break; }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(ok, "pump should capture scripted child response into bus");
+        stop_server();
+    }
+
+}

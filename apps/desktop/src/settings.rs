@@ -282,6 +282,10 @@ pub struct Prefs {
     /// The terminal panel's height when it sits at the bottom.
     pub terminal_height: f32,
     pub terminal_persistent: bool,
+    pub remote_enabled: bool,
+    pub remote_bind: String,
+    pub remote_port: u16,
+    pub remote_token: String,
     /// Terminal character size in points (independent of whole-window zoom).
     pub terminal_font_size: f32,
     /// `--system-prompt` replacement (empty = pi default).
@@ -864,6 +868,10 @@ impl Default for Prefs {
             effect_intensity: 1.0,
             terminal_height: 264.5,
             terminal_persistent: true,
+            remote_enabled: false,
+            remote_bind: "127.0.0.1".to_owned(),
+            remote_port: crate::remote_web::DEFAULT_PORT,
+            remote_token: String::new(),
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),
             system_prompt_append: String::new(),
@@ -1086,6 +1094,10 @@ pub fn load(dir: &std::path::Path) -> Prefs {
             .map(|h| (h as f32).clamp(164.5, 800.0))
             .unwrap_or(264.5),
         terminal_persistent: value.get("terminal_persistent").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        remote_enabled: value.get("remote_enabled").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        remote_bind: value.get("remote_bind").and_then(serde_json::Value::as_str).unwrap_or("127.0.0.1").to_owned(),
+        remote_port: value.get("remote_port").and_then(serde_json::Value::as_u64).map(|p| (p as u16).clamp(1024, 65535)).unwrap_or(crate::remote_web::DEFAULT_PORT),
+        remote_token: value.get("remote_token").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         ui_font: value.get("ui_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         code_font: value.get("code_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         terminal_font: value.get("terminal_font").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
@@ -1196,6 +1208,10 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "effect_intensity": prefs.effect_intensity,
         "terminal_height": prefs.terminal_height,
         "terminal_persistent": prefs.terminal_persistent,
+        "remote_enabled": prefs.remote_enabled,
+        "remote_bind": prefs.remote_bind,
+        "remote_port": prefs.remote_port,
+        "remote_token": prefs.remote_token,
         "terminal_font_size": prefs.terminal_font_size,
         "system_prompt_override": prefs.system_prompt_override,
         "system_prompt_append": prefs.system_prompt_append,
@@ -1636,6 +1652,80 @@ fn security(state: &State, p: &Pal) -> El {
             &crate::i18n::t("Extensions"),
             list(p, "security-plugins", plugin_rows),
         ))
+        .child(section(
+            p,
+            "远程访问（手机浏览器）",
+            list(p, "security-remote-web", remote_web_rows(state, p)),
+        ))
+}
+
+fn remote_web_rows(state: &State, p: &Pal) -> Vec<El> {
+    use crate::i18n::t;
+    let st = crate::remote_web::status();
+    let bind = state.prefs.remote_bind.as_str();
+    let mut bind_chips = row().key("remote-bind-chips").gap(6.0).center_y();
+    for (label, val) in [("仅本机 (127.0.0.1)", "127.0.0.1"), ("局域网 (0.0.0.0)", "0.0.0.0")] {
+        bind_chips = bind_chips.child(chip(p, &format!("remote-bind-{val}"), label, bind == val, move |s, _tx| {
+            crate::remote_web::update_bind(s, val);
+        }));
+    }
+    let mut port_chips = row().key("remote-port-chips").gap(6.0).center_y();
+    for port in [crate::remote_web::DEFAULT_PORT, 8080u16] {
+        port_chips = port_chips.child(chip(p, &format!("remote-port-{port}"), &port.to_string(), state.prefs.remote_port == port, move |s, _tx| {
+            crate::remote_web::update_port(s, port);
+        }));
+    }
+    let token_text = if state.prefs.remote_token.is_empty() {
+        t("开启时自动生成").to_owned()
+    } else {
+        state.prefs.remote_token.clone()
+    };
+    let token_actions = row().gap(6.0).center_y()
+        .child(text(token_text).font(opencode_ui::style::UI).color(p.text))
+        .child(action(p, "remote-copy-token", &t("复制令牌"), |s, tx| {
+            if s.prefs.remote_token.is_empty() {
+                crate::remote_web::regenerate_token(s);
+            }
+            let tok = s.prefs.remote_token.clone();
+            tx.copy(tok);
+            s.note_said("已复制令牌", "可粘贴到手机登录框");
+        }))
+        .child(action(p, "remote-new-token", &t("重新生成"), |s, _tx| {
+            crate::remote_web::regenerate_token(s);
+        }));
+    let url_label = if st.running {
+        st.pairing_url()
+    } else {
+        t("未开启（开启后生成含令牌的配对链接）").to_owned()
+    };
+    let url_copy = url_label.clone();
+    let url_open = url_label.clone();
+    let url_actions = row().gap(6.0).center_y()
+        .child(text(url_label).font(opencode_ui::style::UI).color(if st.running { p.text } else { p.muted }))
+        .child(action(p, "remote-copy-url", &t("复制地址"), move |s, tx| {
+            tx.copy(url_copy.clone());
+            s.touch_chrome();
+        }))
+        .child(action(p, "remote-open-url", &t("打开预览"), move |s, tx| {
+            let _ = tx.open_url(&url_open);
+            s.touch_chrome();
+        }));
+    vec![
+        setting(
+            p,
+            "remote-enabled",
+            "启用远程 Web 服务",
+            "开启后手机浏览器可通过局域网或 Tailscale 地址访问独立网页（带令牌密码保护），可发消息、打断和批权限申请。关闭或退出 pi-rune 后服务停止。",
+            switch(p, "remote-enabled-switch", state.prefs.remote_enabled, move |s| {
+                let next = !s.prefs.remote_enabled;
+                crate::remote_web::set_gui_enabled(s, next);
+            }),
+        ),
+        setting(p, "remote-bind", "监听地址", "手机访问需选「局域网 (0.0.0.0)」。仅本机模式只能本机浏览器预览。改动会重启远程服务。", bind_chips),
+        setting(p, "remote-port", "监听端口", "固定端口方便手机收藏；指定任意端口也可用命令行 `pi-client --serve --port <端口>`。", port_chips),
+        setting(p, "remote-token", "访问令牌（密码）", "手机打开地址后输入该令牌登录（Cookie 会话保存）。非本机监听强制校验令牌。", token_actions),
+        setting(p, "remote-url", "手机连接地址", "这是含令牌的配对链接，手机同一 Wi-Fi 打开即自动登录；复制地址发给家人/自己微信传链接也行。也可按 Ctrl+K 搜索「远程访问」一键开关。", url_actions),
+    ]
 }
 
 fn general(state: &State, p: &Pal) -> El {
@@ -3014,6 +3104,10 @@ mod tests {
             effect_intensity: 1.0,
             terminal_height: 264.5,
             terminal_persistent: true,
+            remote_enabled: false,
+            remote_bind: "127.0.0.1".to_owned(),
+            remote_port: crate::remote_web::DEFAULT_PORT,
+            remote_token: String::new(),
             terminal_font_size: 13.0,
             system_prompt_override: String::new(),
             system_prompt_append: String::new(),

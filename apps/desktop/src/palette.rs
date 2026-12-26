@@ -35,6 +35,7 @@ pub enum Action {
     /// A pi command, by name (`"compact"`), filled into the composer.
     Command(String),
     NewSession,
+    ToggleRemote,
     Model,
     Thinking,
     AttachFiles,
@@ -132,6 +133,12 @@ pub fn items(state: &State) -> Vec<Item> {
         ),
     ];
 
+    out.push(Item {
+        title: "远程访问：开启/关闭 Web 服务".into(),
+        note: crate::i18n::t("手机浏览器远程控制（查看/切换可在 设置→安全→远程访问）"),
+        keywords: "remote web serve phone lan tailscale 远程 手机 网页".into(),
+        action: Action::ToggleRemote,
+    });
     // pi's built-in TUI commands (`/compact`, etc.) are not part of `get_commands`, so the
     // client offers the ones it can execute over RPC itself.
     if !state.commands.iter().any(|command| command.name == "compact") {
@@ -348,6 +355,9 @@ pub fn run(state: &mut State, tx: &mut Tx) {
             state.pill_values.insert(format!("command:{name}"), format!("/{name}"));
             state.composer.insert(" ");
             state.touch_chrome();
+        }
+        Action::ToggleRemote => {
+            crate::remote_web::toggle_from_palette(state);
         }
         Action::NewSession => crate::pi::new_session(state),
         Action::Model => {
@@ -582,6 +592,7 @@ mod tests {
                 "Import session…",
                 "Export session…",
                 "Attach folder…",
+                "远程访问：开启/关闭 Web 服务",
                 "/handoff",
                 "/reload",
                 "/compact",
