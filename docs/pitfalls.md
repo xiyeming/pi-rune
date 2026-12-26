@@ -1793,3 +1793,8 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 
 ### 232. 不要把 URL 正文 `.child()` 追加到 `setting()` 返回值上（它是横排 `row`）
 - `settings.rs` 的 `setting(p, key, title, desc, control)` 返回的是**横向 `row()`**：第 1 个子元素是「标题+说明」纵列（`grow(1).shrink().min_w(0)`），第 2 个是右侧 `control` 按钮区。若想把 URL 放到下方整行展示，绝不能对 `setting(...)` 返回值继续 `.child(col().w_full()...)`——那会变成第 3 个**横排列**，把左侧说明挤成 1 字一列（20px 宽、几百 px 高），URL 同时横向溢出卡片。正确做法：外层包纵向 `col().w_full()`，`child(setting(...))` 下面再 `child(url_box)`，URL 文本设 `grow(1.0).min_w(0.0).wrap()`。几何回归测试用 `Runtime::new` 直接断言描述节点宽高和 URL 右边界（见 `external_link_row_keeps_description_wide_and_url_inside_card`）。
+
+### 233. Web 多会话自由切换与远程路由白名单单点化
+- **裸 Bash RPC 与外层包装同名字段冲突**：远程 `/command` 接口同时接受 `{"command":{...rpc}}` 包装格式和裸 RPC 对象，而 `Command::Bash` 本身就有 `"command": "<shell>"` 字符串字段！若写 `v.get("command").unwrap_or(v)` 会把裸 Bash 的 shell 字符串当成 RPC JSON 去反序列化，得到 400 而非 403。正确判定：`match v.get("command") { Some(c) if c.is_object() => c.clone(), _ => v.clone() }`。并且普通会话 `/command` 与 `desktop-live` `/command` 必须**共用同一个 `parse_web_command_body`**（曾在字符串缩进匹配补丁时把第二处白名单重复插进普通路由、导致 live 路由漏插——现已通过共用单函数 + `assert!(!s.contains("pre_c"))` 根除这类重复代码分叉）。
+- **Python 批量替换连续相同后缀陷阱**：结构体多个实例（生产构造与测试构造）若尾部几行完全一致，连续两次 `s.replace(old_tail, new_tail, 1)` 第二次仍会命中第一个实例的尾部（新插入字段后尾部依然匹配），导致第一个实例字段重复、第二个实例缺字段。定位字面量时锚点必须包含各自唯一的上下文行（如 `id: id.clone()` vs `id: "test-ws"`），且每步改完立即 `cargo check`。
+- **切片下标不能在删前部文本后复用**：先计算 `start/end` 切片位置，再先删除文件中位于它前面的另一个函数，会导致已保存下标前移而切进目标函数中间（本次把 `recent_session_files` 切烂）。凡切片前先改前文，后续切片全部重新 `index` 计算，或统一用「先替换本段，再重算下标删它段」的顺序。

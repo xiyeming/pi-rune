@@ -112,7 +112,7 @@
   ];
   const state = {
     sessionId: null, sessionCwd: '', es: null, streaming: false, lastMsgFetch: 0, lastRenderSig: '',
-    messages: [], commands: [], permQueue: new Map(), overview: null, attachments: [],
+    messages: [], commands: [], permsBySess: new Map(), overview: null, attachments: [], projFilter: '',
     sug: { show: false, type: null, items: [], index: 0, start: 0, end: 0, dismissed: '' },
     fileReqSeq: 0,
   };
@@ -166,12 +166,12 @@
       const saved = localStorage.getItem('pirune_web_session');
       const liveSess = ov.sessions.find(s => s.live || s.id === 'desktop-live');
       const savedObj = saved && ov.sessions.find(s => s.id === saved);
-      if (liveSess) {
-        openSession(liveSess.id, liveSess.title, liveSess.cwd);
-        return;
-      }
       if (savedObj) {
         openSession(savedObj.id, savedObj.title, savedObj.cwd);
+        return;
+      }
+      if (liveSess) {
+        openSession(liveSess.id, liveSess.title, liveSess.cwd);
         return;
       }
       // Priority 2: session currently open in desktop GUI (restored into independent pi child).
@@ -201,20 +201,78 @@
     }
   }
 
+  function permMapFor(sid) {
+    if (!state.permsBySess.has(sid)) state.permsBySess.set(sid, new Map());
+    return state.permsBySess.get(sid);
+  }
+
+  function sessionDisplayTitle(id, fallback) {
+    const s = (state.overview?.sessions || []).find(x => x.id === id);
+    return (s && s.title) || fallback || id;
+  }
+
+  function switchToSessionId(id) {
+    const s = (state.overview?.sessions || []).find(x => x.id === id);
+    openSession(id, s ? s.title : sessionDisplayTitle(id), s ? s.cwd : state.sessionCwd);
+    $('drawer').classList.remove('open');
+  }
+
   async function openSessionPath(path, cwd) {
+    // Fast client-side reuse: never open a second child on a file already open in a web session or desktop.
+    const ov = state.overview;
+    if (ov) {
+      const openWeb = (ov.sessions || []).find(s => s.sessionFile && s.sessionFile === path);
+      if (openWeb) {
+        openSession(openWeb.id, openWeb.title, openWeb.cwd);
+        return true;
+      }
+      if (ov.activeDesktop?.sessionFile === path) {
+        const liveS = (ov.sessions || []).find(s => s.live || s.id === 'desktop-live');
+        if (liveS) {
+          openSession(liveS.id, liveS.title || '桌面当前会话（实时同步）', liveS.cwd || cwd);
+          return true;
+        }
+      }
+    }
+    flashStatus('正在恢复历史会话…');
     try {
-      const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd: cwd || path, sessionPath: path }) });
-      openSession(r.sessionId, r.title || path.split('/').pop(), r.cwd || cwd);
+      const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd: cwd || undefined, sessionPath: path }) });
+      openSession(r.sessionId, r.live ? (r.title || '桌面当前会话（实时同步）') : (r.title || path.split('/').pop()), r.cwd || cwd);
       refreshOverview();
+      flashStatus('');
       return true;
     } catch (e) {
-      console.warn('openSessionPath failed', e);
+      flashStatus('打开会话失败：' + (e.message || e), true);
       return false;
     }
   }
 
-  async function refreshOverview() {
-    try { state.overview = await api('/api/overview'); renderSessionList(); } catch {}
+  async function refreshOverview(limit) {
+    try {
+      const ov = await api('/api/overview' + (limit ? ('?recent=' + encodeURIComponent(limit)) : ''));
+      state.overview = ov;
+      if (ov.badge) updateSecurityBar(ov.badge);
+      renderSessionList();
+    } catch {}
+  }
+
+  function relTime(ms) {
+    if (!ms) return '';
+    const d = Date.now() - Number(ms);
+    if (d < 60 * 1000) return '刚刚';
+    if (d < 3600 * 1000) return Math.floor(d / 60000) + '分钟前';
+    if (d < 86400 * 1000) return Math.floor(d / 3600000) + '小时前';
+    if (d < 7 * 86400 * 1000) return Math.floor(d / 86400000) + '天前';
+    const dt = new Date(Number(ms));
+    const mm = String(dt.getMonth() + 1).padStart(2, '0');
+    const dd = String(dt.getDate()).padStart(2, '0');
+    return dt.getFullYear() === new Date().getFullYear() ? (mm + '-' + dd) : (dt.getFullYear() + '-' + mm + '-' + dd);
+  }
+
+  function shortDir(cwd) {
+    if (!cwd) return '';
+    const parts = String(cwd).replace(/\/+$/, '').split('/');
+    return parts[parts.length - 1] || cwd;
   }
 
   function renderSessionList() {
@@ -223,48 +281,199 @@
     const box = $('sessList');
     box.textContent = '';
     const fq = $('sessFilter').value.trim().toLowerCase();
-    const match = (s) => !fq || (s.title || '').toLowerCase().includes(fq) || (s.name || '').toLowerCase().includes(fq) || (s.cwd || '').toLowerCase().includes(fq);
-    const mk = (title, sub, onClick) => {
+
+    // Project filter chips + new-session cwd dropdown
+    const projects = [];
+    for (const f of (ov.recentFiles || [])) {
+      if (f.cwd && !projects.includes(f.cwd)) projects.push(f.cwd);
+    }
+    if (state.projFilter && !projects.includes(state.projFilter)) state.projFilter = '';
+    const pc = $('projChips');
+    if (pc) {
+      pc.textContent = '';
+      const mkChip = (label, val) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'proj-chip' + (state.projFilter === val ? ' on' : '');
+        b.textContent = label;
+        b.onclick = () => { state.projFilter = val; renderSessionList(); };
+        pc.appendChild(b);
+      };
+      if (projects.length > 1) {
+        mkChip('全部项目', '');
+        for (const cwd of projects.slice(0, 12)) mkChip(shortDir(cwd), cwd);
+      }
+    }
+    const sel = $('newCwdSelect');
+    if (sel) {
+      const cur = sel.value;
+      sel.textContent = '';
+      const ph = document.createElement('option'); ph.value = ''; ph.textContent = '选择常用项目目录填入…'; sel.appendChild(ph);
+      for (const cwd of projects.slice(0, 30)) {
+        const o = document.createElement('option'); o.value = cwd; o.textContent = cwd; sel.appendChild(o);
+      }
+      if (cur && projects.includes(cur)) sel.value = cur;
+    }
+
+    const matchKw = (obj) => !fq || [obj.title, obj.cwd, obj.name, obj.sid, obj.preview].filter(Boolean).join(' ').toLowerCase().includes(fq);
+
+    const mkItem = ({ title, sub, tags = [], active = false, onClick, onClose }) => {
       const d = document.createElement('div');
-      d.className = 'row';
-      const b = document.createElement('div'); b.textContent = title;
-      const s = document.createElement('small'); s.textContent = sub || '';
-      d.append(b, s);
+      d.className = 'sess-item' + (active ? ' active' : '');
+      const top = document.createElement('div'); top.className = 'top';
+      const t = document.createElement('div'); t.className = 't'; t.textContent = title;
+      top.appendChild(t);
+      for (const tg of tags) {
+        const sp = document.createElement('span'); sp.className = 'sess-tag ' + tg.cls; sp.textContent = tg.text;
+        top.appendChild(sp);
+      }
+      d.appendChild(top);
+      if (sub) { const s = document.createElement('div'); s.className = 'sub'; s.textContent = sub; s.title = sub; d.appendChild(s); }
+      if (active) {
+        const ct = document.createElement('span'); ct.className = 'sess-tag cur'; ct.textContent = '当前';
+        top.insertBefore(ct, top.children[1] || null);
+      }
+      if (onClose) {
+        const x = document.createElement('button');
+        x.type = 'button'; x.className = 'sess-close'; x.textContent = '×'; x.title = '关闭这个网页会话子进程';
+        x.onclick = (ev) => { ev.stopPropagation(); onClose(); };
+        d.appendChild(x);
+      }
       d.onclick = onClick;
       box.appendChild(d);
     };
-    const act = (ov.sessions || []).filter(s => match({ title: s.title, cwd: s.cwd }));
-    if (act.length) {
-      const h = document.createElement('div'); h.style.cssText = 'margin-top:12px;color:var(--muted);font-size:12px'; h.textContent = '远程服务中的活动会话';
-      box.appendChild(h);
-      for (const s of act) mk((s.live ? '【实时同步】' : '') + (s.title || ('会话 ' + s.id)), s.cwd, () => { openSession(s.id, s.title, s.cwd); $('drawer').classList.remove('open'); });
+
+    // Section 1: live / active sessions
+    const act = (ov.sessions || []).filter(s => matchKw({ title: s.title, cwd: s.cwd }));
+    const h1 = document.createElement('div'); h1.className = 'sess-sec';
+    h1.textContent = '当前与运行中的会话（' + (ov.sessions || []).length + '）';
+    box.appendChild(h1);
+    const hint = document.createElement('div'); hint.className = 'sess-sub-hint';
+    hint.textContent = '「桌面实时」与电脑窗口当前会话同步；「网页会话」独立运行，切换互不打断。';
+    box.appendChild(hint);
+    for (const s of act) {
+      const tags = [];
+      if (s.live) tags.push({ text: '桌面实时', cls: 'live' });
+      if (s.pending > 0) tags.push({ text: '待审批 ' + s.pending, cls: 'warn' });
+      if (s.busy) tags.push({ text: '生成中', cls: 'busy' });
+      mkItem({
+        title: s.live ? '桌面当前会话（实时同步）' : (s.title || s.id),
+        sub: (s.cwd || '') + (s.live ? '' : (' · 网页独立会话' + (s.pending ? ' · ' + s.pending + ' 条待审批' : ''))),
+        tags,
+        active: state.sessionId === s.id,
+        onClick: () => switchToSessionId(s.id),
+        onClose: s.live ? null : (async () => {
+          try {
+            await api('/api/sessions/' + encodeURIComponent(s.id) + '/close', { method: 'POST' });
+            state.permsBySess.delete(s.id);
+            if (state.sessionId === s.id) {
+              const liveS = (state.overview?.sessions || []).find(x => x.live);
+              if (liveS) switchToSessionId(liveS.id);
+              else {
+                if (state.es) { state.es.close(); state.es = null; }
+                state.sessionId = null;
+                state.messages = [];
+                renderMessages();
+                $('curSessName').textContent = '未选择会话（可从下方选择或新建）';
+                $('sessKind').style.display = 'none';
+                renderPerm();
+              }
+            }
+            updatePermBanner();
+            refreshOverview(200);
+            flashStatus('已关闭该网页会话子进程（历史记录仍保留在磁盘上）');
+          } catch (e) { flashStatus('关闭失败：' + (e.message || e), true); }
+        }),
+      });
     }
-    const h2 = document.createElement('div'); h2.style.cssText = 'margin-top:14px;color:var(--muted);font-size:12px'; h2.textContent = '历史对话（点击加载全部消息）';
+
+    // Section 2: history files
+    const files = (ov.recentFiles || []).filter(f => (!state.projFilter || f.cwd === state.projFilter) && matchKw(f));
+    const h2 = document.createElement('div'); h2.className = 'sess-sec';
+    h2.textContent = '历史会话（' + files.length + ' 条，点击恢复并切换）';
     box.appendChild(h2);
-    const files = (ov.recentFiles || []).filter(match);
+    const hint2 = document.createElement('div'); hint2.className = 'sess-sub-hint';
+    hint2.textContent = '已在运行的历史直接切到对应进程；未打开的在后台恢复，不打断电脑窗口当前会话。';
+    box.appendChild(hint2);
+    // Map canonical sessionFile -> running session id for 1-tap instant switch
+    const fileMap = new Map();
+    for (const s of (ov.sessions || [])) {
+      if (s.sessionFile) fileMap.set(s.sessionFile, s.id);
+    }
     for (const f of files) {
-      mk(f.title || f.name, (f.cwd || '') + ' · ' + f.name, () => { openSessionPath(f.path, f.cwd); $('drawer').classList.remove('open'); });
+      const runningId = fileMap.get(f.path);
+      const isDesktopCur = !runningId && ov.activeDesktop?.sessionFile && ov.activeDesktop.sessionFile === f.path && (ov.sessions || []).some(s => s.live);
+      const tags = [];
+      if (runningId) tags.push({ text: runningId === LIVE_ID_CONST ? '桌面实时' : '已打开', cls: runningId === LIVE_ID_CONST ? 'live' : 'opened' });
+      if (isDesktopCur) tags.push({ text: '桌面当前', cls: 'live' });
+      const active = state.sessionId && (state.sessionId === runningId || (isDesktopCur && state.sessionId === LIVE_ID_CONST));
+      const sub = [relTime(f.mtime), f.project || shortDir(f.cwd)].filter(Boolean).join(' · ') + ' · ' + (f.cwd || '');
+      mkItem({
+        title: f.title || f.name,
+        sub,
+        tags,
+        active,
+        onClick: () => {
+          $('drawer').classList.remove('open');
+          if (runningId) switchToSessionId(runningId);
+          else if (isDesktopCur) switchToSessionId(LIVE_ID_CONST);
+          else { openSessionPath(f.path, f.cwd); }
+        },
+      });
     }
     if (!files.length) {
-      const d = document.createElement('div'); d.className = 'empty'; d.style.marginTop = '16px'; d.textContent = fq ? '没有匹配的历史记录' : '没有找到历史 .jsonl 会话文件';
+      const d = document.createElement('div'); d.className = 'empty'; d.style.marginTop = '16px';
+      d.textContent = fq || state.projFilter ? '没有符合筛选条件的历史会话' : '没有找到历史 .jsonl 会话文件';
       box.appendChild(d);
     }
   }
 
+  function updatePermBadgeLive(sid) {
+    const s = (state.overview?.sessions || []).find(x => x.id === sid);
+    if (s && s.pending > 0) s.pending = Math.max(0, s.pending - 1);
+    if ($('drawer').classList.contains('open')) renderSessionList();
+  }
+
+  function updatePermBanner() {
+    let bn = document.getElementById('permBanner');
+    if (!bn) {
+      bn = document.createElement('div');
+      bn.id = 'permBanner';
+      bn.className = '';
+      const perm = document.getElementById('perm');
+      perm.parentNode.insertBefore(bn, perm);
+    }
+    let count = 0, firstSid = null;
+    for (const [sid, m] of state.permsBySess.entries()) {
+      if (sid !== state.sessionId && m && m.size > 0) {
+        count += m.size;
+        if (!firstSid) firstSid = sid;
+      }
+    }
+    if (!count || !firstSid) { bn.classList.remove('show'); return; }
+    bn.classList.add('show');
+    bn.textContent = '🔔 会话「' + sessionDisplayTitle(firstSid) + '」有 ' + count + ' 条权限审批待处理 · 点击立即切换';
+    bn.onclick = () => switchToSessionId(firstSid);
+  }
+
+  const LIVE_ID_CONST = 'desktop-live';
+
   $('sessFilter').addEventListener('input', renderSessionList);
-  setInterval(() => { if ($('drawer').classList.contains('open')) refreshOverview(); }, 5000);
-  $('sessBtn').onclick = () => { refreshOverview().then(() => $('drawer').classList.add('open')); };
+  setInterval(() => { if ($('drawer').classList.contains('open')) refreshOverview(200); }, 5000);
+  $('sessBtn').onclick = () => { $('drawer').classList.add('open'); renderSessionList(); refreshOverview(200); };
   $('closeDrawer').onclick = () => $('drawer').classList.remove('open');
   $('drawer').onclick = (e) => { if (e.target === $('drawer')) $('drawer').classList.remove('open'); };
+  const cwdSel = $('newCwdSelect');
+  if (cwdSel) cwdSel.onchange = () => { if (cwdSel.value) $('newCwd').value = cwdSel.value; };
   $('createSess').onclick = async () => {
     const cwd = $('newCwd').value.trim();
-    if (!cwd) return;
+    if (!cwd) { flashStatus('请先填写或选择工作目录', true); return; }
     try {
       const r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cwd }) });
       openSession(r.sessionId, r.title, r.cwd);
       $('drawer').classList.remove('open');
-      refreshOverview();
-    } catch (e) { alert('新建会话失败：' + e.message); }
+      refreshOverview(200);
+    } catch (e) { flashStatus('新建会话失败：' + e.message, true); }
   };
 
   function openSession(id, title, cwd) {
@@ -272,28 +481,47 @@
     if (cwd) state.sessionCwd = cwd;
     state.messages = [];
     state.lastRenderSig = '';
-    state.permQueue.clear();
     hideSuggest();
     renderPerm();
+    updatePermBanner();
     renderAttachments();
     renderMessages();
     localStorage.setItem('pirune_web_session', id);
+    const isLive = id === LIVE_ID_CONST;
+    const kindEl = $('sessKind');
+    if (kindEl) {
+      kindEl.style.display = '';
+      kindEl.textContent = isLive ? '桌面实时同步' : '网页会话';
+      kindEl.className = isLive ? 'sess-kind' : 'sess-kind indep';
+    }
     if (state.es) state.es.close();
+    const sid = id;
     flashStatus('加载会话消息中…');
-    const es = new EventSource('/api/sessions/' + encodeURIComponent(id) + '/events');
+    const es = new EventSource('/api/sessions/' + encodeURIComponent(sid) + '/events');
     state.es = es;
     es.onopen = () => {
+      if (state.es !== es) return;
       $('connPill').textContent = '已连接';
       $('connPill').className = 'pill on';
       requestMessages(true);
       sendCommand({ type: 'get_commands' }, 'commands').catch(() => {});
     };
-    es.onerror = () => { $('connPill').textContent = '重连中…'; $('connPill').className = 'pill'; };
+    es.onerror = () => {
+      if (state.es !== es) return;
+      if (es.readyState === EventSource.CLOSED) {
+        $('connPill').textContent = '会话已关闭';
+        $('connPill').className = 'pill';
+      } else {
+        $('connPill').textContent = '重连中…';
+        $('connPill').className = 'pill';
+      }
+    };
     es.onmessage = (ev) => {
       let rec; try { rec = JSON.parse(ev.data); } catch { return; }
-      handleRecord(rec);
+      handleRecord(rec, sid);
     };
-    $('curSessName').textContent = title || (state.overview?.sessions.find(s => s.id === id)?.title) || id;
+    $('curSessName').textContent = title || sessionDisplayTitle(id) || id;
+    if ($('drawer').classList.contains('open')) renderSessionList();
   }
 
   function sendCommand(cmd, tag = 'web') {
@@ -312,21 +540,29 @@
     sendCommand({ type: 'get_messages' }, 'webmsg').catch(() => {});
   }
 
-  function handleRecord(rec) {
+  function handleRecord(rec, sid) {
+    sid = sid || state.sessionId;
     if (rec.type === 'web_ui_resolved') {
-      state.permQueue.delete(rec.id);
-      renderPerm();
+      const m = state.permsBySess.get(sid);
+      if (m) m.delete(rec.id);
+      if (sid === state.sessionId) renderPerm();
+      updatePermBanner();
+      if ($('drawer').classList.contains('open')) renderSessionList();
       return;
     }
     if (rec.type === 'extension_ui_request') {
       if (['select', 'confirm', 'input', 'editor'].includes(rec.method)) {
-        state.permQueue.set(rec.id, rec);
-        renderPerm();
-      } else if (rec.method === 'notify') {
+        permMapFor(sid).set(rec.id, rec);
+        if (sid === state.sessionId) renderPerm();
+        updatePermBanner();
+        if ($('drawer').classList.contains('open')) renderSessionList();
+      } else if (rec.method === 'notify' && sid === state.sessionId) {
         flashStatus(rec.message || '');
       }
       return;
     }
+    // Transcript / status updates belong ONLY to the session currently on screen.
+    if (sid !== state.sessionId) return;
     if (rec.type === 'response') {
       if (rec.command === 'get_commands' && rec.success && rec.data && Array.isArray(rec.data.commands)) {
         const map = new Map();
@@ -771,7 +1007,8 @@
   function renderPerm() {
     const box = $('perm');
     box.textContent = '';
-    const first = state.permQueue.values().next();
+    const curQ = state.permsBySess.get(state.sessionId);
+    const first = curQ ? curQ.values().next() : { done: true };
     if (first.done) { box.classList.remove('show'); return; }
     const req = first.value;
     box.classList.add('show');
@@ -804,14 +1041,18 @@
     hint.textContent = '🛡 防劫持：允许类需长按 0.7 秒确认；拒绝/取消单击立即生效';
     box.appendChild(hint);
     const btns = document.createElement('div'); btns.className = 'pbtns';
+    const replySid = state.sessionId;
     const sendReply = (payload) => {
       const all = btns.querySelectorAll('button'); all.forEach(b => b.disabled = true);
-      api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/reply', {
+      api('/api/sessions/' + encodeURIComponent(replySid) + '/reply', {
         method: 'POST',
         body: JSON.stringify({ id: req.id, ...payload }),
       }).then(() => {
-        state.permQueue.delete(req.id);
-        renderPerm();
+        const m = state.permsBySess.get(replySid);
+        if (m) m.delete(req.id);
+        if (state.sessionId === replySid) renderPerm();
+        updatePermBanner();
+        updatePermBadgeLive(replySid);
       }).catch(err => {
         all.forEach(b => b.disabled = false);
         flashStatus('回复失败：' + err.message, true);

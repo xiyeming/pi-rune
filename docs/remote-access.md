@@ -150,3 +150,10 @@ pi-client --serve [--bind <addr>] [--port <port>] [--token <secret>] [--dir <def
 - **CSPRNG tokens**: tokens come from OS CSPRNG via `getrandom` (128-bit entropy), replacing clock/PID hash tokens.
 - **Live security strip on phone**: shows `🔒 HTTPS` vs `⚠ HTTP` status, the badge, and a one-tap on-phone checklist covering Android overlay/accessibility permissions and iOS configuration profiles / rogue root CAs.
 
+### 10.2 Free Session Switching on Web
+
+- The Sessions drawer groups `Desktop live session`, `Web sessions` (streaming/pending badges, one-tap close button for the child process) and `Recent history` (up to 200 entries, custom session name or first prompt, relative time, project filter chips + keyword search).
+- **Process deduplication**: opening an `.jsonl` that is already open switches to the existing child; opening the desktop's current `.jsonl` switches to `desktop-live` instead of spawning a competing process. Resume paths must live inside the Pi session store.
+- **Per-session permission queues**: permission cards are bucketed by session id and SSE handlers bind their session id, so background sessions never overwrite the visible transcript; a tap-to-jump banner alerts you when a background session needs approval.
+- **Sticky choice**: reloading restores your last selected session first.
+

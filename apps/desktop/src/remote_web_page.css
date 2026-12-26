@@ -138,3 +138,28 @@
 .hold-btn{position:relative;overflow:hidden;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:manipulation}
 .hold-btn .hold-fill{position:absolute;left:0;top:0;bottom:0;width:0;background:rgba(74,222,128,.28);pointer-events:none;z-index:0}
 .hold-btn .hold-label{position:relative;z-index:1;pointer-events:none}
+
+.sess-kind{font-size:11px;padding:2px 7px;border-radius:99px;background:rgba(74,222,128,.12);color:#4ade80;flex-shrink:0}
+.sess-kind.indep{background:rgba(125,162,255,.14);color:#93c5fd}
+#projChips{display:flex;gap:6px;overflow-x:auto;margin-top:8px;padding-bottom:3px}
+#projChips:empty{display:none}
+.proj-chip{flex-shrink:0;padding:4px 10px;border-radius:99px;border:1px solid var(--border);background:#18181b;color:var(--muted);font-size:12px;cursor:pointer;white-space:nowrap;touch-action:manipulation}
+.proj-chip.on{border-color:#60a5fa;color:#e0edff;background:rgba(96,165,250,.16)}
+.sess-sec{margin-top:14px;color:var(--muted);font-size:12px;font-weight:600}
+.sess-sub-hint{margin-top:3px;color:#71717a;font-size:11px;line-height:1.4;font-weight:400}
+.sess-item{position:relative;padding:10px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.06);background:#17171a;margin-top:7px;cursor:pointer;touch-action:manipulation}
+.sess-item:active{background:#202026}
+.sess-item.active{border-color:rgba(74,222,128,.5);background:rgba(74,222,128,.07)}
+.sess-item .top{display:flex;align-items:center;gap:6px;padding-right:32px}
+.sess-item .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;color:#f4f4f5}
+.sess-item .sub{margin-top:4px;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sess-tag{font-size:10px;padding:1px 6px;border-radius:5px;flex-shrink:0;line-height:1.5}
+.sess-tag.live{background:rgba(74,222,128,.14);color:#4ade80}
+.sess-tag.warn{background:rgba(251,191,36,.18);color:#fbbf24}
+.sess-tag.busy{background:rgba(96,165,250,.18);color:#93c5fd}
+.sess-tag.cur{background:rgba(74,222,128,.2);color:#86efac}
+.sess-tag.opened{background:rgba(167,139,250,.18);color:#c4b5fd}
+.sess-close{position:absolute;right:6px;top:8px;width:30px;height:30px;border-radius:8px;border:none;background:transparent;color:#71717a;font-size:16px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.sess-close:active{background:rgba(248,113,113,.18);color:#f87171}
+#permBanner{display:none;margin:0 12px 6px;padding:9px 12px;border-radius:10px;border:1px solid rgba(251,191,36,.4);background:rgba(251,191,36,.1);color:#fcd34d;font-size:12px;cursor:pointer;flex-shrink:0}
+#permBanner.show{display:flex;align-items:center;justify-content:space-between;gap:8px}

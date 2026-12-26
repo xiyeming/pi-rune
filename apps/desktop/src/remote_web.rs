@@ -162,6 +162,9 @@ struct WebSession {
     id: String,
     cwd: PathBuf,
     title: String,
+    custom_title: Mutex<Option<String>>,
+    session_file: Mutex<Option<PathBuf>>,
+    busy: AtomicBool,
     sup: Arc<Mutex<pi_supervisor::Supervisor>>,
     bus: Arc<Mutex<BusState>>,
     stop: Arc<AtomicBool>,
@@ -213,7 +216,58 @@ fn push_frame(bus: &Arc<Mutex<BusState>>, frame: Value) {
     }
 }
 
+fn validate_resume_session_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.len() > 2048 || raw.contains('\n') || raw.contains('\0') || !raw.ends_with(".jsonl") {
+        return Err("无效的会话文件路径（仅支持 .jsonl）".into());
+    }
+    let canon = fs::canonicalize(PathBuf::from(raw)).map_err(|_| "会话文件不存在".to_owned())?;
+    if !canon.is_file() {
+        return Err("会话路径不是文件".into());
+    }
+    let root = fs::canonicalize(pi_session_root()).unwrap_or_else(|_| pi_session_root());
+    if canon.starts_with(&root) {
+        return Ok(canon);
+    }
+    #[cfg(test)]
+    if let Ok(tmp) = fs::canonicalize(std::env::temp_dir())
+        && canon.starts_with(tmp) {
+            return Ok(canon);
+        }
+    Err("会话文件不在 Pi 会话目录内（出于安全限制拒绝打开外部路径）".into())
+}
+
+fn find_session_by_file(shared: &Shared, canon: &Path) -> Option<Arc<WebSession>> {
+    let map = shared.sessions.lock().ok()?;
+    map.values().find(|s| {
+        s.session_file.lock().ok().and_then(|g| g.clone()).map(|p| fs::canonicalize(&p).unwrap_or(p) == canon).unwrap_or(false)
+    }).cloned()
+}
+
+fn session_title_of(s: &WebSession) -> String {
+    s.custom_title.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| s.title.clone())
+}
+
 fn session_spawn(shared: &Arc<Shared>, cwd: PathBuf, resume: Option<String>) -> Result<Arc<WebSession>, String> {
+    let resume_canon: Option<PathBuf> = match resume {
+        Some(raw) => {
+            let canon = validate_resume_session_path(&raw)?;
+            // Deduplicate: never spawn two independent pi processes on the same .jsonl file.
+            if let Some(existing) = find_session_by_file(shared, &canon) {
+                return Ok(existing);
+            }
+            Some(canon)
+        }
+        None => None,
+    };
+    let cwd = match &resume_canon {
+        Some(_) if cwd.is_dir() => cwd,
+        Some(canon) => {
+            // Prefer cwd recorded in session header if caller cwd is missing.
+            let dir = session_header_cwd(canon).unwrap_or_else(|| cwd.clone());
+            if dir.is_dir() { dir } else { cwd }
+        }
+        None => cwd,
+    };
     if !cwd.is_dir() {
         return Err(format!("工作目录不存在：{}", cwd.display()));
     }
@@ -221,12 +275,9 @@ fn session_spawn(shared: &Arc<Shared>, cwd: PathBuf, resume: Option<String>) -> 
     let guard = crate::guard::launch(&prefs);
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
     args.extend(guard.args);
-    if let Some(file) = resume {
-        if !file.ends_with(".jsonl") || file.contains('\n') {
-            return Err("无效的会话文件路径".into());
-        }
+    if let Some(file) = &resume_canon {
         args.push("--session".into());
-        args.push(file);
+        args.push(file.to_string_lossy().into_owned());
     }
     let launch = crate::sandbox::wrap(&prefs, PathBuf::from("pi"), args, guard.env, Some(&cwd));
     let mut sup = pi_supervisor::Supervisor::spawn(
@@ -245,14 +296,23 @@ fn session_spawn(shared: &Arc<Shared>, cwd: PathBuf, resume: Option<String>) -> 
 
     let n = shared.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("ws-{n}");
-    let title = cwd
+    let folder_title = cwd
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "会话".into());
+    let title = resume_canon.as_ref().map(|f| {
+        let mt = fs::metadata(f).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        let meta = session_file_meta(f, mt);
+        let t = meta.get("title").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+        if t.is_empty() || t == "未命名会话" { folder_title.clone() } else { t }
+    }).unwrap_or(folder_title);
     let session = Arc::new(WebSession {
         id: id.clone(),
         cwd,
         title,
+        custom_title: Mutex::new(None),
+        session_file: Mutex::new(resume_canon.clone()),
+        busy: AtomicBool::new(false),
         sup: Arc::new(Mutex::new(sup)),
         bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new() })),
         stop: Arc::new(AtomicBool::new(false)),
@@ -262,6 +322,33 @@ fn session_spawn(shared: &Arc<Shared>, cwd: PathBuf, resume: Option<String>) -> 
     shared.order.lock().map_err(|_| "会话顺序锁异常".to_owned())?.push(id);
     spawn_pump(&session);
     Ok(session)
+}
+
+fn track_session_meta(weak: &std::sync::Weak<WebSession>, v: &Value) {
+    let Some(sess) = weak.upgrade() else { return };
+    let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    match ty {
+        "agent_start" => sess.busy.store(true, Ordering::Relaxed),
+        "agent_settled" | "agent_end" => sess.busy.store(false, Ordering::Relaxed),
+        "response" => {
+            let cmd = v.get("command").and_then(Value::as_str).unwrap_or("");
+            if cmd == "get_state"
+                && let Some(data) = v.get("data") {
+                    if let Some(sf) = data.get("sessionFile").and_then(Value::as_str).filter(|s| s.ends_with(".jsonl"))
+                        && let Ok(mut g) = sess.session_file.lock() {
+                            *g = Some(fs::canonicalize(sf).unwrap_or_else(|_| PathBuf::from(sf)));
+                        }
+                    if let Some(sn) = data.get("sessionName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                        && let Ok(mut t) = sess.custom_title.lock() {
+                            *t = Some(sn.chars().take(60).collect());
+                        }
+                    if let Some(streaming) = data.get("isStreaming").and_then(Value::as_bool) {
+                        sess.busy.store(streaming, Ordering::Relaxed);
+                    }
+                }
+        }
+        _ => {}
+    }
 }
 
 fn spawn_pump(session: &Arc<WebSession>) {
@@ -290,8 +377,9 @@ fn spawn_pump(session: &Arc<WebSession>) {
                         && req.method.is_dialog()
                             && let Ok(mut p) = pending.lock() {
                                 p.insert(req.id.clone());
-                            }
+                    }
                     if let Some(v) = record_to_json(&rec) {
+                        track_session_meta(&weak, &v);
                         push_frame(&bus, v);
                     }
                 }
@@ -1010,6 +1098,22 @@ pub fn origin_is_allowed(method: &str, origin_header: Option<&str>, host_header:
     auth == host_header.trim().to_ascii_lowercase() || host_is_allowed(&auth, local_ips, extra_domains)
 }
 
+fn parse_web_command_body(body: &[u8]) -> Result<(Command, String), (u16, String)> {
+    let v = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+    let cmd_val = match v.get("command") {
+        Some(c) if c.is_object() => c.clone(),
+        _ => v.clone(),
+    };
+    match serde_json::from_value::<Command>(cmd_val) {
+        Ok(cmd) if !remote_command_allowed(&cmd) => Err((403, "该命令类型不允许从远程 Web 接口直接下发".to_owned())),
+        Ok(cmd) => {
+            let tag = v.get("tag").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| "web".into());
+            Ok((cmd, tag))
+        }
+        Err(e) => Err((400, format!("bad command: {e}"))),
+    }
+}
+
 /// Only interactive/read RPC commands are accepted over remote HTTP. Direct shell execution
 /// (`Bash`), arbitrary file write (`ExportHtml`), session replacement/fork etc. are refused.
 pub fn remote_command_allowed(cmd: &Command) -> bool {
@@ -1239,22 +1343,23 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
     }
 
     if req.path == "/api/overview" && req.method == "GET" {
+        let hint_pair = shared.desktop_hint.lock().ok().and_then(|h| h.clone());
+        let hint_file = hint_pair.as_ref().map(|(f, _)| f.clone());
         let mut sessions = session_summaries(&shared);
         if live_bridge_active() {
             let hint_cwd = shared.desktop_hint.lock().ok().and_then(|h| h.as_ref().map(|(_, c)| c.clone())).unwrap_or_else(|| shared.default_cwd.to_string_lossy().into_owned());
-            sessions.insert(0, json!({ "id": LIVE_SESSION_ID, "cwd": hint_cwd, "title": "桌面当前会话（实时同步）", "live": true }));
+            sessions.insert(0, json!({ "id": LIVE_SESSION_ID, "cwd": hint_cwd, "title": "桌面当前会话（实时同步）", "live": true, "sessionFile": hint_file }));
         }
         let default_cwd = shared.default_cwd.to_string_lossy().into_owned();
-        let desktop = shared.desktop_hint.lock().ok().and_then(|h| {
-            h.as_ref().map(|(file, cwd)| json!({ "sessionFile": file, "cwd": cwd }))
-        });
+        let desktop = hint_pair.as_ref().map(|(file, cwd)| json!({ "sessionFile": file, "cwd": cwd }));
+        let recent_limit = query_param(&req.query, "recent").and_then(|s| s.parse::<usize>().ok()).unwrap_or(80).min(300);
         write_json(
             &mut stream,
             200,
             json!({
                 "defaultCwd": default_cwd,
                 "sessions": sessions,
-                "recentFiles": recent_session_files(60),
+                "recentFiles": recent_session_files_cached(recent_limit),
                 "activeDesktop": desktop,
                 "badge": anti_phish_badge(),
             }),
@@ -1272,8 +1377,34 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
             .map(PathBuf::from)
             .unwrap_or_else(|| shared.default_cwd.clone());
         let resume = body.get("sessionPath").and_then(Value::as_str).map(str::to_owned);
+        // If requested file is the session currently open in desktop GUI, attach to live bridge instead of a 2nd child process.
+        if let Some(raw) = &resume
+            && live_bridge_active()
+                && let Ok(canon) = fs::canonicalize(raw)
+                    && let Some(hfile) = shared.desktop_hint.lock().ok().and_then(|h| h.as_ref().map(|(f, _)| f.clone()))
+                        && fs::canonicalize(&hfile).ok().as_ref() == Some(&canon) {
+                            let hcwd = shared.desktop_hint.lock().ok().and_then(|h| h.as_ref().map(|(_, c)| c.clone())).unwrap_or_else(|| cwd.to_string_lossy().into_owned());
+                            write_json(&mut stream, 200, json!({ "sessionId": LIVE_SESSION_ID, "cwd": hcwd, "title": "桌面当前会话（实时同步）", "live": true, "sessionFile": canon.to_string_lossy() }));
+                            return;
+                        }
+        let already = match resume {
+            Some(ref r) => validate_resume_session_path(r).ok().and_then(|c| find_session_by_file(&shared, &c)),
+            None => None,
+        };
         match session_spawn(&shared, cwd, resume) {
-            Ok(s) => write_json(&mut stream, 200, json!({ "sessionId": s.id, "cwd": s.cwd.to_string_lossy(), "title": s.title })),
+            Ok(s) => {
+                let sf = s.session_file.lock().ok().and_then(|g| g.as_ref().map(|p| p.to_string_lossy().into_owned()));
+                write_json(&mut stream, 200, json!({
+                    "sessionId": s.id,
+                    "cwd": s.cwd.to_string_lossy(),
+                    "title": session_title_of(&s),
+                    "sessionFile": sf,
+                    "busy": s.busy.load(Ordering::Relaxed),
+                    "pending": s.pending_dialogs.lock().map(|p| p.len()).unwrap_or(0),
+                    "reused": already.is_some(),
+                    "live": false,
+                }));
+            }
             Err(e) => write_json(&mut stream, 400, json!({ "error": e })),
         }
         return;
@@ -1315,33 +1446,15 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
         };
         match (action, req.method.as_str()) {
             ("command", "POST") => {
-                let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
-                let cmd_val = body.get("command").cloned().unwrap_or(body);
-                                if let Ok(pre_c) = serde_json::from_value::<Command>(cmd_val.clone())
-                    && !remote_command_allowed(&pre_c)
-                {
-                    write_json(&mut stream, 403, json!({ "error": "command type not allowed over remote HTTP" }));
-                    return;
-                }
-                            if let Ok(pre_c) = serde_json::from_value::<Command>(cmd_val.clone())
-                && !remote_command_allowed(&pre_c)
-            {
-                write_json(&mut stream, 403, json!({ "error": "command type not allowed over remote HTTP" }));
-                return;
-            }
-            match serde_json::from_value::<Command>(cmd_val) {
-                    Ok(cmd) => {
-                        let tag = serde_json::from_slice::<Value>(&req.body)
-                            .ok()
-                            .and_then(|v| v.get("tag").and_then(Value::as_str).map(str::to_owned))
-                            .unwrap_or_else(|| "web".into());
+                match parse_web_command_body(&req.body) {
+                    Ok((cmd, tag)) => {
                         let sent = session.sup.lock().ok().and_then(|mut s| s.send(&tag, &cmd));
                         match sent {
                             Some(rid) => write_json(&mut stream, 200, json!({ "id": rid })),
                             None => write_json(&mut stream, 500, json!({ "error": "child is not writable" })),
                         }
                     }
-                    Err(e) => write_json(&mut stream, 400, json!({ "error": format!("bad command: {e}") })),
+                    Err((code, msg)) => write_json(&mut stream, code, json!({ "error": msg })),
                 }
             }
             ("reply", "POST") => {
@@ -1566,15 +1679,13 @@ fn handle_live_route(req: &HttpRequest, mut stream: TcpStream, action: &str, ser
     match (action, req.method.as_str()) {
         ("events", "GET") => handle_live_sse(stream, server_stop),
         ("command", "POST") => {
-            let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
-            let cmd_val = body.get("command").cloned().unwrap_or(body);
-            match serde_json::from_value::<Command>(cmd_val) {
-                Ok(cmd) => {
+            match parse_web_command_body(&req.body) {
+                Ok((cmd, _tag)) => {
                     let ok = send_live_cmd(LiveCmd::Command(cmd));
                     if ok { write_json(&mut stream, 200, json!({ "ok": true, "live": true })); }
                     else { write_json(&mut stream, 500, json!({ "error": "desktop bridge unavailable" })); }
                 }
-                Err(e) => write_json(&mut stream, 400, json!({ "error": format!("bad command: {e}") })),
+                Err((code, msg)) => write_json(&mut stream, code, json!({ "error": msg })),
             }
         }
         ("reply", "POST") => {
@@ -1647,7 +1758,18 @@ fn session_summaries(shared: &Shared) -> Vec<Value> {
     order
         .iter()
         .filter_map(|id| map.get(id))
-        .map(|s| json!({ "id": s.id, "cwd": s.cwd.to_string_lossy(), "title": s.title }))
+        .map(|s| {
+            let sf = s.session_file.lock().ok().and_then(|g| g.as_ref().map(|p| p.to_string_lossy().into_owned()));
+            let pending = s.pending_dialogs.lock().map(|p| p.len()).unwrap_or(0);
+            json!({
+                "id": s.id,
+                "cwd": s.cwd.to_string_lossy(),
+                "title": session_title_of(s),
+                "sessionFile": sf,
+                "busy": s.busy.load(Ordering::Relaxed),
+                "pending": pending,
+            })
+        })
         .collect()
 }
 
@@ -1803,39 +1925,90 @@ fn search_workspace_files(shared: &Shared, root: &Path, query: &str, limit: usiz
         .collect()
 }
 
-fn first_user_preview(path: &Path) -> Option<String> {
-    let f = fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(f);
+
+fn session_header_cwd(path: &Path) -> Option<PathBuf> {
     use std::io::BufRead;
-    for line in reader.lines().take(40).map_while(Result::ok) {
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v.get("type") == Some(&Value::String("message".into()))
-            && v.get("message").and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user")
-        {
-            let c = v.get("message").and_then(|m| m.get("content"));
-            let txt = match c {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Array(arr)) => arr
-                    .iter()
-                    .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                _ => String::new(),
-            };
-            let one = txt.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !one.is_empty() {
-                return Some(one.chars().take(60).collect());
-            }
-        }
-    }
-    None
+    let f = fs::File::open(path).ok()?;
+    let first = std::io::BufReader::new(f).lines().next()?.ok()?;
+    let v: Value = serde_json::from_str(&first).ok()?;
+    v.get("cwd").and_then(Value::as_str).map(PathBuf::from)
 }
 
-fn recent_session_files(limit: usize) -> Vec<Value> {
-    fn walk(dir: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
-        if depth > 3 {
-            return;
+fn session_file_meta(path: &Path, mtime: std::time::SystemTime) -> Value {
+    use std::io::BufRead;
+    let mut cwd = String::new();
+    let mut sid = String::new();
+    let mut preview = String::new();
+    let mut custom_name = String::new();
+    if let Ok(f) = fs::File::open(path) {
+        let reader = std::io::BufReader::new(f);
+        for (idx, line) in reader.lines().take(80).map_while(Result::ok).enumerate() {
+            if line.len() > 262144 { continue; }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            if idx == 0 || v.get("type").and_then(Value::as_str) == Some("session") {
+                if cwd.is_empty() {
+                    cwd = v.get("cwd").and_then(Value::as_str).unwrap_or("").to_owned();
+                }
+                if sid.is_empty() {
+                    sid = v.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                }
+                continue;
+            }
+            let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+            if (ty == "session_info" || ty == "session_name") && !v.get("name").and_then(Value::as_str).unwrap_or("").is_empty() {
+                custom_name = v.get("name").and_then(Value::as_str).unwrap_or("").chars().take(60).collect();
+            }
+            if preview.is_empty()
+                && ty == "message"
+                && v.get("message").and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user") {
+                    let c = v.get("message").and_then(|m| m.get("content"));
+                    let txt = match c {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Array(arr)) => arr.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" "),
+                        _ => String::new(),
+                    };
+                    preview = txt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+                }
+            if !preview.is_empty() && !custom_name.is_empty() { break; }
         }
+    }
+    let mtime_ms = mtime.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let title = if !custom_name.is_empty() { custom_name.clone() } else if !preview.is_empty() { preview.clone() } else { "未命名会话".to_owned() };
+    let project = PathBuf::from(&cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| cwd.clone());
+    json!({
+        "path": path.to_string_lossy(),
+        "cwd": cwd,
+        "name": name,
+        "sid": sid,
+        "title": title,
+        "preview": preview,
+        "mtime": mtime_ms,
+        "project": project,
+    })
+}
+
+fn recent_session_files_cached(limit: usize) -> Vec<Value> {
+    let limit = limit.min(300);
+    // Cache is stored in thread-local? No, shared across threads via static OnceLock<Mutex<...>> (5s TTL).
+    type RecentCache = std::sync::OnceLock<Mutex<Option<(Instant, Vec<Value>)>>>;
+    static CACHE: RecentCache = RecentCache::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cell.lock()
+        && let Some((at, items)) = &*g
+            && at.elapsed() < Duration::from_secs(5) {
+                return items.iter().take(limit).cloned().collect();
+            }
+    let fresh = scan_recent_session_files(300);
+    if let Ok(mut g) = cell.lock() {
+        *g = Some((Instant::now(), fresh.clone()));
+    }
+    fresh.into_iter().take(limit).collect()
+}
+
+fn scan_recent_session_files(limit: usize) -> Vec<Value> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+        if depth > 3 { return; }
         let Ok(rd) = fs::read_dir(dir) else { return };
         for entry in rd.filter_map(Result::ok) {
             let p = entry.path();
@@ -1851,20 +2024,7 @@ fn recent_session_files(limit: usize) -> Vec<Value> {
     let mut all = Vec::new();
     walk(&root, 0, &mut all);
     all.sort_by_key(|x| std::cmp::Reverse(x.0));
-    all.into_iter()
-        .take(limit)
-        .map(|(_, p)| {
-            let mut cwd = String::new();
-            if let Ok(text) = fs::read_to_string(&p)
-                && let Some(first) = text.lines().next()
-                    && let Ok(h) = serde_json::from_str::<Value>(first) {
-                        cwd = h.get("cwd").and_then(Value::as_str).unwrap_or("").to_owned();
-                    }
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let title = first_user_preview(&p).unwrap_or_else(|| "会话".into());
-            json!({ "path": p.to_string_lossy(), "cwd": cwd, "name": name, "title": title })
-        })
-        .collect()
+    all.into_iter().take(limit).map(|(mt, p)| session_file_meta(&p, mt)).collect()
 }
 
 #[cfg(test)]
@@ -1980,6 +2140,100 @@ mod tests {
     }
 
     #[test]
+    fn session_spawn_dedupes_existing_open_session_file_without_spawning_second() {
+        let _g = global_server_test_lock();
+        stop_server();
+        // Start minimal in-process server (127.0.0.1 ephemeral) purely to get a fresh Shared registry.
+        let info = start_server(ServeOptions {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: "tok-dedupe-test".into(),
+            default_cwd: std::env::temp_dir(),
+        }).unwrap();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", info.port).parse().unwrap();
+        // Build a WebSession with scripted `sh` child (no real pi spawned).
+        let script = "while IFS= read -r line; do printf '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{}}\\n'; done";
+        let sup = pi_supervisor::Supervisor::spawn(
+            pi_supervisor::Config { program: PathBuf::from("sh"), args: vec!["-c".into(), script.into()], cwd: Some(std::env::temp_dir()), env: Vec::new() },
+            || {},
+        );
+        let tmp = std::env::temp_dir().join(format!("pirune-dedupe-{}.jsonl", random_token()));
+        fs::write(&tmp, "{\"type\":\"session\",\"id\":\"d1\"}\n").unwrap();
+        let canon = fs::canonicalize(&tmp).unwrap();
+        let sess = Arc::new(WebSession {
+            id: "ws-existing-1".into(),
+            cwd: std::env::temp_dir(),
+            title: "已打开的项目".into(),
+            custom_title: Mutex::new(None),
+            session_file: Mutex::new(Some(canon.clone())),
+            busy: AtomicBool::new(false),
+            sup: Arc::new(Mutex::new(sup)),
+            bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new() })),
+            stop: Arc::new(AtomicBool::new(false)),
+            pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
+        });
+        {
+            let g = global().lock().unwrap_or_else(|e| e.into_inner());
+            let shared = Arc::clone(&g.as_ref().unwrap().shared);
+            shared.sessions.lock().unwrap().insert("ws-existing-1".into(), Arc::clone(&sess));
+            let before_count = shared.sessions.lock().unwrap().len();
+            let got = session_spawn(&shared, std::env::temp_dir(), Some(canon.to_string_lossy().into_owned())).expect("dedupe returns existing");
+            assert_eq!(got.id, "ws-existing-1", "same .jsonl returns already-open web session");
+            assert_eq!(shared.sessions.lock().unwrap().len(), before_count, "no second session added to registry");
+        }
+        let (st, _) = http_call(addr, "GET", "/api/health", "", "");
+        assert_eq!(st, 200);
+        stop_server();
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn command_parser_shared_allowlist_rejects_dangerous_for_all_routes() {
+        let ok = parse_web_command_body(br#"{"command":{"type":"prompt","message":"hi"},"tag":"webmsg"}"#);
+        assert!(ok.is_ok());
+        assert_eq!(ok.unwrap().1, "webmsg");
+        for bad in [
+            br#"{"command":{"type":"bash","command":"id"}}"#.to_vec(),
+            br#"{"type":"bash","command":"touch /tmp/x"}"#.to_vec(),
+            br#"{"command":{"type":"export_html","output":"/tmp/e.html"}}"#.to_vec(),
+            br#"{"command":{"type":"switch_session","sessionPath":"/tmp/s.jsonl"}}"#.to_vec(),
+        ] {
+            let err = parse_web_command_body(&bad).expect_err("must reject dangerous RPC");
+            assert_eq!(err.0, 403, "refusal status is 403");
+        }
+    }
+
+    #[test]
+    fn session_file_meta_extracts_name_preview_cwd_and_mtime() {
+        let dir = std::env::temp_dir().join(format!("pirune-meta-test-{}", random_token()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("test.jsonl");
+        let content = concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sess-abc-123\",\"timestamp\":\"2026-12-13T00:00:00Z\",\"cwd\":\"/home/dev/myproj\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"帮我修复登录 页面 bug\"}]}}\n",
+            "{\"type\":\"session_info\",\"name\":\"我的自定义会话名\"}\n"
+        );
+        fs::write(&p, content).unwrap();
+        let v = session_file_meta(&p, std::time::SystemTime::now());
+        assert_eq!(v["cwd"], "/home/dev/myproj");
+        assert_eq!(v["sid"], "sess-abc-123");
+        assert_eq!(v["title"], "我的自定义会话名", "custom session name wins over first prompt");
+        assert_eq!(v["preview"], "帮我修复登录 页面 bug");
+        assert_eq!(v["project"], "myproj");
+        assert!(v["mtime"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(session_header_cwd(&p), Some(PathBuf::from("/home/dev/myproj")));
+        // Out-of-root resume path rejected (repo target dir is neither session root nor temp_dir).
+        let repo_dir = std::env::current_dir().unwrap().join("target");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let outside = repo_dir.join(format!("pirune-outside-{}.jsonl", random_token()));
+        fs::write(&outside, "{\"type\":\"session\",\"id\":\"x\"}\n").unwrap();
+        assert!(validate_resume_session_path(&outside.to_string_lossy()).is_err(), "external .jsonl outside session root rejected");
+        assert!(validate_resume_session_path(&p.to_string_lossy()).is_ok(), "temp fixture allowed under cfg(test)");
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn csprng_tokens_and_anti_phish_badge_secret_are_sound() {
         let mut seen = std::collections::HashSet::new();
         for _ in 0..128 {
@@ -2026,7 +2280,7 @@ mod tests {
         assert!(remote_command_allowed(&Command::Abort));
         let bash: Command = serde_json::from_value(json!({"type":"bash","command":"id"})).unwrap();
         assert!(!remote_command_allowed(&bash), "direct Bash RPC refused over web HTTP");
-        let exp: Command = serde_json::from_value(json!({"type":"export_html","output":"/tmp/evil.html"})).unwrap();
+        let exp: Command = serde_json::from_value(json!({"type":"export_html","outputPath":"/tmp/evil.html"})).unwrap();
         assert!(!remote_command_allowed(&exp), "arbitrary-path export_html refused over web HTTP");
     }
 
@@ -2113,7 +2367,7 @@ mod tests {
             files_cache: Mutex::new(HashMap::new()),
             local_ips: Vec::new(),
             login_guard: Mutex::new(HashMap::new()),
-        };
+            };
         let found = search_workspace_files(&shared, &tmp, "main", 30);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0]["path"], "src/main.rs");
@@ -2205,6 +2459,9 @@ mod tests {
             title: "test".into(),
             sup: Arc::new(Mutex::new(sup)),
             bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new() })),
+            custom_title: Mutex::new(None),
+            session_file: Mutex::new(None),
+            busy: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
             pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
         });

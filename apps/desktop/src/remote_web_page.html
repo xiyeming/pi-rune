@@ -37,7 +37,7 @@
     <button class="btn-sm" id="secHelpBtn" type="button">手机防劫持</button>
   </div>
   <div id="secGuide" class="hidden"></div>
-  <div id="sessbar"><span class="name" id="curSessName">正在加载…</span><button class="btn-sm" id="syncBtn">刷新</button></div>
+  <div id="sessbar"><span class="name" id="curSessName">正在加载…</span><span class="sess-kind" id="sessKind" style="display:none"></span><button class="btn-sm" id="syncBtn">刷新</button></div>
   <div id="msgs"><div class="empty">正在加载会话与历史消息…</div></div>
   <div id="statusline"></div>
   <div id="perm"></div>
@@ -63,8 +63,10 @@
       <button class="btn-sm" id="closeDrawer">关闭</button>
     </div>
     <input id="sessFilter" placeholder="搜索历史标题、文件名或目录…" style="width:100%;margin-top:10px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#141416;color:var(--text)">
+    <div id="projChips"></div>
     <div style="margin-top:12px;font-size:12px;color:var(--muted)">在服务器上新建会话（目录为远端存在的绝对路径）：</div>
-    <div style="display:flex;gap:6px;margin-top:6px">
+    <select id="newCwdSelect" style="width:100%;margin-top:6px;padding:8px;border-radius:8px;border:1px solid var(--border);background:#141416;color:var(--text);font-size:13px"><option value="">选择常用项目目录填入…</option></select>
+<div style="display:flex;gap:6px;margin-top:6px">
       <input id="newCwd" style="flex:1;min-width:0;padding:8px;border-radius:8px;border:1px solid var(--border);background:#141416;color:var(--text)" placeholder="工作目录绝对路径">
       <button class="btn-sm primary" id="createSess">新建</button>
     </div>
