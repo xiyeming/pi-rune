@@ -624,8 +624,11 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         || state.subagents.is_busy()
         || crate::settings::animates(state.prefs.background);
     let remote_prep = crate::remote_web::remote_preparing(state);
-    if remote_prep {
-        tx.wake_after(std::time::Duration::from_millis(50));
+    let remote_link_commit = crate::remote_web::poll_remote_link_commit(state);
+    if remote_prep || remote_link_commit {
+        // 33ms (~30fps) for buttery spinner rotation during preparation AND one follow-up frame
+        // right on state transition so Rune definitely commits & presents the settled icon.
+        tx.wake_after(std::time::Duration::from_millis(33));
     }
     if clock_driven {
         tx.wake_after(std::time::Duration::ZERO);
@@ -640,7 +643,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if state.file_view.is_some() || !state.open_files.is_empty() {
         tx.wake_after(std::time::Duration::from_millis(250));
     }
-    let mut changed = toast_changed | remote_prep;
+    let mut changed = toast_changed | remote_prep | remote_link_commit;
     changed |= crate::trust::maybe_prompt_on_startup(state);
     changed |= crate::tray::poll(state, tx);
     changed |= crate::files::poll(state);

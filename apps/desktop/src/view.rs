@@ -2099,7 +2099,7 @@ fn remote_toggle(state: &State, p: &Pal) -> El {
                     .color(p.warning)
                     .opacity(0.65 + 0.35 * wave)
                     .absolute(1.0, 1.0)
-                    .rotate((clock * 6.5) as f32),
+                    .rotate((clock * 5.2) as f32),
             );
             btn
         }

@@ -185,6 +185,31 @@ pub fn remote_preparing(_state: &State) -> bool {
     tun.installing || (tun.running && tun.public_base.is_none())
 }
 
+thread_local! {
+    static LAST_POLL_LINK_KIND: std::cell::Cell<Option<RemoteLinkState>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn link_transition_needs_commit(prev: Option<RemoteLinkState>, cur: RemoteLinkState, prep: bool) -> bool {
+    prev.map(|p| p != cur).unwrap_or(false) || prep
+}
+
+/// Returns true when GUI `pi::poll` must report `changed=true` for the remote header icon:
+/// on every preparing animation frame AND on the exact transition frame into a settled state
+/// (otherwise Rune's POLL commit skips rebuilding the view and the last yellow frame stays stuck).
+pub fn poll_remote_link_commit(state: &State) -> bool {
+    #[cfg(test)]
+    if !TEST_REMOTE_PREP_TICK.load(Ordering::Relaxed) {
+        return false;
+    }
+    let cur = remote_link_state(state);
+    let prep = remote_preparing(state);
+    LAST_POLL_LINK_KIND.with(|cell| {
+        let prev = cell.get();
+        cell.set(Some(cur));
+        link_transition_needs_commit(prev, cur, prep)
+    })
+}
+
 #[cfg(test)]
 static TEST_REMOTE_PREP_TICK: AtomicBool = AtomicBool::new(false);
 
@@ -2378,6 +2403,20 @@ mod tests {
         assert_eq!(classify_remote_link(true, true, false, false, false), LanReady);
         // Fully off -> Off (gray).
         assert_eq!(classify_remote_link(false, false, false, false, false), Off);
+    }
+
+    #[test]
+    fn remote_poll_commit_fires_on_transition_to_ready_and_stops_after() {
+        use RemoteLinkState::*;
+        assert!(link_transition_needs_commit(Some(Off), Preparing, true));
+        assert!(!link_transition_needs_commit(None, Off, false), "initial Off observation alone does not dirty other tests");
+        assert!(link_transition_needs_commit(Some(Preparing), Preparing, true));
+        // THE BUG CASE: preparing just finished (prep=false now) but kind changed -> must commit ready frame!
+        assert!(link_transition_needs_commit(Some(Preparing), PublicReady, false));
+        assert!(link_transition_needs_commit(Some(Preparing), LanReady, false));
+        // Steady settled state afterwards -> false so frames go back to sleep (zero idle CPU).
+        assert!(!link_transition_needs_commit(Some(PublicReady), PublicReady, false));
+        assert!(!link_transition_needs_commit(Some(LanReady), LanReady, false));
     }
 
     #[test]
