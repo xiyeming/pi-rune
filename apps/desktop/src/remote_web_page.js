@@ -115,6 +115,7 @@
     messages: [], commands: [], permsBySess: new Map(), overview: null, attachments: [], projFilter: '',
     msgLoadedFor: null, userPicked: false, autoFallbackDone: false,
     historyItems: [], historyCursor: null, historyHasMore: false, liveTail: [], loadingOlder: false, lastTailReq: 0,
+    historyLoading: true, diskInitDone: false, rpcMsgDone: false,
     sug: { show: false, type: null, items: [], index: 0, start: 0, end: 0, dismissed: '' },
     fileReqSeq: 0,
   };
@@ -498,6 +499,9 @@
     state.historyHasMore = false;
     state.liveTail = [];
     state.loadingOlder = false;
+    state.historyLoading = true;
+    state.diskInitDone = false;
+    state.rpcMsgDone = false;
     state.lastRenderSig = '';
     hideSuggest();
     renderPerm();
@@ -515,15 +519,23 @@
     if (state.es) state.es.close();
     const sid = id;
     flashStatus('加载会话消息中…');
+    // Start fetching disk page 1 IMMEDIATELY (parallel with SSE connect, saves a public HTTPS round-trip).
+    loadInitialDiskPage(sid);
+    // Timeout guard: never spin forever on a very slow public link.
+    setTimeout(() => {
+      if (state.sessionId === sid && state.historyLoading) {
+        state.historyLoading = false;
+        state.lastRenderSig = '';
+        renderMessages();
+        flashStatus('会话加载较慢，可点「刷新」重试或切换其他会话', true);
+      }
+    }, 12000);
     const es = new EventSource('/api/sessions/' + encodeURIComponent(sid) + '/events');
     state.es = es;
     es.onopen = () => {
       if (state.es !== es) return;
       $('connPill').textContent = '已连接';
       $('connPill').className = 'pill on';
-      // Server SSE already triggers one GetMessages on connect -> populates liveTail via handleRecord.
-      // Page 1 comes from disk directly so long history renders immediately without waiting for RPC.
-      loadInitialDiskPage(sid);
       sendCommand({ type: 'get_commands' }, 'commands').catch(() => {});
     };
     es.onerror = () => {
@@ -623,15 +635,20 @@
           return;
         }
         state.liveTail = rec.data.messages.slice(-30);
+        state.rpcMsgDone = true;
         if (state.historyItems.length && overlapLen(state.historyItems, state.liveTail) === 0 && !state.realignPending) {
           state.realignPending = true;
           const realignSid = state.sessionId;
           setTimeout(() => { state.realignPending = false; if (state.sessionId === realignSid) loadInitialDiskPage(realignSid); }, 250);
         }
         recomputeDisplayed();
+        // Content visible -> done loading. Empty only clears loading once disk init also finished.
+        if (state.messages.length > 0 || (state.diskInitDone && !state.loadingOlder)) {
+          state.historyLoading = false;
+        }
         state.lastRenderSig = '';
         renderMessages();
-        flashStatus('');
+        flashStatus(state.historyLoading ? '加载会话消息中…' : '');
       } else if (!rec.success && rec.command === 'prompt') {
         flashStatus('发送被拒绝：' + (rec.error || ''), true);
       }
@@ -973,14 +990,30 @@
       state.historyItems = msgs;
       state.historyCursor = page.startOffset ?? null;
       state.historyHasMore = !!page.hasMore && msgs.length > 0;
+      state.diskInitDone = true;
       recomputeDisplayed();
+      if (state.messages.length > 0 || state.liveTail.length > 0) {
+        state.historyLoading = false;
+      } else {
+        // Disk had 0 -> ask RPC once for authoritative messages (new session / unflushed file).
+        requestMessages(true);
+      }
       state.lastRenderSig = '';
       renderMessages();
-      const box = $('msgs');
-      scrollInstant(box, box.scrollHeight);
-      if (msgs.length) flashStatus('');
+      if (!state.historyLoading) {
+        const box = $('msgs');
+        scrollInstant(box, box.scrollHeight);
+      }
+      if (msgs.length || !state.historyLoading) flashStatus('');
     } catch {
-      // Fresh session without .jsonl yet -> RPC liveTail via get_messages will render it.
+      if (state.sessionId !== sid) return;
+      state.diskInitDone = true;
+      requestMessages(true);
+      if (state.rpcMsgDone || state.liveTail.length > 0) {
+        state.historyLoading = false;
+        state.lastRenderSig = '';
+        renderMessages();
+      }
     }
   }
 
@@ -1060,7 +1093,7 @@
       }
     }
 
-    const sigParts = [String(segments.length), String(state.messages.length), String(state.historyCursor || 0), String(state.historyHasMore), String(state.sessionId || '')];
+    const sigParts = [String(segments.length), String(state.messages.length), String(state.historyCursor || 0), String(state.historyHasMore), String(state.historyLoading), String(state.sessionId || '')];
     const lastM = state.messages[state.messages.length - 1];
     sigParts.push(lastM ? (typeof lastM.content === 'string' ? lastM.content.length : JSON.stringify(lastM.content || '').length) : 0, lastM?.timestamp || 0);
     const sig = sigParts.join(':');
@@ -1071,6 +1104,23 @@
     box.textContent = '';
     renderTopPager(box);
     if (!segments.length) {
+      if (state.historyLoading) {
+        const card = document.createElement('div'); card.className = 'session-loading-card'; card.id = 'sessionLoadingCard';
+        const ring = document.createElement('div'); ring.className = 'load-ring';
+        const title = document.createElement('div'); title.className = 'session-loading-title'; title.textContent = '正在加载会话…';
+        const sub = document.createElement('div'); sub.className = 'session-loading-sub';
+        sub.textContent = '正在从远程同步最近的消息记录，请稍候';
+        const sk = document.createElement('div'); sk.className = 'skel-wrap';
+        [['left', ''], ['right', 'animation-delay:.2s'], ['left', 'width:64%;animation-delay:.4s']].forEach(([side, st]) => {
+          const row = document.createElement('div'); row.className = 'skel-row ' + side;
+          const bar = document.createElement('div'); bar.className = 'skel-bar ' + side;
+          bar.style.cssText = st || '';
+          row.appendChild(bar); sk.appendChild(row);
+        });
+        card.append(ring, title, sub, sk);
+        box.appendChild(card);
+        return;
+      }
       const wrap = document.createElement('div'); wrap.className = 'empty-cta-wrap';
       const title = document.createElement('div'); title.className = 'empty-cta-title';
       title.textContent = state.sessionId ? '当前会话还没有对话内容' : '还没有选择会话';
