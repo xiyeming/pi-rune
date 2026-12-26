@@ -27,6 +27,7 @@ pub struct TunnelStatus {
     pub mode: String,
     pub public_base: Option<String>,
     pub candidate_base: Option<String>,
+    pub probe_attempt: u32,
     pub error: Option<String>,
     pub log_tail: String,
 }
@@ -40,6 +41,8 @@ struct Runtime {
     verified_url: Arc<Mutex<Option<String>>>,
     probe_stop: Arc<AtomicBool>,
     named_public: Option<String>,
+    quick_port: Option<u16>,
+    attempt: u32,
 }
 
 #[derive(Default)]
@@ -53,6 +56,19 @@ static INSTALL_ERR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 fn mgr() -> &'static Mutex<Manager> {
     MGR.get_or_init(|| Mutex::new(Manager::default()))
+}
+
+static TUN_RUNTIME_ERR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static LAST_TUN_TOAST_ERR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn tun_runtime_err_slot() -> &'static Mutex<Option<String>> {
+    TUN_RUNTIME_ERR.get_or_init(|| Mutex::new(None))
+}
+
+fn set_tun_runtime_err(msg: Option<String>) {
+    if let Ok(mut g) = tun_runtime_err_slot().lock() {
+        *g = msg;
+    }
 }
 
 fn install_err_slot() -> &'static Mutex<Option<String>> {
@@ -355,12 +371,39 @@ fn run_install(dest: &Path, spec: &AssetSpec) -> Result<(), String> {
     Ok(())
 }
 
+fn start_stop_guard() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+static TEST_PROBE_BUDGET_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub fn set_test_probe_budget_secs(secs: u64) {
+    TEST_PROBE_BUDGET_SECS.store(secs, Ordering::Relaxed);
+}
+
+fn probe_budget_secs() -> u64 {
+    #[cfg(test)]
+    {
+        let t = TEST_PROBE_BUDGET_SECS.load(Ordering::Relaxed);
+        if t > 0 { return t; }
+    }
+    60
+}
+
 pub fn start_quick(port: u16) -> Result<(), String> {
+    let _ss = start_stop_guard();
+    start_quick_impl(port, 1)
+}
+
+fn start_quick_impl(port: u16, attempt: u32) -> Result<(), String> {
     if port == 0 {
         return Err("远程 Web 服务尚未监听端口".into());
     }
     let bin = binary_path().ok_or("未找到 cloudflared：请先点「下载安装 cloudflared」或用包管理器安装")?;
-    stop_tunnel();
+    stop_tunnel_unlocked();
     reap_orphan_cloudflared();
     let mut cmd = Command::new(&bin);
     cmd.args([
@@ -371,31 +414,29 @@ pub fn start_quick(port: u16) -> Result<(), String> {
         "--url",
         &format!("http://127.0.0.1:{port}"),
     ]);
-    spawn_managed(cmd, "quick", None)
+    spawn_managed(cmd, "quick", None, Some(port), attempt)
 }
-
 pub fn start_named(token: &str, public_base: &str) -> Result<(), String> {
+    let _ss = start_stop_guard();
     let token = token.trim();
     if token.len() < 16 || token.chars().any(char::is_whitespace) {
         return Err("命名隧道 Token 无效（应从 Cloudflare Zero Trust 控制台复制的 eyJ... 长字符串）".into());
     }
     let public = normalize_public_url(public_base)?;
     let bin = binary_path().ok_or("未找到 cloudflared：请先点「下载安装 cloudflared」或用包管理器安装")?;
-    stop_tunnel();
+    stop_tunnel_unlocked();
     reap_orphan_cloudflared();
     let mut cmd = Command::new(&bin);
     cmd.args(["tunnel", "--no-autoupdate", "run"]);
-    // Token via env keeps it out of `ps` argv listings.
     cmd.env("TUNNEL_TOKEN", token);
-    spawn_managed(cmd, "named", Some(public))
+    spawn_managed(cmd, "named", Some(public), None, 1)
 }
-
-fn spawn_managed(mut cmd: Command, mode: &str, named_public: Option<String>) -> Result<(), String> {
+fn spawn_managed(mut cmd: Command, mode: &str, named_public: Option<String>, quick_port: Option<u16>, attempt: u32) -> Result<(), String> {
+    if attempt <= 1 {
+        set_tun_runtime_err(None);
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("启动 cloudflared 失败: {e}"))?;
-    // Pure-safe parent-death watchdog: if this pi-client process dies for ANY reason (clean exit,
-    // SIGTERM, SIGKILL/crash), the watchdog kills cloudflared within ~0.4s and exits. A background
-    // thread waits on the watchdog so even the watchdog itself never becomes a zombie.
     #[cfg(unix)]
     if let Some(wchild) = spawn_death_watchdog(std::process::id(), child.id()) {
         std::thread::spawn(move || {
@@ -435,21 +476,31 @@ fn spawn_managed(mut cmd: Command, mode: &str, named_public: Option<String>) -> 
         verified_url,
         probe_stop,
         named_public,
+        quick_port,
+        attempt,
     }));
     {
         let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = m.runtime.take()
-            && let Ok(mut r) = old.lock() {
-                r.probe_stop.store(true, Ordering::Relaxed);
-                let _ = r.child.kill();
-                let _ = r.child.wait();
-            }
+        stop_locked(&mut m);
         m.runtime = Some(Arc::clone(&rt));
     }
     spawn_readiness_probe(&rt, &log);
     Ok(())
 }
 
+fn stop_locked(m: &mut Manager) {
+    if let Some(rt) = m.runtime.take()
+        && let Ok(mut r) = rt.lock() {
+            r.probe_stop.store(true, Ordering::Relaxed);
+            let _ = r.child.kill();
+            let _ = r.child.wait();
+        }
+}
+
+fn stop_tunnel_unlocked() {
+    let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
+    stop_locked(&mut m);
+}
 /// Spawns a tiny POSIX-sh watcher (no unsafe code needed): while `watch_pid` is alive AND `victim_pid`
 /// is still present it sleeps 0.4s; as soon as either dies it kills `victim_pid` and exits.
 /// Both PIDs are passed as positional parameters ($1/$2), never interpolated into shell text.
@@ -476,49 +527,65 @@ fn body_proves_pi_rune(body: &str) -> bool {
 
 /// Public HTTPS readiness probe: only succeeds when the real public URL returns pi-rune's
 /// unauthenticated `/api/health` JSON marker (not Cloudflare 1016/530 HTML error pages).
-pub fn probe_public_ready(base: &str) -> bool {
+fn probe_public_detail(base: &str) -> (bool, String) {
     let url = format!("{}/api/health", base.trim_end_matches('/'));
     if !url.starts_with("https://") {
-        return false;
+        return (false, "非 HTTPS 地址".to_owned());
     }
+    // connect-timeout 3s fails dead endpoints fast; max-time 8s allows slow cold TLS (MLKEM/TUN) to finish.
     let out = Command::new("curl")
-        .args(["-sS", "--max-time", "5", "-w", "\n%{http_code}", &url])
+        .args(["-sS", "--connect-timeout", "3", "--max-time", "8", "-w", "\n%{http_code}", &url])
         .stdin(Stdio::null())
         .output();
-    let Ok(out) = out else { return false };
+    let Ok(out) = out else { return (false, "无法运行 curl 命令".to_owned()) };
     if !out.status.success() {
-        return false;
+        let err_txt = String::from_utf8_lossy(&out.stderr).trim().chars().take(110).collect::<String>();
+        let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into());
+        return (false, if err_txt.is_empty() { format!("curl 退出码 {code}") } else { format!("curl({code}): {err_txt}") });
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let trimmed = text.trim_end();
-    let http_ok = trimmed.ends_with("\n200");
-    let body = trimmed.strip_suffix("\n200").unwrap_or(trimmed);
-    http_ok && body_proves_pi_rune(body)
+    let http_code = trimmed.rsplit_once('\n').map(|x| x.1).unwrap_or("");
+    if http_code == "200" {
+        let body = trimmed.strip_suffix("\n200").unwrap_or(trimmed);
+        if body_proves_pi_rune(body) {
+            return (true, "HTTP 200 且服务标识匹配".to_owned());
+        }
+        return (false, "HTTP 200 但返回内容非本服务（可能被中间页拦截）".to_owned());
+    }
+    (false, format!("公网返回 HTTP {}", if http_code.is_empty() { "无状态码" } else { http_code }))
+}
+
+pub fn probe_public_ready(base: &str) -> bool {
+    probe_public_detail(base).0
 }
 
 fn spawn_readiness_probe(rt: &Arc<Mutex<Runtime>>, log: &Arc<Mutex<Vec<String>>>) {
     let weak = Arc::downgrade(rt);
     let log = Arc::clone(log);
+    let attempt = rt.lock().map(|r| r.attempt).unwrap_or(1);
+    let budget = Duration::from_secs(probe_budget_secs());
     std::thread::spawn(move || {
         let start = std::time::Instant::now();
         let mut announced = false;
-        while start.elapsed() < Duration::from_secs(180) {
-            std::thread::sleep(Duration::from_millis(1500));
+        let mut last_detail = "尚未探测".to_owned();
+        let mut last_base = String::new();
+        while start.elapsed() < budget {
+            std::thread::sleep(Duration::from_millis(1200));
             let Some(arc) = weak.upgrade() else { return };
             let (base, cancelled, exited) = {
                 let Ok(mut r) = arc.lock() else { return };
-                if r.probe_stop.load(Ordering::Relaxed) {
-                    return;
-                }
+                if r.probe_stop.load(Ordering::Relaxed) { return; }
                 let dead = matches!(r.child.try_wait(), Ok(Some(_)) | Err(_));
                 let b = r.named_public.clone().or_else(|| r.found_url.lock().ok().and_then(|u| u.clone()));
                 (b, r.probe_stop.load(Ordering::Relaxed), dead)
             };
-            if cancelled || exited {
-                return;
-            }
+            if cancelled || exited { return; }
             let Some(base) = base else { continue };
-            if probe_public_ready(&base) {
+            last_base = base.clone();
+            let (ok, detail) = probe_public_detail(&base);
+            last_detail = detail;
+            if ok {
                 if let Some(arc2) = weak.upgrade()
                     && let Ok(r) = arc2.lock()
                         && !r.probe_stop.load(Ordering::Relaxed)
@@ -534,14 +601,50 @@ fn spawn_readiness_probe(rt: &Arc<Mutex<Runtime>>, log: &Arc<Mutex<Vec<String>>>
             if !announced {
                 announced = true;
                 if let Ok(mut l) = log.lock() {
-                    l.push("cloudflared 已给出地址，正在等待边缘 DNS 传播并验证公网连通…（变蓝前请勿打开链接）".into());
+                    l.push("已拿到候选地址，正在等待边缘 DNS 传播并验证公网连通…（变蓝前请勿打开链接）".into());
+                    while l.len() > 60 { l.remove(0); }
                 }
             }
         }
-    });
-}
 
-fn is_managed_orphan(ppid: u32, parent_comm: &str, exe_name: &str, args: &str) -> bool {
+        // Budget exhausted: serialize retry / final stop under START_STOP lock so user cancel can never be raced.
+        let _ss = start_stop_guard();
+        let Some(arc_cur) = weak.upgrade() else { return };
+        let retry_port = {
+            let m = mgr().lock().unwrap_or_else(|e| e.into_inner());
+            let is_cur = m.runtime.as_ref().map(|cur| Arc::ptr_eq(cur, &arc_cur)).unwrap_or(false);
+            if !is_cur { return; }
+            let Ok(r) = arc_cur.lock() else { return };
+            if r.probe_stop.load(Ordering::Relaxed) { return; }
+            if r.mode == "quick" && r.attempt < 2 { r.quick_port } else { None }
+        };
+
+        if let Some(port) = retry_port {
+            if let Ok(mut l) = log.lock() {
+                l.push("第 1 次公网验证超时，自动重新分配新隧道实例重试（第 2/2 次）…".into());
+                while l.len() > 60 { l.remove(0); }
+            }
+            if let Err(e) = start_quick_impl(port, attempt + 1) {
+                set_tun_runtime_err(Some(format!("公网隧道重试启动失败：{e}")));
+                stop_tunnel_unlocked();
+            }
+            return;
+        }
+
+        let is_named = arc_cur.lock().map(|r| r.mode != "quick").unwrap_or(true);
+        let base_disp = if last_base.is_empty() { "公网地址".to_owned() } else { last_base };
+        let msg = if is_named {
+            format!("公网隧道验证超时（{base_disp} 最近结果：{last_detail}）。已自动停止本次隧道，请检查网络/代理后重试，或确认域名 DNS 记录已指向该隧道。")
+        } else {
+            format!("公网隧道两次尝试均未通过公网 HTTPS 连通验证（{base_disp} 最近结果：{last_detail}）。常见于当前代理/TUN 到 Cloudflare 边缘链路不稳定或临时隧道分配异常。已自动停止隧道，请检查网络/代理后重新启动。")
+        };
+        set_tun_runtime_err(Some(msg));
+        if let Ok(mut l) = log.lock() {
+            l.push("公网验证最终未通过，已自动停止隧道".into());
+        }
+        stop_tunnel_unlocked();
+    });
+}fn is_managed_orphan(ppid: u32, parent_comm: &str, exe_name: &str, args: &str) -> bool {
     // A cloudflared still owned by a live pi-client has that pi-client as its parent (by comm name).
     // If its parent is now init (1), systemd --user subreaper (e.g. pid 1091 comm "systemd"), or anything
     // not a pi-client, the launching client died and this tunnel is an orphan.
@@ -618,15 +721,9 @@ fn record_log(log: &Arc<Mutex<Vec<String>>>, found: &Arc<Mutex<Option<String>>>,
 }
 
 pub fn stop_tunnel() {
-    let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(rt) = m.runtime.take()
-        && let Ok(mut r) = rt.lock() {
-            r.probe_stop.store(true, Ordering::Relaxed);
-            let _ = r.child.kill();
-            let _ = r.child.wait();
-        }
+    let _ss = start_stop_guard();
+    stop_tunnel_unlocked();
 }
-
 pub fn status() -> TunnelStatus {
     let available = binary_path().is_some();
     let installing = INSTALLING.load(Ordering::SeqCst);
@@ -639,14 +736,17 @@ pub fn status() -> TunnelStatus {
         mode: String::new(),
         public_base: None,
         candidate_base: None,
-        error: install_err,
+        probe_attempt: 1,
+        error: install_err.or_else(|| tun_runtime_err_slot().lock().ok().and_then(|e| e.clone())),
         log_tail: String::new(),
     };
     if let Some(rt) = m.runtime.clone().as_ref()
         && let Ok(mut r) = rt.lock() {
             match r.child.try_wait() {
                 Ok(Some(exit)) => {
-                    out.error = Some(format!("cloudflared 已退出（退出码 {:?}），详情见下方日志", exit.code()));
+                    let msg = format!("cloudflared 异常退出（退出码 {:?}），详情见下方日志", exit.code());
+                    set_tun_runtime_err(Some(msg.clone()));
+                    out.error = Some(msg);
                     out.log_tail = r.log.lock().map(|l| l.last().cloned().unwrap_or_default()).unwrap_or_default();
                     m.runtime = None;
                     return out;
@@ -654,6 +754,7 @@ pub fn status() -> TunnelStatus {
                 Ok(None) => {
                     out.running = true;
                     out.mode = r.mode.clone();
+                    out.probe_attempt = r.attempt;
                     out.public_base = r.verified_url.lock().ok().and_then(|u| u.clone());
                     out.candidate_base = if let Some(named) = &r.named_public {
                         Some(named.clone())
@@ -686,6 +787,20 @@ pub fn poll_ui(state: &mut State) -> bool {
     static ORPHAN_REAP_ON_BOOT: AtomicBool = AtomicBool::new(false);
     if !ORPHAN_REAP_ON_BOOT.swap(true, Ordering::Relaxed) {
         reap_orphan_cloudflared();
+    }
+    // Surface a failed public tunnel attempt once even when Settings page isn't open.
+    let new_err_toast = tun_runtime_err_slot().lock().ok().and_then(|g| {
+        let cur = g.clone()?;
+        let slot = LAST_TUN_TOAST_ERR.get_or_init(|| Mutex::new(None));
+        let mut last = slot.lock().ok()?;
+        if last.as_deref() == Some(cur.as_str()) { return None; }
+        *last = Some(cur.clone());
+        Some(cur)
+    });
+    if let Some(msg) = new_err_toast {
+        state.note_fault(msg, None);
+        state.touch_chrome();
+        return true;
     }
     // Only touch state / report redraws while the Security settings page is visible so idle
     // `pi::poll` behavior (and other pages' frames) stays unchanged.
@@ -913,6 +1028,42 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "takes ~12s real time to verify probe retry then timeout auto-stop"]
+    fn probe_timeout_stops_broken_tunnel_and_records_error() {
+        let _g = crate::remote_web::global_server_test_lock();
+        stop_tunnel();
+        set_test_probe_budget_secs(4);
+        let dir = std::env::temp_dir().join(format!("cf-fake-broken-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-cf");
+        fs::write(&script, "#!/bin/sh\necho 'INF | https://broken-unreachable-unit-test-12345.trycloudflare.com |' >&2\nexec sleep 120\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        set_test_binary(Some(script));
+
+        start_quick(4179).expect("start fake quick");
+        let mut saw_retry = false;
+        let mut stopped_cleanly = false;
+        for _ in 0..375 {
+            let st = status();
+            if st.probe_attempt >= 2 { saw_retry = true; }
+            if !st.running
+                && let Some(err) = &st.error {
+                    assert!(err.contains("连通验证"), "expected clear verify-fail error, got: {err}");
+                    println!("FINAL AUTO-STOP OK (saw_retry={saw_retry}), error: {}", &err[..err.len().min(80)]);
+                    stopped_cleanly = saw_retry;
+                    break;
+                }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        set_test_binary(None);
+        set_test_probe_budget_secs(0);
+        assert!(stopped_cleanly, "broken tunnel must auto-retry once then auto-stop and record error");
+        stop_tunnel();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "requires internet and cloudflared binary"]
     fn live_cloudflared_quick_reaches_local_server_over_public_https() {
         let _g = crate::remote_web::global_server_test_lock();
@@ -926,17 +1077,15 @@ mod tests {
         .port;
         start_quick(port_srv).expect("start real quick tunnel");
         let mut base = None;
-        for _ in 0..300 {
+        for _ in 0..750 {
             if let Some(u) = status().public_base {
                 base = Some(u);
                 break;
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(250));
         }
         let base = base.expect("verified public trycloudflare URL (probe passed)");
-        println!("LIVE public base: {base}");
-        // Give edge routing a couple seconds to converge.
-        std::thread::sleep(Duration::from_secs(3));
+        println!("LIVE public base: {base} (attempt={})", status().probe_attempt);
         let out = Command::new("curl")
             .args(["-sS", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}", &format!("{base}/api/health")])
             .output()

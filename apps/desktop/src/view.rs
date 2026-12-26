@@ -2058,11 +2058,17 @@ fn remote_toggle(state: &State, p: &Pal) -> El {
 
     let tip = match kind {
         Preparing if tun_st.installing => "远程准备中：正在安装 cloudflared 组件…就绪后变为蓝色（点击取消）".to_owned(),
-        Preparing if tun_st.running && tun_st.public_base.is_none() => "公网隧道准备中：正在分配域名并验证公网可访问性，变蓝后即可正常打开（点击取消）".to_owned(),
+        Preparing if tun_st.running && tun_st.public_base.is_none() => format!("公网隧道准备中（第 {}/2 次尝试）：正在分配域名并验证公网可访问性，变蓝后即可打开（点击取消）", tun_st.probe_attempt),
         Preparing => "远程服务启动准备中…就绪后变为绿色（点击取消）".to_owned(),
         PublicReady => "公网远程已连接（域名已就绪，图标静止为蓝）· 点击关闭全部（右键复制外网链接）".to_owned(),
         LanReady => "局域网远程已连接（已就绪，图标静止为绿）· 点击关闭（右键复制链接 / 开公网隧道）".to_owned(),
-        Off => "开启手机远程连接（点击开启；右键更多选项）".to_owned(),
+        Off => {
+            if let Some(err) = &tun_st.error {
+                format!("公网隧道未成功：{}（点开设置查看，或右键重试公网隧道）", err.chars().take(90).collect::<String>())
+            } else {
+                "开启手机远程连接（点击开启；右键更多选项）".to_owned()
+            }
+        },
     };
 
     let wave = ((clock * 4.5).sin() * 0.5 + 0.5) as f32;
