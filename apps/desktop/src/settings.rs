@@ -1849,30 +1849,8 @@ fn start_named_from_state(state: &mut State) {
 }
 
 fn external_link_row(state: &State, p: &Pal) -> El {
-    use crate::i18n::t;
     match crate::cf_tunnel::external_pairing_url(&state.prefs.remote_token) {
-        Some(url) => {
-            let copy_url = url.clone();
-            let open_url = url.clone();
-            let ctrl = row().gap(6.0).center_y()
-                .child(action(p, "cf-copy-ext-link", &t("复制外网链接"), move |s, tx| {
-                    tx.copy(copy_url.clone());
-                    s.note_said("已复制外网配对链接", "可发到手机直接打开");
-                }))
-                .child(action(p, "cf-open-ext-link", &t("打开"), move |s, tx| {
-                    let _ = tx.open_url(&open_url);
-                    s.touch_chrome();
-                }));
-            let mut row_el = setting(
-                p,
-                "cf-external-link",
-                "外网配对链接（手机直接打开）",
-                "已拼好访问令牌的完整公网 HTTPS 链接。临时域名每次启动会变，自有域名固定不变。",
-                ctrl,
-            );
-            row_el = row_el.child(col().w_full().child(text(url).font(opencode_ui::style::UI_SMALL).color(p.muted).w_full().wrap()));
-            row_el
-        }
+        Some(url) => external_link_row_with_url(p, &url),
         None => setting(
             p,
             "cf-external-none",
@@ -1881,6 +1859,54 @@ fn external_link_row(state: &State, p: &Pal) -> El {
             text("等待隧道启动").font(opencode_ui::style::UI_SMALL).color(p.muted),
         ),
     }
+}
+
+fn external_link_row_with_url(p: &Pal, url: &str) -> El {
+    use crate::i18n::t;
+    let copy_url = url.to_owned();
+    let open_url = url.to_owned();
+    let inline_copy = url.to_owned();
+    let ctrl = row().gap(6.0).center_y()
+        .child(action(p, "cf-copy-ext-link", &t("复制外网链接"), move |s, tx| {
+            tx.copy(copy_url.clone());
+            s.note_said("已复制外网配对链接", "可发到手机直接打开");
+        }))
+        .child(action(p, "cf-open-ext-link", &t("打开"), move |s, tx| {
+            let _ = tx.open_url(&open_url);
+            s.touch_chrome();
+        }));
+    let main_setting = setting(
+        p,
+        "cf-external-link",
+        "外网配对链接（手机直接打开）",
+        "已拼好访问令牌的完整公网 HTTPS 链接。临时域名每次启动会变，自有域名固定不变。",
+        ctrl,
+    );
+    // URL goes in its own full-width wrapped box BELOW the setting row.
+    // Never append it via `.child()` onto `setting()` (which is a horizontal `row`) — doing so adds a
+    // third horizontal column that crushes the description to 1 char wide and overflows the card.
+    let url_box = row()
+        .key("cf-external-url-box")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .padding(8.0)
+        .radius(6.0)
+        .fill(p.layer2)
+        .border(1.0, p.border)
+        .child(
+            text(url.to_owned())
+                .key("cf-external-url-text")
+                .font(opencode_ui::style::UI_SMALL)
+                .color(p.muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(action(p, "cf-copy-ext-link-inline", &t("复制"), move |_s, tx| {
+            tx.copy(inline_copy.clone());
+        }));
+    col().w_full().gap(4.0).child(main_setting).child(url_box)
 }
 
 fn doc_h(text_str: &str, p: &Pal) -> El {
@@ -3280,6 +3306,35 @@ pub fn save_prefs(state: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_link_row_keeps_description_wide_and_url_inside_card() {
+        const LONG_URL: &str = "https://plc-laboratories-headphones-reveals.trycloudflare.com/#token=d358bbe61c1191d553b971939977bb66";
+        const DESC: &str = "已拼好访问令牌的完整公网 HTTPS 链接。临时域名每次启动会变，自有域名固定不变。";
+        for win_w in [860.0_f32, 640.0_f32] {
+            let mut rt = rune::Runtime::new(
+                (),
+                move |_, _| {
+                    let p = opencode_ui::palette::pal(true);
+                    col().w_full().padding(16.0).child(external_link_row_with_url(&p, LONG_URL))
+                },
+                (win_w, 900.0),
+                rune::Env { system_dark: true, scale: 1.0 },
+            );
+            rt.frame(0.0);
+            rt.frame(0.05);
+            let desc_el = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(DESC)).expect("description text rendered");
+            let [_, _, dw, dh] = desc_el.rect;
+            assert!(dw > 280.0 && dh < 90.0, "desc must stay a normal paragraph, not a 1-char vertical strip at {win_w}px: rect={:?}", desc_el.rect);
+
+            let url_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cf-external-url-text")).expect("url text mounted");
+            let [ux, _, uw, _] = url_el.rect;
+            assert!(ux + uw <= win_w - 8.0, "url text right edge must stay inside {win_w}px card: rect={:?}", url_el.rect);
+            let ubox_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cf-external-url-box")).expect("url box mounted").rect;
+            assert!(ubox_rect[0] + ubox_rect[2] <= win_w - 8.0, "url box must fit inside card width {win_w}: {ubox_rect:?}");
+            assert!(ubox_rect[2] > win_w - 100.0, "url box spans full width below setting: {ubox_rect:?}");
+        }
+    }
 
     #[test]
     fn preferences_round_trip_through_the_file() {
