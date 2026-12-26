@@ -8,7 +8,7 @@
 pi-rune can run an embedded **HTTP + SSE Web server** on your machine so a phone (or another computer) browser can connect to dedicated `pi --mode rpc` sessions: send prompts, steer/abort, watch tool progress, and approve `pi-rune-guard` permission dialogs from the bottom of the page.
 
 - **Isolated child sessions**: every remote session spawns its own `pi --mode rpc` supervisor via `pi-supervisor` with the bundled guard/todos/history extensions. It never hijacks or double-writes the desktop GUI's running session.
-- **No heavy WebSocket stack**: pure `std::net` HTTP POST + Server-Sent Events (SSE), zero `tungstenite`/`axum` dependencies. The embedded single-file mobile page (`web/remote.html`) uses no external CDNs.
+- **No heavy WebSocket stack**: pure `std::net` HTTP POST + Server-Sent Events (SSE), zero `tungstenite`/`axum` dependencies. The embedded single-file mobile page (`src/remote_web_page.html`) uses no external CDNs.
 - **Direction vs M6 SSH**: M6 SSH is the desktop client connecting *out* to a remote Linux/macOS host over SSH; this feature opens a local service for phones/other devices to connect *into*.
 
 ## 2. Ways to Control Remote Access (Live)
@@ -118,7 +118,7 @@ pi-client --serve [--bind <addr>] [--port <port>] [--token <secret>] [--dir <def
 
 ## 9. Developer Map & API
 
-- Files: `apps/desktop/src/remote_web.rs` (HTTP/SSE/session pump), `apps/desktop/src/cf_tunnel.rs` (cloudflared manager), `apps/desktop/web/remote.html` (mobile SPA), integrations in `settings.rs` (Security card), `view.rs` (`remote_toggle`), `pi.rs` (`/remote`, auto-boot), `palette.rs`.
+- Files: `apps/desktop/src/remote_web.rs` (HTTP/SSE/session pump), `apps/desktop/src/cf_tunnel.rs` (cloudflared manager), `apps/desktop/src/remote_web_page.html` (mobile SPA), integrations in `settings.rs` (Security card), `view.rs` (`remote_toggle`), `pi.rs` (`/remote`, auto-boot), `palette.rs`.
 - Endpoints: `GET /api/health` (public), `POST /api/login`, `GET /api/overview`, `POST /api/sessions`, `POST /api/sessions/:id/command`, `POST /api/sessions/:id/reply`, `POST /api/sessions/:id/close`, `GET /api/sessions/:id/events` (SSE with 15s `: ping` keepalive and `X-Accel-Buffering: no`).
 - Tests: default `cargo test --workspace` is fully offline (temp config dir override, port 0, fake `cloudflared` script with a shared cross-module global lock). Opt-in real public smoke test:
   `cargo test -p pi-client-desktop --lib live_cloudflared_quick_reaches_local_server_over_public_https -- --ignored --nocapture`

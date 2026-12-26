@@ -1,3 +1,4 @@
 /target
 *.log
 *.html
+!apps/desktop/src/remote_web_page.html

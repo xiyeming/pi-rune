@@ -9,7 +9,7 @@ pi-rune 可以在本机（或服务器）内置启动一个 **HTTP + SSE Web 服
 
 - **不经过、不劫持桌面 GUI 的会话进程**：每个远程会话由 `pi-supervisor` 独立拉起一个 `pi --mode rpc` 子进程（带内置 guard / todos / 历史自查等 `-e` 扩展）。这样手机会话和电脑桌面会话各自独立，不会两个进程抢写同一个 `.jsonl`。
 - **与 M6 SSH 的区别**：M6 SSH 是「电脑上的 pi-client 去 SSH 连接远端 Linux/macOS 服务器跑 `pi`」；本功能是「本机开一个服务，让手机/别的设备远程连进来」。
-- **纯 Rust `std` 实现 HTTP + SSE**：没有引入 WebSocket / tungstenite / axum 等额外重依赖；内嵌单文件手机网页 `web/remote.html` 不依赖任何外部 CDN，纯局域网无外网也能打开（走局域网时）。
+- **纯 Rust `std` 实现 HTTP + SSE**：没有引入 WebSocket / tungstenite / axum 等额外重依赖；内嵌单文件手机网页 `src/remote_web_page.html` 不依赖任何外部 CDN，纯局域网无外网也能打开（走局域网时）。
 
 ## 2. 所有控制入口（随时实时连接或关闭）
 
@@ -137,7 +137,7 @@ pi-client --serve [--bind <地址>] [--port <端口>] [--token <令牌>] [--dir 
 - 模块：
   - `apps/desktop/src/remote_web.rs`：HTTP 解析、SSE 订阅与 400 帧环形缓冲、`WebSession` 泵线程（35ms `poll`+`drain`）、会话创建（复用 `guard::launch` 与 `sandbox::wrap`）、配对链接、`--serve` 入口。
   - `apps/desktop/src/cf_tunnel.rs`：cloudflared 二进制查找/自动安装（`asset_for` 平台资产映射）、快速与命名隧道托管、`extract_trycloudflare_url`、状态轮询 `poll_ui`。
-  - `apps/desktop/web/remote.html`：内嵌单文件手机前端（令牌登录、会话抽屉、消息渲染、权限卡片）。
+  - `apps/desktop/src/remote_web_page.html`：内嵌单文件手机前端（令牌登录、会话抽屉、消息渲染、权限卡片）。
 - 端点：
   - `GET /api/health`：公开健康检查（返回版本）。
   - `POST /api/login`：body `{token}`，校验后返回 Cookie。

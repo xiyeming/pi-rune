@@ -1751,3 +1751,9 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **真实案例（Kimi K3.2 Flash / magpie）**：agent 工具循环后段的每个 step 只新增几千未缓存 `input`、携带几十万缓存 `cacheRead`（实测真实 `.jsonl` 单轮 `in=4066 cr=694133 -> 99.42%`、`in=2895 cr=716899 -> 99.60%`）。状态条原先用「最后一条助手消息单轮命中率」并做 `{:.0}` **整数格式化**（`99.6% -> 100%`），于是几乎一直显示 `100%`；而用量弹窗 `Prompt cache hit` 显示的是 `session_stats.tokens` **全会话平均命中率并保留两位小数**（`cacheRead/(input+cacheRead+cacheWrite)`，被早期冷启动/未命中轮拉低到如 `97.77%` 或 `90.60%`），两者口径与精度都不同，用户必然觉得矛盾。
 - **修法（单一数据源、单一精度）**：抽出共享纯函数 `usage::session_cache_hit_pct(state)`（读 `session_stats.tokens` 的 `cacheRead/(input+cacheRead+cacheWrite)`），弹窗的 `cache_hit` 与底部状态条都调它，且统一 `"{:.2}%"` 两位小数格式——**结构性保证两者永远精确一致到 0.01%**，不可能再各算各的。单轮命中率不丢弃，放进状态条 tooltip（同时展示「会话平均命中率（与弹窗一致）」和「上一轮单轮命中率」）便于诊断缓存失效；仅在 `session_stats` 尚未加载的极早期回退单轮值且 tooltip 说明。
 - **测试锚点**：用真实量级参数（`input=2_512_006, cacheRead=109_995_727 -> 97.77%`）单测断言 `context_meter_values` 的命中率文本等于 `format!("命中 {session_cache_hit_pct:.2}%")`，并在场景里同时打开用量弹窗截图核对「90.60%」与「90.60%」同框一致。
+
+### 225. `.gitignore` 里 `*.html` 把 `include_str!` 内嵌页面静默漏出 git，本机全绿而 CI 全平台编译失败
+- **现象**：`remote_web.rs` 用 `include_str!("../web/remote.html")` 内嵌手机页面。本机文件存在于磁盘上，测试、`cargo build` 全过；commit 时 `git add apps/desktop/src apps/desktop/web ...` 因为 `.gitignore` 第 3 行 `*.html` 把 `remote.html` 忽略而**静默跳过**（`git status` 也不显示 `??`，`git add` 多路径时不报错），导致该 commit 在 CI 干净检出里根本没有这个文件，`include_str!` 编译报 `couldn't read ... No such file or directory`，tag 发布的 6 个平台同时挂。
+- **修法**：页面放到 `apps/desktop/src/remote_web_page.html`，并在 `.gitignore` 紧跟 `*.html` 后加精确例外 `!apps/desktop/src/remote_web_page.html`，提交后必须 `git ls-files --error-unmatch <文件>` 确认已被跟踪（不要只看 `cargo build` 成功）。
+- **教训**：任何用 `include_str!` / `include_bytes!` 引用的仓库内文件（尤其 `.html`、`.png`、`.psbc` 等可能被忽略规则的扩展名），提交前用 `git ls-files --error-unmatch` 或 `git check-ignore` 验证已入库；移动 tag 重发时确认上一个失败 tag 的 `Publish GitHub Release` 是 `skipped`（没建出半成品 Release）再 `git tag -f` + `push --force`。
+

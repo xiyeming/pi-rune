@@ -22,7 +22,7 @@ use pi_protocol::ui::{UiBody, UiMethod, UiRequest, UiResponse};
 use serde_json::{Value, json};
 
 pub const DEFAULT_PORT: u16 = 4179;
-const HTML_PAGE: &str = include_str!("../web/remote.html");
+const HTML_PAGE: &str = include_str!("remote_web_page.html");
 
 pub struct ServeOptions {
     pub bind: String,
