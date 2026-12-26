@@ -106,12 +106,22 @@ impl Drop for WebSession {
     }
 }
 
+#[derive(Clone)]
+struct WorkspaceFile {
+    path: String,
+    name: String,
+    dir: String,
+    is_image: bool,
+}
+
 struct Shared {
     token: Mutex<String>,
     default_cwd: PathBuf,
     sessions: Mutex<HashMap<String, Arc<WebSession>>>,
     order: Mutex<Vec<String>>,
     next_id: AtomicU64,
+    desktop_hint: Mutex<Option<(String, String)>>,
+    files_cache: Mutex<HashMap<PathBuf, (Instant, Vec<WorkspaceFile>)>>,
 }
 
 fn push_frame(bus: &Arc<Mutex<BusState>>, frame: Value) {
@@ -446,6 +456,8 @@ pub fn start_server(opts: ServeOptions) -> Result<RunningInfo, String> {
         sessions: Mutex::new(HashMap::new()),
         order: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(1),
+        desktop_hint: Mutex::new(None),
+        files_cache: Mutex::new(HashMap::new()),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -949,13 +961,17 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
     if req.path == "/api/overview" && req.method == "GET" {
         let sessions = session_summaries(&shared);
         let default_cwd = shared.default_cwd.to_string_lossy().into_owned();
+        let desktop = shared.desktop_hint.lock().ok().and_then(|h| {
+            h.as_ref().map(|(file, cwd)| json!({ "sessionFile": file, "cwd": cwd }))
+        });
         write_json(
             &mut stream,
             200,
             json!({
                 "defaultCwd": default_cwd,
                 "sessions": sessions,
-                "recentFiles": recent_session_files(30),
+                "recentFiles": recent_session_files(60),
+                "activeDesktop": desktop,
             }),
         );
         return;
@@ -972,8 +988,21 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
             .unwrap_or_else(|| shared.default_cwd.clone());
         let resume = body.get("sessionPath").and_then(Value::as_str).map(str::to_owned);
         match session_spawn(&shared, cwd, resume) {
-            Ok(s) => write_json(&mut stream, 200, json!({ "sessionId": s.id })),
+            Ok(s) => write_json(&mut stream, 200, json!({ "sessionId": s.id, "cwd": s.cwd.to_string_lossy(), "title": s.title })),
             Err(e) => write_json(&mut stream, 400, json!({ "error": e })),
+        }
+        return;
+    }
+
+    if req.path == "/api/files" && req.method == "GET" {
+        let cwd_param = query_param(&req.query, "cwd").map(url_decode).unwrap_or_else(|| shared.default_cwd.to_string_lossy().into_owned());
+        let q = query_param(&req.query, "q").map(url_decode).unwrap_or_default();
+        let root = PathBuf::from(&cwd_param);
+        if !root.is_dir() || cwd_param.len() > 2048 {
+            write_json(&mut stream, 400, json!({ "error": "invalid cwd" }));
+        } else {
+            let items = search_workspace_files(&shared, &root, &q, 30);
+            write_json(&mut stream, 200, json!({ "files": items }));
         }
         return;
     }
@@ -1121,6 +1150,147 @@ fn pi_session_root() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.join(".pi").join("agent").join("sessions")
+}
+
+
+pub fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+thread_local! {
+    static LAST_DESKTOP_HINT: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Syncs the desktop GUI's active session file/cwd into the running Web server so the phone
+/// page can auto-open the conversation the user is currently viewing on desktop.
+pub fn sync_desktop_hint(state: &State) {
+    let cur = match (&state.identity.session_file, &state.cwd) {
+        (Some(f), Some(c)) if !f.is_empty() => Some((f.clone(), c.clone())),
+        _ => None,
+    };
+    let changed = LAST_DESKTOP_HINT.with(|last| {
+        if *last.borrow() != cur {
+            *last.borrow_mut() = cur.clone();
+            true
+        } else {
+            false
+        }
+    });
+    if !changed {
+        return;
+    }
+    if let Ok(g) = global().lock()
+        && let Some(r) = g.as_ref()
+            && let Ok(mut h) = r.shared.desktop_hint.lock() {
+                *h = cur;
+            }
+}
+
+const FILE_SKIP_DIRS: &[&str] = &[
+    ".git", "node_modules", "target", "dist", ".next", ".nuxt", "build", ".cache", ".venv", "venv", "__pycache__", ".turbo",
+];
+
+fn workspace_files(shared: &Shared, root: &Path) -> Vec<WorkspaceFile> {
+    if let Ok(cache) = shared.files_cache.lock()
+        && let Some((at, list)) = cache.get(root)
+            && at.elapsed() < Duration::from_secs(8) {
+                return list.clone();
+            }
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .require_git(false)
+        .max_depth(Some(14))
+        .threads(1)
+        .filter_entry(|entry| {
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
+                && let Some(name) = entry.file_name().to_str()
+                    && (name.starts_with(".git") || FILE_SKIP_DIRS.contains(&name)) {
+                        return false;
+                    }
+            true
+        });
+    let mut out = Vec::new();
+    for entry in builder.build().filter_map(Result::ok) {
+        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else { continue };
+        let path = rel.to_string_lossy().replace('\\', "/");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ext = entry.path().extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
+        let dir = path.rsplit_once('/').map(|(d, _)| d.to_owned()).unwrap_or_default();
+        out.push(WorkspaceFile { path, name, dir, is_image });
+        if out.len() >= 25_000 {
+            break;
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    if let Ok(mut cache) = shared.files_cache.lock() {
+        if cache.len() > 8 {
+            cache.clear();
+        }
+        cache.insert(root.to_path_buf(), (Instant::now(), out.clone()));
+    }
+    out
+}
+
+fn search_workspace_files(shared: &Shared, root: &Path, query: &str, limit: usize) -> Vec<Value> {
+    let all = workspace_files(shared, root);
+    let q = query.trim().to_ascii_lowercase();
+    let terms: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+    let mut scored: Vec<(u8, &WorkspaceFile)> = Vec::new();
+    for f in &all {
+        if terms.is_empty() {
+            scored.push((4, f));
+            continue;
+        }
+        let name_l = f.name.to_lowercase();
+        let path_l = f.path.to_lowercase();
+        if !terms.iter().all(|t| path_l.contains(t)) {
+            continue;
+        }
+        let rank = if name_l == q {
+            0
+        } else if name_l.starts_with(&q) {
+            1
+        } else if name_l.contains(&q) {
+            2
+        } else {
+            3
+        };
+        scored.push((rank, f));
+    }
+    scored.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.path.len().cmp(&b.path.len())).then_with(|| a.path.cmp(&b.path)));
+    scored
+        .into_iter()
+        .take(limit.min(50))
+        .map(|(_, f)| json!({ "path": f.path, "name": f.name, "dir": f.dir, "isImage": f.is_image }))
+        .collect()
 }
 
 fn first_user_preview(path: &Path) -> Option<String> {
@@ -1285,6 +1455,43 @@ mod tests {
         let text = String::from_utf8_lossy(&out).into_owned();
         let status = text.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
         (status, text)
+    }
+
+    #[test]
+    fn url_decode_and_image_command_serde_accept_expected_shapes() {
+        assert_eq!(url_decode("src%2Fmy%20file%2F%E4%B8%AD%E6%96%87.rs"), "src/my file/中文.rs");
+        let cmd: Command = serde_json::from_value(json!({
+            "type": "prompt",
+            "message": "看这张图",
+            "images": [{ "type": "image", "data": "aGVsbG8=", "mimeType": "image/png" }]
+        }))
+        .expect("ImageContent with type/data/mimeType accepted");
+        assert!(matches!(cmd, Command::Prompt { images: Some(ref imgs), .. } if imgs.len() == 1));
+    }
+
+    #[test]
+    fn workspace_file_search_finds_paths_and_filters_dirs() {
+        let tmp = std::env::temp_dir().join(format!("pi-web-files-test-{}", std::process::id()));
+        fs::remove_dir_all(&tmp).ok();
+        fs::create_dir_all(tmp.join("src/utils")).unwrap();
+        fs::create_dir_all(tmp.join("node_modules/junk")).unwrap();
+        fs::write(tmp.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(tmp.join("src/utils/helper.rs"), "pub fn h() {}").unwrap();
+        fs::write(tmp.join("node_modules/junk/index.js"), "skip me").unwrap();
+        let shared = Shared {
+            token: Mutex::new("t".into()),
+            default_cwd: tmp.clone(),
+            sessions: Mutex::new(HashMap::new()),
+            order: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+            desktop_hint: Mutex::new(None),
+            files_cache: Mutex::new(HashMap::new()),
+        };
+        let found = search_workspace_files(&shared, &tmp, "main", 30);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["path"], "src/main.rs");
+        assert!(search_workspace_files(&shared, &tmp, "junk", 30).is_empty(), "node_modules skipped");
+        fs::remove_dir_all(&tmp).ok();
     }
 
     #[test]

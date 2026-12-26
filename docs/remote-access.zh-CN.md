@@ -125,7 +125,14 @@ pi-client --serve [--bind <地址>] [--port <端口>] [--token <令牌>] [--dir 
 | M6 SSH 会话与远程 SSH 终端 | ✅ | ✅ | ✅ | Win10/11 自带 OpenSSH 客户端；本地超时控制用纯 Rust `Child` 实现不依赖 GNU `timeout`。**远端目标主机要求 Linux/macOS**（远端脚本用 POSIX 命令） |
 | M1 tmux 持久终端与 AI `term_*` | ⚠️ 自动回退 | ✅（需装 tmux） | ✅（需装 tmux） | Windows 原生无 tmux 时自动回退普通 PTY 标签并隐藏 tmux 菜单项；WSL 装有 tmux 可正常使用 |
 
-## 8. 常见问题（FAQ）
+## 8. 手机网页交互功能补充
+
+- **自动加载历史**：打开页面按优先级自动恢复最近会话（本浏览器上次活动会话 → 桌面当前会话 → 该项目最新 `.jsonl` 历史），无需手动点选即可看到历史消息；右上角「会话」抽屉支持关键词过滤历史和新建目录会话。
+- **`/` 命令补全**：输入 `/` 自动弹出 Pi `get_commands` 实时命令列表（含内置命令）并按前缀/包含匹配排序，支持触屏点选或方向键 + Enter。
+- **`@` 文件补全**：输入 `@关键词` 后台调用 `GET /api/files?cwd=…&q=…`（基于 `ignore::WalkBuilder` 遵守 `.gitignore`、跳过 `node_modules`/`target` 等目录、8 秒内存缓存）返回匹配文件列表，点选后把路径（含空格自动加反引号）插入光标处。
+- **图片显示与发送**：历史用户/工具返回消息里的 `image` base64 块直接渲染缩略图，点击可看大图灯箱；点输入框左侧「图片」按钮可相册选图或拍照，前端 canvas 自动压缩至最长边 1568px JPEG（约数百 KB）后随 prompt `images: [{type:"image", data, mimeType}]` 一起发送。
+
+
 
 - **手机提示 502 Bad Gateway**：① pi-rune 本地远程服务没开；② Cloudflare Public Hostname 的 URL 端口与当前监听端口不一致（默认 `4179`）；③ 隧道刚启动前 5 秒边缘尚未就绪，稍等刷新。
 - **一直停在「正在分配临时域名」**：查看设置里「外网公网连接」状态栏的日志尾部；内置已强制 `--protocol http2` 避免 QUIC/UDP 被墙，若仍不通可在终端手动跑 `cloudflared tunnel --protocol http2 --url http://127.0.0.1:4179` 检查网络。

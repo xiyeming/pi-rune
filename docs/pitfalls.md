@@ -1757,3 +1757,8 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **修法**：页面放到 `apps/desktop/src/remote_web_page.html`，并在 `.gitignore` 紧跟 `*.html` 后加精确例外 `!apps/desktop/src/remote_web_page.html`，提交后必须 `git ls-files --error-unmatch <文件>` 确认已被跟踪（不要只看 `cargo build` 成功）。
 - **教训**：任何用 `include_str!` / `include_bytes!` 引用的仓库内文件（尤其 `.html`、`.png`、`.psbc` 等可能被忽略规则的扩展名），提交前用 `git ls-files --error-unmatch` 或 `git check-ignore` 验证已入库；移动 tag 重发时确认上一个失败 tag 的 `Publish GitHub Release` 是 `skipped`（没建出半成品 Release）再 `git tag -f` + `push --force`。
 
+### 226. 手机网页四项体验补齐（历史自动加载、`/` 与 `@` 补全、图片显示与发送）的实现细节
+- **进页面空白是因为只认活动 Web 会话**：初版 `boot()` 只看 `ov.sessions`（内存里已由 Web 打开过的会话），首次打开为空数组所以停在「未打开会话」。现按 `localStorage` 活动会话 → `activeDesktop`（桌面当前会话，经 `pi::poll` 的 `sync_desktop_hint` 同步到 `Shared`）→ 该项目最新 `.jsonl` 的顺序自动 `POST /api/sessions`（`--session` 恢复）打开，并展示加载提示直到首个 `get_messages` 返回。
+- **CLI `--serve` 没有 GUI `pi::poll`**：`sync_desktop_hint` 只在桌面 GUI 内跑，独立 `--serve` 下 `activeDesktop` 为 `null` 属于正常情况（自动回退到最近 `.jsonl`）。测试时若要把真实 `.jsonl` 拷进临时目录，注意 Pi **懒落盘**：只 `new_session` 或 `set_session_name` 都未必立即写文件，复制一份已有真实 `.jsonl` 最稳妥。
+- **文件补全列表的性能与安全**：浏览器 `encodeURIComponent` 传 `cwd`/`q`，后端手写 `url_decode` 处理 `%XX` UTF-8 字节（含中文目录）；用 `ignore::WalkBuilder` 遵守 `.gitignore` 并 `filter_entry` 在遍历阶段就剪掉 `.git`/`node_modules`/`target`/`dist` 等目录，上限 25000 文件、8 秒缓存按目录隔离，避免每次敲 `@` 都扫盘。路径拼接插入用纯 DOM `textContent` 构建，拒绝任何 `innerHTML` 拼接模型/文件名内容。
+- **图片显示与发送格式**：Pi 图片块和 `ImageContent` 都是 `{ "type": "image", "data": "<base64>", "mimeType": "image/..." }`（`type: "image"` 字段漏掉会被 serde 拒绝！）。上传时前端 canvas 压缩至 ≤1568px JPEG（GIF 保留原 dataURL），避免手机原图几 MB 撑爆请求；`renderMessages` 用长度+时间戳签名跳过无变化刷新，防止节流拉取 `get_messages` 时每 600ms 重建 DOM 导致图片闪烁和 `<details>` 收起。

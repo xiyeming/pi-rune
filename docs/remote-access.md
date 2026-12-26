@@ -110,7 +110,14 @@ pi-client --serve [--bind <addr>] [--port <port>] [--token <secret>] [--dir <def
 | M6 SSH sessions & SSH terminal | ✅ | ✅ | ✅ | Win OpenSSH built in; pure-Rust local child timeout; **remote target host must be Linux/macOS** |
 | M1 tmux persistent terminals & `term_*` | ⚠️ falls back | ✅ | ✅ | Native Windows has no tmux: falls back to plain PTY, hides tmux menu items and returns clear guidance from `term_*`; works inside WSL with tmux |
 
-## 8. Troubleshooting
+## 8. Mobile Web Interaction Features
+
+- **Auto history load**: opens last active web session → desktop's active session → latest project `.jsonl` automatically; drawer supports history keyword search and new-session cwd creation.
+- **`/` command completion**: popup sourced live from Pi `get_commands` (plus built-ins), prefix/substring ranked, touch & keyboard navigable.
+- **`@` file completion**: debounced `GET /api/files` backed by `ignore::WalkBuilder` (respects `.gitignore`, skips heavy dirs, 8s cache) with click-to-insert paths (backticked when containing spaces).
+- **Images**: renders base64 `image` blocks from user/tool messages with tap-to-zoom lightbox; 「图片」picker/camera button downscales via canvas to ≤1568px JPEG and sends as `images: [{type:"image", data, mimeType}]`.
+
+
 
 - **502 Bad Gateway on phone**: local Web service off, Public Hostname port mismatch, or tunnel edge still converging (first ~5s).
 - **Temporary URL not appearing**: check the log tail in the tunnel status row; confirm network reaches Cloudflare on TCP 443 (HTTP/2 mode).
