@@ -133,6 +133,51 @@ pub fn anti_phish_badge() -> String {
     compute_badge(cached_server_secret())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteLinkState {
+    Off,
+    /// Transitional "preparing" state: cloudflared installing, tunnel process up without domain yet,
+    /// or remote service enabled but HTTP listener not bound yet.
+    Preparing,
+    LanReady,
+    PublicReady,
+}
+
+pub fn classify_remote_link(
+    server_running: bool,
+    pref_enabled: bool,
+    tun_running: bool,
+    tun_installing: bool,
+    public_base_ready: bool,
+) -> RemoteLinkState {
+    if tun_installing || (tun_running && !public_base_ready) || (pref_enabled && !server_running) {
+        return RemoteLinkState::Preparing;
+    }
+    if tun_running && public_base_ready {
+        return RemoteLinkState::PublicReady;
+    }
+    if server_running {
+        return RemoteLinkState::LanReady;
+    }
+    RemoteLinkState::Off
+}
+
+pub fn remote_link_state(state: &State) -> RemoteLinkState {
+    let web = status();
+    let tun = crate::cf_tunnel::status();
+    classify_remote_link(
+        web.running,
+        state.prefs.remote_enabled,
+        tun.running,
+        tun.installing,
+        tun.public_base.is_some(),
+    )
+}
+
+pub fn remote_preparing(state: &State) -> bool {
+    matches!(remote_link_state(state), RemoteLinkState::Preparing)
+}
+
 pub fn random_token() -> String {
     // CSPRNG-backed 128-bit token via OS RNG (getrandom). Never derive tokens from clock/pid hashes.
     let mut bytes = [0u8; 16];
@@ -2209,6 +2254,23 @@ mod tests {
         assert_eq!(st, 200);
         stop_server();
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn remote_link_classifier_separates_preparing_from_ready() {
+        use RemoteLinkState::*;
+        // Server enabled flag on but listener not running -> Preparing (was green before).
+        assert_eq!(classify_remote_link(false, true, false, false, false), Preparing);
+        // Tunnel child running but domain URL not allocated yet -> Preparing (was blue before!).
+        assert_eq!(classify_remote_link(true, true, true, false, false), Preparing);
+        // cloudflared binary downloading/installing -> Preparing.
+        assert_eq!(classify_remote_link(true, true, false, true, false), Preparing);
+        // Domain allocated -> PublicReady (blue).
+        assert_eq!(classify_remote_link(true, true, true, false, true), PublicReady);
+        // Web server listening, no tunnel -> LanReady (green).
+        assert_eq!(classify_remote_link(true, true, false, false, false), LanReady);
+        // Fully off -> Off (gray).
+        assert_eq!(classify_remote_link(false, false, false, false, false), Off);
     }
 
     #[test]

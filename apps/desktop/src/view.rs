@@ -2023,30 +2023,62 @@ static REMOTE_GLOBE_ICON: rune::Icon = rune::Icon {
     body: r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 12h18M12 3c2.8 2.6 4 5.6 4 9s-1.2 6.4-4 9c-2.8-2.6-4-5.6-4-9s1.2-6.4 4-9z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 };
 
+static REMOTE_ARC_ICON: rune::Icon = rune::Icon {
+    name: "pi-remote-spin-arc",
+    view: 24.0,
+    body: r#"<path d="M12 3.5a8.5 8.5 0 1 1-8.5 8.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+};
+
+/// Pure color + opacity for the header globe (Preparing pulses amber; Ready states are solid).
+pub(crate) fn remote_icon_visual(
+    kind: crate::remote_web::RemoteLinkState,
+    clock: f64,
+    p: &Pal,
+) -> (rune::Color, f32) {
+    use crate::remote_web::RemoteLinkState::*;
+    match kind {
+        Preparing => {
+            let wave = ((clock * 4.5).sin() * 0.5 + 0.5) as f32;
+            (p.warning, 0.35 + 0.65 * wave)
+        }
+        PublicReady => (p.accent, 1.0),
+        LanReady => (p.success, 1.0),
+        Off => (p.icon_muted, 1.0),
+    }
+}
+
 /// Conversation header real-time remote switch: left-click toggles live connect/disconnect;
 /// right-click opens link copy & public tunnel menu. Indicator always reflects live server state.
 fn remote_toggle(state: &State, p: &Pal) -> El {
-    let web_st = crate::remote_web::status();
+    use crate::remote_web::RemoteLinkState::*;
+    let kind = crate::remote_web::remote_link_state(state);
     let tun_st = crate::cf_tunnel::status();
-    let server_on = web_st.running || state.prefs.remote_enabled;
-    let tunnel_on = tun_st.running;
-    let tip = if tunnel_on {
-        "公网远程已连接 · 点击立即关闭全部（右键：复制外网链接 / 更多）"
-    } else if server_on {
-        "手机远程已连接 · 点击立即关闭（右键：复制配对链接 / 公网隧道）"
-    } else {
-        "开启手机远程连接（点击立即开启；右键更多选项）"
+    let clock = state.clock;
+    let (ink, alpha) = remote_icon_visual(kind, clock, p);
+
+    let tip = match kind {
+        Preparing if tun_st.installing => "远程准备中：正在安装 cloudflared 组件…就绪后变为蓝色（点击取消）".to_owned(),
+        Preparing if tun_st.running && tun_st.public_base.is_none() => "公网隧道准备中：正在分配域名（约 5~15 秒），变蓝即已连接（点击取消）".to_owned(),
+        Preparing => "远程服务启动准备中…就绪后变为绿色（点击取消）".to_owned(),
+        PublicReady => "公网远程已连接（域名已就绪，图标静止为蓝）· 点击关闭全部（右键复制外网链接）".to_owned(),
+        LanReady => "局域网远程已连接（已就绪，图标静止为绿）· 点击关闭（右键复制链接 / 开公网隧道）".to_owned(),
+        Off => "开启手机远程连接（点击开启；右键更多选项）".to_owned(),
     };
-    let ink = if tunnel_on { p.accent } else if server_on { p.success } else { p.icon_muted };
-    el()
+
+    let wave = ((clock * 4.5).sin() * 0.5 + 0.5) as f32;
+    let mut btn = el()
         .key("remote-quick-toggle")
         .role("button")
-        .label(tip)
+        .label(tip.as_str())
         .help(tip)
         .size(28.0, 28.0)
-        .radius(6.0)
+        .radius(8.0)
         .center()
-        .fill(if server_on { p.row_active.alpha(0.45) } else { rune::Color::TRANSPARENT })
+        .fill(match kind {
+            Preparing => p.warning.alpha(0.10 + 0.14 * wave),
+            PublicReady | LanReady => p.row_active.alpha(0.45),
+            Off => rune::Color::TRANSPARENT,
+        })
         .hover(p.hover)
         .hit()
         .on_press(|s: &mut State, tx: &mut Tx| {
@@ -2055,8 +2087,24 @@ fn remote_toggle(state: &State, p: &Pal) -> El {
         })
         .on_secondary_press(|s: &mut State, press, tx: &mut Tx| {
             open_remote_quick_menu(s, [press.x, press.y], tx);
-        })
-        .child(rune::icon(&REMOTE_GLOBE_ICON, 16.0).color(ink))
+        });
+
+    match kind {
+        Preparing => {
+            btn = btn.border(1.2, p.warning.alpha(0.3 + 0.55 * wave));
+            // Breathing amber globe centered + continuously rotating amber progress arc around it.
+            btn = btn.child(rune::icon(&REMOTE_GLOBE_ICON, 13.0).color(ink).opacity(alpha).absolute(7.5, 7.5));
+            btn = btn.child(
+                rune::icon(&REMOTE_ARC_ICON, 26.0)
+                    .color(p.warning)
+                    .opacity(0.65 + 0.35 * wave)
+                    .absolute(1.0, 1.0)
+                    .rotate((clock * 6.5) as f32),
+            );
+            btn
+        }
+        _ => btn.child(rune::icon(&REMOTE_GLOBE_ICON, 16.0).color(ink)),
+    }
 }
 
 fn open_remote_quick_menu(state: &mut State, at: [f32; 2], tx: &mut Tx) {
@@ -2071,7 +2119,8 @@ fn open_remote_quick_menu(state: &mut State, at: [f32; 2], tx: &mut Tx) {
     menu = menu.item(Item::new("toggle", if server_on { "立即关闭远程连接" } else { "立即开启远程连接（局域网可访问）" }));
     menu = menu.separator();
     menu = menu.item(Item::new("copy-lan", "复制局域网配对链接").enabled(web_running && !lan_url.is_empty()));
-    menu = menu.item(Item::new("copy-public", "复制公网配对链接").enabled(ext_url.is_some()));
+    let pub_label = if crate::cf_tunnel::status().running && ext_url.is_none() { "公网域名分配准备中，请稍候…" } else { "复制公网配对链接" };
+    menu = menu.item(Item::new("copy-public", pub_label).enabled(ext_url.is_some()));
     menu = menu.item(Item::new("copy-token", "复制访问令牌（纯密码）"));
     menu = menu.separator();
     if tunnel_on {
@@ -2587,5 +2636,33 @@ mod relative_time_tests {
         assert_eq!(super::relative_secs(7 * 3600, true), "7小时");
         assert_eq!(super::relative_secs(2 * 86400, true), "2天");
         assert_eq!(super::relative_secs(2 * 86400, false), "2d");
+    }
+}
+
+#[cfg(test)]
+mod remote_icon_visual_tests {
+    use super::remote_icon_visual;
+    use crate::remote_web::RemoteLinkState::*;
+
+    #[test]
+    fn preparing_is_amber_and_animated_while_ready_states_are_solid_and_distinct() {
+        let p = opencode_ui::palette::pal(true);
+        let (c_prep, a0) = remote_icon_visual(Preparing, 0.0, &p);
+        let (_, a1) = remote_icon_visual(Preparing, 0.35, &p);
+        assert_eq!(c_prep, p.warning, "preparing color is amber warning");
+        assert!((a0 - a1).abs() > 0.2, "preparing opacity animates over clock: {a0} vs {a1}");
+        assert!((0.34..=1.01).contains(&a0) && (0.34..=1.01).contains(&a1));
+
+        let (c_pub, ap0) = remote_icon_visual(PublicReady, 0.0, &p);
+        let (_, ap1) = remote_icon_visual(PublicReady, 0.35, &p);
+        let (c_lan, al0) = remote_icon_visual(LanReady, 0.0, &p);
+        assert_eq!(c_pub, p.accent);
+        assert_eq!(c_lan, p.success);
+        assert_ne!(c_pub, c_prep);
+        assert_ne!(c_lan, c_prep);
+        assert_ne!(c_pub, c_lan);
+        assert_eq!(ap0, 1.0);
+        assert_eq!(ap1, 1.0, "ready state never pulses");
+        assert_eq!(al0, 1.0);
     }
 }

@@ -622,6 +622,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     // Without the second half the background froze until a pointer event dirtied something else.
     let clock_driven = state.streaming
         || state.subagents.is_busy()
+        || crate::remote_web::remote_preparing(state)
         || crate::settings::animates(state.prefs.background);
     if clock_driven {
         tx.wake_after(std::time::Duration::ZERO);
