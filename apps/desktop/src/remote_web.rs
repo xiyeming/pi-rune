@@ -1518,6 +1518,18 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, server_stop: Arc<Atom
                     Err((code, msg)) => write_json(&mut stream, code, json!({ "error": msg })),
                 }
             }
+            ("messages", "GET") => {
+                let before = query_param(&req.query, "before").and_then(|s| s.parse::<u64>().ok());
+                let limit = query_param(&req.query, "limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
+                let path = session.session_file.lock().ok().and_then(|g| g.clone());
+                let out = match path {
+                    Some(p) => read_jsonl_messages_page(&p, before, limit).unwrap_or_else(|e| json!({
+                        "messages": [], "startOffset": before.unwrap_or(0), "endOffset": before.unwrap_or(0), "hasMore": false, "empty": true, "reason": e
+                    })),
+                    None => json!({ "messages": [], "startOffset": 0, "endOffset": 0, "hasMore": false, "empty": true }),
+                };
+                write_json(&mut stream, 200, out);
+            }
             ("reply", "POST") => {
                 let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
                 let Some(req_id) = body.get("id").and_then(Value::as_str) else {
@@ -1772,6 +1784,22 @@ fn handle_live_route(req: &HttpRequest, mut stream: TcpStream, action: &str, ser
                 Err((code, msg)) => write_json(&mut stream, code, json!({ "error": msg })),
             }
         }
+        ("messages", "GET") => {
+            let before = query_param(&req.query, "before").and_then(|s| s.parse::<u64>().ok());
+            let limit = query_param(&req.query, "limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
+            let path = global().lock().ok().and_then(|g| {
+                let r = g.as_ref()?;
+                let h = r.shared.desktop_hint.lock().ok()?;
+                h.as_ref().map(|x| PathBuf::from(&x.0))
+            });
+            let out = match path {
+                Some(p) => read_jsonl_messages_page(&p, before, limit).unwrap_or_else(|_| json!({
+                    "messages": [], "startOffset": before.unwrap_or(0), "endOffset": before.unwrap_or(0), "hasMore": false, "empty": true
+                })),
+                None => json!({ "messages": [], "startOffset": 0, "endOffset": 0, "hasMore": false, "empty": true }),
+            };
+            write_json(&mut stream, 200, out);
+        }
         ("reply", "POST") => {
             let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
             let Some(id) = body.get("id").and_then(Value::as_str).map(str::to_owned) else {
@@ -2009,6 +2037,70 @@ fn search_workspace_files(shared: &Shared, root: &Path, query: &str, limit: usiz
         .collect()
 }
 
+
+/// Reads at most `limit` Pi message objects (`type:"message"` entries' `message` field) from the
+/// END of a `.jsonl` session file ending before byte offset `before` (default EOF), via backward
+/// window reads (never reads whole file). Returns `startOffset` of the first returned message line
+/// as the cursor for the next older page. O(page) IO regardless of session file size.
+pub fn read_jsonl_messages_page(path: &Path, before: Option<u64>, limit: usize) -> Result<Value, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let limit = limit.clamp(1, 150);
+    let mut f = fs::File::open(path).map_err(|e| format!("打开会话文件失败: {e}"))?;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    let end = before.unwrap_or(file_len).min(file_len);
+    if end == 0 {
+        return Ok(json!({ "messages": [], "startOffset": 0, "endOffset": 0, "hasMore": false }));
+    }
+    const MAX_WINDOW: u64 = 32 * 1024 * 1024;
+    let mut want = 512 * 1024u64;
+    loop {
+        let wstart = end.saturating_sub(want);
+        let read_len = (end - wstart) as usize;
+        let mut buf = vec![0u8; read_len];
+        f.seek(SeekFrom::Start(wstart)).map_err(|e| e.to_string())?;
+        f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+
+        let mut msg_lines: Vec<(u64, Value)> = Vec::new();
+        let mut pos = 0usize;
+        if wstart > 0 {
+            // Skip partial line fragment before the first newline.
+            match buf.iter().position(|b| *b == b'\n') {
+                Some(nl) => pos = nl + 1,
+                None => pos = buf.len(),
+            }
+        }
+        while pos < buf.len() {
+            let rel_end = buf[pos..].iter().position(|b| *b == b'\n').map(|k| pos + k).unwrap_or(buf.len());
+            let line = &buf[pos..rel_end];
+            let line_off = wstart + pos as u64;
+            pos = rel_end + 1;
+            if line.is_empty() || line.len() > 4 * 1024 * 1024 { continue; }
+            if !line.windows(7).any(|w| w == b"message") { continue; }
+            if let Ok(v) = serde_json::from_slice::<Value>(line)
+                && v.get("type").and_then(Value::as_str) == Some("message")
+                    && let Some(m) = v.get("message").filter(|m| m.is_object()) {
+                        msg_lines.push((line_off, m.clone()));
+                    }
+        }
+
+        if msg_lines.len() > limit || wstart == 0 || end - wstart >= MAX_WINDOW {
+            let total_found = msg_lines.len();
+            let take = total_found.min(limit);
+            let skip = total_found - take;
+            let chosen = &msg_lines[skip..];
+            let start_offset = chosen.first().map(|x| x.0).unwrap_or(end);
+            let messages: Vec<Value> = chosen.iter().map(|x| x.1.clone()).collect();
+            let has_more = total_found > take || wstart > 0;
+            return Ok(json!({
+                "messages": messages,
+                "startOffset": start_offset,
+                "endOffset": end,
+                "hasMore": has_more,
+            }));
+        }
+        want = (want * 2).min(end);
+    }
+}
 
 fn session_header_cwd(path: &Path) -> Option<PathBuf> {
     use std::io::BufRead;
@@ -2286,6 +2378,53 @@ mod tests {
         assert_eq!(classify_remote_link(true, true, false, false, false), LanReady);
         // Fully off -> Off (gray).
         assert_eq!(classify_remote_link(false, false, false, false, false), Off);
+    }
+
+    #[test]
+    fn jsonl_cursor_pagination_pages_exactly_without_gaps_or_duplicates() {
+        let dir = std::env::temp_dir().join(format!("pirune-pg-test-{}", random_token()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("long.jsonl");
+        let mut out = String::from("{\"type\":\"session\",\"id\":\"long1\"}\n");
+        for i in 0..120 {
+            if i % 7 == 0 {
+                out.push_str("{\"type\":\"model_change\",\"id\":\"mc\"}\n");
+            }
+            out.push_str(&format!("{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"m{}-{}\"}}}}\n", i, "x".repeat(400)));
+        }
+        fs::write(&p, out).unwrap();
+
+        // Page size 40 -> 3 pages fetched newest-first: [m80..m119], [m40..m79], [m0..m39].
+        let mut pages_texts = Vec::new();
+        let mut before = None;
+        for (page_idx, &expected_has) in [true, true, false].iter().enumerate() {
+            let v = read_jsonl_messages_page(&p, before, 40).unwrap();
+            let arr = v["messages"].as_array().unwrap();
+            assert_eq!(arr.len(), 40, "page {page_idx} len");
+            assert_eq!(v["hasMore"].as_bool().unwrap(), expected_has, "page {page_idx} hasMore");
+            pages_texts.push(arr.iter().map(|m| {
+                let s = m["content"].as_str().unwrap();
+                s[..s.find("-x").unwrap()].to_owned()
+            }).collect::<Vec<_>>());
+            before = Some(v["startOffset"].as_u64().unwrap());
+        }
+        let mut chronological = pages_texts[2].clone();
+        chronological.extend(pages_texts[1].clone());
+        chronological.extend(pages_texts[0].clone());
+        let expected: Vec<String> = (0..120).map(|i| format!("m{i}")).collect();
+        assert_eq!(chronological, expected, "concatenating oldest pages first yields exact m0..m119 with zero gaps/duplicates");
+
+        // Uneven limit 50 -> 50 + 50 + 20 pages.
+        let p1 = read_jsonl_messages_page(&p, None, 50).unwrap();
+        let p2 = read_jsonl_messages_page(&p, Some(p1["startOffset"].as_u64().unwrap()), 50).unwrap();
+        let p3 = read_jsonl_messages_page(&p, Some(p2["startOffset"].as_u64().unwrap()), 50).unwrap();
+        assert_eq!(p1["messages"].as_array().unwrap().len(), 50);
+        assert_eq!(p2["messages"].as_array().unwrap().len(), 50);
+        assert_eq!(p3["messages"].as_array().unwrap().len(), 20);
+        assert!(!p3["hasMore"].as_bool().unwrap());
+        assert!(p3["messages"][0]["content"].as_str().unwrap().starts_with("m0-"), "first message is m0");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

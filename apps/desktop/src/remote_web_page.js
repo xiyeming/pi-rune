@@ -114,6 +114,7 @@
     sessionId: null, sessionCwd: '', es: null, streaming: false, lastMsgFetch: 0, lastRenderSig: '',
     messages: [], commands: [], permsBySess: new Map(), overview: null, attachments: [], projFilter: '',
     msgLoadedFor: null, userPicked: false, autoFallbackDone: false,
+    historyItems: [], historyCursor: null, historyHasMore: false, liveTail: [], loadingOlder: false, lastTailReq: 0,
     sug: { show: false, type: null, items: [], index: 0, start: 0, end: 0, dismissed: '' },
     fileReqSeq: 0,
   };
@@ -492,6 +493,11 @@
     state.msgLoadedFor = null;
     if (cwd) state.sessionCwd = cwd;
     state.messages = [];
+    state.historyItems = [];
+    state.historyCursor = null;
+    state.historyHasMore = false;
+    state.liveTail = [];
+    state.loadingOlder = false;
     state.lastRenderSig = '';
     hideSuggest();
     renderPerm();
@@ -515,7 +521,9 @@
       if (state.es !== es) return;
       $('connPill').textContent = '已连接';
       $('connPill').className = 'pill on';
-      requestMessages(true);
+      // Server SSE already triggers one GetMessages on connect -> populates liveTail via handleRecord.
+      // Page 1 comes from disk directly so long history renders immediately without waiting for RPC.
+      loadInitialDiskPage(sid);
       sendCommand({ type: 'get_commands' }, 'commands').catch(() => {});
     };
     es.onerror = () => {
@@ -614,7 +622,14 @@
           autoFallbackHistory();
           return;
         }
-        state.messages = rec.data.messages;
+        state.liveTail = rec.data.messages.slice(-30);
+        if (state.historyItems.length && overlapLen(state.historyItems, state.liveTail) === 0 && !state.realignPending) {
+          state.realignPending = true;
+          const realignSid = state.sessionId;
+          setTimeout(() => { state.realignPending = false; if (state.sessionId === realignSid) loadInitialDiskPage(realignSid); }, 250);
+        }
+        recomputeDisplayed();
+        state.lastRenderSig = '';
         renderMessages();
         flashStatus('');
       } else if (!rec.success && rec.command === 'prompt') {
@@ -626,7 +641,10 @@
     if (t === 'agent_start' || t === 'turn_start') setStreaming(true);
     if (t === 'tool_execution_start') { flashStatus('正在执行工具：' + (rec.toolName || rec.name || 'tool')); setStreaming(true); }
     if (t === 'tool_execution_end') { flashStatus(''); requestMessages(true); }
-    if (t === 'message_update' || t === 'message_end') requestMessages();
+    if (t === 'message_update' || t === 'message_end') {
+      const now = Date.now();
+      if (now - state.lastTailReq > 1200) { state.lastTailReq = now; requestMessages(true); }
+    }
     if (t === 'agent_end' || t === 'agent_settled') { setStreaming(false); requestMessages(true); }
     if (t === 'extension_error') flashStatus('扩展错误：' + (rec.error || ''), true);
   }
@@ -907,6 +925,121 @@
     return { tokens, cost };
   }
 
+  // Stitch contiguous older disk page items + latest RPC tail window (dedupe overlap).
+  function overlapLen(a, b) {
+    const os = a.map(x => JSON.stringify(x));
+    const ts = b.map(x => JSON.stringify(x));
+    const maxK = Math.min(a.length, b.length);
+    for (let k = maxK; k >= 1; k--) {
+      let ok = true;
+      for (let i = 0; i < k; i++) {
+        if (os[a.length - k + i] !== ts[i]) { ok = false; break; }
+      }
+      if (ok) return k;
+    }
+    return 0;
+  }
+
+  function scrollInstant(box, top) {
+    try {
+      box.scrollTo({ top, left: 0, behavior: 'instant' });
+    } catch {
+      const prev = box.style.scrollBehavior;
+      box.style.scrollBehavior = 'auto';
+      box.scrollTop = top;
+      box.style.scrollBehavior = prev;
+    }
+  }
+
+  function stitchMessages(older, tail) {
+    const a = older || [], b = tail || [];
+    if (!a.length) return b.slice();
+    if (!b.length) return a.slice();
+    const k = overlapLen(a, b);
+    // No overlap -> history tail and live tail are disjoint with a gap; never concatenate across a gap.
+    if (k === 0) return b.slice();
+    return a.slice(0, a.length - k).concat(b);
+  }
+
+  function recomputeDisplayed() {
+    state.messages = stitchMessages(state.historyItems, state.liveTail);
+  }
+
+  async function loadInitialDiskPage(sid) {
+    try {
+      const page = await api('/api/sessions/' + encodeURIComponent(sid) + '/messages?limit=40');
+      if (state.sessionId !== sid) return;
+      const msgs = Array.isArray(page.messages) ? page.messages : [];
+      state.historyItems = msgs;
+      state.historyCursor = page.startOffset ?? null;
+      state.historyHasMore = !!page.hasMore && msgs.length > 0;
+      recomputeDisplayed();
+      state.lastRenderSig = '';
+      renderMessages();
+      const box = $('msgs');
+      scrollInstant(box, box.scrollHeight);
+      if (msgs.length) flashStatus('');
+    } catch {
+      // Fresh session without .jsonl yet -> RPC liveTail via get_messages will render it.
+    }
+  }
+
+  async function loadOlderMessages() {
+    if (state.loadingOlder || !state.historyHasMore || state.historyCursor == null || !state.sessionId) return;
+    state.loadingOlder = true;
+    // Do NOT re-render the whole list while starting: only update the pager button in place so
+    // the DOM and current scrollTop stay completely untouched until new items are ready.
+    const btn = document.getElementById('loadOlderBtn');
+    if (btn) { btn.textContent = '正在加载更早的消息…'; btn.disabled = true; }
+    const box = $('msgs');
+    const oldTop = box.scrollTop, oldH = box.scrollHeight;
+    const sid = state.sessionId;
+    try {
+      const page = await api('/api/sessions/' + encodeURIComponent(sid) + '/messages?before=' + encodeURIComponent(state.historyCursor) + '&limit=40');
+      if (state.sessionId !== sid) return;
+      const older = Array.isArray(page.messages) ? page.messages : [];
+      if (older.length) {
+        state.historyItems = older.concat(state.historyItems);
+        state.historyCursor = page.startOffset;
+      }
+      state.historyHasMore = !!page.hasMore && older.length > 0;
+      recomputeDisplayed();
+      state.loadingOlder = false;
+      state.lastRenderSig = '';
+      renderMessages();
+      scrollInstant(box, oldTop + (box.scrollHeight - oldH));
+      return;
+    } catch (e) {
+      flashStatus('加载更早消息失败：' + (e.message || e), true);
+    }
+    state.loadingOlder = false;
+    state.lastRenderSig = '';
+    renderMessages();
+  }
+
+  function renderTopPager(box) {
+    if (!state.historyHasMore && state.historyItems.length === 0) return;
+    if (state.historyHasMore) {
+      const wrap = document.createElement('div'); wrap.className = 'top-pager';
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'top-pager-btn'; b.id = 'loadOlderBtn';
+      b.textContent = state.loadingOlder ? '正在加载更早的消息…' : '↑ 加载更早的消息（40 条/页）';
+      b.disabled = state.loadingOlder;
+      b.onclick = () => loadOlderMessages();
+      wrap.appendChild(b);
+      const h = document.createElement('div'); h.className = 'top-pager-hint';
+      h.textContent = '已加载 ' + state.messages.length + ' 条 · 分页加载不占满内存';
+      wrap.appendChild(h);
+      box.appendChild(wrap);
+    } else if (state.historyItems.length > 0) {
+      const wrap = document.createElement('div'); wrap.className = 'top-pager';
+      const h = document.createElement('div'); h.className = 'top-pager-hint';
+      h.textContent = '已显示全部历史记录（共 ' + state.messages.length + ' 条）';
+      wrap.appendChild(h);
+      box.appendChild(wrap);
+    }
+  }
+
   function renderMessages() {
     const box = $('msgs');
     const openGroups = new Set();
@@ -927,7 +1060,7 @@
       }
     }
 
-    const sigParts = [String(segments.length), String(state.sessionId || '')];
+    const sigParts = [String(segments.length), String(state.messages.length), String(state.historyCursor || 0), String(state.historyHasMore), String(state.sessionId || '')];
     const lastM = state.messages[state.messages.length - 1];
     sigParts.push(lastM ? (typeof lastM.content === 'string' ? lastM.content.length : JSON.stringify(lastM.content || '').length) : 0, lastM?.timestamp || 0);
     const sig = sigParts.join(':');
@@ -936,6 +1069,7 @@
     state.lastRenderSig = sig;
 
     box.textContent = '';
+    renderTopPager(box);
     if (!segments.length) {
       const wrap = document.createElement('div'); wrap.className = 'empty-cta-wrap';
       const title = document.createElement('div'); title.className = 'empty-cta-title';
@@ -1062,7 +1196,7 @@
       box.appendChild(container);
       segIdx++;
     }
-    if (nearBottom || state.streaming) box.scrollTop = box.scrollHeight;
+    if (nearBottom) scrollInstant(box, box.scrollHeight);
   }
 
   // ---------- Permission dock ----------

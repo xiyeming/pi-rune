@@ -187,3 +187,10 @@
 #sessCaret{cursor:pointer}
 #secHelpBtn{font-size:10px;padding:2px 6px}
 #secbar{gap:6px;padding:4px 12px}
+
+.top-pager{display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 12px 8px}
+.top-pager-btn{padding:7px 16px;border-radius:999px;border:1px solid rgba(125,162,255,.38);background:rgba(125,162,255,.1);color:#bfdbfe;font-size:12px;cursor:pointer;touch-action:manipulation}
+.top-pager-btn:disabled{opacity:.6;cursor:default}
+.top-pager-hint{font-size:11px;color:var(--muted)}
+
+#msgs{overflow-anchor:none}

@@ -157,3 +157,5 @@ pi-client --serve [--bind <addr>] [--port <port>] [--token <secret>] [--dir <def
 - **Per-session permission queues**: permission cards are bucketed by session id and SSE handlers bind their session id, so background sessions never overwrite the visible transcript; a tap-to-jump banner alerts you when a background session needs approval.
 - **Sticky choice**: reloading restores your last selected session first.
 - **Auto-fallback & focus-free live bridge**: if desktop has no opened conversation, Web automatically opens the most recent real history session instead of an empty screen; the live bridge wakes and ticks via GUI waker + 50ms `wake_after`, so phone sync never requires focusing the desktop window. Top-right "切换会话" and title-row "切换 ▾" both open the switcher.
+
+- **Cursor-paginated long histories**: page 1 (latest 40 messages) is read straight from the `.jsonl` tail by byte-offset cursor without waiting for child RPC startup or shipping full JSON; an on-page "load earlier" button prepends 40-message pages while preserving scroll position. Live RPC tail window stitches overlap-free with history pages; scroll jumps use instant behavior.
