@@ -1,0 +1,153 @@
+# pi-rune 远程访问与手机连接指南
+
+> 适用于 pi-client 内置的远程 Web 服务（`remote_web`）与 Cloudflare 外网隧道（`cf_tunnel`）。
+> 本地代码与桌面设置页「内置操作文档」保持一致；默认安全关闭。
+
+## 1. 这是什么，不是什么
+
+pi-rune 可以在本机（或服务器）内置启动一个 **HTTP + SSE Web 服务**，让手机或其他电脑的浏览器通过网页连接到独立的 `pi --mode rpc` 会话：收发消息、插队/打断、查看工具进度，并在网页底部直接审批 `pi-rune-guard` 权限申请。
+
+- **不经过、不劫持桌面 GUI 的会话进程**：每个远程会话由 `pi-supervisor` 独立拉起一个 `pi --mode rpc` 子进程（带内置 guard / todos / 历史自查等 `-e` 扩展）。这样手机会话和电脑桌面会话各自独立，不会两个进程抢写同一个 `.jsonl`。
+- **与 M6 SSH 的区别**：M6 SSH 是「电脑上的 pi-client 去 SSH 连接远端 Linux/macOS 服务器跑 `pi`」；本功能是「本机开一个服务，让手机/别的设备远程连进来」。
+- **纯 Rust `std` 实现 HTTP + SSE**：没有引入 WebSocket / tungstenite / axum 等额外重依赖；内嵌单文件手机网页 `web/remote.html` 不依赖任何外部 CDN，纯局域网无外网也能打开（走局域网时）。
+
+## 2. 所有控制入口（随时实时连接或关闭）
+
+| 入口 | 位置 / 命令 | 能做什么 |
+|---|---|---|
+| **对话表头地球图标** | 会话右上角，终端图标右侧 | **左键单击**：立即连接或立即关闭（开启时若原为 `127.0.0.1` 自动切到 `0.0.0.0` 让手机可连，并自动生成令牌）；**右键单击**：弹出菜单（开关、复制局域网/公网配对链接、启动/停止公网临时隧道、打开内置文档） |
+| **图标颜色含义** | 表头地球图标 | **灰色**＝未连接；**绿色**＝远程 Web 已连接（本机/局域网可访问）；**蓝色**＝公网隧道已连接 |
+| **输入框 `/remote` 命令** | 底部输入框（也在 `/` 斜杠菜单里） | `/remote` 切换开关；`/remote on` 开启；`/remote off` 关闭全部（Web + 隧道）；`/remote public` 启动公网临时隧道；`/remote stop` 只停公网隧道保留局域网 |
+| **命令面板** | `Ctrl+K`（或 `Ctrl+Shift+P`） | 「远程访问：开启/关闭 Web 服务」、「复制远程配对链接到剪贴板」（优先公网链接，其次局域网）、「开启公网临时隧道（Cloudflare）」 |
+| **设置页完整控制台** | 设置 → 安全 → 远程访问（手机浏览器） | 所有开关、监听地址/端口、令牌生成/复制/重生成、配对链接、Cloudflare 安装与启停、自有域名与 Token 输入框、内置操作手册 |
+| **CLI 无窗口服务模式** | `pi-client --serve` | 不开桌面窗口单独提供远程 Web 服务（适合服务器/后台挂机） |
+
+所有状态持久化在 `settings.json` 的 `remote_*` 字段中（`remote_enabled` 为 true 时，桌面启动会自动恢复本地服务）。
+
+## 3. 场景一：同一 Wi-Fi 局域网手机连接
+
+1. 在对话里点一下表头**地球图标**（或输入 `/remote on`）。首次开启会自动生成随机令牌。
+2. **右键单击**表头地球图标，选「复制局域网配对链接」（或去设置页复制）。
+   - 链接形如 `http://192.168.x.x:4179/#token=<令牌>`。
+3. 把链接发到手机微信（如文件传输助手）、备忘录，用手机浏览器直接打开。
+   - `#token=` 是 URL 片段（fragment），**不会作为 HTTP 请求发给服务器**；页面里的 JS 用它在本地调用 `/api/login` 换取 `HttpOnly` Cookie 后，自动把地址栏中的令牌抹掉。
+4. 手机即可看到会话并发送消息、审批权限。用完在电脑上点一下地球或输入 `/remote off` 即可关闭。
+
+## 4. 场景二：外网连接（Cloudflare Tunnel）
+
+原理：`cloudflared` 在本机主动向外连接 Cloudflare 加密边缘节点，把公网 `https://…` 请求转发到本机 `127.0.0.1:<监听端口>`。因此：
+
+- 不需要公网 IP、不需要路由器端口映射、全程 HTTPS 加密；
+- pi-rune 远程服务监听地址保持 **`127.0.0.1`** 即可（更安全），端口必须与 Cloudflare 隧道里配置的 URL 端口一致（默认 `4179`）；
+- pi-rune 的远程服务**不校验 Host 头**，任何隧道域名反代进来都能使用，只验证访问令牌。
+
+### 4.1 临时域名（快速体验，无需自己域名）
+
+1. **安装 `cloudflared`**（一次即可）：
+   - 在设置页「外网公网连接」右侧点 **「下载安装 cloudflared」**：自动从 Cloudflare 官方 GitHub Release 下载到 `~/.config/pi-rune/bin/`（无需 sudo；下载优先用 `gh release download`，失败回退 `curl` 并自动探测本机 `https_proxy` 或本地 `127.0.0.1:7897` 代理；macOS 自动解压 `.tgz`，Windows 自动处理 `.exe` 命名）。
+   - 也可用系统包管理器：`sudo pacman -S cloudflared`（Arch）、官方 deb/rpm、Windows winget 或 macOS `brew install cloudflared`。
+2. 点 **「启动临时隧道」**（或在对话输入 `/remote public`）。内置参数为 `cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:<port>`（HTTP/2 TCP 443 协议对国内网络和防火墙更稳定）。
+3. 等 5~15 秒，状态栏显示 `https://<随机英文词>.trycloudflare.com`。
+4. 复制自动生成的 **「外网配对链接」**（或在 `Ctrl+K` 执行「复制远程配对链接到剪贴板」）发到手机浏览器打开即可。
+5. **限制**：临时域名每次重新启动隧道都会变化，停止隧道后旧域名立即失效。适合临时使用。
+
+### 4.2 自己的域名（固定公网地址长期使用）
+
+**前提**：你拥有一个域名，且其 DNS 服务器（NS）已托管到 Cloudflare（免费套餐即可，在域名注册商后台改 NS，生效需几分钟到数小时）。
+
+**方式 A：网页控制台 + pi-rune 按钮（推荐）**
+1. 打开 `https://one.dash.cloudflare.com/` 登录 → 左侧 **Networks（网络）→ Tunnels（隧道）→ Create a tunnel**。
+2. 类型选 **Cloudflared** → 名称填 `pi-rune` → Save tunnel。
+3. 在安装说明里找到 `--token eyJ...` 那一长串（通常以 `eyJ` 开头），复制该 **Tunnel Token**。
+4. 进入隧道 **Public Hostname（公开主机名）** 标签 → **Add a public hostname**：
+   - Subdomain：填 `pi`（或任意想要的子域名前缀）；
+   - Domain：选择你的域名（得到完整地址如 `pi.example.com`）；
+   - Type：选 `HTTP`；URL：填 **`127.0.0.1:4179`**（端口必须与 pi-rune 当前远程监听端口一致！）；
+   - 点 Save public hostname 保存。
+5. 回到 pi-rune 设置 → 安全 → 远程访问：
+   - 「自有域名」框填 `https://pi.example.com`（带 `https://`，不带路径或 `#` 后缀）；
+   - 「命名隧道 Token」框粘贴 `eyJ...`；
+   - 点 **「启动命名隧道」**。
+6. 下方出现固定外网配对链接 `https://pi.example.com/#token=<令牌>`，复制到手机打开即可收藏使用。
+
+Token 保存与传递说明：Token 保存在本机 `settings.json`（请勿分享该文件）；启动 cloudflared 时通过环境变量 **`TUNNEL_TOKEN`** 传入，不会出现在 `ps` 命令行参数列表中。
+
+**方式 B：纯命令行管理（Token 不经过 pi-rune 设置页）**
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create pi-rune
+cloudflared tunnel route dns pi-rune pi.example.com
+```
+
+编辑 `~/.cloudflared/config.yml`（替换真实 UUID）：
+
+```yaml
+tunnel: <你的隧道UUID>
+credentials-file: ~/.cloudflared/<你的隧道UUID>.json
+ingress:
+  - hostname: pi.example.com
+    service: http://127.0.0.1:4179
+  - service: http_status:404
+```
+
+终端运行 `cloudflared tunnel run pi-rune`（Linux 也可 `sudo cloudflared service install <Token>` 装成开机自启系统服务）。此时只需保持 pi-rune 本地远程服务开启，手机用 `https://pi.example.com/#token=<访问令牌>` 访问即可。设置页内置手册中的命令块旁均带「复制」按钮。
+
+## 5. CLI `--serve` 参数参考
+
+```bash
+pi-client --serve [--bind <地址>] [--port <端口>] [--token <令牌>] [--dir <默认项目目录>]
+```
+
+- `--bind`：默认读 `settings.json` 的 `remote_bind`（出厂默认 `127.0.0.1`）。
+- `--port`：默认读 `remote_port`（出厂默认 `4179`）；传 `--port 0` 可绑定随机空闲端口（启动后终端会打印真实端口号）。
+- `--token`：非 `127.0.0.1`（非回环）监听时**强制要求非空令牌**，空令牌直接拒绝启动；未传时优先用设置里的令牌，否则自动生成并打印到终端。
+- `--dir`：远程新建会话时的默认工作目录（不传用进程当前工作目录）。
+- 停止：终端按 `Ctrl+C` 或向进程发终止信号，所有远程子进程随后干净退出。
+
+## 6. 手机网页功能与安全模型
+
+- **令牌与 Cookie**：`/api/login` 校验通过后下发 `Set-Cookie: pw_token=<token>; Path=/; HttpOnly; SameSite=Strict`。`HttpOnly` 防页面脚本读取，`SameSite=Strict` 加上服务端不返回 CORS 头可防跨站表单 CSRF。API 同时兼容 `Authorization: Bearer <token>` 和 `?token=` 查询参数。
+- **会话与消息**：SSE 订阅时服务端先发送最近 400 帧环形事件快照再注册实时流，随后自动补发一次 `get_messages` 确保拿到权威全量历史。运行中页面每约 600ms 节流拉取一次消息列表，工具状态实时显示在底部状态条。
+- **权限审批卡片**：guard 权限弹窗以 `extension_ui_request` 通过 SSE 实时推到手机，页面自动解析 `pi-rune:permission:v1` 标记提取干净标题、命令/路径代码块及「工作区外/敏感位置」警示徽标。按钮防重复点击（点击即禁用），回复发送成功后服务端广播 `web_ui_resolved` 消息，让所有打开该会话的标签页同步收起这张卡。
+- **泄露应急处理**：怀疑链接泄露时，在设置页点 **「重新生成」令牌**。所有已下发的 Cookie 都因比对最新令牌而失效，旧配对链接立即作废；也可随时点「停止外网隧道」或关闭「启用远程 Web 服务」。
+
+## 7. 跨平台支持矩阵
+
+| 功能 | Windows 10/11 | macOS | Linux | 说明 |
+|---|---|---|---|---|
+| 远程 Web 服务 / `--serve` / `/remote` / 表头开关 | ✅ | ✅ | ✅ | 纯 `std::net`，零 Unix 专属运行时 API |
+| Cloudflare 临时与命名隧道 / 内置一键下载 | ✅ | ✅ | ✅ | Linux 裸二进制；Windows `.exe`（ARM 走 x64 仿真）；macOS `.tgz` 系统 `tar` 解压并去隔离属性 |
+| M2 历史自查与 Handoff | ✅ | ✅ | ✅ | Node `fs` 解析 JSONL |
+| M3 原生 `ui.*` 控件与卡片回传 | ✅ | ✅ | ✅ | Rune 原生元素与 `chain_on_press` |
+| M4 Diff 行批注 | ✅ | ✅ | ✅ | 路径 `Path::join` 兼容 |
+| M5 协作 Markdown 文档 | ✅ | ✅ | ✅ | 原子写与配置目录跨平台 |
+| M6 SSH 会话与远程 SSH 终端 | ✅ | ✅ | ✅ | Win10/11 自带 OpenSSH 客户端；本地超时控制用纯 Rust `Child` 实现不依赖 GNU `timeout`。**远端目标主机要求 Linux/macOS**（远端脚本用 POSIX 命令） |
+| M1 tmux 持久终端与 AI `term_*` | ⚠️ 自动回退 | ✅（需装 tmux） | ✅（需装 tmux） | Windows 原生无 tmux 时自动回退普通 PTY 标签并隐藏 tmux 菜单项；WSL 装有 tmux 可正常使用 |
+
+## 8. 常见问题（FAQ）
+
+- **手机提示 502 Bad Gateway**：① pi-rune 本地远程服务没开；② Cloudflare Public Hostname 的 URL 端口与当前监听端口不一致（默认 `4179`）；③ 隧道刚启动前 5 秒边缘尚未就绪，稍等刷新。
+- **一直停在「正在分配临时域名」**：查看设置里「外网公网连接」状态栏的日志尾部；内置已强制 `--protocol http2` 避免 QUIC/UDP 被墙，若仍不通可在终端手动跑 `cloudflared tunnel --protocol http2 --url http://127.0.0.1:4179` 检查网络。
+- **手机反复跳回输入令牌框 / 401**：令牌被重新生成过或链接 `#token=` 部分被截断，回电脑重新复制完整配对链接。
+- **隧道进程意外退出后按钮状态没刷新**：设置 → 安全页会在打开时自动轮询同步按钮和状态（`pi::poll` 仅在安全设置页可见时驱动该重绘，不影响日常会话性能）。
+
+## 9. 开发者参考：模块与 HTTP API
+
+- 模块：
+  - `apps/desktop/src/remote_web.rs`：HTTP 解析、SSE 订阅与 400 帧环形缓冲、`WebSession` 泵线程（35ms `poll`+`drain`）、会话创建（复用 `guard::launch` 与 `sandbox::wrap`）、配对链接、`--serve` 入口。
+  - `apps/desktop/src/cf_tunnel.rs`：cloudflared 二进制查找/自动安装（`asset_for` 平台资产映射）、快速与命名隧道托管、`extract_trycloudflare_url`、状态轮询 `poll_ui`。
+  - `apps/desktop/web/remote.html`：内嵌单文件手机前端（令牌登录、会话抽屉、消息渲染、权限卡片）。
+- 端点：
+  - `GET /api/health`：公开健康检查（返回版本）。
+  - `POST /api/login`：body `{token}`，校验后返回 Cookie。
+  - `GET /api/overview`：返回 `defaultCwd`、活动 Web 会话 `sessions` 与最近本机 `.jsonl` 文件 `recentFiles`。
+  - `POST /api/sessions`：body `{cwd, sessionPath?}` 创建会话，返回 `{sessionId}`。
+  - `POST /api/sessions/:id/command`：body `{command: <Command JSON>, tag?}` 发送 `pi_protocol::Command`。
+  - `POST /api/sessions/:id/reply`：body `{id, value?|confirmed?|cancelled?}` 回复扩展 UI 权限请求。
+  - `POST /api/sessions/:id/close`：关闭并回收该会话子进程。
+  - `GET /api/sessions/:id/events`：SSE 事件流（带 15 秒心跳 `: ping` 与 `X-Accel-Buffering: no`）。
+- 测试：
+  - 默认 `cargo test --workspace` 全部离线（使用临时配置目录 `set_config_dir_override`、端口 `0` 随机绑定、假 `cloudflared` 脚本验证生命周期，跨模块共享 `global_server_test_lock` 互斥锁串行操作全局服务/隧道单例）。
+  - 真实公网冒烟测试（需本机联网与 cloudflared）单独运行：
+    `cargo test -p pi-client-desktop --lib live_cloudflared_quick_reaches_local_server_over_public_https -- --ignored --nocapture`

@@ -180,6 +180,7 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 - [docs/pitfalls.md](docs/pitfalls.md) —— 每个值得记住的 bug，连同它的守卫测试（100+ 条）
 - [docs/reuse.md](docs/reuse.md) · [中文](docs/reuse.zh-CN.md) —— 复用 OpenCode (Rune) 的哪些部分，为什么
 - [docs/dialog.md](docs/dialog.md) · [中文](docs/dialog.zh-CN.md) —— dock 与对话框的设计
+- [docs/remote-access.zh-CN.md](docs/remote-access.zh-CN.md) · [EN](docs/remote-access.md) —— 远程访问与手机连接完整指南（局域网、Cloudflare 临时/自有域名、`--serve`、跨平台矩阵与安全模型）
 - [docs/memory.md](docs/memory.md) —— 有界容器与它们的守卫
 - [docs/plugins.md](docs/plugins.md) · [中文](docs/plugins.zh-CN.md) —— 插件系统设计、能力清单与开发指南
 - [docs/projects-plan.md](docs/projects-plan.md) —— 项目功能的设计草图与后续设置中心计划
