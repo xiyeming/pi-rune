@@ -296,14 +296,102 @@ fn last_error_slot() -> &'static Mutex<Option<String>> {
     LAST_ERROR.get_or_init(|| Mutex::new(None))
 }
 
-/// Primary outbound IPv4 (UDP `connect` does a route lookup without sending packets).
-pub fn lan_ipv4() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("10.255.255.255:80").ok()?;
-    match sock.local_addr().ok()?.ip() {
-        IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() => Some(v4.to_string()),
-        _ => None,
+fn ipv4_is_unusable_for_phone(s: &str) -> bool {
+    let Ok(ip) = s.parse::<std::net::Ipv4Addr>() else { return true };
+    let o = ip.octets();
+    if o[0] == 127 || o[0] == 0 { return true; }
+    if o[0] == 169 && o[1] == 254 { return true; }
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) { return true; }
+    false
+}
+
+/// Pure ranking: prefer Wi-Fi/Ethernet 192.168.*, then 10.*, then 172.16-31.*, skipping proxy
+/// TUN and link-local addresses.
+pub fn pick_best_lan_ip(candidates: &[String]) -> Option<String> {
+    let mut scored: Vec<(u8, String)> = Vec::new();
+    for raw in candidates {
+        let s = raw.trim().split('/').next().unwrap_or(raw.trim()).to_owned();
+        if ipv4_is_unusable_for_phone(&s) {
+            continue;
+        }
+        let Ok(IpAddr::V4(v4)) = s.parse::<IpAddr>() else { continue };
+        let oct = v4.octets();
+        let rank = match (oct[0], oct[1]) {
+            (192, 168) => 0,
+            (10, _) => 1,
+            (172, 16..=31) => 2,
+            _ => 3,
+        };
+        if !scored.iter().any(|(_, existing)| existing == &s) {
+            scored.push((rank, s));
+        }
     }
+    scored.sort_by_key(|(rank, _)| *rank);
+    scored.into_iter().map(|(_, ip)| ip).next()
+}
+
+/// Local IPv4 for phones on the same LAN — explicitly avoids proxy TUN (198.18.x.x) routes.
+pub fn lan_ipv4() -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("ip").args(["-o", "-4", "addr", "show"]).output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut it = line.split_whitespace();
+                while let Some(tok) = it.next() {
+                    if tok == "inet"
+                        && let Some(cidr) = it.next() {
+                            candidates.push(cidr.split('/').next().unwrap_or(cidr).to_owned());
+                        }
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("hostname").arg("-I").output() {
+            for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                candidates.push(tok.to_owned());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("ifconfig").output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("inet ") {
+                    if let Some(ip) = rest.split_whitespace().next() {
+                        candidates.push(ip.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(out) = std::process::Command::new("ipconfig").output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.contains("IPv4") {
+                    if let Some((_, right)) = line.split_once(':') {
+                        candidates.push(right.trim().to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("10.255.255.255:80").is_ok()
+            && let Ok(a) = sock.local_addr() {
+                candidates.push(a.ip().to_string());
+            }
+    pick_best_lan_ip(&candidates)
+}
+
+fn toast_long(state: &mut State, title: &str, description: String) {
+    if !state.prefs.notices {
+        return;
+    }
+    let entry = opencode_ui::toast::Entry::new(title.to_owned(), Some(description), false);
+    opencode_ui::toast::show(state, entry, Some(15.0));
+    state.touch_chrome();
 }
 
 fn urls_for(bind: &str, port: u16) -> Vec<String> {
@@ -453,6 +541,10 @@ fn current_gui_opts(state: &crate::state::State) -> ServeOptions {
 
 /// Reconciles the embedded server with `prefs` (called from settings toggles).
 pub fn set_gui_enabled(state: &mut crate::state::State, enabled: bool) {
+    apply_gui_enabled(state, enabled, true);
+}
+
+fn apply_gui_enabled(state: &mut crate::state::State, enabled: bool, notify: bool) {
     ensure_prefs_token(state);
     state.prefs.remote_enabled = enabled;
     crate::settings::save_prefs(state);
@@ -460,8 +552,10 @@ pub fn set_gui_enabled(state: &mut crate::state::State, enabled: bool) {
         let opts = current_gui_opts(state);
         match start_server(opts) {
             Ok(info) => {
-                let primary = info.urls.first().cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", info.port));
-                state.note_said("远程访问已开启", format!("手机可访问 {primary}（访问令牌见下方）"));
+                if notify {
+                    let lan = info.urls.iter().find(|u| !u.contains("127.0.0.1")).cloned().unwrap_or_else(|| info.urls.first().cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", info.port)));
+                    toast_long(state, "远程访问已开启（15 秒）", format!("手机地址：{lan}\n访问令牌：{}\n右键表头地球可复制含令牌链接", info.token));
+                }
             }
             Err(e) => {
                 state.prefs.remote_enabled = false;
@@ -566,11 +660,11 @@ pub fn toggle_chat_connection(state: &mut State) {
         if is_loopback_bind(&state.prefs.remote_bind) {
             state.prefs.remote_bind = "0.0.0.0".to_owned();
         }
-        set_gui_enabled(state, true);
+        apply_gui_enabled(state, true, false);
         let st = status();
         if st.running {
             let lan = st.urls.iter().find(|u| !u.contains("127.0.0.1")).cloned().unwrap_or_else(|| st.urls.first().cloned().unwrap_or_default());
-            state.note_said("远程连接已实时开启", format!("手机同一 Wi-Fi 打开 {lan}（右键表头按钮可复制含令牌链接）"));
+            toast_long(state, "远程连接已开启", format!("手机同一 Wi-Fi 地址：{lan}\n访问令牌：{}\n右键表头地球可复制含令牌的配对链接", state.prefs.remote_token));
         }
     }
     state.touch_chrome();
@@ -1102,6 +1196,23 @@ pub(crate) fn global_server_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_ip_picker_skips_proxy_tun_and_docker_prefers_real_wifi() {
+        let list = vec![
+            "198.18.0.1".to_owned(),
+            "172.17.0.1".to_owned(),
+            "192.168.101.55".to_owned(),
+            "127.0.0.1".to_owned(),
+            "169.254.3.4".to_owned(),
+        ];
+        assert_eq!(pick_best_lan_ip(&list).as_deref(), Some("192.168.101.55"));
+        assert_eq!(pick_best_lan_ip(&["198.18.0.1".to_owned()]), None);
+        assert_eq!(pick_best_lan_ip(&["198.19.2.1".to_owned(), "10.0.0.8".to_owned()]).as_deref(), Some("10.0.0.8"));
+        if let Some(ip) = lan_ipv4() {
+            assert!(!ip.starts_with("198.18.") && !ip.starts_with("198.19."), "live lan_ipv4 must not be proxy TUN: {ip}");
+        }
+    }
 
     #[test]
     fn chat_toggle_and_slash_subcommands_connect_and_disconnect_live() {

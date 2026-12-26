@@ -2072,6 +2072,7 @@ fn open_remote_quick_menu(state: &mut State, at: [f32; 2], tx: &mut Tx) {
     menu = menu.separator();
     menu = menu.item(Item::new("copy-lan", "复制局域网配对链接").enabled(web_running && !lan_url.is_empty()));
     menu = menu.item(Item::new("copy-public", "复制公网配对链接").enabled(ext_url.is_some()));
+    menu = menu.item(Item::new("copy-token", "复制访问令牌（纯密码）"));
     menu = menu.separator();
     if tunnel_on {
         menu = menu.item(Item::new("stop-tunnel", "停止公网隧道（保留局域网服务）"));
@@ -2090,6 +2091,15 @@ fn open_remote_quick_menu(state: &mut State, at: [f32; 2], tx: &mut Tx) {
                     tx.copy(u);
                     s.note_said("已复制局域网配对链接", "手机同一 Wi-Fi 打开即自动登录");
                 }
+            }
+            Some("copy-token") => {
+                if s.prefs.remote_token.is_empty() {
+                    s.prefs.remote_token = crate::remote_web::random_token();
+                    crate::settings::save_prefs(s);
+                }
+                let t = s.prefs.remote_token.clone();
+                tx.copy(t);
+                s.note_said("已复制访问令牌", "纯密码已进剪贴板，可粘贴到手机令牌输入框");
             }
             Some("copy-public") => {
                 if let Some(u) = crate::cf_tunnel::external_pairing_url(&s.prefs.remote_token) {
