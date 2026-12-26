@@ -34,8 +34,10 @@
   .txt { white-space:pre-wrap; word-break:break-word; }
   .md-p { margin:2px 0 7px; line-height:1.66; word-break:break-word; }
   .md-h { font-weight:650; margin:10px 0 6px; color:#f4f4f8; letter-spacing:-.1px; }
-  .md-h1 { font-size:16.5px; } .md-h2 { font-size:15px; } .md-h3 { font-size:14px; }
-  .md-li { display:flex; gap:8px; margin:3px 0; padding-left:4px; }
+  .md-h1 { font-size:17px; } .md-h2 { font-size:15.5px; } .md-h3 { font-size:14px; font-weight:600; }
+  .md-li { display:flex; gap:8px; margin:2.5px 0; align-items:baseline; }
+  .md-li-body { flex:1; min-width:0; word-break:break-word; }
+  .md-li.md-sub .md-bullet { color:var(--muted); }
   .md-bullet { color:var(--accent); flex-shrink:0; }
   .inline-code { font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.06); border-radius:5px; padding:1px 5px; color:#d8e3ff; word-break:break-all; }
   .md-link { color:var(--accent); text-decoration:none; border-bottom:1px dotted rgba(125,162,255,.5); }
@@ -43,10 +45,10 @@
   b.md-b { font-weight:650; color:#fff; }
 
   /* Code card with header bar + syntax tokens */
-  .code-card { margin:8px 0 10px; border-radius:10px; overflow:hidden; border:1px solid var(--border-strong); background:#151519; }
-  .code-head { display:flex; align-items:center; justify-content:space-between; padding:5px 11px; background:#202026; border-bottom:1px solid var(--border); font-size:11px; color:var(--muted); font-family:ui-monospace,Menlo,monospace; }
-  .code-copy { font-size:11px; padding:1px 8px; border-radius:5px; background:transparent; border:1px solid transparent; color:var(--muted); }
-  .code-copy:hover { background:var(--panel2); color:var(--text); }
+  .code-card { margin:8px 0 12px; border-radius:10px; overflow:hidden; border:1px solid rgba(255,255,255,0.09); background:#17171c; }
+  .code-head { display:flex; align-items:center; justify-content:space-between; height:26px; padding:0 10px; background:#202026; border-bottom:1px solid rgba(255,255,255,0.07); font:11px ui-monospace,Menlo,monospace; color:var(--muted); }
+  .code-copy { font-size:11px; padding:1px 7px; border-radius:5px; background:transparent; border:none; color:var(--muted); }
+  .code-copy:hover { background:#2c2c35; color:var(--text); }
   .code-body { margin:0; padding:11px 13px; overflow-x:auto; font:12.5px/1.58 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; white-space:pre; color:#dfe1ea; tab-size:2; }
   .tok-kw { color:#c792ea; } .tok-str { color:#c3e88d; } .tok-num { color:#f78c6c; } .tok-com { color:#6d7380; font-style:italic; }
 
@@ -68,6 +70,20 @@
   .t-pre { margin:0 0 6px; font:11.5px/1.5 ui-monospace,Menlo,Consolas,monospace; color:#c8cad6; white-space:pre-wrap; word-break:break-word; max-height:240px; overflow:auto; background:#1b1b21; padding:8px 10px; border-radius:7px; }
   .think-body { padding:2px 8px 8px; font-size:12px; color:var(--muted); white-space:pre-wrap; word-break:break-word; max-height:240px; overflow:auto; }
   .chat-img { display:block; max-width:min(100%,420px); max-height:280px; border-radius:10px; margin-top:8px; border:1px solid var(--border-strong); object-fit:contain; background:#111; cursor:zoom-in; }
+
+  details.tool-group { margin:6px 0 10px; border-radius:9px; border:1px solid rgba(255,255,255,0.07); background:rgba(255,255,255,0.02); overflow:hidden; }
+  details.tool-group > summary { list-style:none; cursor:pointer; display:flex; align-items:center; gap:8px; padding:6px 10px; font-size:12.5px; color:var(--muted); }
+  details.tool-group > summary::-webkit-details-marker { display:none; }
+  details.tool-group > summary:hover { color:var(--text); background:rgba(255,255,255,0.03); }
+  .tg-title { color:#c8c8d4; }
+  .tg-inner { padding:4px 10px 10px; border-top:1px solid rgba(255,255,255,0.05); display:flex; flex-direction:column; gap:5px; }
+  details.tool-sub { border-radius:7px; background:#18181d; border:1px solid rgba(255,255,255,0.05); overflow:hidden; }
+  details.tool-sub > summary { list-style:none; cursor:pointer; display:flex; align-items:center; gap:8px; padding:5px 9px; font-size:12px; }
+  details.tool-sub > summary::-webkit-details-marker { display:none; }
+  .turn-foot { display:flex; align-items:center; gap:8px; margin-top:8px; font-size:11.5px; color:var(--faint); }
+  .foot-copy { background:transparent; border:none; color:var(--faint); padding:1px 5px; font-size:13px; border-radius:4px; }
+  .foot-copy:hover { background:var(--panel2); color:var(--text); }
+  .foot-text { font-variant-numeric:tabular-nums; }
   .empty { color:var(--muted); text-align:center; margin-top:56px; font-size:13px; line-height:1.9; }
 
   #statusline { padding:2px 16px; font-size:11.5px; color:var(--accent); min-height:19px; flex-shrink:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -458,67 +474,55 @@
     return out;
   }
 
+  function msgTextOnly(m) {
+    if (!m) return '';
+    if (typeof m.content === 'string') return m.content;
+    const parts = [];
+    if (Array.isArray(m.content)) {
+      for (const b of m.content) if (b && b.type === 'text' && b.text) parts.push(b.text);
+    }
+    return parts.join('\n');
+  }
+
+  // Inline spans: multi-backtick code (` ```` ``), [label](https://...), bare URL, **bold**
   function appendInline(el, line) {
-    const re = /(`[^`]+`|\*\*[^*]+\*\*|https?:\/\/[^\s)<>]+)/g;
+    const re = /(`+)([\s\S]*?)\1(?!`)|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s)<>]+)|\*\*([^*]+)\*\*/g;
     let last = 0, m;
     while ((m = re.exec(line)) !== null) {
       if (m.index > last) el.appendChild(document.createTextNode(line.slice(last, m.index)));
-      const tok = m[0];
-      if (tok.startsWith('`')) {
-        const c = document.createElement('code'); c.className = 'inline-code'; c.textContent = tok.slice(1, -1);
+      if (m[1]) {
+        const c = document.createElement('code'); c.className = 'inline-code'; c.textContent = m[2].trim();
         el.appendChild(c);
-      } else if (tok.startsWith('**')) {
-        const b = document.createElement('b'); b.className = 'md-b'; b.textContent = tok.slice(2, -2);
-        el.appendChild(b);
-      } else {
-        const a = document.createElement('a'); a.className = 'md-link'; a.href = tok; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = tok;
+      } else if (m[3] && m[4]) {
+        const a = document.createElement('a'); a.className = 'md-link'; a.href = m[4]; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = m[3];
         el.appendChild(a);
+      } else if (m[5]) {
+        const a = document.createElement('a'); a.className = 'md-link'; a.href = m[5]; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = m[5];
+        el.appendChild(a);
+      } else if (m[6]) {
+        const b = document.createElement('b'); b.className = 'md-b'; b.textContent = m[6];
+        el.appendChild(b);
       }
       last = re.lastIndex;
     }
     if (last < line.length) el.appendChild(document.createTextNode(line.slice(last)));
   }
 
-  function renderTextBlock(text) {
-    const wrap = document.createElement('div');
-    // Split fenced code blocks (support unclosed streaming fence)
-    const fenceRe = /```([^\n`]*)\n([\s\S]*?)(?:```|$)/g;
-    let last = 0, m;
-    const pushPlain = (chunk) => {
-      for (const line of chunk.split('\n')) {
-        const l = line.trim();
-        if (!l) continue;
-        const hm = /^(#{1,3})\s+(.*)$/.exec(l);
-        if (hm) {
-          const h = document.createElement('div'); h.className = 'md-h md-h' + hm[1].length;
-          appendInline(h, hm[2]); wrap.appendChild(h); continue;
-        }
-        const ul = /^[-*•]\s+(.*)$/.exec(line.trim());
-        if (ul) {
-          const li = document.createElement('div'); li.className = 'md-li';
-          const b = document.createElement('span'); b.className = 'md-bullet'; b.textContent = '•';
-          const body = document.createElement('div'); body.style.cssText = 'flex:1;min-width:0;word-break:break-word'; appendInline(body, ul[1]);
-          li.append(b, body); wrap.appendChild(li); continue;
-        }
-        const ol = /^\d+[.)]\s+(.*)$/.exec(l);
-        if (ol) {
-          const li = document.createElement('div'); li.className = 'md-li';
-          const b = document.createElement('span'); b.className = 'md-bullet'; b.textContent = (l.match(/^\d+/) || ['•'])[0] + '.';
-          const body = document.createElement('div'); body.style.cssText = 'flex:1;min-width:0'; appendInline(body, ol[1]);
-          li.append(b, body); wrap.appendChild(li); continue;
-        }
-        const p = document.createElement('div'); p.className = 'md-p'; appendInline(p, line); wrap.appendChild(p);
-      }
-    };
-    while ((m = fenceRe.exec(text)) !== null) {
-      if (m.index > last) pushPlain(text.slice(last, m.index));
-      const lang = (m[1] || '').trim().toLowerCase();
-      const code = m[2].replace(/\n$/, '');
-      wrap.appendChild(codeCard(code, lang));
-      last = fenceRe.lastIndex;
-    }
-    if (last < text.length) pushPlain(text.slice(last));
-    return wrap;
+  function isFenceOpen(line) {
+    // CommonMark: up to 3 spaces indent, run of >=3 backticks or tildes; info string for backtick fences cannot contain backticks.
+    const m = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) return null;
+    const ch = m[2][0], len = m[2].length, info = m[3].trim();
+    if (ch === '`' && info.includes('`')) return null;
+    return { ch, len, lang: info.split(/\s+/)[0].toLowerCase() };
+  }
+
+  function isFenceClose(line, fence) {
+    if (!fence) return false;
+    const trimmed = line.replace(/^ {0,3}/, '');
+    let run = 0;
+    while (run < trimmed.length && trimmed[run] === fence.ch) run++;
+    return run >= fence.len && trimmed.slice(run).trim() === '';
   }
 
   function highlightInto(codeEl, code) {
@@ -526,9 +530,9 @@
     let last = 0, m;
     while ((m = re.exec(code)) !== null) {
       if (m.index > last) codeEl.appendChild(document.createTextNode(code.slice(last, m.index)));
-      const groups = m.groups || {};
+      const g = m.groups || {};
       const span = document.createElement('span');
-      span.className = groups.com ? 'tok-com' : groups.str ? 'tok-str' : groups.num ? 'tok-num' : 'tok-kw';
+      span.className = g.com ? 'tok-com' : g.str ? 'tok-str' : g.num ? 'tok-num' : 'tok-kw';
       span.textContent = m[0];
       codeEl.appendChild(span);
       last = re.lastIndex;
@@ -542,7 +546,7 @@
     const ls = document.createElement('span'); ls.textContent = lang || 'code';
     const btn = document.createElement('button'); btn.className = 'code-copy'; btn.textContent = '复制';
     btn.onclick = () => {
-      const done = () => { btn.textContent = '已复制'; setTimeout(() => { btn.textContent = '复制'; }, 1500); };
+      const done = () => { btn.textContent = '已复制'; setTimeout(() => { btn.textContent = '复制'; }, 1400); };
       if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(code).then(done).catch(done);
       else { const ta = document.createElement('textarea'); ta.value = code; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch {} ta.remove(); done(); }
     };
@@ -555,196 +559,296 @@
     return card;
   }
 
-  function argSummary(name, args) {
-    if (!args || typeof args !== 'object') return String(args || '').slice(0, 80);
-    const a = args;
-    if (typeof a.command === 'string') return a.command.split('\n')[0].slice(0, 90);
-    if (typeof a.path === 'string') return a.path;
-    if (typeof a.filePath === 'string') return a.filePath;
-    if (typeof a.query === 'string') return a.query;
-    if (typeof a.pattern === 'string') return a.pattern;
-    if (typeof a.prompt === 'string') return a.prompt.slice(0, 80);
-    try { return JSON.stringify(args).slice(0, 90); } catch { return ''; }
+  // Line-based CommonMark-lite renderer: strict fence state machine, 1-6 headings, nested lists.
+  function renderMarkdown(text) {
+    const wrap = document.createElement('div');
+    const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const f = isFenceOpen(line);
+      if (f) {
+        const buf = [];
+        i++;
+        while (i < lines.length && !isFenceClose(lines[i], f)) {
+          buf.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++; // consume closing fence line
+        wrap.appendChild(codeCard(buf.join('\n'), f.lang));
+        continue;
+      }
+      const t = line.trim();
+      if (!t) { i++; continue; }
+      const hm = /^(#{1,6})\s+(.*)$/.exec(t);
+      if (hm) {
+        const h = document.createElement('div');
+        const lvl = Math.min(3, hm[1].length);
+        h.className = 'md-h md-h' + lvl;
+        appendInline(h, hm[2]);
+        wrap.appendChild(h);
+        i++; continue;
+      }
+      const ul = /^(\s*)[-*+]\s+(.*)$/.exec(line);
+      if (ul) {
+        const indent = ul[1].replace(/\t/g, '  ').length;
+        const depth = Math.min(4, Math.floor(indent / 2));
+        const li = document.createElement('div'); li.className = 'md-li';
+        li.style.paddingLeft = (4 + depth * 18) + 'px';
+        if (depth > 0) li.classList.add('md-sub');
+        const b = document.createElement('span'); b.className = 'md-bullet'; b.textContent = depth > 0 ? '◦' : '•';
+        const body = document.createElement('div'); body.className = 'md-li-body'; appendInline(body, ul[2]);
+        li.append(b, body); wrap.appendChild(li); i++; continue;
+      }
+      const ol = /^(\s*)(\d+)[.)]\s+(.*)$/.exec(line);
+      if (ol) {
+        const indent = ol[1].replace(/\t/g, '  ').length;
+        const depth = Math.min(4, Math.floor(indent / 2));
+        const li = document.createElement('div'); li.className = 'md-li';
+        li.style.paddingLeft = (4 + depth * 18) + 'px';
+        const b = document.createElement('span'); b.className = 'md-bullet'; b.textContent = ol[2] + '.';
+        const body = document.createElement('div'); body.className = 'md-li-body'; appendInline(body, ol[3]);
+        li.append(b, body); wrap.appendChild(li); i++; continue;
+      }
+      // Merge consecutive plain lines into a paragraph separated by line breaks.
+      const p = document.createElement('div'); p.className = 'md-p';
+      appendInline(p, line);
+      i++;
+      while (i < lines.length && lines[i].trim() && !isFenceOpen(lines[i]) && !/^(#{1,6}\s|\s*[-*+]\s|\s*\d+[.)]\s)/.test(lines[i])) {
+        p.appendChild(document.createElement('br'));
+        appendInline(p, lines[i]);
+        i++;
+      }
+      wrap.appendChild(p);
+    }
+    return wrap;
   }
 
   function makeImg(src) {
     const img = document.createElement('img');
-    img.className = 'chat-img';
-    img.src = src;
-    img.alt = '图片';
-    img.loading = 'lazy';
+    img.className = 'chat-img'; img.src = src; img.alt = '图片'; img.loading = 'lazy';
     img.onclick = () => openLightbox(src);
     return img;
   }
 
-  function buildToolResultBody(det, txt, imgs) {
-    let filled = false;
-    det.addEventListener('toggle', () => {
-      if (!det.open || filled) return;
-      filled = true;
-      fillToolBody();
-    });
-    const fillToolBody = () => {
-      if (txt) { const pre = document.createElement('pre'); pre.className = 't-pre'; pre.textContent = txt.slice(0, 12000); det.appendChild(pre); }
-      for (const src of imgs) det.appendChild(makeImg(src));
-    };
-    return fillToolBody;
+  function argSummary(name, args) {
+    if (!args || typeof args !== 'object') return String(args || '').slice(0, 80);
+    if (typeof args.command === 'string') return args.command.split('\n')[0].slice(0, 110);
+    if (typeof args.path === 'string') return args.path;
+    if (typeof args.filePath === 'string') return args.filePath;
+    if (typeof args.query === 'string') return args.query;
+    if (typeof args.pattern === 'string') return args.pattern;
+    if (typeof args.prompt === 'string') return args.prompt.slice(0, 80);
+    try { return JSON.stringify(args).slice(0, 90); } catch { return ''; }
   }
 
-  function toolCard(b, toolResultsMap) {
-    const name = b.name || 'tool';
-    const det = document.createElement('details'); det.className = 'tool-card';
-    const sum = document.createElement('summary');
-    const dot = document.createElement('span'); dot.className = 't-dot';
-    const nm = document.createElement('span'); nm.className = 't-name'; nm.textContent = name;
-    const sm = document.createElement('span'); sm.className = 't-sum'; sm.textContent = argSummary(name, b.arguments);
-    const ar = document.createElement('span'); ar.className = 't-arrow'; ar.textContent = '▸';
-    sum.append(dot, nm, sm, ar);
-    det.appendChild(sum);
-    const body = document.createElement('div'); body.className = 't-body';
+  function fillToolDetails(body, b, result) {
     const lbl = document.createElement('div'); lbl.className = 't-sec-label'; lbl.textContent = '参数';
     const pre = document.createElement('pre'); pre.className = 't-pre';
     try { pre.textContent = typeof b.arguments === 'string' ? b.arguments : JSON.stringify(b.arguments, null, 2); } catch { pre.textContent = String(b.arguments); }
     body.append(lbl, pre);
-    let resultFilled = false;
-    const resultId = b.id || '';
-    const fillResult = () => {
-      if (resultFilled) return;
-      const r = resultId ? toolResultsMap[resultId] : null;
-      if (r) {
-        resultFilled = true;
-        if (r.isError) dot.classList.add('err');
-        const l2 = document.createElement('div'); l2.className = 't-sec-label'; l2.textContent = r.isError ? '输出（出错）' : '输出';
-        body.appendChild(l2);
-        const txt = msgTextOnly(r).trim();
-        if (txt) { const p2 = document.createElement('pre'); p2.className = 't-pre'; p2.textContent = txt.slice(0, 12000); body.appendChild(p2); }
-        for (const src of msgImages(r)) body.appendChild(makeImg(src));
+    if (result) {
+      const l2 = document.createElement('div'); l2.className = 't-sec-label'; l2.textContent = result.isError ? '输出（出错）' : '输出';
+      body.appendChild(l2);
+      const txt = msgTextOnly(result).trim();
+      if (txt) { const p2 = document.createElement('pre'); p2.className = 't-pre'; p2.textContent = txt.slice(0, 12000); body.appendChild(p2); }
+      for (const src of msgImages(result)) body.appendChild(makeImg(src));
+    }
+  }
+
+  function renderToolGroup(tools, thinkingTexts, groupKey, wasOpen) {
+    const det = document.createElement('details');
+    det.className = 'tool-group';
+    det.setAttribute('data-gkey', groupKey);
+    if (wasOpen) det.open = true;
+    const sum = document.createElement('summary');
+    const ar = document.createElement('span'); ar.className = 't-arrow'; ar.textContent = '▸';
+    const label = tools.length ? `已运行 ${tools.length} 条命令` : '思考过程';
+    const txt = document.createElement('span'); txt.className = 'tg-title'; txt.textContent = label;
+    sum.append(ar, txt);
+    det.appendChild(sum);
+
+    const inner = document.createElement('div'); inner.className = 'tg-inner';
+    det.appendChild(inner);
+    let filled = wasOpen;
+    const fill = () => {
+      if (filled) return;
+      filled = true;
+      if (thinkingTexts.length) {
+        const th = document.createElement('details'); th.className = 'think-box';
+        const s2 = document.createElement('summary');
+        const a2 = document.createElement('span'); a2.className = 't-arrow'; a2.textContent = '▸';
+        s2.append(a2, document.createTextNode(' 思考过程'));
+        const tb = document.createElement('div'); tb.className = 'think-body'; tb.textContent = thinkingTexts.join('\n\n');
+        th.append(s2, tb);
+        inner.appendChild(th);
+      }
+      for (let idx = 0; idx < tools.length; idx++) {
+        const { b, result } = tools[idx];
+        const sub = document.createElement('details'); sub.className = 'tool-sub';
+        const s = document.createElement('summary');
+        const dot = document.createElement('span'); dot.className = 't-dot' + (result && result.isError ? ' err' : '');
+        const nm = document.createElement('span'); nm.className = 't-name'; nm.textContent = b.name || 'tool';
+        const sm = document.createElement('span'); sm.className = 't-sum'; sm.textContent = argSummary(b.name, b.arguments);
+        const a = document.createElement('span'); a.className = 't-arrow'; a.textContent = '▸';
+        s.append(dot, nm, sm, a);
+        const bd = document.createElement('div'); bd.className = 't-body';
+        let bfilled = false;
+        sub.addEventListener('toggle', () => {
+          if (sub.open && !bfilled) { bfilled = true; fillToolDetails(bd, b, result); }
+        });
+        sub.append(s, bd);
+        inner.appendChild(sub);
       }
     };
-    det._fillResult = fillResult;
-    det.addEventListener('toggle', () => { if (det.open) fillResult(); });
-    det.appendChild(body);
+    det._fill = fill;
+    det.addEventListener('toggle', () => { if (det.open) fill(); });
+    if (wasOpen) fill();
     return det;
   }
 
-  function msgTextOnly(m) {
-    if (!m) return '';
-    if (typeof m.content === 'string') return m.content;
-    const parts = [];
-    if (Array.isArray(m.content)) {
-      for (const b of m.content) if (b && b.type === 'text' && b.text) parts.push(b.text);
-    }
-    return parts.join('\n');
+  function usageInfo(u) {
+    if (!u) return null;
+    const tokens = u.totalTokens || (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+    const cost = (u.cost && typeof u.cost.total === 'number') ? u.cost.total : (typeof u.cost === 'number' ? u.cost : 0);
+    return { tokens, cost };
   }
 
   function renderMessages() {
     const box = $('msgs');
-    const last = state.messages[state.messages.length - 1];
-    const lastLen = last ? (typeof last.content === 'string' ? last.content.length : JSON.stringify(last.content || '').length) : 0;
-    const openToolCount = box.querySelectorAll('details.tool-card[open]').length;
-    const sig = state.messages.length + ':' + lastLen + ':' + (last?.timestamp || '') + ':' + state.sessionId + ':' + openToolCount;
+    const openGroups = new Set();
+    box.querySelectorAll('details.tool-group[data-gkey]').forEach(d => { if (d.open) openGroups.add(d.getAttribute('data-gkey')); });
+
+    // Split into user rows and assistant-turn groups (each run until next user message).
+    const segments = [];
+    let curTurn = null;
+    for (const m of state.messages) {
+      if (!m || !m.role || m.role === 'system') continue;
+      if (m.role === 'user') {
+        segments.push({ kind: 'user', msg: m });
+        curTurn = { kind: 'turn', msgs: [] };
+        segments.push(curTurn);
+      } else {
+        if (!curTurn) { curTurn = { kind: 'turn', msgs: [] }; segments.push(curTurn); }
+        curTurn.msgs.push(m);
+      }
+    }
+
+    const sigParts = [String(segments.length), String(state.sessionId || '')];
+    const lastM = state.messages[state.messages.length - 1];
+    sigParts.push(lastM ? (typeof lastM.content === 'string' ? lastM.content.length : JSON.stringify(lastM.content || '').length) : 0, lastM?.timestamp || 0);
+    const sig = sigParts.join(':');
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 200;
     if (sig === state.lastRenderSig) return;
     state.lastRenderSig = sig;
 
-    // Collect tool results by call id and preserve open state keys across re-renders.
-    const openKeys = new Set();
-    box.querySelectorAll('details.tool-card[data-tid]').forEach(d => { if (d.open) openKeys.add(d.getAttribute('data-tid')); });
-    const resultsMap = {};
-    for (const m of state.messages) {
-      if (m && m.role === 'toolResult' && m.toolCallId) resultsMap[m.toolCallId] = m;
-    }
-    const callIdsVisible = new Set();
-    for (const m of state.messages) {
-      if (m && m.role === 'assistant' && Array.isArray(m.content)) {
-        for (const b of m.content) if (b && b.type === 'toolCall' && b.id) callIdsVisible.add(b.id);
-      }
-    }
-
     box.textContent = '';
-    if (!state.messages.length) {
+    if (!segments.length) {
       const d = document.createElement('div'); d.className = 'empty'; d.textContent = state.sessionId ? '该会话暂无文本消息，在下方输入开始。' : '选择一个会话或点「会话」新建。';
       box.appendChild(d);
       return;
     }
-    for (const m of state.messages) {
-      if (!m || !m.role || m.role === 'system') continue;
-      if (m.role === 'toolResult') continue; // rendered inside matching tool-card (or below)
-      if (m.role !== 'user' && m.role !== 'assistant') continue;
-      const row = document.createElement('div');
-      row.className = 'msg-row ' + (m.role === 'user' ? 'user' : 'assistant');
-      if (m.role === 'user') {
+
+    let segIdx = 0;
+    for (const seg of segments) {
+      if (seg.kind === 'user') {
+        const row = document.createElement('div'); row.className = 'msg-row user';
         const b = document.createElement('div'); b.className = 'bubble-user';
-        const txt = msgTextOnly(m).trim();
-        if (txt) { const t = document.createElement('div'); t.className = 'txt'; t.textContent = txt; b.appendChild(t); }
-        for (const src of msgImages(m)) b.appendChild(makeImg(src));
+        const t = msgTextOnly(seg.msg).trim();
+        if (t) { const el = document.createElement('div'); el.className = 'txt'; el.textContent = t; b.appendChild(el); }
+        for (const src of msgImages(seg.msg)) b.appendChild(makeImg(src));
         row.appendChild(b);
-      } else {
-        const b = document.createElement('div'); b.className = 'bubble-assistant';
-        const role = document.createElement('div'); role.className = 'role-line'; role.textContent = m.model ? String(m.model).split('/').pop() : 'Pi';
-        b.appendChild(role);
-        const blocks = Array.isArray(m.content) ? m.content : null;
-        if (!blocks) {
-          const txt = String(m.content || '').trim(); if (txt) b.appendChild(renderTextBlock(txt));
-        } else {
-          let buf = '';
-          const flush = () => { const t = buf.trim(); if (t) b.appendChild(renderTextBlock(buf)); buf = ''; };
-          for (const part of blocks) {
-            if (!part || typeof part !== 'object') continue;
-            if (part.type === 'text' && part.text) buf += (buf ? '\n' : '') + part.text;
-            else if (part.type === 'thinking' && part.thinking && part.thinking.trim()) {
-              flush();
-              const th = document.createElement('details'); th.className = 'think-box';
-              const s2 = document.createElement('summary');
-              const ar = document.createElement('span'); ar.className = 't-arrow'; ar.textContent = '▸';
-              s2.append(ar, document.createTextNode(' 思考过程'));
-              const tb = document.createElement('div'); tb.className = 'think-body'; tb.textContent = part.thinking;
-              th.append(s2, tb); b.appendChild(th);
-            } else if (part.type === 'toolCall') {
-              flush();
-              const tc = toolCard(part, resultsMap);
-              const tid = part.id || '';
-              tc.setAttribute('data-tid', tid);
-              
-              // Ensure nested result body rendered when already open via toggle
-              b.appendChild(tc);
-            }
+        box.appendChild(row);
+        segIdx++;
+        continue;
+      }
+      // Assistant turn: merge thinking + tool steps into tool groups between text blocks.
+      const msgs = seg.msgs;
+      if (!msgs.length) { segIdx++; continue; }
+      const resultsMap = {};
+      for (const m of msgs) if (m.role === 'toolResult' && m.toolCallId) resultsMap[m.toolCallId] = m;
+
+      const items = []; // { kind: 'group'|'text', tools:[], think:[], text:'' }
+      let lastUsage = null, turnCost = 0;
+      for (const m of msgs) {
+        if (m.role === 'assistant') {
+          if (m.usage) {
+            lastUsage = usageInfo(m.usage);
+            turnCost += (m.usage.cost && typeof m.usage.cost.total === 'number') ? m.usage.cost.total : (typeof m.usage.cost === 'number' ? m.usage.cost : 0);
           }
-          flush();
         }
-        for (const src of msgImages(m)) b.appendChild(makeImg(src));
-        row.appendChild(b);
       }
-      box.appendChild(row);
+
+      const emitText = (txt) => {
+        if (!txt || !txt.trim()) return;
+        const prev = items[items.length - 1];
+        if (prev && prev.kind === 'text') prev.text += '\n\n' + txt;
+        else items.push({ kind: 'text', text: txt });
+      };
+      const emitToolActivity = (thinking, call) => {
+        const prev = items[items.length - 1];
+        if (prev && prev.kind === 'group') {
+          if (thinking) prev.think.push(thinking);
+          if (call) prev.tools.push(call);
+        } else {
+          items.push({ kind: 'group', tools: call ? [call] : [], think: thinking ? [thinking] : [] });
+        }
+      };
+
+      for (const m of msgs) {
+        if (m.role !== 'assistant') continue;
+        const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: String(m.content || '') }];
+        for (const b of blocks) {
+          if (!b || typeof b !== 'object') continue;
+          if (b.type === 'thinking' && b.thinking && b.thinking.trim()) emitToolActivity(b.thinking, null);
+          else if (b.type === 'toolCall') emitToolActivity(null, { b, result: b.id ? resultsMap[b.id] : null });
+          else if (b.type === 'text' && b.text) emitText(b.text);
+        }
+      }
+      for (const m of msgs) {
+        if (m.role === 'toolResult' && m.toolCallId) {
+          const hasCall = msgs.some(x => x.role === 'assistant' && Array.isArray(x.content) && x.content.some(p => p && p.type === 'toolCall' && p.id === m.toolCallId));
+          if (!hasCall) {
+            items.push({ kind: 'group', tools: [{ b: { name: m.toolName || 'tool', arguments: {} }, result: m }], think: [] });
+          }
+        }
+      }
+
+      const container = document.createElement('div'); container.className = 'turn-block';
+      items.forEach((it, idx) => {
+        if (it.kind === 'group') {
+          if (it.tools.length || it.think.length) {
+            const gkey = segIdx + '-' + idx;
+            const g = renderToolGroup(it.tools, it.think, gkey, openGroups.has(gkey));
+            container.appendChild(g);
+          }
+        } else {
+          container.appendChild(renderMarkdown(it.text));
+        }
+      });
+
+      // Footer like client: copy icon + duration + tokens · $cost (only when cost/tokens known).
+      if (lastUsage && (lastUsage.tokens > 0 || turnCost > 0)) {
+        const foot = document.createElement('div'); foot.className = 'turn-foot';
+        const cp = document.createElement('button'); cp.className = 'foot-copy'; cp.textContent = '⧉';
+        cp.title = '复制回复';
+        const allText = msgs.map(msgTextOnly).filter(Boolean).join('\n\n');
+        cp.onclick = () => {
+          const done = () => { cp.textContent = '✓'; setTimeout(() => { cp.textContent = '⧉'; }, 1200); };
+          if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(allText).then(done).catch(done);
+          else done();
+        };
+        const info = document.createElement('span'); info.className = 'foot-text';
+        info.textContent = `${Math.round(lastUsage.tokens).toLocaleString('en-US')} tokens · $${turnCost.toFixed(4)}`;
+        foot.append(cp, info);
+        container.appendChild(foot);
+      }
+      box.appendChild(container);
+      segIdx++;
     }
-    // Tool results whose toolCall isn't in the loaded window still render as standalone compact cards.
-    for (const m of state.messages) {
-      if (m && m.role === 'toolResult' && (!m.toolCallId || !callIdsVisible.has(m.toolCallId))) {
-        const det = document.createElement('details'); det.className = 'tool-card';
-        const sum = document.createElement('summary');
-        const dot = document.createElement('span'); dot.className = 't-dot' + (m.isError ? ' err' : '');
-        const nm = document.createElement('span'); nm.className = 't-name'; nm.textContent = m.toolName || 'tool';
-        const ar = document.createElement('span'); ar.className = 't-arrow'; ar.textContent = '▸';
-        sum.append(dot, nm, ar); det.appendChild(sum);
-        const body = document.createElement('div'); body.className = 't-body';
-        const txt = msgTextOnly(m).trim();
-        if (txt) { const p = document.createElement('pre'); p.className = 't-pre'; p.textContent = txt.slice(0, 12000); body.appendChild(p); }
-        for (const src of msgImages(m)) body.appendChild(makeImg(src));
-        det.appendChild(body);
-        box.appendChild(det);
-      }
-    }
-    // Restore open state for tool cards after render and lazy-fill nested results.
-    box.querySelectorAll('details.tool-card[data-tid]').forEach(d => {
-      const tid = d.getAttribute('data-tid');
-      if (openKeys.has(tid)) {
-        d.open = true;
-        const fill = d._fillResult;
-        if (typeof fill === 'function') fill();
-      }
-    });
     if (nearBottom || state.streaming) box.scrollTop = box.scrollHeight;
   }
+
   // ---------- Permission dock ----------
   function renderPerm() {
     const box = $('perm');

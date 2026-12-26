@@ -1767,3 +1767,8 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **助手回复不要包大灰框**：客户端助手回复是直接排在底色上的正文（用户气泡才右对齐卡片），工具调用从文本流里拆成独立可折叠行。重构渲染时保留了 open 状态集合（按 `data-tid` 记录用户展开的卡）以防 600ms 节流重绘把用户刚展开的工具输出收起——重开后调用挂在 `El._fillResult` 上的闭包回填输出（或交给 toggle 事件触发，避免既手动调又触发 toggle 造成重复填充，`resultFilled` 布尔位保证幂等）。
 - **DOM 语法高亮防 XSS**：代码高亮只用 `RegExp` 命名分组匹配后用 `createElement('span')` + `textContent` 建 DOM，绝不把含代码原文的高亮 HTML 字符串赋给 `innerHTML`（代码里含 `<script>` 也不会执行）。链接仅允许 `https?://` 正则命中并设 `rel="noopener noreferrer"`。
 - **替换多函数块后检查遗留引用参数**：上一轮重构删除了 `consumed` 变量但调用处 `toolCard(..., consumed)` 忘了改，JS `node --check`（只做语法检查）**抓不到运行期 `ReferenceError`**，页面一半消息后中断渲染——必须靠 Playwright 断言完整尾条文本 + `pageerror` 监听为 0 才能兜住这类错误。浏览器默认请求 `/favicon.ico` 会刷 404 console 噪声，后端直接返回 `204` 空响应即可消除。
+
+### 228. Markdown 代码围栏误判吞段与工具步骤合并成「已运行 N 条命令」
+- **全局正则 ```` ```([^\n`]*)\n([\s\S]*?)(?:```|$) ```` 会误吞正文**：模型在正文里提到 `` `~~~` `` 或 `` ```` ``` ```` `` 围栏字样、或用 `~~~` 包着含反引号的内容时，非严格行首匹配会把后面的标题、`**加粗**`、列表全吞进一个以 `影响 markdown 格式` 为语言名的代码卡，而真正的 ` ```sh ` 反而掉到代码卡外只剩 `sh` 文字。修法：改成**逐行状态机**（参考 CommonMark）：开启行必须 `^ {0,3}(\\`{3,}|~{3,})` 且反引号围栏 info 不能含反引号；关闭行必须同字符且长度 ≥ 开启长度且后面只有空白。内嵌代码支持多反引号 `` (`+)([\\s\\S]*?)\\1(?!`) `` 才能渲染 `` ```` ``` ```` ``。
+- **跨 assistant step 合并连续工具调用**：`session.messages`（`get_messages` 返回的是上下文投影后的消息数组，含 `usage`）里工具循环是多个 `assistant(thinking+toolCall)` 与 `toolResult` 交替排列，逐条渲染会产生十几个工具框和重复模型小标签。按 `user` 切回合、回合内把相邻的 `thinking`/`toolCall` 合并成一个 `<details class="tool-group">`「已运行 N 条命令」（默认收起），文本块（最终答案）放在组后按行渲染；展开状态按 `data-gkey` 跨节流刷新保留。
+- **回合脚注口径对齐客户端**：tokens 用最后一条助手 `usage.totalTokens`（千分位），金额用本回合所有助手 step 的 `usage.cost.total` **累加**后保留 4 位小数（`$0.0631`），配「复制回复」小按钮。代码卡用 26px 细顶栏（语言在左、「复制」在右）而不是悬浮按钮压代码字，并用 `getBoundingClientRect` 断言 `btn.bottom <= pre.top` 防遮挡回归。
