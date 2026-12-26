@@ -453,6 +453,8 @@ impl opencode_ui::toast::ToastHost for State {
             crate::state::Notice::Unhide(_) => ("toast-undo", "Undo".to_owned()),
             crate::state::Notice::OpenUrl(_) => ("toast-release", crate::i18n::t("Open release")),
             crate::state::Notice::OpenSession(_) => ("toast-open-session", "Open".to_owned()),
+            crate::state::Notice::CopyLink(_) => ("toast-copy-link", "复制配对链接".to_owned()),
+            crate::state::Notice::CopyToken(_) => ("toast-copy-token", "复制令牌".to_owned()),
         };
         opencode_ui::toast::ActionMeta {
             key,
@@ -476,6 +478,12 @@ impl opencode_ui::toast::ToastHost for State {
             }
             crate::state::Notice::OpenSession(path) => {
                 crate::pi::open_session_path(self, &path);
+            }
+            crate::state::Notice::CopyLink(url) => {
+                tx.copy(url);
+            }
+            crate::state::Notice::CopyToken(token) => {
+                tx.copy(token);
             }
         }
         opencode_ui::toast::dismiss_id(self, id);

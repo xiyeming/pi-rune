@@ -2440,6 +2440,48 @@ fn with_no_project_the_window_is_the_default_session_shell() {
 }
 
 #[test]
+fn remote_started_toast_buttons_copy_and_dismiss_on_click() {
+    static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = M.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = std::env::temp_dir().join(format!("pi-toast-copy-test-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    std::fs::create_dir_all(&tmp).unwrap();
+    pi_client_desktop::projects::set_config_dir_override(Some(tmp.clone()));
+
+    let mut state = project_state();
+    state.prefs.notices = true;
+    state.prefs.remote_bind = "127.0.0.1".into();
+    state.prefs.remote_port = 0;
+    pi_client_desktop::remote_web::set_gui_enabled(&mut state, true);
+
+    let mut rt = runtime_at(state, (1200.0, 860.0));
+    rt.frame(0.05);
+    let has_link = rt.presented("toast-copy-link").is_some();
+    let has_token = rt.presented("toast-copy-token").is_some();
+
+    if has_link { rt.click("toast-copy-link"); }
+    rt.frame(0.05);
+    let mut gone1 = false;
+    rt.update(|s, _| { gone1 = s.toasts.current().is_none(); });
+
+    rt.update(|s, _| { pi_client_desktop::remote_web::set_gui_enabled(s, true); });
+    rt.frame(0.05);
+    let has_token2 = rt.presented("toast-copy-token").is_some();
+    if has_token2 { rt.click("toast-copy-token"); }
+    rt.frame(0.05);
+    let mut gone2 = false;
+    rt.update(|s, _| { gone2 = s.toasts.current().is_none(); });
+
+    pi_client_desktop::remote_web::stop_server();
+    pi_client_desktop::projects::set_config_dir_override(None);
+    std::fs::remove_dir_all(&tmp).ok();
+
+    assert!(has_link && has_token && has_token2, "copy buttons rendered: {has_link}/{has_token}/{has_token2}");
+    assert!(gone1, "clicking copy-link runs action and dismisses toast");
+    assert!(gone2, "clicking copy-token runs action and dismisses toast");
+}
+
+#[test]
 fn context_meter_lives_below_composer_as_token_hit_cost_strip() {
     let mut state = project_state();
     state.identity_loaded = true;

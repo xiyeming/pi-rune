@@ -395,14 +395,26 @@ pub fn lan_ipv4() -> Option<String> {
     pick_best_lan_ip(&candidates)
 }
 
-fn toast_long(state: &mut State, title: &str, description: String) {
+/// Toast with one-click copy buttons: primary copies the full pairing link (`#token=` auto-login),
+/// secondary copies just the bare token. Clicking either also dismisses the toast.
+fn toast_remote_started(state: &mut State, title: &str, primary_url: &str, lan_url: &str) {
     if !state.prefs.notices {
         return;
     }
-    let entry = opencode_ui::toast::Entry::new(title.to_owned(), Some(description), false);
-    opencode_ui::toast::show(state, entry, Some(15.0));
+    let token = state.prefs.remote_token.clone();
+    let link = if primary_url.is_empty() { format!("{lan_url}/#token={token}") } else { primary_url.to_owned() };
+    let mut entry = opencode_ui::toast::Entry::new(title.to_owned(), Some(format!("地址：{lan_url}\n访问令牌：{token}")), false);
+    entry.action = None;
+    entry.buttons = vec![
+        opencode_ui::toast::ToastButton::primary("复制配对链接", crate::state::Notice::CopyLink(link))
+            .with_key("toast-copy-link"),
+        opencode_ui::toast::ToastButton::secondary("复制令牌", crate::state::Notice::CopyToken(token))
+            .with_key("toast-copy-token"),
+    ];
+    opencode_ui::toast::show(state, entry, Some(30.0));
     state.touch_chrome();
 }
+
 
 fn urls_for(bind: &str, port: u16) -> Vec<String> {
     let mut out = Vec::new();
@@ -566,7 +578,8 @@ fn apply_gui_enabled(state: &mut crate::state::State, enabled: bool, notify: boo
             Ok(info) => {
                 if notify {
                     let lan = info.urls.iter().find(|u| !u.contains("127.0.0.1")).cloned().unwrap_or_else(|| info.urls.first().cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", info.port)));
-                    toast_long(state, "远程访问已开启（15 秒）", format!("手机地址：{lan}\n访问令牌：{}\n右键表头地球可复制含令牌链接", info.token));
+                    let link = format!("{lan}/#token={}", info.token);
+                    toast_remote_started(state, "远程访问已开启", &link, &lan);
                 }
             }
             Err(e) => {
@@ -676,7 +689,8 @@ pub fn toggle_chat_connection(state: &mut State) {
         let st = status();
         if st.running {
             let lan = st.urls.iter().find(|u| !u.contains("127.0.0.1")).cloned().unwrap_or_else(|| st.urls.first().cloned().unwrap_or_default());
-            toast_long(state, "远程连接已开启", format!("手机同一 Wi-Fi 地址：{lan}\n访问令牌：{}\n右键表头地球可复制含令牌的配对链接", state.prefs.remote_token));
+            let link = format!("{lan}/#token={}", state.prefs.remote_token);
+            toast_remote_started(state, "远程连接已开启", &link, &lan);
         }
     }
     state.touch_chrome();
@@ -1370,6 +1384,18 @@ pub(crate) fn global_server_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn started_toast_has_copy_buttons_with_pairing_link_and_token() {
+        let mut state = State::default();
+        state.prefs.notices = true;
+        state.prefs.remote_token = "tok-abcdef".into();
+        toast_remote_started(&mut state, "远程连接已开启", "http://192.168.1.5:4179/#token=tok-abcdef", "http://192.168.1.5:4179");
+        let cur = state.toasts.current().expect("toast shown");
+        assert_eq!(cur.buttons.len(), 2);
+        assert!(matches!(cur.buttons[0].action, crate::state::Notice::CopyLink(ref u) if u == "http://192.168.1.5:4179/#token=tok-abcdef"));
+        assert!(matches!(cur.buttons[1].action, crate::state::Notice::CopyToken(ref t) if t == "tok-abcdef"));
+    }
 
     #[test]
     fn lan_ip_picker_skips_proxy_tun_and_docker_prefers_real_wifi() {

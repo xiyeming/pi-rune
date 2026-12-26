@@ -51,6 +51,10 @@ pub enum Notice {
     OpenUrl(String),
     /// Open a background session from a toast action.
     OpenSession(std::path::PathBuf),
+    /// Copy the pairing link (URL + token fragment) to the clipboard.
+    CopyLink(String),
+    /// Copy the bare access token to the clipboard.
+    CopyToken(String),
 }
 
 /// A text widget an extension set, and where it asked for it.
