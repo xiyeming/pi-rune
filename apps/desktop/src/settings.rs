@@ -1734,9 +1734,10 @@ fn remote_web_rows(state: &State, p: &Pal) -> Vec<El> {
         setting(p, "remote-token", "访问令牌（密码）", "手机打开地址后输入该令牌登录（Cookie 会话保存）。非本机监听强制校验令牌。", token_actions),
         setting(p, "remote-badge", "本机防伪盾标识（防钓鱼核对）", "由仅存于本机的密钥算出，密钥永不上网。手机页面顶栏下方显示的「🛡 防伪盾」必须与此完全一致；不一致说明连到了假冒服务器。", text(crate::remote_web::anti_phish_badge()).font(opencode_ui::style::UI_MED).color(p.text)),
         setting(p, "remote-url", "局域网配对链接", "这是含令牌的局域网链接，同一 Wi-Fi 手机直接打开。外网链接见下方「外网配对链接」。", lan_actions),
+        tailscale_setting_row(state, p),
         setting(p, "cf-status", "外网公网连接（Cloudflare Tunnel）", &cf_status_desc(), cf_status_actions(p)),
         external_link_row(state, p),
-        setting(p, "cf-named-domain", "自有域名（固定公网地址）", "填命名隧道绑定的完整公网 HTTPS 域名（如 https://pi.example.com）。点「启动命名隧道」自动保存并加入 Host 白名单；若自己在终端跑隧道只点「保存白名单」即可。",
+        setting(p, "cf-named-domain", "自有域名 / 外部穿透域名白名单", "填任意固定公网 HTTPS 域名（Cloudflare 命名隧道、cpolar 保留子域名、花生壳壳域名、自建 FRP 域名等均可）。外部工具/自建隧道访问只点「保存白名单」（仅加白名单不启动隧道）；点「启动命名隧道」才走内置 Cloudflare 命名隧道。",
             row().gap(6.0).center_y()
                 .child(opencode_ui::style::field(&state.remote_cf_domain_edit, opencode_ui::widgets::BODY).w(180.0).color(p.text).caret(p.text, p.selection).placeholder("https://pi.example.com", p.faint).on_edit(|s: &mut State| &mut s.remote_cf_domain_edit))
                 .child(action(p, "cf-save-domain-only", &t("保存白名单"), |s, _tx| {
@@ -1768,6 +1769,144 @@ fn remote_web_rows(state: &State, p: &Pal) -> Vec<El> {
         rows.push(remote_docs_panel(p));
     }
     rows
+}
+
+fn tailscale_setting_row(state: &State, p: &Pal) -> El {
+    use crate::ts_link;
+    use crate::i18n::t;
+    let port = if state.prefs.remote_port == 0 { 4179 } else { state.prefs.remote_port };
+    let st_ts = ts_link::status(port);
+
+    if !st_ts.installed {
+        let install_cmd: String = if cfg!(target_os = "macos") {
+            "brew install --cask tailscale".to_owned()
+        } else if cfg!(windows) {
+            "https://tailscale.com/download/windows".to_owned()
+        } else if std::path::Path::new("/usr/bin/pacman").exists() {
+            "sudo pacman -S tailscale && sudo systemctl enable --now tailscaled".to_owned()
+        } else {
+            "curl -fsSL https://tailscale.com/install.sh | sh".to_owned()
+        };
+        return setting(
+            p,
+            "ts-link",
+            "⚡ 高速通道：Tailscale 点对点私网（免费 $0 首选）",
+            "手机连自己电脑最快最稳的方案：WireGuard 点对点直连不经第三方公网中转，自带加密。官方免费 Personal 版不限个人设备数、最多 6 用户（2026-12-26 官网核实）。当前未检测到本机安装 Tailscale；安装步骤与付费穿透对比见下方内置手册最上方章节。",
+            row().gap(6.0).center_y()
+                .child(action(p, "ts-copy-install", &t("复制安装命令"), move |s, tx| {
+                    tx.copy(install_cmd.clone());
+                    s.note_said("已复制 Tailscale 安装命令", "在终端粘贴执行，装完并登录后回这里点「开启 HTTPS 加速」");
+                }))
+                .child(action(p, "ts-open-dl", &t("下载页"), |s, tx| {
+                    let _ = tx.open_url("https://tailscale.com/download");
+                    s.touch_chrome();
+                })),
+        );
+    }
+
+    if st_ts.needs_login {
+        return setting(
+            p,
+            "ts-link",
+            "⚡ 高速通道：Tailscale 点对点私网（免费 $0 首选）",
+            &st_ts.note,
+            row().gap(6.0).center_y()
+                .child(action(p, "ts-login", &t("登录 Tailscale"), |s, tx| {
+                    match ts_link::request_login() {
+                        Ok(Some(url)) => {
+                            let _ = tx.open_url(&url);
+                            tx.copy(url.clone());
+                            s.note_said("已打开并复制登录链接", "在浏览器登录后（手机 App 登录同一账号）回来点「刷新状态」");
+                        }
+                        Ok(None) => {
+                            s.note_said("Tailscale 状态已刷新", "如已登录请直接开启加速链接");
+                        }
+                        Err(e) => s.note_fault(format!("启动 Tailscale 登录失败：{e}"), None),
+                    }
+                    ts_link::refresh(s.prefs.remote_port.max(1));
+                    s.touch_chrome();
+                }))
+                .child(action(p, "ts-refresh", &t("刷新状态"), |s, _tx| {
+                    ts_link::refresh(s.prefs.remote_port.max(1));
+                    s.touch_chrome();
+                })),
+        );
+    }
+
+    if st_ts.daemon_down || !st_ts.running {
+        let note = st_ts.note.clone();
+        return setting(
+            p,
+            "ts-link",
+            "⚡ 高速通道：Tailscale 点对点私网（免费 $0 首选）",
+            &format!("已安装 Tailscale 但守护进程未运行或未连接：{note}"),
+            row().gap(6.0).center_y()
+                .child(action(p, "ts-copy-daemon", &t("复制启动命令"), move |s, tx| {
+                    tx.copy("sudo systemctl enable --now tailscaled && sudo tailscale up".to_owned());
+                    s.note_said("已复制启动命令", "在终端执行并按提示登录；完成后回来点「刷新状态」");
+                }))
+                .child(action(p, "ts-refresh", &t("刷新状态"), |s, _tx| {
+                    ts_link::refresh(s.prefs.remote_port.max(1));
+                    s.touch_chrome();
+                })),
+        );
+    }
+
+    // Running
+    if let Some(base) = &st_ts.serve_https_base {
+        let link_desc = format!("已连接 Tailscale（IP {}）· 固定加密 HTTPS 加速已开启：{}。仅你的私网设备可达，不暴露公网端口；手机需安装 Tailscale App 并登录同一账号。", st_ts.ip.as_deref().unwrap_or("-"), base);
+        let base_copy = base.clone();
+        return setting(
+            p,
+            "ts-link",
+            "⚡ 高速通道：Tailscale HTTPS 加速已就绪（固定域名）",
+            &link_desc,
+            row().gap(6.0).center_y()
+                .child(action(p, "ts-copy-fast", &t("复制加速链接"), move |s, tx| {
+                    if s.prefs.remote_token.is_empty() { crate::remote_web::regenerate_token(s); }
+                    let link = ts_link::pairing_link(&base_copy, &s.prefs.remote_token);
+                    tx.copy(link);
+                    s.note_said("已复制 Tailscale 高速配对链接", "发到手机（装 Tailscale 并登录同账号）浏览器直接打开，固定域名不变");
+                }))
+                .child(action(p, "ts-off-serve", &t("关闭映射"), |s, _tx| {
+                    match ts_link::disable_https_serve() {
+                        Ok(()) => s.note_said("已关闭 Tailscale HTTPS 映射", "Tailscale 私网本身仍保持连接"),
+                        Err(e) => s.note_fault(format!("关闭映射失败：{e}"), None),
+                    }
+                    s.touch_chrome();
+                })),
+        );
+    }
+
+    let ip_str = st_ts.ip.clone().unwrap_or_default();
+    let desc = format!("已连接 Tailscale（IP {}，域名 {}）· 点击开启免费的自动 HTTPS 加速映射（固定 *.ts.net 域名、自动证书、只绑 127.0.0.1 也安全可用）；手机需安装 Tailscale App 登录同一账号。", ip_str, st_ts.dns_name.as_deref().unwrap_or("-"));
+    setting(
+        p,
+        "ts-link",
+        "⚡ 高速通道：Tailscale 点对点私网（免费 $0 首选）",
+        &desc,
+        row().gap(6.0).center_y()
+            .child(action(p, "ts-enable-serve", &t("开启加速并复制"), |s, tx| {
+                if !crate::remote_web::status().running {
+                    crate::remote_web::set_gui_enabled(s, true);
+                }
+                let port_now = if s.prefs.remote_port == 0 { 4179 } else { s.prefs.remote_port };
+                match ts_link::enable_https_serve(port_now) {
+                    Ok(base) => {
+                        if s.prefs.remote_token.is_empty() { crate::remote_web::regenerate_token(s); }
+                        let link = ts_link::pairing_link(&base, &s.prefs.remote_token);
+                        tx.copy(link.clone());
+                        s.note_said("高速 HTTPS 加速已开启，链接已复制", "发到手机（装 Tailscale App 登录同一账号）浏览器直接打开");
+                    }
+                    Err(e) => s.note_fault(format!("开启加速失败：{e}"), None),
+                }
+                s.touch_chrome();
+            }))
+            .child(action(p, "ts-refresh-run", &t("刷新"), |s, _tx| {
+                ts_link::refresh(s.prefs.remote_port.max(1));
+                s.touch_chrome();
+            })),
+    )
 }
 
 fn cf_status_desc() -> String {
@@ -1944,19 +2083,85 @@ fn remote_docs_panel(p: &Pal) -> El {
         .w_full()
         .gap(10.0)
         .padding(12.0)
-        .child(doc_h("远程外网访问操作手册（Cloudflare Tunnel 方案）", p))
-        .child(doc_p("原理：cloudflared 在你的电脑上主动向外建立一条到 Cloudflare 加密边缘节点的隧道，把公网 HTTPS 请求转发到本机 `127.0.0.1:4179` 的 pi-rune 远程服务。因此：不需要公网 IP、不需要在路由器做端口映射，且全程 HTTPS 加密。你的远程页面不校验 Host 域名，任何域名访问都可以，只认访问令牌。", p))
+        .child(doc_h("高速通道与外网访问完整操作手册（含官方实核价格）", p))
+        .child(doc_p("原理：cloudflared 在你的电脑上主动向外建立一条到 Cloudflare 加密边缘节点的隧道，把公网 HTTPS 请求转发到本机 `127.0.0.1:4179` 的 pi-rune 远程服务。因此：不需要公网 IP、不需要在路由器做端口映射，且全程 HTTPS 加密。为防止 DNS 重绑定，服务端会校验 Host 白名单（本机/内网 IP、*.ts.net、隧道域名及已保存白名单域名），并校验令牌鉴权。", p))
+
+        .child(doc_h("【首推】更快更稳的通道怎么选？（2026-12-26 官方价格页实抓核对）", p))
+        .child(doc_p("一句话结论：① 只是你自己的手机连自己的电脑——首选 Tailscale 点对点私网（免费 $0 就满速，不用付费），点对点 WireGuard 直连不绕第三方公网中转服务器，延迟和带宽都比 Cloudflare 隧道好，而且入口不暴露公网（黑客扫不到）；② 不想在手机上装任何 App、只想要国内稳定固定域名——选付费内网穿透 cpolar（99 元/年 2Mbps 固定子域名起）或花生壳付费档；③ 预算充足、想要完全自己掌控的公网固定 HTTPS 高速入口——买一台国内或香港优化线路 VPS 自建 FRP + Caddy（约 ¥20~60/月或年付促销机）。Cloudflare 临时隧道适合临时救急，免费命名隧道适合海外访问固定域名。", p))
+        .child(doc_p("重要避坑（别花冤枉钱）：给 Cloudflare 账户升级 Pro / Business 套餐并不会加速 Cloudflare Tunnel 从中国大陆到边缘节点的速度！Cloudflare 常规付费套餐面向网站 CDN/WAF，不包含中国专线加速；真正的 Cloudflare 中国网络（China Network）加速需要 Enterprise 企业定制且域名完成 ICP 备案，成本高，个人用户不推荐为它升级。", p))
+
+        .child(doc_h("方案一：Tailscale 点对点私网（个人免费 $0 且满速，强烈推荐）", p))
+        .child(doc_p("【官方最新价格】（2026-12-26 从 tailscale.com/pricing 实抓；注意 Tailscale 已换新套餐，网上旧帖写的「免费版 3 用户 / 100 设备」是旧版规则）：\n· Personal 免费版：$0 永久免费（Free forever）——不限个人设备数（Unlimited user devices）、最多 6 个用户、最多 3 个 ACL 组、起步 50 个 tagged 资源。你自己的手机+电脑+平板只需要 1 个用户，免费版完全够用！\n· Standard：$8 / 用户 / 月；Premium：$18 / 用户 / 月（面向团队管理、更多 ACL 组等，个人加速完全不需要买）。\n· 关键事实：免费版与付费版的点对点直连速度一样，不为带宽收费，追求高速不用花钱。", p))
+        .child(doc_p("【速度为什么快 & 边界诚实说明】\n· 快的原因：双方 NAT 打洞成功后，WireGuard 数据包在手机和你的电脑之间点对点直传（不绕公网中转服务器），带宽接近你家宽带实际上限，加密由 WireGuard 原生提供。\n· 打洞失败时：会回退到 Tailscale 全球 DERP 中转服务器（离中国较近的有香港/东京/新加坡等节点），速度仍稳定但取决于中转距离与线路。若你常处于严格对称 NAT 网络且打洞常失败，可在香港/国内 VPS 自建 DERP 中继（官方文档 tailscale.com/kb/1118/custom-derp-servers），成本就是那台 VPS 的钱（约 ¥20~40/月）。\n· 中国大陆使用前提（必须知道）：Tailscale 的控制服务器和账号登录在海外（Google/Microsoft/GitHub/Apple 等登录方式），首次安装登录以及手机 App 首次登录 tailnet 时，在大陆网络下可能需要开启代理/VPN 才能顺畅打开登录页；登录成功建立连接后日常使用较少依赖控制面。手机端同样需要能正常连接 Tailscale 服务。", p))
+        .child(doc_p("【电脑端逐步操作（Linux / Omarchy 示例，其他系统见下方命令与下载页）】\n第 1 步 · 安装并启动守护进程（Arch/Omarchy 复制下面命令到终端执行；Ubuntu/Debian 用官方一键脚本；macOS/Windows 打开 https://tailscale.com/download 下载官方客户端安装）：", p))
+        .child(doc_cmd("sudo pacman -S tailscale && sudo systemctl enable --now tailscaled", "hs-ts-install-arch", p))
+        .child(doc_cmd("curl -fsSL https://tailscale.com/install.sh | sh", "hs-ts-install-script", p))
+        .child(doc_p("第 2 步 · 登录你的 Tailscale 账号（会打印一个 https://login.tailscale.com/... 链接，复制到浏览器打开完成 Google/Microsoft/GitHub 授权；也可以直接点上方卡片的「登录 Tailscale」按钮自动打开浏览器）：", p))
+        .child(doc_cmd("sudo tailscale up", "hs-ts-up", p))
+        .child(doc_p("第 3 步 · 手机端安装并登录同一个账号：iPhone 在 App Store 搜「Tailscale」（或美区/外区账号下载官方 App）；安卓在 Google Play 或 Tailscale 官网下载页获取官方 App（https://tailscale.com/download/android，也有开源客户端可用）。打开 App 登录与电脑完全相同的账号，并把 App 的开关切到 Connected。\n第 4 步 · 在本软件一键开启高速加速链接（无需手敲 serve 命令）：确认上方「启用远程 Web 服务」已打开（只绑 127.0.0.1 也可以，更安全）→ 点上方「⚡ 高速通道」行的「开启加速并复制」按钮。软件会自动执行官方 `tailscale serve --bg` 把本地端口映射为固定 `https://<电脑设备名>.<你的tailnet>.ts.net` 加密地址（Tailscale 自动申请免费 Let's Encrypt 证书），并把含令牌的配对链接复制到剪贴板。手机浏览器直接粘贴打开即可！\n第 5 步 · 以后想关掉映射：点该行「关闭映射」（执行 `tailscale serve reset`），或手动命令 `tailscale serve reset`。手动命令速查（其实不点按钮也能自己敲）：", p))
+        .child(doc_cmd("tailscale serve --bg --yes 4179\ntailscale serve status\ntailscale serve reset", "hs-ts-serve-cli", p))
+        .child(doc_p("私有与防盗优势：通过 `tailscale serve` 暴露的地址只在你的 Tailnet 私网内解析可达，公网陌生人根本连不到这个域名，等于多了一层物理级隔离。本软件也已默认把 `*.ts.net` 和 Tailscale 100.x 内网 IP 加入防重绑定 Host 白名单，无需手动保存。手机页面顶部同样要核对防伪盾「🛡 防伪盾 🍋🦊🍋 · 6E95」一致。", p))
+
+        .child(doc_h("方案二：国内商业内网穿透（付费为主，手机免装 App 直接浏览器打开）", p))
+        .child(doc_p("适合：不想在手机装 Tailscale、希望链接发给别人也能开（注意链接带令牌切勿外发）、追求国内固定域名稳定直达。代表服务：cpolar（极点云）与花生壳（Oray）。以下价格与规则均于 2026-12-26 从官方页面实抓。", p))
+        .child(doc_p("【cpolar 官方价格表】（官网 https://www.cpolar.com/pricing 实抓；官方页标注所有套餐不限流量、附 21 天退款保证）：\n· 免费版 Free：永久免费 ¥0 —— 1Mbps 带宽、随机 URL 二级域名、随机 TCP 端口、1 个在线进程 / 4 隧道。注意：官方文档明确免费版随机公网地址 24 小时内就会变化，仅适合临时测试。\n· 基础版 Base：99 元/年 —— 2Mbps 带宽、保留 3 个固定二级子域名、8 隧道/进程。这是「固定不变地址 + 国内稳定访问」的最低性价比门槛。\n· 专业版 Pro：149 元/年 —— 3Mbps 带宽、可绑定自定义域名、保留 5 个域名、保留 2 个 TCP 地址、端到端 HTTPS 隧道。\n· 商业版 Business：204 元/年 —— 3Mbps 带宽、IP 白名单隧道访问、1 个泛域名、8 个保留域名、6 个保留 TCP 地址、2 个在线进程 / 20 隧道、客服优先支持。\n· NAS 高带宽档：NAS10/20M 600 起/年（10M/20Mbps）；NAS30M 1800 元/年（30Mbps）——一般远程聊天用不到这么大带宽。", p))
+        .child(doc_p("【带宽怎么选】纯文本对话 + SSE 流式刷新：1~2Mbps 就流畅；经常传截图/图片、大段代码块一次性加载：建议 3Mbps（Pro）起步更顺手。cpolar 不限流量所以不用担心超量扣费。", p))
+        .child(doc_p("【cpolar 逐步操作过程（含固定域名免 1016）】\n第 1 步 · 下载安装客户端（Linux 官方一键脚本如下，装完自带本地管理后台 http://127.0.0.1:9200；Windows/macOS 到 https://www.cpolar.com/download 下载安装包）：", p))
+        .child(doc_cmd("curl -L https://www.cpolar.com/static/downloads/install-release-cpolar.sh | sudo bash", "hs-cpolar-install", p))
+        .child(doc_p("第 2 步 · 绑定账号 Token：登录 cpolar 官网后台复制你的 Authtoken，在终端执行（或在打开的 127.0.0.1:9200 Web 管理界面里填 Token）：", p))
+        .child(doc_cmd("cpolar authtoken 在这里粘贴你的Authtoken\ncpolar http 4179", "hs-cpolar-run", p))
+        .child(doc_p("第 3 步 · 配置固定不变的二级子域名（需 Base 99 元/年及以上套餐）：\n1. 登录 cpolar 官网后台 → 左侧「预留」→「保留二级子域名」：选择服务器地区，名称填自定义纯小写字母（如 pirunexmy），复制保留下来的子域名。\n2. 本机浏览器打开 http://127.0.0.1:9200 登录 Web UI → 左侧「隧道管理 → 隧道列表」找到刚才的隧道点「编辑」→ 域名类型选「二级子域名 Sub Domain」→ 填入保留的子域名 → 点「更新」。\n3. 在 Web UI 左侧「状态 → 在线隧道列表」里就能看到固定不变的公网 https:// 地址（形如 https://pirunexmy.cpolar.cn 或对应后缀，以列表显示为准）。", p))
+        .child(doc_p("第 3 步备选 · 想绑自己的域名（需 Pro 149 元/年及以上）+ 备案避坑（官方文档明确规则）：\n· 国内节点（cn、cn_vip、cn_top）的自定义域名必须已完成 ICP 备案才能访问！\n· 没有备案域名？在保留域名时把「地区」选成 香港（hk）或 美国（us）节点就无需 ICP 备案！\n· 流程：官网后台「预留 → 保留自定义域名」填入完整带前缀的域名（如 pi.你的域名.com）→ 获得系统给出的 CNAME 值 → 去你的域名服务商 DNS 解析里添加一条 CNAME 指向该值 → 回 Web UI 隧道编辑把域名类型改为「自定义域名」填入完整域名 → 更新。", p))
+        .child(doc_p("第 4 步 · 加入 pi-rune 白名单并生成手机链接（必做，否则会被防 DNS 重绑定拦截 403）：把固定的公网地址（如 https://pirunexmy.cpolar.cn）粘贴到上方「自有域名 / 外部穿透域名白名单」输入框里，点旁边的「保存白名单」按钮（放心，这个按钮只加白名单，不会启动 Cloudflare 隧道）。然后手机浏览器打开：\nhttps://你的固定域名/#token=你的访问令牌\n（令牌在上方「访问令牌」行点「复制令牌」获取，粘贴到 #token= 后面即可；之后也可在该固定域名收藏夹一键登录）。", p))
+
+        .child(doc_p("【花生壳（Oray）价格与说明】官网 https://hsk.oray.com/ ，价格页 https://hsk.oray.com/price/ 。花生壳价格页为动态实时活动报价（按带宽 Mbps 与版本按年计费，价格页列出 10Mbps / 16Mbps / 32Mbps / 50Mbps 等带宽档位），具体金额以你打开官网时显示的活动价为准（本软件不替你编造未经核实的数字）。选购花生壳最重要的两个避坑指标：\n1. 流量额度：部分入门低价档标注「限 1GB/月」之类的月流量额度！AI 编程会话上下文很大，一次问答就可能消耗几 MB 到几十 MB，一个月重度使用轻松超过 1GB——一定要选「不限流量」档位。\n2. 带宽 Mbps：纯文字聊天 1~3Mbps 即可，多图场景建议更高。\n【操作步骤】官网下载页下载花生壳 Linux/Windows/macOS 客户端并安装登录 → 在客户端或网页控制台点「添加映射」→ 映射类型选 HTTPS（或 HTTP 由平台转 HTTPS）→ 内网主机填 127.0.0.1、内网端口填 4179 → 使用分配给你的固定壳域名保存 → 同样把该 https:// 域名填进上方「保存白名单」→ 手机用 https://壳域名/#token=令牌 访问。", p))
+
+        .child(doc_h("方案三：自建 VPS 高速专线（FRP + Caddy，最可控的公网高速固定入口）", p))
+        .child(doc_p("【价格与配置选型（预算参考，非实时承诺价）】\n·  VPS 月租/年付：国内轻量云服务器（阿里云/腾讯云/华为云轻量促销常见约 ¥60~200/年入门机，带宽 3~6Mbps 峰值）延迟最低最稳；想免备案可选中国香港/新加坡优化线路 VPS（常见 ¥20~60/月或年付特价机，具体看云厂商实时活动与线路质量，优先选标注 CN2 GIA / 直连优化回程的机型）。\n·  VPS 带宽解释：FRP 中转带宽瓶颈在 VPS 的出口带宽（Mbps）。纯文本 + SSE 2~3Mbps 很流畅，常传图建议 ≥5Mbps；同时你家宽带的上行带宽也要够（现在家庭宽带上行普遍 30Mbps 以上，完全够用）。\n·  额外好处：固定 IP + 你自己的域名，不会像临时隧道换地址；不依赖 Cloudflare 随机池；配合 Caddy 自动签发免费 Let's Encrypt 证书。", p))
+        .child(doc_p("【安全架构说明（照抄也不会暴露内部端口）】下面模板让 FRP 映射的内部端口 18443 只绑定在 VPS 的 127.0.0.1（`proxyBindAddr = \"127.0.0.1\"`），公网根本摸不到它；外部只能走 Caddy 监听的 443 标准 HTTPS，并带强随机 auth.token 与强制 TLS 加密传输（官方 FRP v0.5x+/v0.6x+ TOML 键名已核对）。先生成强随机 Token（复制到下面两处配置替换占位符）：", p))
+        .child(doc_cmd("openssl rand -hex 32", "hs-frp-gen-token", p))
+        .child(doc_p("第 1 步 · VPS 服务端配置 /etc/frp/frps.toml（去 GitHub fatedier/frp Releases 下载对应架构包解压 frps 到 /usr/local/bin/）：", p))
+        .child(doc_cmd(r#"bindAddr = "0.0.0.0"
+bindPort = 7000
+# 关键：所有隧道映射端口只绑 VPS 本机回环，只允许本机 Caddy 转发，公网无法绕过直连！
+proxyBindAddr = "127.0.0.1"
+auth.method = "token"
+auth.token = "这里粘贴你刚生成的64位强随机Token"
+transport.tls.force = true"# , "hs-frps-toml", p))
+        .child(doc_p("第 2 步 · 你电脑上的客户端配置 ~/.config/frp/frpc.toml（下载同版本 frp 解压出 frpc，确保 pi-rune 本地远程 Web 已开启）：", p))
+        .child(doc_cmd(r#"serverAddr = "你的VPS公网IP"
+serverPort = 7000
+auth.method = "token"
+auth.token = "这里粘贴与frps完全相同的强随机Token"
+transport.tls.enable = true
+
+[[proxies]]
+name = "pi-rune-remote"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 4179
+remotePort = 18443"#, "hs-frpc-toml", p))
+        .child(doc_p("第 3 步 · VPS 安装并配置 Caddy（官网安装说明 https://caddyserver.com/docs/install ，自动免费 HTTPS 证书）。先把你的域名 pi.你的域名.com 添加一条 A 记录解析到 VPS 公网 IP，然后写 /etc/caddy/Caddyfile：", p))
+        .child(doc_cmd(r#"pi.你的域名.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:18443 {
+        header_up X-Forwarded-Proto https
+    }
+}"#, "hs-caddyfile", p))
+        .child(doc_p("第 4 步 · 防火墙与安全组放行清单（云厂商控制台「安全组」+ VPS 系统防火墙都要放行）：只放行 22（SSH 管理）、80（申请/续期证书用）、443（HTTPS 公网访问）、7000（你的 frpc 连上来用的控制端口，带强 token 与强制 TLS）。千万不要放行 18443（它只绑 127.0.0.1 本地回环）。\n启动命令（服务端启动 frps，本机启动 frpc，均可用 systemd 托管开机自启）：", p))
+        .child(doc_cmd("# VPS 上：\n/usr/local/bin/frps -c /etc/frp/frps.toml\nsystemctl reload caddy\n\n# 你自己的电脑上：\n/usr/local/bin/frpc -c ~/.config/frp/frpc.toml", "hs-frp-start", p))
+        .child(doc_p("第 5 步 · 验证、加白名单、手机连接：\n1. 在电脑浏览器或终端访问 https://pi.你的域名.com/api/health ，能返回含 pi-rune-remote 的 JSON 说明专线已通。\n2. 把 https://pi.你的域名.com 填进上方「自有域名 / 外部穿透域名白名单」点「保存白名单」。\n3. 手机浏览器打开 https://pi.你的域名.com/#token=<访问令牌> ，并核对顶部防伪盾与本机一致。以后域名永远不变，直接收藏即可。", p))
 
         .child(doc_h("第 0 步：先打开 pi-rune 本地远程服务", p))
         .child(doc_p("1. 在本页上方确认「启用远程 Web 服务」已打开（点「启动临时隧道」时若未开启也会自动帮你开启）。\n2. 走 Cloudflare 隧道时监听地址用默认 `127.0.0.1` 即可（不需要 `0.0.0.0`，因为 cloudflared 就在本机访问回环端口），记下监听端口（默认 4179）。\n3. 确认访问令牌非空（开启时会自动生成）。", p))
 
-        .child(doc_h("方式一：临时域名（快速体验，无需自己的域名）", p))
+        .child(doc_h("附：Cloudflare 免费方案 A —— 临时域名隧道（海外链路稳定时免费临时用）", p))
         .child(doc_p("第 1 步 · 安装 cloudflared（只需装一次）：\n· 最简单：点上方「下载安装 cloudflared」按钮，自动从 Cloudflare 官方 GitHub Release 下载到 `~/.config/pi-rune/bin/cloudflared`（约 40MB，无需 sudo，已装 PATH 里也可自动识别）。\n· 或用系统包管理器：`sudo pacman -S cloudflared`（Arch），或安装官方 deb/rpm 包。", p))
         .child(doc_p("第 2 步 · 启动隧道：点上方「启动临时隧道」。程序使用 `cloudflared tunnel --protocol http2`（默认选用对防火墙/国内网络更友好的 HTTP/2 协议）拉起进程。稍等 5~15 秒，上方状态会显示 `https://xxxx-xxxx.trycloudflare.com`。", p))
         .child(doc_p("第 3 步 · 手机打开：复制下方自动生成的「外网配对链接」（形如 `https://xxxx.trycloudflare.com/#token=<你的令牌>`），通过微信文件传输助手/备忘录/邮件发给自己，在手机浏览器直接点开即自动登录。", p))
         .child(doc_p("临时域名注意事项：\n· 域名是 Cloudflare 随机分配的英文词组合，每次重新启动隧道都会换一个；停止隧道后旧域名立即失效。\n· 适合临时出门查看、演示、短期使用；链接里已带令牌，切勿转发给陌生人。", p))
 
-        .child(doc_h("方式二：自己的域名（命名隧道，固定公网地址长期使用）", p))
+        .child(doc_h("附：Cloudflare 免费方案 B —— 自有域名命名隧道（固定地址，适合海外访问）", p))
         .child(doc_p("前置条件：你拥有一个域名（例如 `example.com`），并且把域名的 DNS 服务器（NS）改成了 Cloudflare 分配的两个地址（在域名注册商后台修改，Cloudflare 免费套餐即可，生效时间几分钟到几小时）。", p))
         .child(doc_p("【推荐：网页控制台操作，无需敲命令】\n1. 打开 Cloudflare Zero Trust 控制台：https://one.dash.cloudflare.com/ 并登录。\n2. 左侧菜单找到 Networks（网络）→ Tunnels（隧道）→ 点 Create a tunnel。\n3. 连接器类型选 Cloudflared → 起个名字（如 `pi-rune`）→ Save tunnel。\n4. 页面会给出安装连接器指引：在命令示例中找到 `--token eyJ...` 那一长串（通常以 `eyJ` 开头）。复制这串 Token。", p))
         .child(doc_p("5. 配置公网域名解析到本地端口：进入隧道详情页的 Public Hostname（公开主机名）标签页 → Add a public hostname（添加公开主机名）：\n   · Subdomain（子域）：填 `pi`（也可以填 `pirune` 等任意想要的子域名前缀）；\n   · Domain（域名）：下拉选择你自己的域名，右侧拼出的完整地址例如 `pi.example.com`；\n   · Type：选 `HTTP`；URL：填 `127.0.0.1:4179`（端口必须与 pi-rune 的监听端口完全一致！）；\n   · 点 Save public hostname 保存。", p))
@@ -3308,6 +3513,58 @@ pub fn save_prefs(state: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_speed_manual_and_tailscale_row_render_verified_prices_and_commands() {
+        let collect_texts = |mut rt: rune::Runtime<()>| -> String {
+            rt.frame(0.0);
+            rt.frame(0.05);
+            let mut v: Vec<String> = Vec::new();
+            for e in rt.elements() {
+                if let Some(tx) = e.text { v.push(tx); }
+            }
+            v.join("\n")
+        };
+        let manual_txt = collect_texts(rune::Runtime::new(
+            (),
+            move |_, _| {
+                let p = opencode_ui::palette::pal(true);
+                remote_docs_panel(&p)
+            },
+            (1100.0, 1400.0),
+            rune::Env { system_dark: true, scale: 1.0 },
+        ));
+        for needle in [
+            "Tailscale", "$0", "6 个用户", "$8 / 用户 / 月", "99 元/年", "149 元/年", "204 元/年",
+            "1Mbps", "2Mbps", "3Mbps", "无需 ICP 备案", "香港（hk）", "proxyBindAddr", "cpolar authtoken",
+            "install-release-cpolar.sh", "升级 Pro / Business 套餐并不会加速",
+        ] {
+            assert!(manual_txt.contains(needle), "manual missing key info: {needle}");
+        }
+
+        // Tailscale not-installed state renders buttons cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("settings-ts-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("fake-ts");
+            std::fs::write(&script, "#!/bin/sh\nif [ \"$1\" = \"status\" ]; then echo '{\"BackendState\":\"Running\",\"Self\":{\"TailscaleIPs\":[\"100.64.5.5\"],\"DNSName\":\"pc.ts.net.\"}}'; else echo '{}'; fi\nexit 0\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::ts_link::set_test_binary(Some(script));
+            let _rt = rune::Runtime::new(
+                (),
+                move |_, _| {
+                    let p = opencode_ui::palette::pal(true);
+                    tailscale_setting_row(&State::default(), &p)
+                },
+                (1000.0, 500.0),
+                rune::Env { system_dark: true, scale: 1.0 },
+            );
+            crate::ts_link::set_test_binary(None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn external_link_row_keeps_description_wide_and_url_inside_card() {

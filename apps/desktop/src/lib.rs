@@ -57,6 +57,7 @@ pub mod docs;
 pub mod ssh;
 pub mod remote_web;
 pub mod cf_tunnel;
+pub mod ts_link;
 pub mod term;
 pub mod tmux;
 pub mod toggle;

@@ -1,3 +1,6 @@
+
+> **Looking for faster, more stable channels (free Tailscale P2P, paid tunnels like cpolar/Oray, self-hosted FRP+Caddy) with verified prices and step-by-step guides?** See [High-Speed Channels Guide](high-speed-channels.md).
+
 # Remote Access & Phone Connections
 
 > Guide to pi-client's built-in remote Web server (`remote_web`) and Cloudflare Tunnel integration (`cf_tunnel`).

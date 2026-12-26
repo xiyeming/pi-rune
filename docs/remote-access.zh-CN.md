@@ -1,3 +1,6 @@
+
+> **想要更快、更稳的公网/私网通道（含免费 Tailscale 点对点、付费穿透 cpolar/花生壳、自建 VPS FRP 专线）的官方实核价格与逐步操作教程？** 见专文：[高速连接通道指南：价格与操作教程](high-speed-channels.zh-CN.md)。
+
 # pi-rune 远程访问与手机连接指南
 
 > 适用于 pi-client 内置的远程 Web 服务（`remote_web`）与 Cloudflare 外网隧道（`cf_tunnel`）。

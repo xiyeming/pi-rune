@@ -1145,16 +1145,17 @@ fn parse_http(stream: &mut TcpStream) -> Option<HttpRequest> {
 }
 
 fn bare_host(hostport: &str) -> String {
-    let s = hostport.trim().to_ascii_lowercase();
-    if s.starts_with('[') {
-        return s.split(']').next().unwrap_or("").trim_start_matches('[').to_owned();
+    let trimmed = hostport.trim().to_ascii_lowercase();
+    let no_scheme = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("http://")).unwrap_or(&trimmed);
+    let no_path = no_scheme.split('/').next().unwrap_or("");
+    if let Some(rest) = no_path.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_owned();
     }
-    if s.matches(':').count() == 1 {
-        return s.split_once(':').map(|(h, _)| h.to_owned()).unwrap_or(s);
+    if no_path.matches(':').count() == 1 {
+        return no_path.split_once(':').map(|(h, _)| h.to_owned()).unwrap_or_else(|| no_path.to_owned());
     }
-    s
+    no_path.to_owned()
 }
-
 fn extra_allowed_domains() -> Vec<String> {
     let mut out = Vec::new();
     if let Some(base) = crate::cf_tunnel::status().public_base {
@@ -1184,6 +1185,9 @@ pub fn host_is_allowed(host_header: &str, local_ips: &[String], extra_domains: &
         return true;
     }
     if h.ends_with(".trycloudflare.com") && h.len() > ".trycloudflare.com".len() {
+        return true;
+    }
+    if h.ends_with(".ts.net") && h.len() > ".ts.net".len() {
         return true;
     }
     local_ips.iter().any(|ip| bare_host(ip) == h) || extra_domains.iter().any(|d| bare_host(d) == h)
@@ -2793,6 +2797,20 @@ mod tests {
         assert_ne!(b1, compute_badge("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), "different secret -> different badge");
         assert!(!b1.contains(&s1[..8]), "badge never exposes raw secret");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_host_handles_urls_and_tailscale_and_cpolar_whitelist() {
+        assert_eq!(bare_host("https://pi.example.com/"), "pi.example.com");
+        assert_eq!(bare_host("http://abc.cpolar.cn:80/path"), "abc.cpolar.cn");
+        assert_eq!(bare_host("192.168.101.55:4179"), "192.168.101.55");
+        assert_eq!(bare_host("[::1]:4179"), "::1");
+        let local = vec!["100.101.102.103".to_owned()];
+        let extra = vec![bare_host("https://abc.cpolar.cn")];
+        assert!(host_is_allowed("my-pc.demo-tail.ts.net", &local, &extra), "Tailscale MagicDNS *.ts.net allowed");
+        assert!(!host_is_allowed("not-ts.net", &local, &extra), "suffix lookalike not allowed");
+        assert!(host_is_allowed("abc.cpolar.cn", &local, &extra), "saved cpolar HTTPS domain allowed after bare_host fix");
+        assert!(host_is_allowed("100.101.102.103:4179", &local, &extra), "Tailscale 100.x IP in local NIC IPs allowed");
     }
 
     #[test]
