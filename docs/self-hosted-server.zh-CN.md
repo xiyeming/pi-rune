@@ -1,0 +1,268 @@
+# 自建部署服务端 `pi-rune-server`：方案分析、安全模型与部署手册
+
+> 本文对应新增 crate `crates/pi-server`（库 `pi_rune_server`，二进制 `pi-rune-server`）。
+> 目标读者：想把一个纯 Rust 无界面服务端部署到 VPS、NAS 或家庭服务器上，通过浏览器（手机/平板/电脑）远程驱动 Pi 编程助手的用户或维护者。
+
+---
+
+## 1. 先厘清「自建部署」是哪一种场景（最容易混淆的起点）
+
+「部署到服务器上」有两种完全不同的含义，选错会导致「连上了但改不到想要的文件」：
+
+| 模式 | 代码/工作区在哪里 | 服务端进程在哪里 | 适合谁 | 实现方式 |
+|---|---|---|---|---|
+| **A. 服务端自托管（本文 `pi-rune-server`）** | **在服务器/VPS 上**（例如 `/srv/pi-workspaces`） | 直接跑在 VPS / NAS / Docker 容器里 | 希望 AI 直接在服务器上改代码、跑构建、操作服务器工作区；或家里一台 24h 开机的 Linux 小主机当专属开发机 | 本文的二进制 / systemd / Docker |
+| **B. 控制你家电脑上的代码（中继转发）** | **在你家电脑上** | 跑在你家电脑上的桌面 pi-rune 或 `--serve` | 人出门了，想从手机连回家里电脑继续改家里的项目 | 已有方案：Tailscale 私网 / FRP / Caddy 反代到桌面端（见 `docs/high-speed-channels.zh-CN.md`） |
+
+**为什么值得单独做一个 Rust 服务端，而不是直接部署现有桌面版 `--serve`？**
+现有 `pi-client --serve` 与桌面 GUI 共用同一个 crate（`pi-client-desktop`）：
+- 编译依赖整条 Rune/OpenCode GUI 栈（需要 X11/Wayland 编译库，二进制体量大），在无头服务器或 Docker 里构建又慢又重；
+- 最初设计是「本机临时开个远程口」，没有为「多用户可触达的公网服务器」做纵深防御（见下节对比表）。
+
+---
+
+## 2. 方案选型对比：为什么不「复制粘贴桌面 `remote_web.rs`」也不直接跑 `--serve`
+
+| 维度 | 桌面内置 `--serve`（现状） | 新独立 `pi-rune-server`（本方案） | 选型理由 |
+|---|---|---|---|
+| 依赖与构建 | 耦合 `apps/desktop`（GUI/Rune/OpenCode crates） | 仅依赖 `pi-protocol` + `pi-supervisor` + `serde` + `ignore` + `getrandom` | **零 GUI 依赖**，release 二进制实测仅 **约 3.6 MB**，Docker 多阶段构建几分钟完成 |
+| 内存安全语言约束 | 工作区 `#![forbid(unsafe_code)]` | 同样 `#![forbid(unsafe_code)]`，无任何 `unsafe` | Rust 安全保证贯穿全栈 |
+| 工作区目录圈定（CWD 白名单） | 传入任意 `cwd` 基本只检查目录存在 | `--workspace <目录>` 白名单（可多个），**所有会话 `cwd` canonicalize 后必须落在白名单根目录内**，否则 403 | 即使令牌泄露，攻击者也不能把工作目录指到 `/etc` 或别人私有目录去读写 |
+| 会话文件恢复范围（`sessionPath`） | 宽松 | **只允许恢复本服务端 `<state>/sessions` 目录内的 `.jsonl`** | 隔离主机上其它用户的会话文件，防路径穿越 |
+| 令牌管理 | 常经 `--token` 命令行参数（`ps` 可见） | `--token-file`（0600 权限，文件不存在自动生成 32 位强随机令牌）、环境变量、或默认持久化 `<state>/server-token`（0600） | 避免令牌出现在进程列表；非回环监听强制令牌 ≥ 24 字符，拒绝弱密码 |
+| 权限护栏（工具审批） | 加载桌面 5 个扩展 + skills | 默认挂载同一套 `pi-rune-guard.js`（server 独立 `permissions.json`，默认 `smart` 模式），并提供 `--policy` 四档 | 手机端**权限审批卡片照常弹出**；且默认加 `--no-extensions` **禁止项目内自动加载 `.pi/extensions` 代码**（官方明确 `--no-extensions` 仍保留显式 `-e` 参数，guard 不受影响） |
+| RPC 命令白名单 | 有，桌面版已加固 | **同样严格白名单**：禁 `Bash`（直接执行 shell）、`ExportHtml`（任意路径写文件）、`NewSession`/`SwitchSession`/`Fork` 等；`Prompt` 走 AI + guard 审批 | 防止绕过权限弹窗直接通过协议接口执行 shell 或写任意文件 |
+| 并发与 DoS 防护 | 每连接一线程无总上限、无子进程数上限、无闲置回收、SSE 无上限 | **总 HTTP 连接线程硬上限（默认 128）** 超限直接回 503 不新建线程；**并行会话子进程上限（默认 8）**；**闲置子进程超时自动回收（默认 30 分钟，磁盘历史保留）**；单会话 SSE 订阅数上限；头 32KB / 体 12MB 上限与 413 拒绝后关连接 | 公网暴露不被「开几千个连接/子进程/大 body」拖垮内存或 CPU |
+| 登录防爆破与反代 XFF | 按 TCP `peer_ip`（反代后全是 `127.0.0.1` 连坐锁全站） | **仅 `--behind-proxy` 且来源在可信代理白名单（默认回环）时才采信 `X-Forwarded-For`**，从右往左跳过可信代理跳数取真实客户端 IP；按 IP 6 次/60s 锁 60s + **全局窗口分布式爆破保护** | 外部直连无法伪造 `X-Forwarded-For` 绕过限速；反代下也不会一人爆破把全站正常用户锁死 |
+| HTTP 协议健壮性 | HTTP/1.0 风格 `Connection: close` 每次重新握手 | **HTTP/1.1 Keep-Alive 复用连接**（每连接最多 64 请求），严格 `Content-Length` 唯一来源：**拒绝 `Transfer-Encoding` 与重复 `Content-Length`**（防 CL.TE/TE.CL **HTTP 请求走私**），慢连接超时（头 10s 体 10s 写 15s） | 公网代理下少做握手降低延迟，同时封堵反代链路上的请求走私面 |
+| 浏览器安全头与令牌 URL | 已有严格 CSP/XFO/Cookie 体系 | 保持一致并补齐：`HttpOnly; SameSite=Strict` Cookie（HTTPS 回源加 `Secure`、7 天有效期但换令牌立即全失效）、禁用 `?token=` 查询参数鉴权、严格 CSP `script-src 'self'`、`X-Frame-Options: DENY`、Host/Origin 白名单（含 `*.ts.net`、隧道域名、`--public-base`、`--extra-host`）、防伪盾徽章 | 与桌面端安全基线一致，前端 `/app.js` 原样复用 `include_str!` 保证**所有功能（分页/切模型/切会话/权限卡）天然一致** |
+| 孤儿子进程问题 | GUI 强杀时部分辅助进程需看门狗 | `pi --mode rpc` 子进程 stdin 断开收到 EOF 会自行退出 | **实测服务端被 `kill -9` 强杀后，真实 `pi` 子进程全部自行退出（残留 0 个）** |
+
+### 为什么不引入 `axum`/`tokio`/`hyper` 重写，也不把桌面 `remote_web.rs` 抽成大共享 crate？
+- **不把桌面 `remote_web.rs` 硬抽共享 crate**：它深耦合桌面 `State`（桌面实时桥、全局弹窗、桌面 toast、`Prefs` 持久化、SSH/沙箱管理器）。强行抽象会大面积改动稳定的桌面代码，引入回归风险。
+- **新服务端采用「共享内核 crates（协议/监督器）+ 共享前端静态资源 + 共享 guard JS 扩展」而非共享「桌面状态层代码」**：服务端状态模型（无桌面窗口、无 `desktop-live` 桥）独立干净，约千行纯 Rust，专注自托管威胁模型。
+- **暂用 `std::net` 多线程 + 硬连接上限（128）而非 `tokio`**：自建单用户/家庭小队场景并发常在几十以内，128 线程上限足够；`std` 实现避免引入 tokio 大生态和异步生命周期复杂度，编译快、审计简单、体积只有 3.6MB。若未来要做成百上千用户的多租户平台，再演进 async 运行时（见第 10 节路线）。
+
+---
+
+## 3. 安全威胁模型与防护逐项对照
+
+### 3.1 最核心的安全事实（使用前必须理解）
+1. **Pi 编程助手本质上是一个远程代码执行代理。** 拿到有效令牌并能和 AI 对话的人，可以让 AI 通过工具读写工作区文件、执行 shell（经审批或策略许可）。因此**令牌安全等级等同于服务器上该运行用户的 SSH 私钥安全等级**。
+2. **Guard 审批是护栏而非绝对沙箱。** `guard` 默认 `smart` 模式会在危险 shell 命令、工作区外写入、敏感路径访问时弹审批卡到手机，由人点「允许」才执行；但它挡不住社会工程学诱导用户乱点批准，也不能替代 Linux 权限/容器边界。因此部署层建议叠加 systemd 沙箱或 Docker 隔离（下文第 7 节），限制进程即便被绕过也只能碰指定目录。
+3. **单令牌身份模型（诚实边界）：** 当前版本是「一个服务端实例一个访问令牌（代表同一个 owner）」，没有按用户划分的 RBAC 多租户权限。不要给互不信任的多个用户共享同一个实例和同一个令牌。需要多人隔离时：**给每个用户/团队起一个独立的 `pi-rune-server` 实例或容器**（不同 `--state-dir`、不同端口、不同 `--workspace` 目录、不同 Unix 用户运行），各自反代不同子域名。
+
+### 3.2 威胁与对策清单（均有实现与测试支撑）
+| 攻击面 | 防护实现 | 对应测试 |
+|---|---|---|
+| 暴力穷举令牌 / 分布式慢爆破 | 128 位 CSPRNG 令牌（32 hex）；非回环 ≥24 字符强校验；同 IP 6 次失败锁 60 秒（返回 429 + `Retry-After`），锁定期内连正确密码也拒；另有全局 60 次/分钟分布式爆破熔断 | `login_rate_limit_*`、集成测试 5×401 后第 6 次 429 |
+| 反代下伪造 `X-Forwarded-For` 绕过限速 / 反代连坐锁全站 | `X-Forwarded-For` 只在 `--behind-proxy` 开启 **且** 直连对端 IP 属于可信代理列表（默认 `127.0.0.1`/`::1`）时采信；从链尾向左跳过可信跳数取第一个非可信 IP | `xff_only_trusted_from_configured_proxy_*`、`xff_spoofing_cannot_bypass_rate_limit_*` |
+| 令牌被写进代理访问日志（URL query） | 不支持 `?token=` 鉴权；令牌只走 Bearer 头 / Cookie / 登录 POST body；配对链接令牌放 URL fragment `#token=`（不经网络发送），前端登录后同步抹除片段 | 集成测试 `?token=正确令牌` 返回 **401** |
+| 令牌泄露后跨出项目目录读敏感文件 | `cwd` canonicalize 后必须在 `--workspace` 白名单根目录内；`sessionPath` 必须在服务端 `<state>/sessions` 内；`--no-extensions` 防恶意仓库里的 `.pi` 扩展脚本自动执行；Cookie 7 天有效但换 token 立即全部失效 | 集成测试 `cwd=/etc` 403、`outside_ws` 403、`sessionPath` 目录外 403、子进程 argv 含 `--no-extensions` |
+| 绕过审批直接执行命令 / 写任意文件 | 远程 `/command` 白名单禁 `Bash`/`ExportHtml`/`NewSession`/`SwitchSession`/`Fork` 等；模型跑命令只能 `Prompt` 并走 guard 审批；`readonly` 策略直接 `--tools read` 禁掉 bash/edit/write 工具 | 集成测试裸/包装 Bash RPC 均 **403** 且 `touch` 标记文件未生成 |
+| 海量连接线程耗尽、子进程爆炸、内存 DoS | 总 HTTP 并发连接上限（默认 128，超限立即 503 不建线程）；`--max-sessions` 子进程上限（默认 8，超限 429）；闲置非忙会话超时自动关停回收（默认 1800s，历史仍存盘可恢复）；单会话 SSE 订阅上限；Header ≤ 32KB、Body ≤ 12MB（超限直接 413 关连接不读超大体） | 集成测试 `max-sessions=1` 第二会话 429 而同文件去重复用 200；闲置回收测试确认进程关停移除 |
+| HTTP 请求走私（反代不一致解析） | 拒绝 `Transfer-Encoding` 头（返回 400）；拒绝重复 `Content-Length`（返回 400）；严格按唯一 `Content-Length` 精确消费字节并推进缓冲游标 | `keepalive_pipelining_and_smuggling_guards_work` 验证流水线两请求正常、重复 CL / TE 均 400 |
+| CSRF / DNS 重绑定 / 点击劫持 / XSS | Host 白名单（本机 IP/回环、`*.ts.net`、`*.trycloudflare.com`、`--public-base`、`--extra-host`）；POST `Origin` 校验（拒绝 `Origin: null`）；Cookie `HttpOnly; SameSite=Strict`（HTTPS 加 `Secure`）；严格 CSP `script-src 'self'`（JS/CSS 外置）、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` | 集成测试恶意 Host 403、恶意 Origin 带正确 Cookie POST 也 403、Cookie `Secure` 断言 |
+| 令牌出现在 `ps` 进程参数 / 磁盘泄露 | 优先 `--token-file` 或自动生成写入 `<state>/server-token`（`OpenOptions.mode(0o600)` 原子写入 + 强制 chmod 0600）；状态与 session 目录 `0700`；**从不记录令牌或 prompt 正文到日志**（审计日志只记解析后的客户端 IP、动作类别与策略） | 配置测试 `server-token` 权限 `0o600` 断言；真实冒烟 `0o600` 实测 |
+| 服务端崩溃/被 `kill -9` 留下孤儿 `pi` 进程 | `pi` RPC 子进程 stdin 管道在父死时关闭收到 EOF 自行退出；正常关闭路径 `Supervisor::Drop` 主动 `shutdown` + 回收 | **真实冒烟实测**：拉起真实 `pi` 子进程后对服务端发 `SIGKILL`，数秒内残留 `pi` 子进程数为 **0** |
+
+---
+
+## 4. 架构与模块划分
+
+```
+crates/pi-server/
+├── Cargo.toml        # 纯非 GUI 依赖：pi-protocol, pi-supervisor, serde, serde_json, ignore, getrandom
+└── src/
+    ├── lib.rs        # #![forbid(unsafe_code)]，导出 5 个模块
+    ├── config.rs     # CLI 解析、令牌文件/自动生成(0600)、工作区校验、guard 扩展与 permissions.json 物化、防伪盾
+    ├── auth.rs       # 常量时间比较、Bearer/Cookie 鉴权、可信代理 XFF 解析、按 IP + 全局限速器（时间可注入单测）
+    ├── jsonl.rs      # 字节偏移游标分页读 .jsonl、会话标题/首条提问元信息、最近历史扫描（限服务端 session 目录）
+    ├── session.rs    # SessionRegistry、pi 子进程启动参数（--session-dir/--no-extensions/-e guard/--tools read）、泵线程缓存、RPC 白名单、HTTP 同步 tail/models/set-model
+    ├── server.rs     # TCP keep-alive 严格解析、连接并发槽位 RAII 限制、路由、安全响应头、SSE 心跳、闲置子进程清扫、集成测试
+    └── main.rs       # 纯 CLI 入口与 --help、启动告警（公网绑定提示 / auto 策略提示）
+```
+
+**与桌面端复用共享的部分（保证体验一致、安全规则同源）：**
+- 前端页面 `remote_web_page.html` / `.css` / `.js` 通过相对路径 `include_str!` 直接嵌入（Cargo 自动跟踪文件变化重编译），手机端已有的**分页加载、切换会话、切换模型、模型弹窗、权限审批卡、图片灯箱、路径补全**等全部原样可用。
+- 权限扩展 `pi-rune-guard.js` 同样 `include_str!` 嵌入并物化到 `<state>/guard/` 下，使用服务端**自己的** `permissions.json`（`smart`/`strict`/`off` 随 `--policy` 生成，**保留用户之前点「总是允许」积累的 `allow` 列表**），不会读写桌面用户的 `~/.config/pi-rune`。
+- 协议 RPC 与进程守护直接复用 workspace 的 `pi-protocol` 与 `pi-supervisor` crates。
+
+---
+
+## 5. 安全策略模式选择（`--policy`）
+
+| 策略参数 | 子进程行为 | 适用场景 |
+|---|---|---|
+| **`guarded`（默认，强烈推荐公网使用）** | 挂载 `pi-rune-guard.js` 配置为 `smart`：危险 shell、工作区外/敏感路径读写弹审批卡到手机浏览器，你点「允许」才执行；禁用项目自动扩展；远程接口禁直接 Bash | 公网/VPS 日常使用，既安全又兼顾效率 |
+| `strict` | guard 配置为 `strict`：**每一次工具调用（包括每次读文件/bash/编辑）都弹审批卡** | 给不可信协作者共享时、或你希望在手机上一单单盯着每步操作时 |
+| `readonly` | 在 guard 基础上额外传 `--tools read`：**只开放 Pi 的 `read` 内置工具**——模型层面根本没有 bash / write / edit 工具 | 把实例开放给他人做**代码问答、代码审查、排错分析**而不希望改坏任何文件或执行任何命令（安全性最高的对外模式） |
+| `auto` | guard `off`、不加载审批扩展：模型可直接执行工具 | **仅限**完全隔离的一次性容器或你完全信任的封闭内网，启动时终端会打印大字警告 |
+
+---
+
+## 6. TLS 加密与域名白名单设计说明
+
+`pi-rune-server` 本体是 HTTP 服务（默认只监听 `127.0.0.1`），**不建议自己实现裸 TLS 密码栈**，而是交给久经考验的反向代理（Caddy 自动免费 Let's Encrypt 证书）或 Tailscale 私网加密：
+- 服务端默认 `--bind 127.0.0.1`，外部直接 TCP 连不上本机端口，只能经 Caddy 443 进入。
+- 启动时加 `--behind-proxy`：让限速器信任来自 `127.0.0.1` 的 Caddy 传来的 `X-Forwarded-For` 真实客户端 IP。
+- 启动时加 `--public-base https://你的域名`：自动把该域名加进 Host 白名单并在终端打印完整配对链接（不必手动 `--extra-host`）。临时换域名也可随时追加 `--extra-host`（可多次传）。
+- 若不用 `--public-base`，也可通过环境变量 `PI_RUNE_REMOTE_HOSTS="域名1,域名2"` 传入额外白名单域名。
+- Caddy 回源带 `X-Forwarded-Proto https` 时，服务端自动给 Cookie 加 `Secure`，确保 Cookie 只在加密 HTTPS 连接上发送。
+
+---
+
+## 7. 部署实操指南
+
+### 方案 A：裸机二进制 + systemd 加固沙箱 + Caddy（最推荐的 VPS 生产部署）
+
+#### 第 1 步：准备代码与编译二进制（可在有 Rust 的机器上编译好后拷贝过去）
+要求 Rust ≥ 1.99（与仓库 `Cargo.toml` 一致）：
+```bash
+cargo build --locked --release -p pi-rune-server
+# 产物在 target/release/pi-rune-server（实测约 3.6 MB）
+```
+> 拷贝到其他 Linux 机器运行时：由于默认 glibc 动态链接，建议目标机器与编译机使用相近或更新的 glibc（如同为 Ubuntu 24.04/Debian 12+）；若需要完全静态免依赖可配置 `musl` target 交叉编译（未在本仓默认配置，按需使用）。
+
+同时确保目标 VPS 上已安装 Node.js 22+ 和官方 **Pi CLI**：
+```bash
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+pi --version   # 确认 PATH 里可执行 `pi`；若装在非标准路径，ExecStart 追加 --pi-bin /完整/路径/pi
+```
+
+#### 第 2 步：创建专用低权限系统用户与目录
+以 root 执行：
+```bash
+useradd -r -m -d /var/lib/pi-rune-server -s /usr/sbin/nologin pirune
+mkdir -p /srv/pi-workspaces /var/lib/pi-rune-server
+chown -R pirune:pirune /var/lib/pi-rune-server /srv/pi-workspaces
+```
+**安全要点**：不要把 `--workspace` 指到 `/root` 或其他用户的私有目录；代码放在 `/srv/pi-workspaces`（可 `git clone` 你的项目进去并 `chown -R pirune:pirune`）。
+
+#### 第 3 步：为 `pirune` 用户配置模型 API 凭证（只需一次）
+`pi-rune-server` 以 `pirune` 用户运行，`HOME=/var/lib/pi-rune-server`，Pi 的配置与登录凭据会读写 `/var/lib/pi-rune-server/.pi/agent/`：
+```bash
+sudo -u pirune HOME=/var/lib/pi-rune-server pi auth
+# 按提示登录/填入你的模型 API Key；完成后验证：
+sudo -u pirune HOME=/var/lib/pi-rune-server pi --list-models | head
+```
+
+#### 第 4 步：安装 systemd 加固单元与 Caddy
+1. 复制本仓 `deploy/selfhost/pi-rune-server.service` 到 `/etc/systemd/system/pi-rune-server.service`，把里面的 `https://pi.example.com` 改成你自己的域名（若用非默认工作区路径，同步修改 `--workspace` 与 `ReadWritePaths`）。
+   - 单元已内置：`NoNewPrivileges=true`（禁止 setuid/sudo 提权）、`ProtectSystem=strict` + `ReadWritePaths`（**全文件系统只读，只有 state 目录和指定工作区可写**）、`ProtectHome=true`（禁止访问服务器上其它用户的 `/home`）、`PrivateTmp=true`、内核/控制组保护、`MemoryMax=4G`、`CPUQuota=300%`、`TasksMax=512`。
+2. 安装并启动：
+   ```bash
+   install -m 755 target/release/pi-rune-server /usr/local/bin/pi-rune-server
+   systemctl daemon-reload
+   systemctl enable --now pi-rune-server
+   systemctl status pi-rune-server --no-pager
+   journalctl -u pi-rune-server -n 20 --no-pager   # 日志里会打印初始配对链接与监听地址
+   ```
+   首次启动自动生成 `/var/lib/pi-rune-server/server-token`（权限 `0600`）并持久复用，重启不换令牌。
+3. Caddy 配置：参考本仓 `deploy/selfhost/Caddyfile.example` 写入 `/etc/caddy/Caddyfile`（域名 DNS 已解析到 VPS，开放 80/443 端口），执行 `systemctl reload caddy`。Caddy 自动签发 HTTPS 证书，且原生支持 SSE 流式转发。
+
+#### 第 5 步：手机/电脑浏览器连接与核验
+- 浏览器打开 `https://你的域名/#token=<访问令牌>`（查看令牌：`sudo cat /var/lib/pi-rune-server/server-token`，或看启动日志）。页面登录后自动抹掉 URL 里的 token 并保存 HttpOnly Cookie。
+- 核对手机页面顶部 **🛡 防伪盾** 图案+字符；访问模型弹窗看是否能列出你的模型并切换，发一条简单消息确认回复正常。
+- 若提示 `forbidden host header`（403）：说明域名没在 `--public-base` / `--extra-host` 白名单里，改 unit 文件后 `systemctl daemon-reload && systemctl restart pi-rune-server` 即可（不要用环境变量改 Host 绕过校验的方式去关安全）。
+
+---
+
+### 方案 B：Docker / Docker Compose 加固容器部署
+
+本仓已提供 `deploy/selfhost/Dockerfile` 与 `deploy/selfhost/docker-compose.yml`：
+- 多阶段构建：第一阶段 `rust:1-bookworm` 只编译 `pi-rune-server` 包；第二阶段 `node:22-bookworm-slim` 按官方 quickstart 命令 `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` 安装 Pi CLI。
+- 以非 root 用户 `pirune`（uid 10001，`HOME=/data`）运行；镜像入口用 `tini` 正确转发信号与回收僵尸进程。
+
+步骤：
+1. 编辑 `deploy/selfhost/docker-compose.yml`：
+   - `command` 里的 `--public-base` 改成你的域名 `https://pi.example.com`；
+   - volumes 的 `./workspaces:/workspaces` 改成你要挂载的**具体项目目录**（例如 `/srv/projects/my-app:/workspaces`），并在宿主机把该目录 `chown -R 10001:10001` 授权给容器内 `pirune` 用户。
+2. 加固项已在 Compose 默认开启：
+   - 端口只发布到宿主机回环 `127.0.0.1:4179:4179`（公网无法直连容器端口，只能走宿主机 Caddy）；
+   - `read_only: true`（根文件系统只读，另挂 `/tmp` tmpfs 与可写 `/data`、`/workspaces` 卷）；
+   - `cap_drop: [ALL]`、`no-new-privileges:true`、`pids_limit: 512`、`mem_limit: 4g`、`cpus: 2.0`。
+3. 构建启动并配置模型凭证：
+   ```bash
+   cd deploy/selfhost
+   docker compose up -d --build
+   # 为容器内的 Pi 登录模型 API Key（HOME 指向持久化卷 /data，凭证保存在 /data/.pi/agent）
+   docker compose exec -e HOME=/data pirune-server pi auth
+   # 查看首启自动生成的令牌
+   docker compose exec pirune-server cat /data/server-token
+   ```
+4. 在宿主机用 Caddy 把 `https://pi.example.com` 反代到 `http://127.0.0.1:4179`（参考 `Caddyfile.example`，与方案 A 同一文件即可），手机访问配对链接。
+
+**Docker 绝对禁忌**：**不要把 `/var/run/docker.sock` 或宿主机 `/` 挂进容器**，也不要用 `--privileged` 跑——否则容器内的 AI/shell 一旦被执行就等于拿到宿主机 root。
+
+---
+
+### 方案 C：完全不开公网端口 —— Tailscale 私网内自建服务端（最高私密性）
+如果访问者只有你自己/团队几台设备，连公网域名和证书都可以省掉：
+1. VPS 与手机都安装并登录 Tailscale（详见 `docs/high-speed-channels.zh-CN.md`）。
+2. 在 VPS 上启动 `pi-rune-server` 绑在 VPS 的 **Tailscale IP**（如 `100.101.102.103`）或保持 `127.0.0.1` 用 `tailscale serve`：
+   ```bash
+   # 方式一：直接绑定 tailscale0 IP（访问走 WireGuard 加密内网）
+   pi-rune-server --bind 100.101.102.103 --port 4179 --workspace /srv/pi-workspaces --state-dir /var/lib/pi-rune-server
+   # 手机打开 http://100.101.102.103:4179/#token=<令牌>（Host 含监听 IP 自动在 local_ips 白名单内）
+
+   # 方式二：绑 127.0.0.1 用 Tailscale 自动 HTTPS 证书暴露成固定 https://vps.tailnet.ts.net（不带公网暴露）
+   pi-rune-server --bind 127.0.0.1 --port 4179 ...
+   tailscale serve --bg --yes 4179
+   # 手机浏览器打开 https://vps.<你的tailnet>.ts.net/#token=<令牌>（*.ts.net 已在 Host 白名单）
+   ```
+
+---
+
+## 8. 日常运维与安全操作
+
+- **更换/轮换令牌（一键踢出所有设备）**：编辑或重写令牌文件内容（建议至少 32 位随机十六进制）后重启服务：
+  ```bash
+  sudo -u pirune sh -c 'umask 077; openssl rand -hex 16 > /var/lib/pi-rune-server/server-token'
+  sudo systemctl restart pi-rune-server
+  ```
+  所有旧令牌签发的 Cookie 立即全部失效。
+- **备份**：备份 `state_dir/sessions/`（对话历史 `.jsonl`）和 Pi 配置目录（`state_dir/.pi/agent/`）即可恢复完整会话与配置；无需备份 `server-token` 若准备轮换。
+- **查看审计日志**：`journalctl -u pi-rune-server -f`。日志只记录解析后的客户端 IP、动作类型（登录成功/失败/锁定、会话创建/关闭/回收、UI 审批回复）与策略，**不记录 prompt 内容、不记录文件内容、不记录令牌**。如需 fail2ban 联动封禁，可直接对 `action=login_failed` 日志行匹配 IP 写 jail 规则。
+- **调整资源限额**：会话多开 `--max-sessions`（默认 8）与 `MemoryMax`（默认 4G）一起按比例调；注意每个 `pi` 子进程约占几十到几百 MB RSS（视扩展与会话大小）。
+
+---
+
+## 9. 验证矩阵与诚实边界（哪些测过了、哪些还没做）
+
+### 已实际验证（本仓自动测试与实机冒烟）
+1. **单元测试**（随 `cargo test -p pi-rune-server` 离线运行，无需网络）：
+   - 令牌文件 `0600` 权限与跨重启持久化、公网弱令牌拒绝、`readonly` 策略；
+   - 常量时间比较与 Cookie/Bearer 鉴权；
+   - 可信代理 XFF 链右向左解析与外部 XFF 伪造忽略；按 IP 6 次限速锁定与清除隔离；
+   - `.jsonl` 字节游标分页精确无重叠无漏条；
+   - **TCP 集成测试（脚本模拟 `pi` RPC 子进程，离线确定性）**：
+     - 工作区外 `cwd`（`/etc`、外部目录）403、服务端 `session_root` 外 `sessionPath` 403；
+     - 会话去重与同文件复用、`--max-sessions` 429 上限；
+     - 裸/包装 `Bash` RPC 均 403 且 marker 文件未生成、`Prompt` 200；
+     - 分页 `limit`/`before` 返回精确条数、`?rpc=1` 返回消息+`busy`+`model`；
+     - `/models`、`/set-model` 成功与失败 400 错误透传；
+     - 子进程 argv 含 `--no-extensions`、`--session-dir` 与 guard `-e`；
+     - 登录限速不被人为伪造 XFF 绕过、反代下不同客户端 IP 桶互不干扰；
+     - 同一 socket 两条流水线请求都返回 200（keep-alive 游标正确），重复 `Content-Length` 与 `Transfer-Encoding` 均 400。
+2. **真实 `pi` CLI 冒烟（本机 release 二进制 + 真实 Pi 1.11）**：
+   - 自动令牌文件权限实测 `0o600`；
+   - 拉起真实 `pi` 子进程，`/models` 纯 HTTP 返回 **6 个真实模型**（当前模型 `Kimi K3.2 Flash`）；
+   - `Bash` RPC 实测 **403**；
+   - **对服务端 `kill -9` 强杀后，真实 `pi` 子进程在数秒内全部退出（0 孤儿）**；
+   - 重启令牌复用一致。
+
+### 尚未实现 / 适用边界（如实告知，不假装企业级多租户）
+- **单令牌 owner 模型**：没有多用户账号系统/RBAC（多租户请按「一用户一实例/容器」隔离，见 3.1）。
+- **TLS 外置**：二进制本身不提供内置 rustls 监听（推荐 Caddy 或 Tailscale serve，更稳更易自动续证）。
+- **令牌/限速状态位置**：令牌在启动时读入内存（改 token 文件需重启生效）；登录限速计数存内存，进程重启清零（单机防爆破足够）。
+- **systemd/Docker 模板部署运行**：配置文件本身遵循通用 systemd 指令（多数新版 systemd 支持 `ProtectSystem=strict`、`MemoryMax` 等）；本次在 Linux 开发机上完成了模板编写与对应程序行为验证，unit 文件已通过本机 `systemd-analyze verify` 语法零告警校验，但**没有在真实多租户公网 VPS 上以 `pirune` 用户完整启动跑过一轮**，上生产前请在你的目标发行版执行 `systemd-analyze verify pi-rune-server.service` 检查后启动测试一次。
+- **旧版 systemd 或特殊内核**：`SystemCallArchitectures=native` 等指令需 systemd ≥ 230（现代发行版均满足）。
+
+---
+
+## 10. 后续演进路线（可选 Phase 2，当前不需要就不过度设计）
+1. **按令牌哈希与权限 scope 的多令牌**：把明文 token 在磁盘只存哈希（随机 256-bit 令牌用 HMAC-SHA256  keyed-hash 即可，无需慢哈希 Argon2），支持「只读模型/限某 workspace 的协作者令牌」与在线吊销单个令牌而不踢掉所有人。
+2. **管理 API 在线重载令牌**：支持 `SIGHUP` 或受保护的本地 Unix Socket 控制通道重载令牌与追加 workspace，避免重启打断活动会话。
+3. **async 运行时（tokio + axum）**：若需支撑数百并发在线 SSE 连接而不占用等量线程，再切到 async；自用/小团队当前 128 连接上限的多线程模型更简单可靠。
+4. **指标监控**：本地回环只读的 `/metrics`（会话数、子进程 RSS、活跃连接数、限流命中数）接入 Prometheus/Grafana。

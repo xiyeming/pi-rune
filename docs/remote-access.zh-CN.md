@@ -1,4 +1,7 @@
 
+> **想把服务端直接部署到 VPS / NAS 自建运行（独立 3.6MB 纯 Rust 二进制 + systemd/Docker 沙箱）？** 见方案分析、安全模型与部署手册：[`docs/self-hosted-server.zh-CN.md`](self-hosted-server.zh-CN.md)。
+
+
 > **想要更快、更稳的公网/私网通道（含免费 Tailscale 点对点、付费穿透 cpolar/花生壳、自建 VPS FRP 专线）的官方实核价格与逐步操作教程？** 见专文：[高速连接通道指南：价格与操作教程](high-speed-channels.zh-CN.md)。
 
 # pi-rune 远程访问与手机连接指南

@@ -185,6 +185,7 @@ Next:
 - [docs/reuse.md](docs/reuse.md) · [中文](docs/reuse.zh-CN.md) — what is reused from OpenCode (Rune) and why
 - [docs/dialog.md](docs/dialog.md) · [中文](docs/dialog.zh-CN.md) — the dock/dialog design
 - [docs/remote-access.md](docs/remote-access.md) · [中文](docs/remote-access.zh-CN.md) — remote access & phone connections guide (LAN, Cloudflare temporary/custom domains, `--serve`, cross-platform matrix, security model) · [高速通道价格与教程](docs/high-speed-channels.zh-CN.md)（[EN](docs/high-speed-channels.md)）
+- [docs/self-hosted-server.zh-CN.md](docs/self-hosted-server.zh-CN.md) — self-hosted Rust server (`pi-rune-server`): security threat model, systemd / Caddy / hardened Docker deployment and verified pricing/guides
 - [docs/memory.md](docs/memory.md) — bounded containers and their guards (中文)
 - [docs/plugins.md](docs/plugins.md) · [中文](docs/plugins.zh-CN.md) — plugin system design, capability list and developer guide
 - [docs/projects-plan.md](docs/projects-plan.md) — project feature plan and settings centre notes

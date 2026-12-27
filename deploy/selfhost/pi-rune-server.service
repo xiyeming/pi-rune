@@ -1,0 +1,63 @@
+[Unit]
+Description=pi-rune standalone Rust server (headless self-host)
+Documentation=https://github.com/xiyeming/pi-rune
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pirune
+Group=pirune
+# HOME points into state dir so Pi provider auth.json, settings and caches stay inside /var/lib/pi-rune-server.
+Environment=HOME=/var/lib/pi-rune-server
+WorkingDirectory=/srv/pi-workspaces
+
+# Before first start, edit the domain in --public-base (adds domain to Host allowlist & prints pairing URL).
+# Login Pi provider credentials first (see docs/self-hosted-server.zh-CN.md section 7A).
+ExecStart=/usr/local/bin/pi-rune-server \
+    --bind 127.0.0.1 \
+    --port 4179 \
+    --state-dir /var/lib/pi-rune-server \
+    --token-file /var/lib/pi-rune-server/server-token \
+    --workspace /srv/pi-workspaces \
+    --policy guarded \
+    --max-sessions 8 \
+    --idle-timeout 1800 \
+    --behind-proxy \
+    --public-base https://pi.example.com
+
+Restart=on-failure
+RestartSec=3
+# Signals all processes in the service cgroup (server + any pi children) on stop.
+KillMode=control-group
+TimeoutStopSec=15
+
+# ---- Security sandboxing ----
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+# Only these paths are writable; everything else on the system is read-only to the service.
+ReadWritePaths=/var/lib/pi-rune-server /srv/pi-workspaces
+# Protect /home (workspaces for this unit live in /srv/pi-workspaces). If your workspaces live under
+# /home/<user>, remove ProtectHome or add specific paths to ReadWritePaths above.
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+# ---- Resource bounds ----
+LimitNOFILE=65536
+TasksMax=512
+MemoryMax=4G
+CPUQuota=300%
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

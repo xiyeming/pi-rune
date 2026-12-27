@@ -1,0 +1,13 @@
+# Caddy reverse proxy for pi-rune-server.
+# Copy to /etc/caddy/Caddyfile and replace pi.example.com with your domain
+# (DNS A record must point to this VPS; ports 80 & 443 open for ACME certificate).
+
+pi.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:4179 {
+		# Lets pi-rune-server mark session cookies `Secure` over HTTPS.
+		header_up X-Forwarded-Proto https
+		# Caddy sends X-Forwarded-For automatically; run pi-rune-server with `--behind-proxy`
+		# so rate limits key on real client IPs rather than 127.0.0.1.
+	}
+}
