@@ -341,7 +341,7 @@ fn start_scan(state: &mut State) {
         }
     };
     let Some(cwd) = cwd else {
-        state.project_search.error = Some(crate::i18n::t("No project open"));
+        state.project_search.error = Some(crate::i18n::t("No project open").into_owned());
         return;
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -451,7 +451,7 @@ pub fn scan_sync(state: &mut State) {
         }
     };
     let Some(cwd) = cwd else {
-        state.project_search.error = Some(crate::i18n::t("No project open"));
+        state.project_search.error = Some(crate::i18n::t("No project open").into_owned());
         return;
     };
     state.project_search.executed = Some(ExecutedQuery { query, options });
@@ -637,35 +637,40 @@ pub fn replace_current(state: &mut State) {
     let Some((fi, mi)) = state.project_search.active else {
         return;
     };
-    let Some(file) = state.project_search.results.get(fi).cloned() else { return };
-    let Some(m) = file.matches.get(mi).cloned() else { return };
+    let Some((rel, start, end, matched_hash)) = state
+        .project_search
+        .results
+        .get(fi)
+        .and_then(|file| {
+            file.matches
+                .get(mi)
+                .map(|m| (file.rel.clone(), m.file_start, m.file_end, m.matched_hash))
+        })
+    else { return };
     let result = (|| -> Result<String, String> {
         let matcher = matcher_for(state)?.ok_or_else(|| "empty search query".to_owned())?;
-        if open_dirty(state, &file.rel) {
-            return Err(format!("skipped unsaved file {}", file.rel));
+        if open_dirty(state, &rel) {
+            return Err(format!("skipped unsaved file {rel}"));
         }
         let cwd = state.cwd.as_deref().map(PathBuf::from).ok_or("no project open")?;
-        let path = cwd.join(&file.rel);
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", file.rel))?;
+        let path = cwd.join(&rel);
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
         if text
-            .get(m.file_start..m.file_end)
-            .is_none_or(|current| hash_bytes(current.as_bytes()) != m.matched_hash)
+            .get(start..end)
+            .is_none_or(|current| hash_bytes(current.as_bytes()) != matched_hash)
         {
-            return Err(format!("{} changed since the search; refreshed", file.rel));
+            return Err(format!("{rel} changed since the search; refreshed"));
         }
         let Some((next, _)) = matcher.replace_at(
             &text,
-            Match { start: m.file_start, end: m.file_end },
+            Match { start, end },
             &state.project_search.replacement.text,
         ) else {
-            return Err(format!("{} changed since the search; refreshed", file.rel));
+            return Err(format!("{rel} changed since the search; refreshed"));
         };
         write_atomic(&path, &next)?;
-        sync_open_file(state, &file.rel, &next);
-        if state.git_panel.open {
-            crate::git_panel::refresh(state);
-        }
-        Ok(format!("Replaced 1 match in {}", file.rel))
+        sync_open_file(state, &rel, &next);
+        Ok(format!("Replaced 1 match in {rel}"))
     })();
     let failed = result.is_err();
     note_said_or_fault(state, result);
@@ -787,7 +792,7 @@ pub fn request_replace_all(state: &mut State, rel: Option<String>) {
         None => (
             "Replace all project matches?",
             format!("{} · {}", crate::i18n::tf("Files", &files.to_string()), crate::i18n::tf("Matches", &matches.to_string())),
-            crate::i18n::t("Unsaved open files are skipped. Files are written atomically."),
+            crate::i18n::t("Unsaved open files are skipped. Files are written atomically.").into_owned(),
             crate::state::ConfirmAction::ProjectReplaceAll,
         ),
     };
@@ -806,9 +811,16 @@ pub fn request_replace_all(state: &mut State, rel: Option<String>) {
 /// Opens a result in the file viewer and selects its match. The query/options are copied into the
 /// file's own find bar so F3 / next / replace continue from the same match set.
 pub fn open_match(state: &mut State, fi: usize, mi: usize, tx: &mut Tx) {
-    let Some(file) = state.project_search.results.get(fi) else { return };
-    let Some(m) = file.matches.get(mi).cloned() else { return };
-    let rel = file.rel.clone();
+    let Some((rel, file_start, file_end)) = state
+        .project_search
+        .results
+        .get(fi)
+        .and_then(|file| {
+            file.matches
+                .get(mi)
+                .map(|m| (file.rel.clone(), m.file_start, m.file_end))
+        })
+    else { return };
     state.project_search.active = Some((fi, mi));
     tx.instant();
     // Already open in the active tab or modal: reuse it (keeps unsaved edits intact).
@@ -829,8 +841,8 @@ pub fn open_match(state: &mut State, fi: usize, mi: usize, tx: &mut Tx) {
         state.file_view.as_mut()
     };
     if let Some(view) = view {
-        crate::file_find::from_project(view, &query, options, &replacement, m.file_start, m.file_end);
-        view.edit.set_selection(m.file_start.min(view.edit.text.len()), m.file_end.min(view.edit.text.len()));
+        crate::file_find::from_project(view, &query, options, &replacement, file_start, file_end);
+        view.edit.set_selection(file_start.min(view.edit.text.len()), file_end.min(view.edit.text.len()));
     }
     tx.focus("input", true);
     state.touch_chrome();
@@ -850,27 +862,42 @@ pub fn open(state: &mut State, replace: bool, tx: &mut Tx) {
 
 /// Moves the active project match forward/backward, wrapping across files, and opens it.
 pub fn step_match(state: &mut State, forward: bool, tx: &mut Tx) {
-    let mut flat: Vec<(usize, usize)> = Vec::new();
-    for (fi, file) in state.project_search.results.iter().enumerate() {
-        if state.project_search.collapsed.contains(&file.rel) {
+    // Allocation-free ordinal lookup instead of materialising every `(fi, mi)` pair per F3 press.
+    let ps = &state.project_search;
+    let mut current = None;
+    let mut total = 0usize;
+    for (fi, file) in ps.results.iter().enumerate() {
+        if ps.collapsed.contains(&file.rel) {
             continue;
         }
-        for mi in 0..file.matches.len() {
-            flat.push((fi, mi));
+        if let Some(at) = ps.active
+            && at.0 == fi
+            && at.1 < file.matches.len()
+        {
+            current = Some(total + at.1);
         }
+        total += file.matches.len();
     }
-    if flat.is_empty() {
+    if total == 0 {
         return;
     }
-    let current = state.project_search.active.and_then(|at| flat.iter().position(|p| *p == at));
     let next = match (current, forward) {
-        (Some(i), true) => (i + 1) % flat.len(),
-        (Some(i), false) => (i + flat.len() - 1) % flat.len(),
+        (Some(i), true) => (i + 1) % total,
+        (Some(i), false) => (i + total - 1) % total,
         (None, true) => 0,
-        (None, false) => flat.len() - 1,
+        (None, false) => total - 1,
     };
-    let (fi, mi) = flat[next];
-    open_match(state, fi, mi, tx);
+    let mut remaining = next;
+    for (fi, file) in ps.results.iter().enumerate() {
+        if ps.collapsed.contains(&file.rel) {
+            continue;
+        }
+        if remaining < file.matches.len() {
+            open_match(state, fi, remaining, tx);
+            return;
+        }
+        remaining -= file.matches.len();
+    }
 }
 
 /// Esc in the Search panel leaves replace mode first, otherwise returns keyboard focus to the editor.
@@ -1346,11 +1373,6 @@ pub fn panel(state: &State, p: &Pal) -> El {
         .child(head)
         .child(scroller)
         .children(show_more)
-}
-
-/// Format a match's location for tooltips/tests.
-pub fn match_location(file: &FileMatches, m: &LineMatch) -> String {
-    format!("{}:{}", file.rel, m.line_number)
 }
 
 #[cfg(test)]

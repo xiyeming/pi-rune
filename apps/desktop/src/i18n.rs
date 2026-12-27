@@ -60,15 +60,19 @@ pub fn active() -> Language {
     ACTIVE.with(std::cell::Cell::get)
 }
 
-/// `t("Settings")` — the string in the active language, or the English one when untranslated.
-pub fn t(english: &str) -> String {
+/// `t("Settings")` — the string in the active language, or the English source text borrowed when
+/// untranslated. Borrows in every case (`Cow::Borrowed`), so `t()` does zero heap allocations.
+pub fn t(english: &str) -> std::borrow::Cow<'_, str> {
     t_in(active(), english)
 }
 
 /// Like [`t`], for a specific language (background callers such as the tray menu, which may run
 /// outside the frame that applied `Prefs.language` to the thread-local active language).
-pub fn t_in(language: Language, english: &str) -> String {
-    translate(language, english).unwrap_or_else(|| english.to_owned())
+pub fn t_in(language: Language, english: &str) -> std::borrow::Cow<'_, str> {
+    match translate(language, english) {
+        Some(translated) => std::borrow::Cow::Borrowed(translated),
+        None => std::borrow::Cow::Borrowed(english),
+    }
 }
 
 /// `t` for a `String` that is already built (a row title that interpolates a name): the lookup is
@@ -82,14 +86,23 @@ pub fn tf(template: &'static str, value: &str) -> String {
     }
 }
 
-fn translate(language: Language, english: &str) -> Option<String> {
+fn translate(language: Language, english: &str) -> Option<&'static str> {
     if language == Language::English {
         return None;
     }
-    CATALOG
-        .iter()
-        .find(|(source, _)| *source == english)
-        .map(|(_, translated)| (*translated).to_owned())
+    // Indexed once: `t()` runs for nearly every label on every view rebuild, so a linear scan of
+    // the ~1,300-entry catalog dominated Chinese-mode frame time. `or_insert` keeps `.find()`'s
+    // first-wins behaviour for duplicate keys in `CATALOG`.
+    static INDEX: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    let map = INDEX.get_or_init(|| {
+        let mut map = std::collections::HashMap::with_capacity(CATALOG.len());
+        for &(source, translated) in CATALOG {
+            map.entry(source).or_insert(translated);
+        }
+        map
+    });
+    map.get(english).copied()
 }
 
 /// English → 简体中文. The settings screen and the client's own chrome.
@@ -416,6 +429,10 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Prompt templates", "提示词模板"),
     ("Automatically compact the conversation when context reaches the threshold below.", "当上下文用量达到下方阈值时自动压缩会话历史。"),
     ("Compaction threshold", "触发压缩阈值"),
+    ("Compacting context", "正在压缩上下文"),
+    ("Compacting context… messages can be sent once it finishes", "正在压缩上下文，完成后即可发送消息…"),
+    ("Context compaction is in progress; your draft is kept and can be sent when it finishes.", "上下文压缩进行中，暂时无法发送消息；草稿已保留，压缩完成后即可发送。"),
+    ("Compacting context; sending is paused until it finishes (drafts are kept)", "正在压缩上下文，期间暂停发送消息（草稿会保留）"),
     ("Context percentage at which auto-compaction triggers while idle.", "空闲时触发自动压缩的上下文百分比刻度（达到后自动调用 pi compact）。"),
     ("Auto compaction", "自动压缩"),
     ("Invert horizontal wheel scrolling on the file and terminal tab strips.", "反转文件标签栏和终端标签栏的横向滚轮方向。"),
@@ -1383,6 +1400,113 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Makefile targets are edited in the Makefile directly", "Makefile 目标请直接编辑 Makefile"),
     ("Custom tasks are removed from .pi-rune/tasks.json; Zed / VS Code tasks are removed from their tasks.json. Makefile targets stay untouched.", "自定义任务将从 .pi-rune/tasks.json 移除；Zed / VS Code 任务将从各自的 tasks.json 移除；Makefile 目标保持不变。"),
     ("the window was minimized to the taskbar instead", "窗口已改为最小化到任务栏"),
+    // --- remote backend, guided conflicts and plugin M3 ---
+    ("Use pi-rune-server backend", "使用 pi-rune-server 后端"),
+    ("New draft sessions run on a remote pi-rune-server via native HTTP/SSE. Clicking a local .jsonl in the sidebar still opens a local pi. Built-in phone Web (--serve) is separate.", "新建草稿会话通过原生 HTTP/SSE 跑在远端 pi-rune-server 上；点击侧栏本地 .jsonl 仍打开本地 pi。内置手机网页服务（--serve）与此相互独立。"),
+    ("Server URL", "服务端地址"),
+    ("Base URL of pi-rune-server (e.g. https://pi.example.com or http://100.x.y.z:4179).", "pi-rune-server 的基准地址（如 https://pi.example.com 或 http://100.x.y.z:4179）。"),
+    ("Access token", "访问令牌"),
+    ("Master/admin token (or a full-scope token) of pi-rune-server; stored in settings.json.", "pi-rune-server 的主令牌/管理员令牌（或 full 权限令牌）；保存在 settings.json。"),
+    ("Remote workspace directory", "远端工作目录"),
+    ("Working directory on the server (must be inside server --workspace). Empty uses server defaultCwd. Local Files/Git tabs still read the local checkout.", "服务端上的工作目录（必须在服务端 --workspace 白名单内），留空用服务端 defaultCwd。本地文件/Git 面板仍读取本机检出。"),
+    ("New remote session", "新建远端会话"),
+    ("Refresh remote sessions", "刷新远端会话"),
+    ("Open a new session on the server now, or list live and recent server sessions below.", "立即在服务端新建会话，或在下方列出服务端存活与近期会话。"),
+    ("Loading remote sessions…", "正在加载远端会话…"),
+    ("Click Refresh remote sessions to list live and recent sessions on the server.", "点击「刷新远端会话」列出服务端的存活会话与近期历史。"),
+    ("Remote server backend (pi-rune-server)", "远端服务端后端（pi-rune-server）"),
+    ("Toggle inline git blame for the current cursor line", "显示/隐藏当前光标行的行内 git blame"),
+    ("Blame", "追溯"),
+    ("Resolve", "解决冲突"),
+    ("Resolve conflict (guided)…", "引导式解决冲突…"),
+    ("Conflict", "冲突"),
+    ("Install / update…", "安装 / 更新…"),
+    ("Verify signatures", "校验签名"),
+    ("Select PsychoScript plugin folder", "选择 PsychoScript 插件目录"),
+    ("Signature: unsigned", "签名：未签名"),
+    ("Signature: INVALID", "签名：无效"),
+    ("Signature: valid (untrusted key)", "签名：有效（未信任的密钥）"),
+    ("Signature: trusted", "签名：已信任"),
+    ("Event hooks", "事件钩子"),
+    ("audit entries", "条审计记录"),
+    ("Trust signer key", "信任签名密钥"),
+    ("Publisher key trusted", "已信任发布者密钥"),
+    ("Key fingerprint (verify before trusting)", "密钥指纹（信任前请核对）"),
+    ("Hooks", "钩子"),
+    ("Allow or revoke OnEvent tool/message hooks for this plugin (default off).", "允许或撤销该插件的 OnEvent 工具/消息事件钩子（默认关闭）。"),
+    ("Update review", "更新审查"),
+    ("Install review", "安装审查"),
+    ("Signature: valid but signer key is NOT trusted yet", "签名有效，但签名密钥尚未加入信任列表"),
+    ("Signature: INVALID (do not install unless you trust source)", "签名无效（除非你信任来源，否则不要安装）"),
+    ("Confirm install/update", "确认安装 / 更新"),
+    ("Caution: this update adds permissions/capabilities, changes plugin id, or lacks a trusted signature.", "注意：此更新新增了权限/capability、变更了插件 ID，或缺少已信任签名。"),
+    ("Plugin installed / updated", "插件已安装 / 更新"),
+    // --- mixed local/remote session identity & badges ---
+    ("Local", "本地"),
+    ("Remote", "远程"),
+    ("Run target", "运行位置"),
+    ("Remote sessions (other folders)", "远程会话（其他目录）"),
+    ("Server saved", "服务器配置已保存"),
+    ("Local pi process on this machine", "本机 pi 进程（运行在这台电脑上）"),
+    ("Remote pi-rune-server session", "远端 pi-rune-server 会话（在远端服务器上运行）"),
+    ("Specific server default", "指定服务器默认"),
+    ("Edit remote server", "编辑远端服务器"),
+    ("Add remote server", "添加远端服务器"),
+    ("Access token (full / admin)", "访问令牌（full / admin）"),
+    ("Paste pi-rune-server token", "粘贴 pi-rune-server 令牌"),
+    ("Not set (click Show / edit)", "未填写（点击右侧「显示 / 修改」）"),
+    ("Set", "已设置"),
+    ("chars", "位"),
+    ("Show / edit", "显示 / 修改"),
+    ("Testing…", "测试中…"),
+    ("Test connection", "测试连接"),
+    ("Saved to remote-servers.json (mode 0600)", "配置保存在 remote-servers.json（权限 0600）"),
+    ("Name (optional, defaults to host)", "名称（可空，默认取域名）"),
+    ("e.g. VPS main", "如 VPS 主服务器"),
+    ("Default workspace (optional, inside server --workspace)", "默认工作目录（可选，须位于服务端 --workspace 内）"),
+    ("Optional; defaults to server defaultCwd", "可选；留空用服务端 defaultCwd"),
+    ("Last chosen target", "上次选择的目标"),
+    ("Default target for new sessions", "全局新建会话默认运行位置"),
+    ("Used for projects without their own default target.", "未单独设置默认的项目新建草稿时使用；项目可在下方或右键单独指定。"),
+    ("New session here", "在此新建会话"),
+    ("Test / refresh", "测试/刷新"),
+    ("Refresh all connections", "刷新全部连接状态"),
+    ("Remote servers (pi-rune-server)", "远端服务器（pi-rune-server）"),
+    ("Edit server", "编辑配置"),
+    ("Add remote server…", "添加远端服务器…"),
+    ("Manage all servers (Settings › General)…", "管理全部服务器（设置 › 常规）…"),
+    ("New session run target", "新建会话运行位置"),
+    ("Manage remote servers…", "管理远端服务器…"),
+    ("Choose run target (changeable before first message)", "选择本会话运行位置（首次发送前可改）"),
+    ("SSH remote (project host)", "SSH 远端（项目绑定主机）"),
+    ("Follow global default", "跟随全局默认"),
+    ("Follow global", "跟随全局"),
+    ("Current project default", "当前项目默认"),
+    ("Current project default target", "当前项目默认新建运行位置"),
+    ("Open session", "打开会话"),
+    ("Rename current remote session…", "重命名当前远端会话…"),
+    ("Hide from list (keep server file)", "从列表隐藏（保留服务端文件）"),
+    ("Close / disconnect remote session", "关闭 / 断开此远端会话"),
+    ("Copy remote session path", "复制远端会话路径"),
+    ("Remote servers: new session, add/edit config, or manage servers", "远端服务器：新建会话、添加/编辑配置或管理多台服务器"),
+    ("Active session runs on a remote server; Files/Git panels show the local workspace.", "当前会话在远端服务器运行；文件/Git 面板仍显示本地工作区。"),
+    ("401 invalid token or insufficient scope", "401 令牌无效或权限不足"),
+    ("Host allowlist rejected (server needs --public-base or --extra-host)", "Host 白名单拒绝（服务端需加 --public-base 或 --extra-host）"),
+    ("Could not start connection test worker", "无法启动连接测试线程"),
+    ("Access token must not be empty", "访问令牌不能为空"),
+    ("Save failed", "保存失败"),
+    ("Delete remote server profile?", "删除远端服务器配置？"),
+    ("Disconnect background client views", "断开后客户端连接的后台会话视图数"),
+    ("Server session files are not deleted and local sessions are unaffected", "服务端会话文件不会被删除，本地会话不受影响"),
+    ("Default new-session target for this project; click to change.", "此项目新建会话时的默认目标；点击右侧选择。"),
+    ("Online", "在线"),
+    ("Offline / error", "离线/错误"),
+    ("Connection not tested yet", "尚未测试连接"),
+    ("Workspace: server defaultCwd", "工作目录：服务端 defaultCwd"),
+    ("New session (project/global default target)", "新建会话（按项目/全局默认目标）"),
+    ("New session target: Local / remote servers…", "选择运行位置新建会话：本地 / 各远端服务器…"),
+    ("Session not started: click to choose Local or a remote server", "本会话尚未开始：点击选择运行位置（本机或远端服务器）"),
+    ("Run target locked for this session; choose at new session", "当前会话运行位置已绑定；新建会话时可选择其他运行位置"),
 ];
 
 /// Applies `Prefs.language` for this frame; the view calls it once, before building anything.
@@ -1422,6 +1546,28 @@ mod tests {
         assert_eq!(t("Close session"), "关闭会话");
         assert_eq!(t("Removed from the list"), "已从列表移除");
         set(Language::English);
+    }
+
+    #[test]
+    fn lookup_never_allocates_for_hits_or_fallbacks() {
+        set(Language::SimplifiedChinese);
+        assert!(matches!(t("Settings"), std::borrow::Cow::Borrowed("设置")));
+        assert!(matches!(t("Untranslated literal"), std::borrow::Cow::Borrowed("Untranslated literal")));
+        set(Language::English);
+        assert!(matches!(t("Settings"), std::borrow::Cow::Borrowed("Settings")));
+        set(Language::SimplifiedChinese);
+    }
+
+    #[test]
+    fn indexed_lookup_matches_first_catalog_match_for_every_key() {
+        for &(source, _) in CATALOG {
+            let expected = CATALOG
+                .iter()
+                .find(|(candidate, _)| *candidate == source)
+                .map(|(_, translated)| *translated);
+            assert_eq!(translate(Language::SimplifiedChinese, source), expected, "key {source:?}");
+        }
+        assert_eq!(translate(Language::SimplifiedChinese, "no-such-key-xyz"), None);
     }
 
     #[test]

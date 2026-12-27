@@ -107,13 +107,6 @@ pub struct ThinkingLevels {
     pub levels: Vec<String>,
 }
 
-/// `cycle_thinking_level`.
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct CycledLevel {
-    #[serde(default)]
-    pub level: Option<String>,
-}
-
 /// `prompt` / `steer` / `follow_up`.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Disposition {
@@ -342,27 +335,6 @@ impl ClearedQueue {
     pub fn is_empty(&self) -> bool {
         self.steering.is_empty() && self.follow_up.is_empty()
     }
-}
-
-/// `export_html`.
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct ExportedHtml {
-    #[serde(default)]
-    pub path: Option<String>,
-}
-
-/// `get_last_assistant_text`.
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct LastAssistantText {
-    /// `None` when no assistant text exists.
-    #[serde(default)]
-    pub text: Option<String>,
-}
-
-/// `think` levels, for the picker's keyboard cycling.
-pub fn thinking_level_index(levels: &[String], current: Option<&str>) -> Option<usize> {
-    let current = current?;
-    levels.iter().position(|l| l == current)
 }
 
 #[cfg(test)]

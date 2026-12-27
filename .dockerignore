@@ -1,0 +1,7 @@
+/target
+/apps/desktop/target
+/.git
+/dist
+*.log
+pi-session-*.html
+deploy/selfhost/workspaces

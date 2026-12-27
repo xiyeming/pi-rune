@@ -218,11 +218,6 @@ impl Event {
         self.raw.get("result")
     }
 
-    /// `tool_execution_update`'s latest partial result (a snapshot, not an increment).
-    pub fn partial_result(&self) -> Option<&Value> {
-        self.raw.get("partialResult")
-    }
-
     /// Whether a tool execution ended in failure.
     pub fn is_error(&self) -> bool {
         self.raw.get("isError").and_then(Value::as_bool).unwrap_or(false)

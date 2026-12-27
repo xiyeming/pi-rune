@@ -788,6 +788,8 @@ fn file_view_modal_keeps_its_border_visible_around_the_body() {
         bytes: 0,
         large_lines: None,
         large_rev: 0,
+        blame_open: false,
+        remote_readonly: false,
         find: Default::default(),
         scroll_y: rune::Live::new(0.0),
         drag_anchor: None,
@@ -821,6 +823,8 @@ fn open_file_tabs_do_not_push_the_composer_past_the_panel() {
         bytes: 0,
         large_lines: None,
         large_rev: 0,
+        blame_open: false,
+        remote_readonly: false,
         find: Default::default(),
         scroll_y: rune::Live::new(0.0),
         drag_anchor: None,
@@ -2068,7 +2072,7 @@ fn branch_list_and_panel_refresh_immediately_on_switch_and_external_head_changes
     state.prefs.notices = true;
     state.prefs.desktop_notifications = false;
     state.prefs.notification_sound = false;
-    pi_client_desktop::git_panel::refresh(&mut state);
+    pi_client_desktop::git_panel::refresh_sync(&mut state);
     assert_eq!(state.git_panel.branch, "feature");
     assert!(!pi_client_desktop::git_panel::head_changed(&state));
     let names = pi_client_desktop::git_panel::branch_names(&dir);
@@ -2119,7 +2123,7 @@ fn branch_switch_menu_lists_and_switches_all_local_branches() {
     state.cwd = Some(dir.to_string_lossy().into_owned());
     state.git_panel.open = true;
     state.git_panel.tab = pi_client_desktop::git_panel::Tab::Files;
-    pi_client_desktop::git_panel::refresh(&mut state);
+    pi_client_desktop::git_panel::refresh_sync(&mut state);
     let mut rt = runtime(state);
     rt.click("git-branch-button");
     rt.frame(0.0);
@@ -2182,7 +2186,7 @@ fn fresh_clone_lists_and_switches_remote_only_branches() {
     state.cwd = Some(clone.to_string_lossy().into_owned());
     state.git_panel.open = true;
     state.git_panel.tab = pi_client_desktop::git_panel::Tab::Files;
-    pi_client_desktop::git_panel::refresh(&mut state);
+    pi_client_desktop::git_panel::refresh_sync(&mut state);
     let mut rt = runtime(state);
     rt.click("git-branch-button");
     rt.frame(0.0);

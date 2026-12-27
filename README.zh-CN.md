@@ -38,17 +38,20 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 | **MCP / 扩展 / 技能** | 「扩展」页读取全局与项目配置（项目优先），含 **Codemode** 分区（开关 / defaultTools、on/only 模式、内联工具声明预算），支持搜索、来源筛选、带计数的可折叠分区、长描述展开，展示来源/已发现工具/使用次数/路径缺失/覆盖全局警告并遮罩敏感参数；可表单增删改 MCP 服务器（Fetch/Playwright/Filesystem 模板、全局/项目作用域、参数与环境变量），添加或移除扩展/技能路径，每行操作菜单（编辑、复制命令/名称/路径/工具、显示或打开配置、移除），带确认的全部启用/禁用，`/reload` 刷新，复制 MCP 配置到其他项目或全局，以及 JSON 快照导入/导出；MCP 表单合并且保留未编辑字段（`oauth`、`protocol`、`exposure` 等），项目内开关写项目覆盖而不动全局文件；通过后台 `pi mcp list --json` 显示实时连接状态/工具数/失败原因（可手动刷新或 30s 间隔自动刷新），行菜单支持原生 `pi mcp login` / `pi mcp logout` OAuth 登录/退出（带进度横幅与取消，关窗自动清理子进程）；MCP 增改支持 **命令（stdio）**、**HTTP（streamable HTTP + 请求头）** 与 **SSE**（因 pi 拒绝旧版 `type: "sse"`，由内置本地 stdio 桥接进程接入） |
 | **提示词文件** | 直接编辑全局 `AGENTS.md` / `APPEND_SYSTEM.md` / `SYSTEM.md` 与项目 `.pi/` 同名文件，原子写入并热重载 |
 | **内置技能** | 两个内置 Agent Skill 编译进客户端，释放到 `~/.config/pi-rune/skills/`，通过 `--skill` 自动加载到每个 pi 子进程：**pi-rune-tasks**（创建/修改 `.pi-rune/tasks.json` 运行面板自定义任务、环境变量、变量展开，兼容 Zed/VS Code/Makefile 任务源）与 **pi-rune-plugins**（开发/调试 pi-rune 客户端插件——清单、JSONL 协议、声明式 UI、主题/背景/文件查看器/权限——以及 pi 扩展）；可用 `/skill:pi-rune-tasks`、`/skill:pi-rune-plugins` 或由模型按中英文描述自动选用 |
-| **安全** | 项目信任确认弹窗（`--approve` / `trust.json`、保留会话重启加载；扩展页提示未信任跳过）+ 内置 `pi-rune-guard` pi 扩展（编译进客户端，释放到 `~/.config/pi-rune/extensions/`，与内置 `pi-rune-todos` 一起通过 `-e` 加载），智能/严格模式下在高风险 shell 命令、工作区外或敏感文件访问与高风险 MCP 工具前询问；可选系统沙箱运行 pi 子进程（Linux 用 bubblewrap、macOS 用 Seatbelt sandbox-exec、Windows 用 AppContainer：系统文件只读、仅工作区与 `~/.pi` 可写、临时目录私有、屏蔽凭据目录、联网开关）；客户端插件在文件、网络、剪贴板和外部打开前运行时询问，并按版本记住总是允许的授权 —— 设置 → 安全 |
+| **安全** | 项目信任确认弹窗（`--approve` / `trust.json`、保留会话重启加载；扩展页提示未信任跳过）+ 内置 `pi-rune-guard` pi 扩展（编译进客户端，释放到 `~/.config/pi-rune/extensions/`，与内置 `pi-rune-todos`、`pi-rune-reload`、`pi-rune-term`、`pi-rune-history` 共 5 个内置扩展一起通过 `-e` 加载），智能/严格模式下在高风险 shell 命令、工作区外或敏感文件访问与高风险 MCP 工具前询问；可选系统沙箱运行 pi 子进程（Linux 用 bubblewrap、macOS 用 Seatbelt sandbox-exec、Windows 用 AppContainer：系统文件只读、仅工作区与 `~/.pi` 可写、临时目录私有、屏蔽凭据目录、联网开关）；客户端插件在文件、网络、剪贴板和外部打开前运行时询问，并按版本记住总是允许的授权 —— 设置 → 安全 |
 | **更新检查** | 启动时以及之后每 24 小时检查 `xiyeming/pi-rune` GitHub Releases；发现新版本时弹出应用内通知并带「打开发布页」，设置 → 关于显示状态与「立即检查」 |
-
 | **持久共享终端（tmux）** | 可选 tmux 持久终端标签（`settings.json` `terminal_persistent`，默认开启，未安装 `tmux` 自动回退本地 PTY）：关闭标签或退出客户端只断开本地 `tmux attach-session` 客户端，shell 和后台服务在 tmux 服务端继续运行（统一 `pirune-*` 会话）；客户端重启或打开终端面板时自动发现并后台恢复附加（不抢焦点，手动关闭过的本次运行内不自动重弹）；标签右键区分「关闭/分离标签（保留后台运行）」与「终止持久会话（杀掉 shell）」，并提供「附加持久终端…」。内置 `pi-rune-term` 扩展给 AI 提供 `term_list` / `term_open` / `term_send` / `term_read` / `term_kill`，与人操作**同一批** `pirune-*` tmux 会话（严格会话名白名单、纯数组参数调用 tmux、命名键白名单） |
 | **上下文自查与 Handoff** | 内置 `pi-rune-history` 扩展提供 `history_search` 和 `history_read`：压缩后仍能从当前会话完整 JSONL 找回原话（被压缩摘要移出当前上下文窗口的结果标注 `[COMPACTED-OUT of current context]`，`history_read` 按行号/id 读完整上下文原话）；只读当前会话文件，或通过 `session="parent"` 读当前文件 header 记录的直接父会话（不提供任意路径参数）。客户端支持 `/handoff [附加说明]`（`/` 菜单、命令面板或直接输入）：通过 RPC `new_session` 创建带 `parentSession` 链接的新会话，并自动发送交接提示（用户 focus、近期原话、最近压缩摘要、对话尾部和自查工具提示）立即继续工作 |
 | **插件卡片控件扩充与回传会话** | PsychoScript 原生 `ui.*` 在 `button`/`iconButton`/`switch`/`badge` 基础上新增 **`ui.table`**（字符串或 `{key,label,width}` 列定义、对象/数组行、斑马纹、`onRowPress(e)`、行 `"reply"` 点击回传）、**`ui.progress`**、**`ui.checkbox`**、**`ui.textInput`**（挂在 `State` 的输入缓冲，支持 `onChange(e)`/`onSubmit(e)`、`sendOnSubmit`）、**`ui.tabs`**；任何 `ui.button` 以及带 `reply` 的表格行可设置 `reply` / `sendToSession` / `sendMessage`（字符串，或 `true` 发送按钮文字），**仅在用户真实点击时**通过 `El::chain_on_press` 与插件自身 `onPress` 并存地把消息发进当前会话（插件代码无法在后台自行触发） |
+| **插件 M3 渲染/事件钩子与签名更新** | PsychoScript `ctx.AddToolRender` 在匹配工具行下方渲染原生 `ui.*` 卡片、`ctx.AddCustomEntry` 渲染自定义扩展条目（未匹配钩子的非内部 `display: true` 自定义消息也会显示为带标题的原生 Markdown 卡片而不再消失）；`ctx.OnEvent` / `AddEventHook` 支持 `tool_call`（执行前）、`tool_result`（执行后）、`message` 观察钩子，默认关闭、需在设置 → 扩展按插件授权，运行在 200ms VM 看门狗内（不能同步否决工具）并写入上限 100 条审计缓冲在设置卡查看；支持 minisign 预哈希（`ED`）签名校验（嵌入公钥 / `plugin.minisig.pub` / 已信任公钥回退，排除缓存与运行时状态的规范化文件清单）、`trusted-publishers.json`（`0600`）信任库与悬停核对指纹后的「信任签名密钥」按钮，以及「安装 / 更新…」目录审查卡（文件/权限/capability 差异与签名前后状态，审查中源文件变动自动刷新并要求二次确认，staging + 原子 rename 替换带 `.bak` 回滚） |
 | **Diff 行批注一键改代码** | 工作区 diff 与提交 diff 的原生 `DiffViewer` 均接入 `LineNotes`：悬停行号点 `+`（或先拖选多行再点 `+` 对区间批注）在行间内联编辑器写批注（`Enter` 保存，可单条删除）进入批注篮；diff 上方工具栏提供「清空批注」和「发送 N 条批注给 AI 改代码」，把文件路径、行区间、新旧侧标签、新侧当前代码片段和每条意见组装成一条 prompt 发给 AI，并自动关闭弹窗让 AI 修改实时可见 |
+| **行内 Git Blame 与引导式冲突解决** | 文件查看器头部 **Blame（追溯）** 开关在编辑器上方显示当前光标行 blame 条（后台线程跑 `git blame --line-porcelain` + 按文件 mtime 键控的 256 区间 `BlameCache`，不阻塞 UI；点击复制提交哈希，自动处理光标在末尾换行处）；编辑器检测到冲突标记时自动在上方弹出引导式冲突卡片（Changes 冲突文件行另有「解决冲突」小按钮和右键「引导式解决冲突…」菜单）：逐块 **Ours（当前）/ Theirs（传入）/ 双向合并顺序** 附双方片段预览与行区间、上/下一块与跳转定位、**全部 Ours / 全部 Theirs**、**AI 解决当前块 / AI 解决全部冲突**（先把脏缓冲落盘，再按块发送 ours/base/theirs 提示给 AI 落盘修改）与 **保存并 git add**（原子写盘 + 后台 `git add`，只要仍有冲突标记就拒绝暂存） |
 | **轻量协作 Markdown 文档** | 右侧栏新增 **「文档」** 标签页管理 `<project>/.pi-rune/docs/*.md`：新建、列表、在内置 `file_viewer`（Markdown 预览/源码编辑）打开、一键 **@ 引用** 插入路径 pill 到输入框；版本快照存放在 config `doc-versions/`（内容不变自动去重，不污染 git 工作区），历史视图支持在原生 `DiffViewer` 里**对比当前**和**安全回滚**（回滚前自动把当前内容备份为新快照）；文件查看器头部新增「批注选中」（或每篇文档的「批注」按钮）把选中源码文字/整篇目标带进文档批注框，「发送 N 条批注给 AI 改文档」把引用 Markdown 原文 + 修改意见一次发给 AI 落盘修改 |
 | **SSH 远端会话与远程终端** | 项目右键菜单「SSH 远端主机…」可为项目绑定 SSH 目标（主机、远端工作目录支持 `~`、远端 `pi` 可执行路径），保存在 `<config>/ssh-projects.json`：该项目启动 pi 时改为执行 `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 <host> cd … && exec pi --mode rpc …`（不把本机 `-e` 扩展路径与本地沙箱套到远端）；严格 host 白名单拒绝 `-` 开头（防 `-oProxyCommand` 选项注入）与 shell 特殊字符；「打开 SSH 远程终端」（或弹窗按钮）打开交互式 `ssh -tt` PTY 标签页，支持在终端里输入密码，也可自行在远端跑 tmux。项目右键新增「远端历史会话（SSH）…」弹窗：后台通过 SSH 列出远端最近 `.jsonl` 会话（首条用户消息预览、时间、文件名）并可用 RPC `switch_session` 把远端 `pi` 切到选中会话。路由规则清晰分离：该项目的新草稿会话走 SSH 远端，点击侧栏里**本机已存在**的 `.jsonl` 会话文件则启动本机 `pi` 恢复，重启本机不存在的远端会话路径也走 SSH 带 `--session` 恢复。远程 RPC 会话需预先配好免密密钥登录；远端会话通过右键菜单/弹窗浏览切换，不混入本地 `.jsonl` 侧栏索引 |
-
-| **远程访问（手机浏览器 Web）** | 内置零新增重依赖 HTTP + SSE 服务（`remote_web.rs`），为远程会话独立拉起带内置 guard 扩展的 `pi --mode rpc` 子进程；支持三种控制方式：**UI**（设置 → 安全 → 远程访问：开关、监听地址 `127.0.0.1`/`0.0.0.0`、端口 `4179`/`8080`、自动生成令牌与重生成/复制、一键配对链接 `http://<host>:<port>/#token=…` 点开自动登录，`#` 片段不经网络传输）、**对话内实时控制**（会话表头地球图标左键即连/即关、右键复制配对链接与公网隧道菜单；输入框斜杠 `/remote`、`/remote on`、`/remote off`、`/remote public` 公网隧道、`/remote stop`）、**命令面板**（`Ctrl+K` 搜「远程访问」一键开关、复制配对链接到剪贴板、开启公网隧道）以及**命令行无窗口模式**（`pi-client --serve [--bind 0.0.0.0] [--port 4179] [--token …] [--dir <目录>]`）；手机网页支持令牌登录（Cookie 供 SSE 自动携带）、活动会话/最近历史会话选择、流式消息查看、输入发送/插队/停止，以及干净的权限卡片（命令块 + 允许一次/本次会话/总是/拒绝按钮，回复后通过 `web_ui_resolved` 同步关闭其它标签页的同一张卡片）。默认关闭，非回环监听拒绝空令牌。**外网（Cloudflare Tunnel）集成**：设置页可直接一键「下载安装 cloudflared」（优先 `gh release download`，备选 `curl` 自动检测本机代理，装到 `~/.config/pi-rune/bin/` 免 sudo）、一键「启动临时隧道」（cloudflared 快速隧道 `--protocol http2`，自动生成 `https://….trycloudflare.com` 外网配对链接）或填自有域名 + Tunnel Token「启动命名隧道」（Token 经环境变量 `TUNNEL_TOKEN` 传递不进进程参数）得到固定公网链接；内置可展开《远程外网访问操作手册》完整覆盖**临时域名**与**自有域名**控制台分步流程、CLI `config.yml` 模板（带一键复制）、安全须知与 FAQ |
+| **远程访问（手机浏览器 Web）** | 内置零新增重依赖 HTTP + SSE 服务（`remote_web.rs`），为远程会话独立拉起带内置 guard 扩展的 `pi --mode rpc` 子进程；支持三种控制方式：**UI**（设置 → 安全 → 远程访问：开关、监听地址 `127.0.0.1`/`0.0.0.0`、端口 `4179`/`8080`、自动生成令牌与重生成/复制、一键配对链接 `http://<host>:<port>/#token=…` 点开自动登录，`#` 片段不经网络传输）、**对话内实时控制**（会话表头地球图标左键即连/即关、右键复制配对链接与公网隧道菜单；输入框斜杠 `/remote`、`/remote on`、`/remote off`、`/remote public` 公网隧道、`/remote stop`）、**命令面板**（`Ctrl+K` 搜「远程访问」一键开关、复制配对链接到剪贴板、开启公网隧道）以及**命令行无窗口模式**（`pi-client --serve [--bind 0.0.0.0] [--port 4179] [--token …] [--dir <目录>]`）；手机网页支持令牌登录（Cookie 供 SSE 自动携带）、活动会话/最近历史会话选择、流式消息查看、输入发送/插队/停止，以及干净的权限卡片（命令块 + 允许一次/本次会话/总是/拒绝按钮，回复后通过 `web_ui_resolved` 同步关闭其它标签页的同一张卡片）。默认关闭；CLI `--serve` 不会无令牌运行（依次回退到已保存令牌、自动生成随机令牌）。**外网（Cloudflare Tunnel）集成**：设置页可直接一键「下载安装 cloudflared」（优先 `gh release download`，备选 `curl` 自动检测本机代理，装到 `~/.config/pi-rune/bin/` 免 sudo）、一键「启动临时隧道」（cloudflared 快速隧道 `--protocol http2`，自动生成 `https://….trycloudflare.com` 外网配对链接）或填自有域名 + Tunnel Token「启动命名隧道」（Token 经环境变量 `TUNNEL_TOKEN` 传递不进进程参数）得到固定公网链接；内置可展开《远程外网访问操作手册》完整覆盖**临时域名**与**自有域名**控制台分步流程、CLI `config.yml` 模板（带一键复制）、安全须知与 FAQ |
+| **自建部署服务端（`pi-rune-server`）** | 独立无界面 Rust 服务端（`crates/pi-server`），适合 VPS / NAS / Docker：二进制不含 Rune GUI 依赖、`--workspace` canonicalize 目录白名单、RPC 命令白名单、``--policy` guarded / strict / readonly / auto`、`--max-sessions` 与 `--idle-timeout` 闲置回收、令牌文件 `0600` 与轮换、HTTP keep-alive 与请求走私防护；`cargo build --release -p pi-rune-server` 构建，`./target/release/pi-rune-server --workspace /srv/projects --token-file ~/.config/pi-rune-server/token --public-base https://pi.example.com` 启动（`--help` 查看全部参数与环境变量）；见 [docs/self-hosted-server.zh-CN.md](docs/self-hosted-server.zh-CN.md) · [EN](docs/self-hosted-server.md) |
+| **本地 / 远程混合会话与原生 `pi-rune-server` 后端** | 本机 `pi`、SSH `pi` 与多台 `pi-rune-server` HTTP/SSE 会话同时并发运行，各自独立 runtime（`AgentSupervisor` 统一本地/远端，`SessionState.origin`/`target` 随后台泊车保留；HTTP 远端会话走独立的 24 个附加连接上限，绝不占用或挤掉 6 个本地子进程名额）；**明确的运行来源标识** —— 侧栏每行 `本地`（灰）/ `远程`（蓝）/ `SSH`（绿）胶囊徽标、会话标题栏徽标、输入框下方「运行位置」条（附远端 cwd 与服务端策略提示），以及侧栏 `全部 / 本地 / 远程` 筛选；**新建会话可选本地或远程** —— 项目 `+` 主体按默认目标新建、旁侧 `▾` 下拉选目标，项目右键与设置里设项目默认目标，全局默认支持「本机 / 上次选择」，空草稿输入框下方的运行位置 chip 在首次发送前可切换、首发后锁定只读，支持 `/new local`、`/new remote [服务器名]` 与命令面板项；**多服务器 UI 配置（快捷入口与设置双入口共用同一弹窗）** —— 配置存于 `<config>/remote-servers.json`（原子写、`0600` 权限，旧单地址设置自动迁移一次），标题栏服务器图标菜单和 `+▾` 菜单可直接在当前会话上方弹添加/编辑弹窗（不跳设置页、不丢草稿），设置 → 常规提供完整列表（添加/编辑/测试/删除/设默认目标）；令牌默认遮罩显示需点「显示 / 修改」，后台「测试连接」自动拉取策略/工作区/延迟并支持选工作区；修改配置只作用于新连接，已有运行中连接跑完当前回合；**远端会话体验闭环** —— 服务端存活与近期 `.jsonl` 去重后按目录映射并入对应项目树下（未匹配的进「远程会话（其他目录）」组），远端「隐藏」独立存于 `remote-hidden.json`（本地删除/隐藏绝不碰远端），重命名走 `SetSessionName`，远端 Todo 用 `GetEntries` 拉取，`@` 补全改走服务端 `/api/files`（不插本机路径），Markdown 与工具文件链接通过 `/api/file-content` **只读预览**（永不写本地盘），其他浏览器答完权限卡时 `web_ui_resolved` 同步关闭桌面弹窗，查看远端会话时本地文件/Git 面板顶部有明确提示条 |
+| **`pi-rune-server` Phase 2：多令牌、热重载与 `/metrics`** | 带权限 scope 的二级令牌（`admin` / `full` / `readonly`），在 `<state>/tokens.json`（`0600`）只存 SHA-256 哈希并支持工作区根目录圈定；管理接口 `GET/POST /api/admin/tokens` 与 `DELETE /api/admin/tokens/<id>`（明文令牌仅签发时返回一次，吊销立即生效且不影响主令牌）；在线热重载令牌与运行时追加工作区目录而**不重启活动 `pi` 子进程**：通过回环本机模式 `0600` 的 `<state>/control.sock` JSON 命令（`reload_tokens`、`add_workspace`）或管理员 `POST /api/admin/reload`（在 `#![forbid(unsafe_code)]` 下安全替代需 `unsafe` 的 SIGHUP）；只读 `/metrics`（本机回环免鉴权，远程需 admin Bearer）以 Prometheus 文本格式输出会话数、HTTP/SSE 连接表、限速计数与 Linux 子进程 RSS |
 
 ### 截图
 
@@ -95,6 +98,11 @@ cargo build -p pi-client-desktop
 ./target/debug/pi-client                    # 在当前目录开窗口
 ./target/debug/pi-client --dir ~/src/app    # 在别的工作区开窗口
 ./target/debug/pi-client --selftest         # 检查安装与协议，不开窗口
+./target/debug/pi-client --help             # 打印 CLI 参数说明并退出
+
+# 独立无界面服务端（Cargo 解析工作区清单仍需 ../opencode 稀疏检出）：
+cargo build --release -p pi-rune-server
+./target/release/pi-rune-server --help
 ```
 
 工具参数（原样转发给 Rune）：
@@ -114,7 +122,7 @@ XDG_CONFIG_HOME=/tmp/cfg ./target/debug/pi-client --snap s.png --scene settings 
 
 ```sh
 cargo test                       # 单元与集成测试：协议分帧、进程监护、reducer、布局几何
-cargo clippy --all-targets       # 0 warning
+cargo clippy --all-targets       # clean
 ```
 
 布局用几何断言（`presented()` 的 rect：1pt 内对齐、间距、列边缘），不是"树里能找到这段文字"。
@@ -127,12 +135,14 @@ crates/pi-supervisor  起 pi、泵 stdout/stdin/stderr、重启阶梯、有界�
 crates/pi-adapter     持久化的 pi 消息 -> opencode-kit 模型（历史页）
 crates/pi-sandbox-win Windows AppContainer 辅助模式（FFI 与 workspace forbid-unsafe 隔离）
 apps/desktop          Rune 窗口：状态、reducer、视图、对话框、命令面板、设置、背景、面板
-apps/desktop/pi-extensions  内置 pi 扩展（pi-rune-guard、pi-rune-todos，通过 -e 加载）
+crates/pi-server      独立无界面服务端 `pi-rune-server`（自建 HTTP/SSE + pi RPC，无 GUI 依赖）
+deploy/selfhost       pi-rune-server 的 systemd 单元、Caddyfile、Dockerfile 与 docker-compose.yml
+apps/desktop/pi-extensions  5 个内置 pi 扩展（pi-rune-guard、pi-rune-todos、pi-rune-reload、pi-rune-term、pi-rune-history，通过 -e 加载）
 apps/desktop/pi-skills      内置 Agent Skill（pi-rune-tasks、pi-rune-plugins，通过 --skill 加载）
 examples/plugins      示例 JSONL 客户端插件（Todo demo）
-scripts/              截图与 RPM 打包辅助脚本
+scripts/              截图、Arch pacman（.pkg.tar.zst）与 RPM 打包辅助脚本，`check-pins.py` 版本对齐检查与 `check-selfhost-deploy.py` 部署模板守卫
 test/fixtures         一个可选的 pi 扩展，用来走通 UI 各条路径
-docs/                 踩坑记录（100+ 条）、复用说明、对话框说明、内存审计、截图
+docs/                 踩坑记录（100+ 条）、复用说明、对话框、内存审计、插件与 PsychoScript 脚本插件、远程访问、自建服务端、截图
 ```
 
 刻意的边界：
@@ -167,12 +177,19 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 - **系统托盘与关闭行为**：托盘恢复/退出、最小化/关闭确认与记住选择、Linux 无托盘回退、`@` 菜单后台实时刷新文件索引。
 - **会话生命周期与多语言**：切换走的空闲后台会话自动关闭后再删除，右键增加「关闭会话」；补齐会话提示/按钮翻译，修复 `Open` 在待办与会话菜单间的翻译冲突。
 - **CI 与发布**：固定 `anomalyco/opencode`（`packages/desktop`）稀疏检出提交、main 预热 release 缓存供 tag 复用、修复偶发附件测试、发布工作流并发分组。
+- **独立自建服务端 `pi-rune-server`**：覆盖 5 个发布目标的预编译包与 systemd / Caddy / Docker 部署模板；`pi-client --help` 命令行帮助。
+- **桌面原生远端后端与服务端 Phase 2**：GUI 通过 HTTP/SSE 直接驱动 `pi-rune-server`（`AgentSupervisor` + 无损 `?live=1&full=1` SSE）；服务端多令牌权限与哈希存储、`control.sock`/`/api/admin/reload` 热重载与 `/metrics`。
+- **插件 M3 与签名审查**：`AddToolRender`/`AddCustomEntry`/默认关闭且带审计的 `OnEvent` 事件钩子，minisign 信任库与审查后原子安装更新。
+- **Git 追溯与冲突解决**：后台行内 blame 条与 Ours/Theirs/Both/AI 引导式冲突解决（带标记残留保护的原子保存与 `git add`）。
+- **本地/远程混合会话与多服务器 UI**：`SessionKey::Remote`、随泊车保留的 `SessionOrigin`/`SessionTarget`、三态徽标与来源筛选、`+▾` 分体下拉与草稿 chip 选择、`remote-servers.json`（`0600`）多服务器共享弹窗（快捷菜单与设置双入口）、远端 `/api/files` `@` 补全与 `/api/file-content` 只读预览。
+- **自动压缩体验优化**：触发阈值滑块右侧新增实时百分比数值（`Slider::value_text` 仅无障碍可见）；压缩启动或进行中（含远端 `get_state` 感知到的压缩）拦截所有消息发送入口并在输入框上方显示提示横幅，草稿保留不丢，缺失结束事件或残留标记可自动恢复。
+- **模型 chip 与选择器修复**：新项目/新会话懒草稿按后端作用域复用缓存模型目录与上次模型，不再把 picker 目录清成 0 或显示「选择模型」；子进程启动前选的模型/思考等级排队并在 `get_state`/`prompt` 之前严格按序写入 pi stdin，且防止过期 `get_state` 把选择冲掉。
+- **UI 线程与渲染性能**：`git_panel` status/diff 扫描和周期性多项目会话扫描移到合并式后台工作线程（只在内容真实变化时重绘）；`i18n::t` 改为借用 `Cow` 返回（中英文零分配）；侧栏借用行 `SessionGroup`；CLI 缺值/非法端口严格报错退出（退出码 2，不再静默开窗口）；CI 全工作区 clippy `-D warnings` 与自建部署模板守卫脚本。
 
 接下来：
 
-- 更丰富的 Git 流程（行内 blame、Merge/Rebase 冲突引导）
-- 时间线细节（用户消息行内分叉按钮、扩展自定义条目渲染）
-- 插件 M3（主题/背景运行时校验、内嵌 JS 运行时、签名更新）
+- 更丰富的 Git 流程（Merge/Rebase 继续/中止引导向导、PR 工作流）
+- 插件 M4（插件市场索引、自动签名更新源、主题/背景运行时校验）
 - macOS / Windows 沙箱后端的真机验证
 
 ## 文档
@@ -180,10 +197,12 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框说�
 - [docs/pitfalls.md](docs/pitfalls.md) —— 每个值得记住的 bug，连同它的守卫测试（100+ 条）
 - [docs/reuse.md](docs/reuse.md) · [中文](docs/reuse.zh-CN.md) —— 复用 OpenCode (Rune) 的哪些部分，为什么
 - [docs/dialog.md](docs/dialog.md) · [中文](docs/dialog.zh-CN.md) —— dock 与对话框的设计
-- [docs/remote-access.zh-CN.md](docs/remote-access.zh-CN.md) · [EN](docs/remote-access.md) —— 远程访问与手机连接完整指南（局域网、Cloudflare 临时/自有域名、`--serve`、跨平台矩阵与安全模型）
+- [docs/remote-access.zh-CN.md](docs/remote-access.zh-CN.md) · [EN](docs/remote-access.md) —— 远程访问与手机连接完整指南（局域网、Cloudflare 临时/自有域名、`--serve`、跨平台矩阵与安全模型）· [高速通道教程](docs/high-speed-channels.zh-CN.md)（[EN](docs/high-speed-channels.md)）
+- [docs/self-hosted-server.zh-CN.md](docs/self-hosted-server.zh-CN.md) · [EN](docs/self-hosted-server.md) —— 自建部署服务端 `pi-rune-server`：威胁模型、策略、CLI/环境变量、systemd / Caddy / 加固 Docker 部署与 HTTP API
 - [docs/memory.md](docs/memory.md) —— 有界容器与它们的守卫
 - [docs/plugins.md](docs/plugins.md) · [中文](docs/plugins.zh-CN.md) —— 插件系统设计、能力清单与开发指南
-- [docs/projects-plan.md](docs/projects-plan.md) —— 项目功能的设计草图与后续设置中心计划
+- [docs/script-plugins.zh-CN.md](docs/script-plugins.zh-CN.md) · [EN](docs/script-plugins.md) —— 进程内 PsychoScript 脚本插件指南（`plugin.toml`、`ctx.*` 桥接、原生 `ui.*` 控件）
+- [docs/projects-plan.md](docs/projects-plan.md) —— 早期项目功能设计草图（已被项目树与并发后台运行时方案取代，仅作历史参考）
 
 ## License / 许可证
 

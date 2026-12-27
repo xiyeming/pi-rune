@@ -112,14 +112,14 @@ pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<
         })
         .unwrap_or_default();
     raw.push(Block {
-        label: crate::i18n::t("Base system prompt"),
+        label: crate::i18n::t("Base system prompt").into_owned(),
         detail: "system".into(),
         category: Category::System,
         tokens: 900,
     });
     if !global_agents.trim().is_empty() {
         raw.push(Block {
-            label: crate::i18n::t("AGENTS.md (global)"),
+            label: crate::i18n::t("AGENTS.md (global)").into_owned(),
             detail: "rules".into(),
             category: Category::System,
             tokens: estimate_tokens(&global_agents),
@@ -127,7 +127,7 @@ pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<
     }
     if !project_agents.trim().is_empty() {
         raw.push(Block {
-            label: crate::i18n::t("AGENTS.md (project)"),
+            label: crate::i18n::t("AGENTS.md (project)").into_owned(),
             detail: "rules".into(),
             category: Category::System,
             tokens: estimate_tokens(&project_agents),
@@ -144,7 +144,7 @@ pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<
         .count() as u64;
     if mcp_count > 0 {
         raw.push(Block {
-            label: crate::i18n::t("MCP instructions"),
+            label: crate::i18n::t("MCP instructions").into_owned(),
             detail: format!("{mcp_count} servers"),
             category: Category::System,
             tokens: mcp_count * 110,
@@ -153,7 +153,7 @@ pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<
     let skill_count = state.commands.iter().filter(|c| c.source.as_deref() == Some("skill")).count() as u64;
     if skill_count > 0 {
         raw.push(Block {
-            label: crate::i18n::t("Skills"),
+            label: crate::i18n::t("Skills").into_owned(),
             detail: format!("{skill_count} skills"),
             category: Category::System,
             tokens: skill_count * 130,
@@ -303,7 +303,7 @@ pub fn build_blocks(state: &State, used_tokens: u64, window_tokens: u64) -> Vec<
     merged.sort_by_key(|b| std::cmp::Reverse(b.tokens));
     if window_tokens > used_tokens {
         merged.push(Block {
-            label: crate::i18n::t("Free space"),
+            label: crate::i18n::t("Free space").into_owned(),
             detail: "free".into(),
             category: Category::Free,
             tokens: window_tokens - used_tokens,
@@ -340,7 +340,7 @@ fn map_buckets(blocks: &[Block], denom: u64) -> Vec<Block> {
             Category::Conversation => ("chat", crate::i18n::t("Messages"), Category::Conversation),
             Category::Free => unreachable!(),
         };
-        let entry = groups.entry(key).or_insert((label, cat, 0));
+        let entry = groups.entry(key).or_insert((label.into_owned(), cat, 0));
         entry.2 += b.tokens;
     }
     let mut out: Vec<Block> = groups
@@ -348,7 +348,7 @@ fn map_buckets(blocks: &[Block], denom: u64) -> Vec<Block> {
         .map(|(label, category, tokens)| Block { label, detail: String::new(), category, tokens })
         .collect();
     if small_sum > 0 && small_sum as f64 / denom.max(1) as f64 >= 0.008 {
-        out.push(Block { label: crate::i18n::t("Other"), detail: String::new(), category: Category::System, tokens: small_sum });
+        out.push(Block { label: crate::i18n::t("Other").into_owned(), detail: String::new(), category: Category::System, tokens: small_sum });
     }
     out.sort_by_key(|b| std::cmp::Reverse(b.tokens));
     out
@@ -455,7 +455,7 @@ pub fn reconcile(measured: u64, est_total: u64) -> (f64, Option<String>) {
             Some(format!("{} {over_pct}% {}", crate::i18n::t("Breakdown scaled down"), crate::i18n::t("to match provider prompt total"))),
         )
     } else {
-        (measured as f64 / est_total as f64, Some(crate::i18n::t("Estimate adjusted to provider total")))
+        (measured as f64 / est_total as f64, Some(crate::i18n::t("Estimate adjusted to provider total").into_owned()))
     }
 }
 
@@ -758,7 +758,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                         .child(text(format!("{percent:.0}%")).font(opencode_ui::dialog::TITLE).color(p.text))
                         .child(text(format!("· {} / {}", fmt_tokens(used), if window > 0 { fmt_tokens(window) } else { "—".into() })).font(UI).color(p.muted).grow(1.0))
                         .children((percent >= 80.0).then(|| text(crate::i18n::t("Nearly full")).font(LABEL).color(p.warning).px(6.0)))
-                        .child(text(state.identity.model.clone().unwrap_or_else(|| crate::i18n::t("Unknown model"))).font(LABEL).color(p.faint))
+                        .child(text(state.identity.model.clone().unwrap_or_else(|| crate::i18n::t("Unknown model").into_owned())).font(LABEL).color(p.faint))
                         .child(
                             row().key("usage-raw").h(26.0).px(8.0).center_y().radius(5.0).fill(p.layer1).border(1.0, p.border).hover(p.hover).hit()
                                 .on_press(|s: &mut State, tx: &mut Tx| copy_all(s, tx))

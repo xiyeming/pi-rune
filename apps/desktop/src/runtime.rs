@@ -9,11 +9,10 @@
 //! Project-level UI (files, git, tasks, terminals, opened files) lives in [`WorkspaceState`] and is
 //! swapped when the active session's project changes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use pi_supervisor::Supervisor;
 
 use crate::state::{Dialog, Fault, Identity, State, Widget};
 use opencode_kit::model::{Attachment, ModelRef, Transcript};
@@ -22,6 +21,8 @@ use pi_protocol::response::{CommandInfo, SessionStats};
 
 /// The maximum number of live `pi` children (active + background) kept at once.
 pub const MAX_LIVE_SESSIONS: usize = 6;
+/// Attached HTTP/SSE server sessions do not own local child processes; separate generous cap.
+pub const MAX_LIVE_REMOTE_SESSIONS: usize = 24;
 /// Idle background children sleep after this long; their state/session file stays for instant resume.
 pub const IDLE_SLEEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
@@ -31,6 +32,8 @@ pub const IDLE_SLEEP: std::time::Duration = std::time::Duration::from_secs(10 * 
 pub enum SessionKey {
     File(PathBuf),
     Draft { project: PathBuf, id: u64 },
+    /// A session owned by a `pi-rune-server` (remote_path is on the server, never local disk).
+    Remote { server_id: String, remote_path: String },
 }
 
 impl SessionKey {
@@ -41,14 +44,17 @@ impl SessionKey {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::File(path) => Some(path),
-            Self::Draft { .. } => None,
+            Self::Draft { .. } | Self::Remote { .. } => None,
         }
     }
 }
 
 /// All conversation/agent fields for one session.
 pub struct SessionState {
-    pub supervisor: Option<Supervisor>,
+    pub origin: crate::servers::SessionOrigin,
+    pub target: crate::servers::SessionTarget,
+    pub remote_cwd: Option<String>,
+    pub supervisor: Option<crate::pi::AgentSupervisor>,
     pub identity: Identity,
     pub session_id: String,
     pub transcript: Transcript,
@@ -65,6 +71,8 @@ pub struct SessionState {
     pub path_attachments: Vec<opencode_kit::prompt::PathAttachment>,
     pub pickers: opencode_pickers::Pickers,
     pub current_model: Option<ModelRef>,
+    pub pending_model_pick: Option<(String, String)>,
+    pub pending_thinking_pick: Option<String>,
     pub rows_version: u64,
     pub history_pending: bool,
     pub identity_loaded: bool,
@@ -74,6 +82,8 @@ pub struct SessionState {
     pub compaction: Option<String>,
     pub compact_requested: bool,
     pub compact_latched_session: Option<String>,
+    pub pi_is_compacting: bool,
+    pub compact_since: Option<std::time::Instant>,
     pub thinking_levels: Vec<String>,
     pub commands: Vec<CommandInfo>,
     pub session_stats: Option<SessionStats>,
@@ -90,6 +100,9 @@ pub struct SessionState {
 impl Default for SessionState {
     fn default() -> Self {
         Self {
+            origin: crate::servers::SessionOrigin::default(),
+            target: crate::servers::SessionTarget::default(),
+            remote_cwd: None,
             supervisor: None,
             identity: Identity::default(),
             session_id: "pi-session".into(),
@@ -107,6 +120,8 @@ impl Default for SessionState {
             path_attachments: Vec::new(),
             pickers: opencode_pickers::Pickers::default(),
             current_model: None,
+            pending_model_pick: None,
+            pending_thinking_pick: None,
             rows_version: 1,
             history_pending: false,
             identity_loaded: false,
@@ -116,6 +131,8 @@ impl Default for SessionState {
             compaction: None,
             compact_requested: false,
             compact_latched_session: None,
+            pi_is_compacting: false,
+            compact_since: None,
             thinking_levels: Vec::new(),
             commands: Vec::new(),
             session_stats: None,
@@ -136,6 +153,9 @@ impl SessionState {
     pub fn capture(state: &mut State) -> Self {
         let fresh = Self::default();
         Self {
+            origin: state.session_origin.clone(),
+            target: state.session_target.clone(),
+            remote_cwd: state.remote_cwd.clone(),
             supervisor: state.supervisor.take(),
             identity: std::mem::take(&mut state.identity),
             session_id: std::mem::take(&mut state.session_id),
@@ -153,6 +173,8 @@ impl SessionState {
             path_attachments: std::mem::take(&mut state.path_attachments),
             pickers: std::mem::replace(&mut state.pickers, fresh.pickers),
             current_model: state.current_model.take(),
+            pending_model_pick: state.pending_model_pick.take(),
+            pending_thinking_pick: state.pending_thinking_pick.take(),
             rows_version: std::mem::replace(&mut state.rows_version, 1),
             history_pending: std::mem::replace(&mut state.history_pending, false),
             identity_loaded: std::mem::replace(&mut state.identity_loaded, false),
@@ -162,6 +184,8 @@ impl SessionState {
             compaction: state.compaction.take(),
             compact_requested: std::mem::replace(&mut state.compact_requested, false),
             compact_latched_session: state.compact_latched_session.take(),
+            pi_is_compacting: std::mem::replace(&mut state.pi_is_compacting, false),
+            compact_since: state.compact_since.take(),
             thinking_levels: std::mem::take(&mut state.thinking_levels),
             commands: std::mem::take(&mut state.commands),
             session_stats: state.session_stats.take(),
@@ -178,6 +202,9 @@ impl SessionState {
 
     /// Puts captured fields back into `state` (used when activating a session or polling one).
     pub fn restore(self, state: &mut State) {
+        state.session_origin = self.origin;
+        state.session_target = self.target;
+        state.remote_cwd = self.remote_cwd;
         state.supervisor = self.supervisor;
         state.identity = self.identity;
         state.session_id = self.session_id;
@@ -195,6 +222,8 @@ impl SessionState {
         state.path_attachments = self.path_attachments;
         state.pickers = self.pickers;
         state.current_model = self.current_model;
+        state.pending_model_pick = self.pending_model_pick;
+        state.pending_thinking_pick = self.pending_thinking_pick;
         state.rows_version = self.rows_version;
         state.history_pending = self.history_pending;
         state.identity_loaded = self.identity_loaded;
@@ -204,6 +233,8 @@ impl SessionState {
         state.compaction = self.compaction;
         state.compact_requested = self.compact_requested;
         state.compact_latched_session = self.compact_latched_session;
+        state.pi_is_compacting = self.pi_is_compacting;
+        state.compact_since = self.compact_since;
         state.thinking_levels = self.thinking_levels;
         state.commands = self.commands;
         state.session_stats = self.session_stats;
@@ -432,23 +463,51 @@ pub fn project_of(state: &State, key: &SessionKey) -> PathBuf {
             active.unwrap_or_default()
         }
         SessionKey::Draft { project, .. } => project.clone(),
+        SessionKey::Remote { server_id, remote_path } => {
+            if let Some(rt) = state.runtimes.get(key) {
+                rt.project.clone()
+            } else {
+                crate::servers::remote_cwd_for_path(state, server_id, remote_path)
+                    .and_then(|cwd| crate::servers::project_for_server_cwd(state, server_id, &cwd))
+                    .or_else(|| active_project(state))
+                    .unwrap_or_default()
+            }
+        }
     }
 }
 
-/// Session status for a session file (active or background).
-pub fn status_for_path(state: &State, path: &Path) -> SessionStatus {
-    let key = SessionKey::File(path.to_path_buf());
-    if state.active_session.as_ref() == Some(&key)
-        || (state.active_session.is_none()
-            && state.identity.session_file.as_deref() == Some(path.to_string_lossy().as_ref()))
+/// Oldest idle HTTP/SSE background runtime that can be disconnected under the remote attach cap.
+pub fn oldest_idle_remote_runtime(state: &State) -> Option<SessionKey> {
+    state
+        .runtimes
+        .iter()
+        .filter(|(_, runtime)| {
+            runtime.state.supervisor.is_some()
+                && !runtime.state.origin.uses_local_process()
+                && !runtime.state.streaming
+                && runtime.state.dialog.is_none()
+        })
+        .min_by_key(|(_, runtime)| runtime.last_active)
+        .map(|(key, _)| key.clone())
+}
+
+/// Runtime status lookup by full `SessionKey` (works for local files, drafts and remote sessions).
+pub fn status_for_key(state: &State, key: &SessionKey) -> SessionStatus {
+    if state.active_session.as_ref() == Some(key) {
+        return SessionStatus::of_active(state);
+    }
+    if let SessionKey::File(path) = key
+        && state.active_session.is_none()
+        && state.identity.session_file.as_deref() == path.to_str()
     {
         return SessionStatus::of_active(state);
     }
-    state
-        .runtimes
-        .get(&key)
-        .map(SessionRuntime::status)
-        .unwrap_or(SessionStatus::Idle)
+    state.runtimes.get(key).map(SessionRuntime::status).unwrap_or(SessionStatus::Idle)
+}
+
+/// Session status for a local session file (active or background).
+pub fn status_for_path(state: &State, path: &Path) -> SessionStatus {
+    status_for_key(state, &SessionKey::File(path.to_path_buf()))
 }
 
 /// Parses the hidden session list state and the default status set helper used by project-level
@@ -494,11 +553,21 @@ pub fn working_count(state: &State, project: &Path) -> usize {
 
 /// Counts live children (active + background).
 pub fn live_count(state: &State) -> usize {
-    usize::from(state.supervisor.is_some())
+    usize::from(state.supervisor.is_some() && state.session_origin.uses_local_process())
         + state
             .runtimes
             .values()
-            .filter(|runtime| runtime.state.supervisor.is_some())
+            .filter(|runtime| runtime.state.supervisor.is_some() && runtime.state.origin.uses_local_process())
+            .count()
+}
+
+/// Number of attached HTTP/SSE remote sessions (separate from local child process cap).
+pub fn live_remote_count(state: &State) -> usize {
+    usize::from(state.supervisor.is_some() && !state.session_origin.uses_local_process())
+        + state
+            .runtimes
+            .values()
+            .filter(|runtime| runtime.state.supervisor.is_some() && !runtime.state.origin.uses_local_process())
             .count()
 }
 
@@ -509,20 +578,12 @@ pub fn oldest_idle_runtime(state: &State) -> Option<SessionKey> {
         .iter()
         .filter(|(_, runtime)| {
             runtime.state.supervisor.is_some()
+                && runtime.state.origin.uses_local_process()
                 && !runtime.state.streaming
                 && runtime.state.dialog.is_none()
         })
         .min_by_key(|(_, runtime)| runtime.last_active)
         .map(|(key, _)| key.clone())
-}
-
-/// A snapshot of the set of collapsed projects, persisted in prefs as strings.
-pub fn collapsed_from_prefs(prefs: &crate::settings::Prefs) -> BTreeSet<PathBuf> {
-    prefs
-        .collapsed_projects
-        .iter()
-        .map(PathBuf::from)
-        .collect()
 }
 
 #[cfg(test)]

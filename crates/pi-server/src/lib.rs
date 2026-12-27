@@ -10,6 +10,9 @@
 
 pub mod auth;
 pub mod config;
+pub mod control;
 pub mod jsonl;
+pub mod metrics;
 pub mod server;
 pub mod session;
+pub mod tokens;

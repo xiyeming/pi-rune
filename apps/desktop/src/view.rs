@@ -213,6 +213,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                                 }
                             },
                         )
+                        .child(session_target_chip_row(state, p))
                         .child(context_meter(state, p)),
                 ),
         )
@@ -500,6 +501,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // Context menus are popup surfaces, drawn above the window by the reference's own system.
     let root = opencode_ui::popup::view(state, p).into_iter().fold(root, El::child);
     let root = crate::session_menu::rename_layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::server_ui::modal_layer(state, cx).into_iter().fold(root, El::child);
     let root = match crate::dialog::layer(state, cx) {
         Some(children) => root.child(
             col()
@@ -599,6 +601,32 @@ fn session_nav(state: &State, p: &Pal) -> El {
                 .child(text(crate::i18n::t("Import session…")).font(UI).color(p.muted))
                 .on_press(|_s: &mut State, tx: &mut Tx| crate::host::import_sessions(tx)),
         )
+        .child(origin_filter_row(state, p))
+}
+
+fn origin_filter_row(state: &State, p: &Pal) -> El {
+    let cur = state.prefs.session_origin_filter.as_str();
+    let mut r = row().w_full().px(4.0).py(2.0).gap(4.0);
+    for (val, label) in [("all", crate::i18n::t("All").to_string()), ("local", crate::i18n::t("Local").to_string()), ("remote", crate::i18n::t("Remote").to_string())] {
+        let active = cur == val;
+        r = r.child(
+            row()
+                .key(format!("origin-filter-{val}"))
+                .h(22.0)
+                .px(8.0)
+                .radius(5.0)
+                .center()
+                .fill(if active { p.accent.alpha(0.18) } else { p.layer2 })
+                .hit()
+                .on_press(move |s: &mut State| {
+                    s.prefs.session_origin_filter = val.to_owned();
+                    crate::settings::save_prefs(s);
+                    s.touch_chrome();
+                })
+                .child(text(label).font(opencode_ui::style::UI_SMALL).color(if active { p.accent } else { p.muted })),
+        );
+    }
+    r
 }
 
 /// The multi-select top bar: Done on the left, selected count, Select all / Clear on the right.
@@ -790,18 +818,65 @@ fn open_batch_confirm(state: &mut State, permanent: bool) {
     state.touch_chrome();
 }
 
-/// One project row in the sidebar tree, with its filtered sessions.
-pub struct SessionGroup {
-    pub path: std::path::PathBuf,
-    pub name: String,
-    pub sessions: Vec<crate::sessions::Session>,
-    pub collapsed: bool,
+/// One unified sidebar row (local `.jsonl`, remote server `.jsonl`, or lazy draft).
+#[derive(Clone)]
+pub struct SidebarRowView {
+    pub key: crate::runtime::SessionKey,
+    pub origin: crate::servers::SessionOrigin,
+    pub title: String,
+    pub updated: std::time::SystemTime,
+    pub status: crate::runtime::SessionStatus,
+    pub is_draft: bool,
+    pub draft_id: u64,
+    pub local_id: String,
+    pub local_path: Option<std::path::PathBuf>,
+    pub local_index: Option<usize>,
+    pub is_remote_server: bool,
+    pub server_id: String,
+    pub remote_path: String,
 }
 
-/// Builds the project → sessions tree. Falls back to the active `state.sessions` list when tests
-/// (or a project just opened) have not populated `project_sessions` yet.
-pub fn session_groups(state: &State) -> Vec<SessionGroup> {
+/// One project row in the sidebar tree, with its filtered local + remote sessions.
+pub struct SessionGroup<'a> {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub sessions: Vec<&'a crate::sessions::Session>,
+    pub rows: Vec<SidebarRowView>,
+    pub collapsed: bool,
+    pub is_remote_unassigned: bool,
+}
+
+pub const UNASSIGNED_GROUP_SENTINEL: &str = "__pi_remote_unassigned__";
+
+fn fnv_hex(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() { h ^= u64::from(*b); h = h.wrapping_mul(0x100000001b3); }
+    h
+}
+
+fn origin_badge_el(p: &Pal, origin: &crate::servers::SessionOrigin, key: &str) -> El {
+    let label = crate::i18n::t(origin.badge_label());
+    let (fill, ink) = match origin {
+        crate::servers::SessionOrigin::Local => (p.layer2, p.muted),
+        crate::servers::SessionOrigin::Server { .. } => (p.accent.alpha(0.18), p.accent),
+        crate::servers::SessionOrigin::Ssh { .. } => (p.success.alpha(0.16), p.success),
+    };
+    row()
+        .key(key.to_owned())
+        .h(18.0)
+        .px(4.0)
+        .radius(4.0)
+        .fill(fill)
+        .shrink_by(0.0)
+        .center_y()
+        .help(origin.detail_tooltip())
+        .child(text(label).font(opencode_ui::style::UI_SMALL).color(ink))
+}
+
+/// Builds the project → mixed local & remote sessions tree.
+pub fn session_groups(state: &State) -> Vec<SessionGroup<'_>> {
     let query = state.session_filter.text.trim().to_lowercase();
+    let origin_filter = state.prefs.session_origin_filter.as_str();
     let active_path = state
         .cwd
         .as_deref()
@@ -824,35 +899,295 @@ pub fn session_groups(state: &State) -> Vec<SessionGroup> {
         let name = active_path
             .as_deref()
             .map(|path| crate::projects::display_name(path, &[]))
-            .unwrap_or_else(|| crate::i18n::t("Sessions"));
+            .unwrap_or_else(|| crate::i18n::t("Sessions").into_owned());
         projects.push((active_path.clone().unwrap_or_default(), name));
     }
+
+    // Collect merged remote entries per project path (deduped by SessionKey).
+    let mut remote_by_proj: std::collections::BTreeMap<std::path::PathBuf, Vec<SidebarRowView>> = std::collections::BTreeMap::new();
+    let mut unassigned_remote: Vec<SidebarRowView> = Vec::new();
+    if origin_filter != "local" {
+        for profile in &state.server_profiles {
+            let Some(ov) = state.server_overviews.get(&profile.id) else { continue };
+            struct Entry { title: String, cwd: String, mtime_ms: u64, busy: bool }
+            let mut map: std::collections::BTreeMap<String, Entry> = std::collections::BTreeMap::new();
+            for r in &ov.recent {
+                map.entry(r.path.clone()).or_insert(Entry {
+                    title: r.title.clone(),
+                    cwd: r.cwd.clone(),
+                    mtime_ms: r.mtime_ms,
+                    busy: false,
+                });
+            }
+            for l in &ov.live {
+                if let Some(sf) = l.session_file.as_deref() {
+                    let e = map.entry(sf.to_owned()).or_insert(Entry {
+                        title: l.title.clone(),
+                        cwd: l.cwd.clone(),
+                        mtime_ms: 0,
+                        busy: l.busy,
+                    });
+                    if !l.title.trim().is_empty() && e.title.starts_with("20") { e.title = l.title.clone(); }
+                    if e.cwd.is_empty() { e.cwd = l.cwd.clone(); }
+                    e.busy = l.busy;
+                }
+            }
+            let mut entries: Vec<(String, Entry)> = map.into_iter().collect();
+            entries.sort_by_key(|e| std::cmp::Reverse(e.1.mtime_ms));
+            for (remote_path, entry) in entries {
+                if state.remote_hidden.contains(&crate::servers::remote_hidden_key(&profile.id, &remote_path)) {
+                    continue;
+                }
+                if !query.is_empty() && !entry.title.to_lowercase().contains(&query) {
+                    continue;
+                }
+                let target_proj = crate::servers::project_for_server_cwd(state, &profile.id, &entry.cwd);
+                let updated = std::time::UNIX_EPOCH + std::time::Duration::from_millis(entry.mtime_ms);
+                let title = if entry.title.trim().is_empty() { remote_path.clone() } else { entry.title.clone() };
+                match target_proj {
+                    Some(proj) => {
+                        let key = crate::runtime::SessionKey::Remote { server_id: profile.id.clone(), remote_path: remote_path.clone() };
+                        let st = crate::runtime::status_for_key(state, &key);
+                        let rv = SidebarRowView {
+                            key,
+                            origin: crate::servers::SessionOrigin::Server {
+                                server_id: profile.id.clone(),
+                                server_name: profile.display_name().to_owned(),
+                                server_url: profile.base_url.clone(),
+                            },
+                            title,
+                            updated,
+                            status: if entry.busy && st == crate::runtime::SessionStatus::Idle { crate::runtime::SessionStatus::Working } else { st },
+                            is_draft: false,
+                            draft_id: 0,
+                            local_id: String::new(),
+                            local_path: None,
+                            local_index: None,
+                            is_remote_server: true,
+                            server_id: profile.id.clone(),
+                            remote_path: remote_path.clone(),
+                        };
+                        let list = remote_by_proj.entry(proj).or_default();
+                        if list.len() < 50 { list.push(rv); }
+                    }
+                    None => {
+                        let key = crate::runtime::SessionKey::Remote { server_id: profile.id.clone(), remote_path: remote_path.clone() };
+                        let st = crate::runtime::status_for_key(state, &key);
+                        unassigned_remote.push(SidebarRowView {
+                            key,
+                            origin: crate::servers::SessionOrigin::Server {
+                                server_id: profile.id.clone(),
+                                server_name: profile.display_name().to_owned(),
+                                server_url: profile.base_url.clone(),
+                            },
+                            title,
+                            updated,
+                            status: if entry.busy && st == crate::runtime::SessionStatus::Idle { crate::runtime::SessionStatus::Working } else { st },
+                            is_draft: false,
+                            draft_id: 0,
+                            local_id: String::new(),
+                            local_path: None,
+                            local_index: None,
+                            is_remote_server: true,
+                            server_id: profile.id.clone(),
+                            remote_path: remote_path.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let mut out = Vec::new();
     for (path, name) in projects {
         let is_active = active_path.as_deref() == Some(path.as_path())
             || (synthetic && path.as_os_str().is_empty());
-        let mut sessions = if let Some(cached) = state.project_sessions.get(&path) {
-            cached.clone()
-        } else if is_active {
-            state.sessions.clone()
-        } else {
-            Vec::new()
-        };
-        if !query.is_empty() && !name.to_lowercase().contains(&query) {
+        let mut sessions: Vec<&crate::sessions::Session> =
+            if let Some(cached) = state.project_sessions.get(&path) {
+                cached.iter().collect()
+            } else if is_active {
+                state.sessions.iter().collect()
+            } else {
+                Vec::new()
+            };
+        let name_matches = query.is_empty() || name.to_lowercase().contains(&query);
+        if !name_matches {
             sessions.retain(|session| session.title.to_lowercase().contains(&query));
         }
-        let visible = query.is_empty() || name.to_lowercase().contains(&query) || !sessions.is_empty();
-        if !visible {
+        let is_collapsed = collapsed.contains(&path);
+        let mut rows: Vec<SidebarRowView> = Vec::new();
+        if origin_filter != "remote" {
+            for (local_index, session) in sessions.iter().enumerate() {
+                let key = crate::runtime::SessionKey::File(session.path.clone());
+                rows.push(SidebarRowView {
+                    key: key.clone(),
+                    origin: crate::servers::SessionOrigin::Local,
+                    title: session.title.clone(),
+                    updated: session.updated,
+                    status: crate::runtime::status_for_key(state, &key),
+                    is_draft: false,
+                    draft_id: 0,
+                    local_id: session.id.clone(),
+                    local_path: Some(session.path.clone()),
+                    local_index: Some(local_index),
+                    is_remote_server: false,
+                    server_id: String::new(),
+                    remote_path: String::new(),
+                });
+            }
+        }
+        if origin_filter != "local"
+            && let Some(rrows) = remote_by_proj.get(&path) {
+                rows.extend(rrows.iter().cloned());
+            }
+        // Include active Draft row for this project (and any open background Draft runtime).
+        let mut draft_seen = std::collections::BTreeSet::new();
+        let mut push_draft = |key: crate::runtime::SessionKey, origin: crate::servers::SessionOrigin, status: crate::runtime::SessionStatus, is_active_draft: bool| {
+            if let crate::runtime::SessionKey::Draft { id, .. } = &key {
+                if !draft_seen.insert(*id) { return; }
+                if origin_filter == "local" && !matches!(origin, crate::servers::SessionOrigin::Local) { return; }
+                if origin_filter == "remote" && matches!(origin, crate::servers::SessionOrigin::Local) { return; }
+                let title = if is_active_draft {
+                    crate::i18n::t("New session").to_string()
+                } else {
+                    format!("{} · {}", crate::i18n::t("New session"), origin.badge_label())
+                };
+                rows.push(SidebarRowView {
+                    key: key.clone(),
+                    origin,
+                    title,
+                    updated: std::time::SystemTime::now(),
+                    status,
+                    is_draft: true,
+                    draft_id: *id,
+                    local_id: String::new(),
+                    local_path: None,
+                    local_index: None,
+                    is_remote_server: false,
+                    server_id: String::new(),
+                    remote_path: String::new(),
+                });
+            }
+        };
+        if let Some(crate::runtime::SessionKey::Draft { project: dp, .. }) = state.active_session.as_ref()
+            && dp == &path
+            && let Some(active_key) = state.active_session.clone()
+        {
+            push_draft(active_key, state.session_origin.clone(), crate::runtime::SessionStatus::of_active(state), true);
+        }
+        for (k, rt) in &state.runtimes {
+            if matches!(k, crate::runtime::SessionKey::Draft { project: dp, .. } if dp == &path) {
+                push_draft(k.clone(), rt.state.origin.clone(), rt.status(), false);
+            }
+        }
+
+        let has_anything = !rows.is_empty();
+        if !name_matches && !has_anything {
             continue;
         }
         out.push(SessionGroup {
-            path: path.clone(),
+            path,
             name,
             sessions,
-            collapsed: collapsed.contains(&path),
+            rows,
+            collapsed: is_collapsed,
+            is_remote_unassigned: false,
         });
     }
+
+    if (!unassigned_remote.is_empty() || origin_filter == "remote")
+        && !unassigned_remote.is_empty() {
+            let spath = std::path::PathBuf::from(UNASSIGNED_GROUP_SENTINEL);
+            let is_collapsed = collapsed.contains(&spath);
+            out.push(SessionGroup {
+                path: spath,
+                name: crate::i18n::t("Remote sessions (other folders)").to_string(),
+                sessions: Vec::new(),
+                rows: unassigned_remote,
+                collapsed: is_collapsed,
+                is_remote_unassigned: true,
+            });
+        }
     out
+}
+
+fn server_menu_button(p: &Pal) -> El {
+    row()
+        .key("header-remote-servers-btn")
+        .role("button")
+        .size(28.0, 28.0)
+        .radius(8.0)
+        .center()
+        .hover(p.hover)
+        .hit()
+        .help(crate::i18n::t("Remote servers: new session, add/edit config, or manage servers"))
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            crate::server_ui::open_header_server_menu(s, tx);
+        })
+        .child(rune::icon(&rune_theme_opencode::icons::SERVER, 16.0).color(p.icon_muted))
+}
+
+fn session_target_chip_row(state: &State, p: &Pal) -> El {
+    let is_unlocked_draft = !state.supervisor.is_some()
+        && state.identity.session_file.is_none()
+        && state.transcript.messages.is_empty();
+    let target_label = if is_unlocked_draft {
+        state.session_target.label(&state.server_profiles)
+    } else {
+        match &state.session_origin {
+            crate::servers::SessionOrigin::Local => crate::i18n::t("Local").to_string(),
+            crate::servers::SessionOrigin::Ssh { host } => if host.is_empty() { "SSH".to_owned() } else { format!("SSH · {host}") },
+            crate::servers::SessionOrigin::Server { server_name, .. } => server_name.clone(),
+        }
+    };
+    let is_remote = if is_unlocked_draft {
+        matches!(state.session_target, crate::servers::SessionTarget::Server { .. })
+    } else {
+        matches!(state.session_origin, crate::servers::SessionOrigin::Server { .. } | crate::servers::SessionOrigin::Ssh { .. })
+    };
+    let chip_bg = if is_remote { p.accent.alpha(0.15) } else { p.layer2 };
+    let chip_ink = if is_remote { p.accent } else { p.text };
+    let mut chip = row()
+        .h(22.0)
+        .px(8.0)
+        .radius(5.0)
+        .fill(chip_bg)
+        .border(0.5, if is_remote { p.accent.alpha(0.45) } else { p.border })
+        .gap(4.0)
+        .center_y()
+        .help(if is_unlocked_draft { crate::i18n::t("Session not started: click to choose Local or a remote server") } else { crate::i18n::t("Run target locked for this session; choose at new session") });
+    chip = chip.child(text(if is_unlocked_draft { format!("{target_label} ▾") } else { target_label }).font(opencode_ui::style::UI_SMALL).color(chip_ink));
+    if is_unlocked_draft {
+        chip = chip.key("session-target-chip").hit().on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            crate::server_ui::open_draft_target_menu(s, "session-target-chip", tx);
+        });
+    } else {
+        chip = chip.key("session-target-chip-locked");
+    }
+
+    let mut info = String::new();
+    if let crate::servers::SessionOrigin::Server { server_id, .. } = &state.session_origin {
+        if let Some(cwd) = state.remote_cwd.as_deref().filter(|c| !c.is_empty()) {
+            info.push_str(&format!("远端 cwd: {cwd}"));
+        }
+        if let Some(policy) = state.server_policies.get(server_id).filter(|p| !p.is_empty()) {
+            if !info.is_empty() { info.push_str(" · "); }
+            info.push_str(&format!("策略 {policy}"));
+        }
+    }
+
+    row()
+        .key("session-target-strip")
+        .w_full()
+        .h(24.0)
+        .px(2.0)
+        .gap(6.0)
+        .center_y()
+        .child(text(crate::i18n::t("Run target")).font(opencode_ui::style::UI_SMALL).color(p.faint))
+        .child(chip)
+        .child(text(info).font(opencode_ui::style::UI_SMALL).color(p.faint).truncate_fade().grow(1.0).shrink().min_w(0.0))
 }
 
 /// The active session status glyph: animated three-dot spinner for Working, pulsing amber dot for
@@ -906,7 +1241,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
     // "are there more?" is answerable without a wheel.
     let mut list = col().key("sessions").w_full().gap(2.0);
     let groups = session_groups(state);
-    let any_sessions = groups.iter().any(|group| !group.sessions.is_empty());
+    let any_sessions = groups.iter().any(|group| !group.rows.is_empty());
     if !any_sessions && !state.session_filter.text.trim().is_empty() {
         list = list.child(
             text("No session matches")
@@ -947,7 +1282,9 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
             .on_secondary_press({
                 let menu_path = group.path.clone();
                 move |s: &mut State, press, tx: &mut Tx| {
-                    crate::project_ui::open_project_menu(s, &menu_path, [press.x, press.y], tx);
+                    if menu_path.as_os_str() != UNASSIGNED_GROUP_SENTINEL {
+                        crate::project_ui::open_project_menu(s, &menu_path, [press.x, press.y], tx);
+                    }
                 }
             });
         // Left chevron + folder icon: expand/collapse only (option 1).
@@ -1000,7 +1337,16 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                 .hit()
                 .on_press({
                     let path = group.path.clone();
-                    move |s: &mut State, _tx: &mut Tx| crate::pi::switch_project(s, &path)
+                    move |s: &mut State, _tx: &mut Tx| {
+                        if path.as_os_str() == UNASSIGNED_GROUP_SENTINEL {
+                            let key = UNASSIGNED_GROUP_SENTINEL.to_owned();
+                            if !s.prefs.collapsed_projects.remove(&key) { s.prefs.collapsed_projects.insert(key); }
+                            crate::settings::save_prefs(s);
+                            s.touch_chrome();
+                        } else {
+                            crate::pi::switch_project(s, &path);
+                        }
+                    }
                 }),
         );
         if let Some(status) = status {
@@ -1012,55 +1358,46 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                     })),
             );
         }
-        project_row = project_row.child(
-            row()
-                .key(format!("project-new-{project_index}"))
-                .size(22.0, 22.0)
-                .radius(5.0)
-                .center()
-                .hover(p.hover)
-                .hit()
-                .help(crate::i18n::t("New session in this project"))
-                .on_press({
-                    let path = group.path.clone();
-                    move |s: &mut State, _tx: &mut Tx| crate::pi::new_session_in_project(s, &path)
-                })
-                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 14.0).color(p.icon_muted)),
-        );
+        if !group.is_remote_unassigned {
+            project_row = project_row.child(
+                row()
+                    .key(format!("project-new-{project_index}"))
+                    .size(22.0, 22.0)
+                    .radius(5.0)
+                    .center()
+                    .hover(p.hover)
+                    .hit()
+                    .help(crate::i18n::t("New session (project/global default target)"))
+                    .on_press({
+                        let path = group.path.clone();
+                        move |s: &mut State, _tx: &mut Tx| crate::pi::new_session_in_project(s, &path)
+                    })
+                    .child(rune::icon(&rune_theme_opencode::icons::PLUS, 14.0).color(p.icon_muted)),
+            )
+            .child(
+                row()
+                    .key(format!("project-new-target-{project_index}"))
+                    .w(16.0)
+                    .h(22.0)
+                    .radius(4.0)
+                    .center()
+                    .hover(p.hover)
+                    .hit()
+                    .help(crate::i18n::t("New session target: Local / remote servers…"))
+                    .on_press({
+                        let path = group.path.clone();
+                        let anchor = format!("project-new-target-{project_index}");
+                        move |s: &mut State, tx: &mut Tx| crate::server_ui::open_new_session_target_menu(s, &path, &anchor, tx)
+                    })
+                    .child(text("▾").font(opencode_ui::style::UI_SMALL).color(p.muted)),
+            );
+        }
         list = list.child(project_row);
         if group.collapsed {
             continue;
         }
-        // Active lazy draft in this project.
-        if let Some(crate::runtime::SessionKey::Draft { project, id }) = state.active_session.as_ref()
-            && project == &group.path
-        {
-            let status = crate::runtime::SessionStatus::of_active(state);
-            let title = crate::i18n::t("New session");
-            list = list.child(
-                row()
-                    .key(format!("session-draft-{id}"))
-                    .role("option")
-                    .label(title.clone())
-                    .w_full()
-                    .h(28.0)
-                    .pl(30.0)
-                    .pr(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(p.accent.alpha(0.12))
-                    .child(
-                        text("+")
-                            .font(opencode_ui::style::UI_SMALL)
-                            .color(p.accent)
-                            .w(18.0),
-                    )
-                    .child(text(title).font(opencode_ui::style::UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
-                    .children(session_status_icon(p, status, state.clock, &format!("draft-{id}"))),
-            );
-        }
-        for (index, session) in group.sessions.iter().enumerate() {
+        for row_view in &group.rows {
+            let index_opt = row_view.local_index;
             let active_path = state
                 .cwd
                 .as_deref()
@@ -1068,155 +1405,167 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                 .or_else(|| state.projects.active.clone());
             let active_group = active_path.as_deref() == Some(group.path.as_path());
             if let Some(drag) = state.session_drag.as_ref()
-                && drag.to == index
-                && drag.from != index
+                && let Some(local_idx) = index_opt
+                && drag.to == local_idx
+                && drag.from != local_idx
                 && active_group
             {
-                list = list.child(
-                    el().key("session-drop-line").w_full().h(2.0).radius(1.0).fill(p.accent),
-                );
+                list = list.child(el().key("session-drop-line").w_full().h(2.0).radius(1.0).fill(p.accent));
             }
+            let local_idx = row_view.local_index.unwrap_or(usize::MAX);
             let dragged = active_group
-                && state
-                    .session_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.from == index && drag.to != index);
-            let open = state
-                .active_session
-                .as_ref()
-                .is_some_and(|key| key.path() == Some(session.path.as_path()))
-                || (state.active_session.is_none()
-                    && state.identity.session_file.as_deref() == Some(session.path.to_string_lossy().as_ref()));
-            let selected = selecting && state.session_selection.contains(&session.path);
-            let path = session.path.clone();
-            let status = crate::runtime::status_for_path(state, &session.path);
-            list = list.child(
-                row()
-                    .opacity(if dragged { 0.45 } else { 1.0 })
-                    .key(format!("session-{}", session.id))
-                    .role("option")
-                    .label(if selecting {
-                        format!(
-                            "{}, {}",
-                            session.title,
-                            crate::i18n::t(if selected { "selected" } else { "not selected" })
-                        )
-                    } else {
-                        session.title.clone()
-                    })
-                    .w_full()
-                    .h(28.0)
-                    .pl(30.0)
-                    .pr(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(if selected {
-                        p.accent.alpha(0.16)
-                    } else if open {
-                        p.row_active.alpha(state.prefs.panel_alpha * 0.55)
-                    } else {
-                        rune::Color::TRANSPARENT
-                    })
-                    .hover(p.hover.alpha(state.prefs.panel_alpha * 0.35))
-                    .help(format!("{}\n{}", session.title, session.path.display()))
-                    .child(if selecting {
-                        row()
-                            .key("select-box")
-                            .size(18.0, 18.0)
-                            .radius(5.0)
-                            .border(1.0, if selected { p.accent } else { p.border })
-                            .fill(if selected { p.accent } else { rune::Color::TRANSPARENT })
-                            .center()
-                            .children(selected.then(|| {
-                                rune::icon(&rune_theme_opencode::icons::CHECK, 12.0).color(p.bg_base)
-                            }))
-                    } else {
-                        row()
-                            .key("badge")
-                            .size(18.0, 18.0)
-                            .radius(5.0)
-                            .fill(p.layer2)
-                            .center()
-                            .child(
-                                text(initial(&session.title))
-                                    .font(opencode_ui::style::UI_SMALL)
-                                    .color(p.muted),
-                            )
-                    })
-                    .child(
-                        text(session.title.clone())
-                            .font(if open || selected { opencode_ui::style::UI_MED } else { UI })
-                            .color(if open || selected { p.text } else { p.muted })
-                            .truncate_fade()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    )
-                    .children(session_status_icon(p, status, state.clock, &session.id))
-                    .child(text(relative(session.updated)).font(LABEL).color(p.faint))
-                    .on_press({
-                        let path = path.clone();
-                        move |s: &mut State| {
-                            if selecting {
-                                if s.session_selection.contains(&path) {
-                                    s.session_selection.remove(&path);
-                                } else {
-                                    s.session_selection.insert(path.clone());
-                                }
-                                s.touch_chrome();
-                                return;
-                            }
-                            crate::pi::open_session_path(s, &path);
-                            if s.sidebar_open {
-                                s.sidebar_open = false;
+                && row_view.local_index.is_some()
+                && state.session_drag.as_ref().is_some_and(|drag| drag.from == local_idx && drag.to != local_idx);
+            let open = state.active_session.as_ref() == Some(&row_view.key)
+                || (row_view.local_path.is_some()
+                    && state.active_session.is_none()
+                    && state.identity.session_file.as_deref() == row_view.local_path.as_ref().and_then(|p| p.to_str()));
+            let selecting_row = selecting && row_view.local_path.is_some();
+            let selected = selecting_row && row_view.local_path.as_ref().is_some_and(|p| state.session_selection.contains(p));
+            let key_label = if row_view.is_draft {
+                format!("session-draft-{}", row_view.draft_id)
+            } else if row_view.is_remote_server {
+                format!("session-remote-{}-{}", row_view.server_id, row_view.title.len())
+            } else {
+                format!("session-{}", row_view.local_id)
+            };
+            let key_label = match &row_view.key {
+                crate::runtime::SessionKey::Remote { server_id, remote_path, .. } => {
+                    format!("session-remote-{server_id}-{:016x}", fnv_hex(remote_path))
+                }
+                _ => key_label,
+            };
+            let badge_key = format!("badge-{key_label}");
+            let help_text = if let Some(lp) = &row_view.local_path {
+                format!("{}
+{}", row_view.title, lp.display())
+            } else if row_view.is_remote_server {
+                format!("{}
+{}", row_view.title, crate::i18n::t("Remote pi-rune-server session"))
+            } else {
+                format!("{}
+{}", row_view.title, row_view.origin.detail_tooltip())
+            };
+            let title = row_view.title.clone();
+            let row_key = row_view.key.clone();
+            let row_key_press = row_view.key.clone();
+            let local_path_opt = row_view.local_path.clone();
+            let local_id = row_view.local_id.clone();
+            let draft_id = row_view.draft_id;
+            let is_draft = row_view.is_draft;
+            let status = row_view.status;
+            let origin_for_badge = row_view.origin.clone();
+
+            let mut item = row()
+                .opacity(if dragged { 0.45 } else { 1.0 })
+                .key(key_label)
+                .role("option")
+                .label(if selecting { format!("{}, {}", title, crate::i18n::t(if selected { "selected" } else { "not selected" })) } else { title.clone() })
+                .w_full()
+                .h(28.0)
+                .pl(30.0)
+                .pr(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if selected {
+                    p.accent.alpha(0.16)
+                } else if open {
+                    p.row_active.alpha(state.prefs.panel_alpha * 0.55)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(p.hover.alpha(state.prefs.panel_alpha * 0.35))
+                .help(help_text);
+            if selecting_row {
+                item = item.child(
+                    row()
+                        .key("select-box")
+                        .size(18.0, 18.0)
+                        .radius(5.0)
+                        .border(1.0, if selected { p.accent } else { p.border })
+                        .fill(if selected { p.accent } else { rune::Color::TRANSPARENT })
+                        .center()
+                        .children(selected.then(|| rune::icon(&rune_theme_opencode::icons::CHECK, 12.0).color(p.bg_base))),
+                );
+            } else {
+                let lead_key = format!("lead-{draft_id}-{title}");
+                let lead: El = if is_draft {
+                    row().key(lead_key).size(18.0, 18.0).center().child(text("+").font(opencode_ui::style::UI_MED).color(p.accent))
+                } else {
+                    row().key(lead_key).size(18.0, 18.0).radius(5.0).fill(p.layer2).center()
+                        .child(text(initial(&title)).font(opencode_ui::style::UI_SMALL).color(p.muted))
+                };
+                item = item.child(lead);
+            }
+            item = item
+                .child(
+                    text(title.clone())
+                        .font(if open || selected { opencode_ui::style::UI_MED } else { UI })
+                        .color(if open || selected { p.text } else { p.muted })
+                        .truncate_fade()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(origin_badge_el(p, &origin_for_badge, &badge_key))
+                .children(session_status_icon(p, status, state.clock, &if row_view.is_draft { format!("draft-{}", row_view.draft_id) } else if !row_view.local_id.is_empty() { row_view.local_id.clone() } else { format!("remote-{:016x}", fnv_hex(&row_view.remote_path)) }));
+            if !is_draft {
+                item = item.child(text(relative(row_view.updated)).font(LABEL).color(p.faint).shrink_by(0.0));
+            }
+            let path_for_select = local_path_opt.clone();
+            let id_for_menu = local_id.clone();
+            let title_for_menu = title.clone();
+            let is_local_file = row_view.local_path.is_some() && !is_draft;
+            let is_remote = row_view.is_remote_server;
+            item = item.on_press(move |s: &mut State| {
+                if selecting && path_for_select.is_some() {
+                    if let Some(path) = &path_for_select {
+                        if s.session_selection.contains(path) { s.session_selection.remove(path); } else { s.session_selection.insert(path.clone()); }
+                        s.touch_chrome();
+                    }
+                    return;
+                }
+                crate::pi::open_session_key(s, row_key_press.clone());
+                if s.sidebar_open {
+                    s.sidebar_open = false;
+                }
+                s.touch_chrome();
+            });
+            if let Some(local_idx) = index_opt.filter(|_| active_group) {
+                item = item.child(
+                    el().size(0.0, 0.0).on_drag(move |s: &mut State, drag, _tx| match drag.phase {
+                        rune::Phase::Down => {
+                            s.session_drag = Some(crate::state::SessionDrag { from: local_idx, to: local_idx });
+                            s.touch_chrome();
+                        }
+                        rune::Phase::Move => {
+                            let Some(active) = s.session_drag.clone() else { return };
+                            let rows = (drag.dy / ROW_PITCH).round() as isize;
+                            let to = (active.from as isize + rows).clamp(0, s.sessions.len().saturating_sub(1) as isize) as usize;
+                            if active.to != to {
+                                s.session_drag = Some(crate::state::SessionDrag { from: active.from, to });
                                 s.touch_chrome();
                             }
                         }
-                    })
-                    .children(active_group.then(|| {
-                        let drag_index = index;
-                        el().size(0.0, 0.0).on_drag(move |s: &mut State, drag, _tx| match drag.phase {
-                            rune::Phase::Down => {
-                                s.session_drag = Some(crate::state::SessionDrag { from: drag_index, to: drag_index });
-                                s.touch_chrome();
+                        rune::Phase::Up => {
+                            let Some(active) = s.session_drag.take() else { return };
+                            s.touch_chrome();
+                            if !drag.cancelled() {
+                                crate::pi::reorder_session(s, active.from, active.to);
                             }
-                            rune::Phase::Move => {
-                                let Some(active) = s.session_drag.clone() else { return };
-                                let rows = (drag.dy / ROW_PITCH).round() as isize;
-                                let to = (active.from as isize + rows)
-                                    .clamp(0, s.sessions.len().saturating_sub(1) as isize)
-                                    as usize;
-                                if active.to != to {
-                                    s.session_drag = Some(crate::state::SessionDrag { from: active.from, to });
-                                    s.touch_chrome();
-                                }
-                            }
-                            rune::Phase::Up => {
-                                let Some(active) = s.session_drag.take() else { return };
-                                s.touch_chrome();
-                                if !drag.cancelled() {
-                                    crate::pi::reorder_session(s, active.from, active.to);
-                                }
-                            }
-                        })
-                    }))
-                    .on_secondary_press({
-                        let path = path.clone();
-                        let id = session.id.clone();
-                        let title = session.title.clone();
-                        move |s: &mut State, press, tx| {
-                            crate::session_menu::open(
-                                s,
-                                path.clone(),
-                                id.clone(),
-                                title.clone(),
-                                [press.x, press.y],
-                                tx,
-                            )
                         }
                     }),
-            );
+                );
+            }
+            item = item.on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
+                if is_local_file && let Some(lp) = &local_path_opt {
+                    crate::session_menu::open(s, lp.clone(), id_for_menu.clone(), title_for_menu.clone(), [press.x, press.y], tx);
+                } else if is_remote {
+                    crate::server_ui::open_remote_row_menu(s, row_key.clone(), title_for_menu.clone(), [press.x, press.y], tx);
+                }
+            });
+            list = list.child(item);
         }
     }
 
@@ -1370,7 +1719,7 @@ fn relative_secs(secs: u64, zh: bool) -> String {
 /// Main-window file tabs (`Settings › General › Open files in: Main window tab`).
 fn file_tab_workspace(state: &State, p: &Pal, active: usize, cx: &mut Cx<State>) -> El {
     let view = &state.open_files[active];
-    let mut actions = crate::file_viewer::header_actions(view, p);
+    let mut actions = crate::file_viewer::header_actions(view, state, p);
     let head = row()
         .key("file-tab-head")
         .w_full()
@@ -1817,6 +2166,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(crate::project_ui::label(state, p, "header-project-label").shrink().min_w(0.0));
     }
     head = head.child(dot);
+    head = head.child(origin_badge_el(p, &state.session_origin, "header-origin-badge"));
     if narrow {
         // Two facts only: which session, and how much context it has used.
         head = head
@@ -1833,6 +2183,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(status_chips(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
             .child(terminal_toggle(state, p))
+            .child(server_menu_button(p))
             .child(remote_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p));
@@ -1849,6 +2200,7 @@ fn header(state: &State, p: &Pal, narrow: bool, aside: bool) -> El {
             .child(status_chips(state, p))
             .children((!state.faults.is_empty()).then(|| diagnostics_badge(state, p)))
             .child(terminal_toggle(state, p))
+            .child(server_menu_button(p))
             .child(remote_toggle(state, p))
             .child(session_tree_toggle(state, p))
             .child(right_sidebar_toggle(state, p))
@@ -2589,15 +2941,15 @@ fn queue_strip(state: &State, p: &Pal) -> El {
     );
 
     for (index, item) in state.queue.steering.iter().enumerate() {
-        list = list.child(queue_row(p, format!("queue-s-{index}"), steer_word.clone(), item));
+        list = list.child(queue_row(p, format!("queue-s-{index}"), steer_word.as_ref(), item));
     }
     for (index, item) in state.queue.follow_up.iter().enumerate() {
-        list = list.child(queue_row(p, format!("queue-f-{index}"), follow_word.clone(), item));
+        list = list.child(queue_row(p, format!("queue-f-{index}"), follow_word.as_ref(), item));
     }
     list
 }
 
-fn queue_row(p: &Pal, key: String, tag: String, text_of_item: &str) -> El {
+fn queue_row(p: &Pal, key: String, tag: &str, text_of_item: &str) -> El {
     row()
         .key(key)
         .w_full()

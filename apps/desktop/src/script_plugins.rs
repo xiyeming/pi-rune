@@ -24,12 +24,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use opencode_plugin_spec::{Capability, Compat, ContractVersion, Manifest};
 use opencode_ui::palette::Pal;
 use rune::{Color, El, Tx, col, text};
 use rune_psychoscript::{Data, Host, JsError, JsFn, Script, ScriptOptions, Sources, Val};
+use serde_json::{Value, json};
+use crate::plugins::signature::{self, SignatureStatus, TrustStore, VerificationResult};
 
 use crate::state::State;
 
@@ -93,6 +95,30 @@ pub struct JsCodeBlock {
     pub render: JsFn,
 }
 
+/// Plugin renderer replacing/augmenting tool rows for named tool names (`ctx.AddToolRender`).
+pub struct JsToolRender {
+    pub id: String,
+    pub tools: Vec<String>,
+    pub render: JsFn,
+}
+
+/// Plugin renderer for custom extension entries (`ctx.AddCustomEntry`).
+pub struct JsCustomEntryRender {
+    pub id: String,
+    pub custom_types: Vec<String>,
+    pub render: JsFn,
+}
+
+/// Fire-and-forget event hook (`ctx.OnEvent` / `ctx.AddEventHook`), permission-gated and audited.
+pub struct JsEventHook {
+    pub events: Vec<String>,
+    pub handler: JsFn,
+}
+
+pub const TOOL_HOOK_LANG: &str = "pi-rune-tool";
+pub const CUSTOM_ENTRY_HOOK_LANG: &str = "pi-rune-custom-entry";
+const MAX_AUDIT_LINES: usize = 100;
+
 pub struct ScriptInstance {
     pub id: String,
     pub title: String,
@@ -111,6 +137,11 @@ pub struct ScriptInstance {
     pub panels: Rc<RefCell<Vec<JsPanel>>>,
     pub commands: Rc<RefCell<Vec<JsCommand>>>,
     pub code_blocks: Rc<RefCell<Vec<JsCodeBlock>>>,
+    pub tool_renders: Rc<RefCell<Vec<JsToolRender>>>,
+    pub custom_entry_renders: Rc<RefCell<Vec<JsCustomEntryRender>>>,
+    pub event_hooks: Rc<RefCell<Vec<JsEventHook>>>,
+    pub audit: Rc<RefCell<Vec<String>>>,
+    pub signature: RefCell<VerificationResult>,
     pub unsupported: Rc<RefCell<Vec<String>>>,
     pub dark_flag: Rc<std::cell::Cell<bool>>,
     pub waker_attached: bool,
@@ -421,6 +452,23 @@ fn build_service_object(
     }
 }
 
+/// Reads a string or string-array JS property into bounded `String`s (for hook manifests).
+fn strings_from_prop(c: &mut rune_psychoscript::HostCtx<'_>, spec: Val, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(v) = c.obj_get_str(spec, key) {
+        if let Some(len) = c.array_len(v) {
+            for i in 0..len.min(64) {
+                if let Some(s) = c.array_get(v, i).and_then(|x| c.as_str(x)).filter(|s| !s.is_empty()) {
+                    out.push(s);
+                }
+            }
+        } else if let Some(s) = c.as_str(v).filter(|s| !s.is_empty()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 fn obj_set(ctx: &mut rune_psychoscript::HostCtx<'_>, obj: Val, key: &str, val: Val) {
     ctx.obj_set_str(obj, key, val);
 }
@@ -435,6 +483,7 @@ fn build_bridge_ctx(
     commands: &Rc<RefCell<Vec<JsCommand>>>,
     code_blocks: &Rc<RefCell<Vec<JsCodeBlock>>>,
     unsupported: &Rc<RefCell<Vec<String>>>,
+    hooks: &HookBridgeRegs,
 ) -> Val {
     let bridge = ctx.new_object(5);
 
@@ -523,6 +572,96 @@ fn build_bridge_ctx(
         Ok(Val::num(0.0))
     });
     bridge_set(ctx, bridge, "AddCodeBlock", add_code_block);
+
+    // ctx.AddToolRender({ id?, tools: ["name"]|"tool", render(view, props) })
+    let tr_list = Rc::clone(&hooks.tool_renders);
+    let add_tool_render = ctx.new_local_fn("AddToolRender", move |c, args| {
+        let spec = args.get(0);
+        if !spec.is_obj_ref() {
+            return Ok(Val::num(0.0));
+        }
+        let id = c.obj_get_str(spec, "id").and_then(|v| c.as_str(v)).unwrap_or_default();
+        let mut names = strings_from_prop(c, spec, "tools");
+        if names.is_empty() {
+            names = strings_from_prop(c, spec, "tool");
+        }
+        names.truncate(32);
+        let render = c.obj_get_str(spec, "render").and_then(|v| JsFn::pin(c, v));
+        if let (Some(render), false) = (render, names.is_empty()) {
+            let id = if id.is_empty() { format!("tr:{}", names.join(",")) } else { id };
+            let mut list = tr_list.borrow_mut();
+            list.retain(|x| x.id != id);
+            list.push(JsToolRender { id, tools: names, render });
+            return Ok(Val::num(1.0));
+        }
+        Ok(Val::num(0.0))
+    });
+    bridge_set(ctx, bridge, "AddToolRender", add_tool_render);
+
+    // ctx.AddCustomEntry({ id?, customTypes: [...]|"type" | customType: "...", render(view, props) })
+    let ce_list = Rc::clone(&hooks.custom_entry_renders);
+    let add_custom_entry = ctx.new_local_fn("AddCustomEntry", move |c, args| {
+        let spec = args.get(0);
+        if !spec.is_obj_ref() {
+            return Ok(Val::num(0.0));
+        }
+        let id = c.obj_get_str(spec, "id").and_then(|v| c.as_str(v)).unwrap_or_default();
+        let mut types = strings_from_prop(c, spec, "customTypes");
+        if types.is_empty() {
+            types = strings_from_prop(c, spec, "customType");
+        }
+        types.truncate(32);
+        let render = c.obj_get_str(spec, "render").and_then(|v| JsFn::pin(c, v));
+        if let (Some(render), false) = (render, types.is_empty()) {
+            let id = if id.is_empty() { format!("ce:{}", types.join(",")) } else { id };
+            let mut list = ce_list.borrow_mut();
+            list.retain(|x| x.id != id);
+            list.push(JsCustomEntryRender { id, custom_types: types, render });
+            return Ok(Val::num(1.0));
+        }
+        Ok(Val::num(0.0))
+    });
+    bridge_set(ctx, bridge, "AddCustomEntry", add_custom_entry);
+
+    // ctx.OnEvent({ events: ["tool_call","tool_result","message"], handler(e) }) / alias AddEventHook.
+    // Dispatch additionally requires runtime permission granted in Settings › Extensions.
+    let eh_list = Rc::clone(&hooks.event_hooks);
+    let on_event = ctx.new_local_fn("OnEvent", move |c, args| {
+        let spec = args.get(0);
+        if !spec.is_obj_ref() {
+            return Ok(Val::num(0.0));
+        }
+        let mut events = strings_from_prop(c, spec, "events");
+        if events.is_empty() {
+            events = strings_from_prop(c, spec, "event");
+        }
+        let mut canonical: Vec<String> = Vec::new();
+        for e in events {
+            let mapped = match e.as_str() {
+                "tool_call" | "tool_execution_start" => "tool_call",
+                "tool_result" | "tool_execution_end" => "tool_result",
+                "message" | "message_end" => "message",
+                _ => continue,
+            };
+            if !canonical.iter().any(|c| c == mapped) {
+                canonical.push(mapped.to_owned());
+            }
+        }
+        let handler = c.obj_get_str(spec, "handler")
+            .or_else(|| c.obj_get_str(spec, "run"))
+            .and_then(|v| JsFn::pin(c, v));
+        if let Some(handler) = handler.filter(|_| !canonical.is_empty()) {
+            let mut list = eh_list.borrow_mut();
+            if list.len() < 64 {
+                list.push(JsEventHook { events: canonical, handler });
+                return Ok(Val::num(1.0));
+            }
+        }
+        Ok(Val::num(0.0))
+    });
+    bridge_set(ctx, bridge, "OnEvent", on_event);
+    bridge_set(ctx, bridge, "AddEventHook", on_event);
+
 
     // ctx.GetService("Toast" | "Theme" | "Commands" | others -> lenient proxy)
     let ev = Rc::clone(events);
@@ -649,6 +788,13 @@ fn register_modules_and_host(
     }
 }
 
+#[derive(Clone, Default)]
+struct HookBridgeRegs {
+    tool_renders: Rc<RefCell<Vec<JsToolRender>>>,
+    custom_entry_renders: Rc<RefCell<Vec<JsCustomEntryRender>>>,
+    event_hooks: Rc<RefCell<Vec<JsEventHook>>>,
+}
+
 #[derive(Clone)]
 struct SharedRegs {
     plugin_id: String,
@@ -657,6 +803,7 @@ struct SharedRegs {
     panels: Rc<RefCell<Vec<JsPanel>>>,
     commands: Rc<RefCell<Vec<JsCommand>>>,
     code_blocks: Rc<RefCell<Vec<JsCodeBlock>>>,
+    hook_regs: HookBridgeRegs,
     unsupported: Rc<RefCell<Vec<String>>>,
     dark_flag: Rc<std::cell::Cell<bool>>,
     is_define_window: Rc<std::cell::Cell<bool>>,
@@ -711,6 +858,9 @@ fn make_options(allow_prompt: bool, regs: SharedRegs) -> ScriptOptions {
             panels_for_start.borrow_mut().clear();
             commands_for_start.borrow_mut().clear();
             code_blocks_for_start.borrow_mut().clear();
+            regs.hook_regs.tool_renders.borrow_mut().clear();
+            regs.hook_regs.custom_entry_renders.borrow_mut().clear();
+            regs.hook_regs.event_hooks.borrow_mut().clear();
             let ctx_bridge = build_bridge_ctx(
                 ctx,
                 &plugin_id_for_start,
@@ -720,6 +870,7 @@ fn make_options(allow_prompt: bool, regs: SharedRegs) -> ScriptOptions {
                 &commands_for_start,
                 &code_blocks_for_start,
                 &uns_for_start,
+                &regs.hook_regs,
             );
             ctx.call_fn_val(setup_fn_val, Val::UNDEFINED, &[ctx_bridge])
                 .map_err(|err| JsError::runtime(ctx.format_val(err)))?;
@@ -913,6 +1064,11 @@ fn base_instance(
         compat,
         script: None,
         code_blocks: Rc::new(RefCell::new(Vec::new())),
+        tool_renders: Rc::new(RefCell::new(Vec::new())),
+        custom_entry_renders: Rc::new(RefCell::new(Vec::new())),
+        event_hooks: Rc::new(RefCell::new(Vec::new())),
+        audit: Rc::new(RefCell::new(Vec::new())),
+        signature: RefCell::new(VerificationResult::default()),
         load_error: None,
         watch_note: None,
         allows_prompt: manifest.capabilities.contains(&Capability::ServerWrite),
@@ -939,6 +1095,11 @@ fn empty_instance(dir: &Path, title: String, id: String, error: String) -> Scrip
         compat: Compat::Unsupported,
         script: None,
         code_blocks: Rc::new(RefCell::new(Vec::new())),
+        tool_renders: Rc::new(RefCell::new(Vec::new())),
+        custom_entry_renders: Rc::new(RefCell::new(Vec::new())),
+        event_hooks: Rc::new(RefCell::new(Vec::new())),
+        audit: Rc::new(RefCell::new(Vec::new())),
+        signature: RefCell::new(VerificationResult::default()),
         load_error: Some(error),
         watch_note: None,
         allows_prompt: false,
@@ -971,7 +1132,13 @@ fn build_live_instance(
     let dark_flag = Rc::new(std::cell::Cell::new(true));
     let is_dw = Rc::new(std::cell::Cell::new(false));
     let code_blocks = Rc::new(RefCell::new(Vec::new()));
+    let hook_regs = HookBridgeRegs {
+        tool_renders: Rc::new(RefCell::new(Vec::new())),
+        custom_entry_renders: Rc::new(RefCell::new(Vec::new())),
+        event_hooks: Rc::new(RefCell::new(Vec::new())),
+    };
     let regs = SharedRegs {
+        hook_regs: hook_regs.clone(),
         plugin_id: manifest.id.clone(),
         events: Rc::clone(&events),
         logs: Rc::clone(&logs),
@@ -1017,11 +1184,7 @@ fn base_instance_with_shared(
     shared: &SharedRegs,
     waker_attached: bool,
 ) -> ScriptInstance {
-    let SharedRegs { events, logs, panels, commands, unsupported, dark_flag, .. } = shared;
-    let (events, logs, panels, commands, unsupported, dark_flag) = (
-        Rc::clone(events), Rc::clone(logs), Rc::clone(panels), Rc::clone(commands),
-        Rc::clone(unsupported), Rc::clone(dark_flag),
-    );
+    let SharedRegs { events, logs, panels, commands, hook_regs, unsupported, dark_flag, .. } = shared;
     ScriptInstance {
         id: manifest.id.clone(),
         title: manifest.name.clone(),
@@ -1031,17 +1194,22 @@ fn base_instance_with_shared(
         compat,
         script: None,
         code_blocks: Rc::new(RefCell::new(Vec::new())),
+        tool_renders: Rc::clone(&hook_regs.tool_renders),
+        custom_entry_renders: Rc::clone(&hook_regs.custom_entry_renders),
+        event_hooks: Rc::clone(&hook_regs.event_hooks),
+        audit: Rc::new(RefCell::new(Vec::new())),
+        signature: RefCell::new(VerificationResult::default()),
         load_error: None,
         watch_note: None,
         allows_prompt: manifest.capabilities.contains(&Capability::ServerWrite),
         is_define_window: false,
         used_psbc: false,
-        events,
-        logs,
-        panels,
-        commands,
-        unsupported,
-        dark_flag,
+        events: Rc::clone(events),
+        logs: Rc::clone(logs),
+        panels: Rc::clone(panels),
+        commands: Rc::clone(commands),
+        unsupported: Rc::clone(unsupported),
+        dark_flag: Rc::clone(dark_flag),
         waker_attached,
         cache: RefCell::new(None),
     }
@@ -1070,6 +1238,7 @@ pub fn scan_root(state: &mut State, root: &Path) {
     }
     state.script_plugins.instances = instances;
     state.script_plugins.scanned = true;
+    refresh_plugin_signatures(state);
     CB_LAST_SCOPE.with(|last| {
         *last.borrow_mut() = None;
     });
@@ -1122,6 +1291,7 @@ pub fn reload_instance(state: &mut State, id: &str) {
     {
         *slot = reloaded;
     }
+    refresh_plugin_signatures(state);
     state.touch_chrome();
 }
 
@@ -1169,6 +1339,8 @@ pub fn start_precompile(state: &mut State, id: &str) {
 }
 
 pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
+    ensure_hook_permissions_loaded(state);
+    if !state.plugin_trust_loaded { refresh_plugin_signatures(state); }
     let mut changed = false;
     // Completed background precompiles: reload the finished instances from bytecode on UI thread.
     let done_items: Vec<(String, Result<usize, String>)> = state
@@ -1255,8 +1427,17 @@ struct CbEntry {
     render: JsFn,
 }
 
+struct CbHookEntry {
+    targets: Vec<String>,
+    script: Rc<Script>,
+    render: JsFn,
+    logs: Rc<RefCell<Vec<String>>>,
+}
+
 struct CbScope {
     entries: Vec<CbEntry>,
+    tool_hooks: Vec<CbHookEntry>,
+    custom_hooks: Vec<CbHookEntry>,
     version: u64,
     session_id: Option<String>,
 }
@@ -1284,10 +1465,12 @@ pub fn code_blocks_version_of(state: &State) -> u64 {
             continue;
         }
         let cbs = inst.code_blocks.borrow();
-        if cbs.is_empty() {
+        let trs = inst.tool_renders.borrow();
+        let ces = inst.custom_entry_renders.borrow();
+        if cbs.is_empty() && trs.is_empty() && ces.is_empty() {
             continue;
         }
-        count += cbs.len() as u64;
+        count += (cbs.len() + trs.len() + ces.len()) as u64;
         if let Some(script) = &inst.script {
             version = version.wrapping_mul(1_000_003).wrapping_add(script.version());
         }
@@ -1297,17 +1480,34 @@ pub fn code_blocks_version_of(state: &State) -> u64 {
 
 pub fn with_code_blocks_scope<R>(state: &State, session: Option<&str>, f: impl FnOnce() -> R) -> R {
     let mut entries = Vec::new();
+    let mut tool_hooks = Vec::new();
+    let mut custom_hooks = Vec::new();
     for inst in &state.script_plugins.instances {
         if inst.load_error.is_some() {
             continue;
         }
         let Some(script) = inst.script.clone() else { continue };
-        let cbs = inst.code_blocks.borrow();
-        for cb in cbs.iter() {
+        for cb in inst.code_blocks.borrow().iter() {
             entries.push(CbEntry {
                 script: Rc::clone(&script),
                 languages: cb.languages.clone(),
                 render: cb.render.clone(),
+            });
+        }
+        for tr in inst.tool_renders.borrow().iter() {
+            tool_hooks.push(CbHookEntry {
+                targets: tr.tools.clone(),
+                script: Rc::clone(&script),
+                render: tr.render.clone(),
+                logs: Rc::clone(&inst.logs),
+            });
+        }
+        for ce in inst.custom_entry_renders.borrow().iter() {
+            custom_hooks.push(CbHookEntry {
+                targets: ce.custom_types.clone(),
+                script: Rc::clone(&script),
+                render: ce.render.clone(),
+                logs: Rc::clone(&inst.logs),
             });
         }
     }
@@ -1315,8 +1515,14 @@ pub fn with_code_blocks_scope<R>(state: &State, session: Option<&str>, f: impl F
     for e in &entries {
         version = version.wrapping_add(e.script.version());
     }
+    for h in tool_hooks.iter().chain(custom_hooks.iter()) {
+        version = version.wrapping_mul(1_000_003).wrapping_add(h.script.version());
+    }
+    version ^= ((tool_hooks.len() + custom_hooks.len()) as u64).rotate_left(23);
     let scope = Rc::new(CbScope {
         entries,
+        tool_hooks,
+        custom_hooks,
         version,
         session_id: session.map(str::to_owned),
     });
@@ -1340,16 +1546,24 @@ pub fn active_cb_version() -> u64 {
 }
 
 pub fn has_cb_renderers() -> bool {
-    current_cb_scope().is_some_and(|s| !s.entries.is_empty())
+    current_cb_scope().is_some_and(|s| !s.entries.is_empty() || !s.tool_hooks.is_empty() || !s.custom_hooks.is_empty())
 }
 
 pub fn may_match_cb_language(language: &str) -> bool {
     current_cb_scope().is_some_and(|s| {
         s.entries.iter().any(|e| e.languages.iter().any(|l| l.eq_ignore_ascii_case(language)))
+            || (language == TOOL_HOOK_LANG && !s.tool_hooks.is_empty())
+            || (language == CUSTOM_ENTRY_HOOK_LANG && !s.custom_hooks.is_empty())
     })
 }
 
 pub fn may_match_cb_language_in(state: &State, language: &str) -> bool {
+    if language == TOOL_HOOK_LANG {
+        return state.script_plugins.instances.iter().any(|i| i.load_error.is_none() && !i.tool_renders.borrow().is_empty());
+    }
+    if language == CUSTOM_ENTRY_HOOK_LANG {
+        return state.script_plugins.instances.iter().any(|i| i.load_error.is_none() && !i.custom_entry_renders.borrow().is_empty());
+    }
     state.script_plugins.instances.iter().any(|inst| {
         inst.load_error.is_none()
             && inst.code_blocks.borrow().iter().any(|cb| {
@@ -1366,6 +1580,44 @@ pub fn render_cb_markdown(
     streaming: bool,
 ) -> Option<El> {
     let scope = current_cb_scope()?;
+    if language == TOOL_HOOK_LANG {
+        let v: Value = serde_json::from_str(code.trim()).ok()?;
+        let mut map = match json_to_data(&v, 0) {
+            Data::Map(m) => m,
+            _ => return None,
+        };
+        // Hand JS a structured `input` object/array when the encoded input string parses as JSON.
+        if let Some(Data::String(raw_input)) = map.get("input")
+            && let Ok(parsed) = serde_json::from_str::<Value>(raw_input)
+        {
+            map.insert("input".to_owned(), json_to_data(&parsed, 0));
+        }
+        let tool_name = map.get("toolName").and_then(|d| match d { Data::String(s) => Some(s.as_str()), _ => None })?;
+        let hook = scope.tool_hooks.iter().find(|h| h.targets.iter().any(|t| t == tool_name))?;
+        return match hook.script.try_render_fn::<State>(dark, &hook.render, &[Data::Map(map)]) {
+            Ok(el) => el,
+            Err(err) => {
+                push_log_bounded(&hook.logs, format!("tool.render error: {err}"));
+                None
+            }
+        };
+    }
+    if language == CUSTOM_ENTRY_HOOK_LANG {
+        let v: Value = serde_json::from_str(code.trim()).ok()?;
+        let map = match json_to_data(&v, 0) {
+            Data::Map(m) => m,
+            _ => return None,
+        };
+        let ctype = map.get("customType").and_then(|d| match d { Data::String(s) => Some(s.as_str()), _ => None })?;
+        let hook = scope.custom_hooks.iter().find(|h| h.targets.iter().any(|t| t == ctype))?;
+        return match hook.script.try_render_fn::<State>(dark, &hook.render, &[Data::Map(map)]) {
+            Ok(el) => el,
+            Err(err) => {
+                push_log_bounded(&hook.logs, format!("customEntry.render error: {err}"));
+                None
+            }
+        };
+    }
     let entry = scope
         .entries
         .iter()
@@ -1390,6 +1642,451 @@ pub fn render_cb_markdown_for_state(
     streaming: bool,
 ) -> Option<El> {
     with_code_blocks_scope(state, None, || render_cb_markdown(dark, language, key, code, streaming))
+}
+
+fn push_log_bounded(logs: &Rc<RefCell<Vec<String>>>, line: String) {
+    let mut l = logs.borrow_mut();
+    l.push(line);
+    while l.len() > MAX_LOG_LINES {
+        l.remove(0);
+    }
+}
+
+fn json_to_data(v: &Value, depth: usize) -> Data {
+    if depth > 32 {
+        return Data::Nil;
+    }
+    match v {
+        Value::Null => Data::Nil,
+        Value::Bool(b) => Data::Bool(*b),
+        Value::Number(n) => n.as_i64().map_or_else(|| Data::Number(n.as_f64().unwrap_or(0.0)), Data::Integer),
+        Value::String(s) => Data::String(s.clone()),
+        Value::Array(a) => Data::List(a.iter().map(|x| json_to_data(x, depth + 1)).collect()),
+        Value::Object(o) => Data::Map(o.iter().map(|(k, val)| (k.clone(), json_to_data(val, depth + 1))).collect()),
+    }
+}
+
+fn cap_text(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn fence_markdown(language: &str, body: &str) -> String {
+    format!("```{language}\n{body}\n```")
+}
+
+pub fn has_custom_entry_hook(state: &State, custom_type: &str) -> bool {
+    state.script_plugins.instances.iter().any(|inst| {
+        inst.load_error.is_none()
+            && inst.custom_entry_renders.borrow().iter().any(|ce| ce.custom_types.iter().any(|t| t == custom_type))
+    })
+}
+
+/// Fenced hook payload for a custom extension entry (single-line JSON body never breaks fences).
+pub fn custom_entry_fence_markdown(custom_type: &str, content: &str, details: &Value) -> String {
+    let body = json!({
+        "customType": custom_type,
+        "content": cap_text(content, 32_000),
+        "details": details,
+    });
+    fence_markdown(CUSTOM_ENTRY_HOOK_LANG, &body.to_string())
+}
+
+/// Keeps tiny `pi-rune-tool` fence parts right after hooked `Tool` parts so `TimelineHost::code_block`
+/// renders plugin `ui.*` cards without forking `session-view`. Idempotent; updates fence payload
+/// only when the tool's input/output/status actually changed. Returns true if rows were touched.
+pub fn ensure_tool_hook_parts(state: &mut State) -> bool {
+    let mut hooked_tools: Vec<String> = Vec::new();
+    for inst in &state.script_plugins.instances {
+        if inst.load_error.is_some() {
+            continue;
+        }
+        for tr in inst.tool_renders.borrow().iter() {
+            for t in &tr.tools {
+                if !hooked_tools.contains(t) {
+                    hooked_tools.push(t.clone());
+                }
+            }
+        }
+    }
+    if hooked_tools.is_empty() {
+        return false;
+    }
+    let prefix = format!("```{TOOL_HOOK_LANG}\n");
+    let mut changed = false;
+    for msg in &mut state.transcript.messages {
+        let opencode_kit::model::Message::Assistant(assistant) = msg else { continue };
+        // Compute edits first from immutable borrows; rebuild `Parts` only when something changed.
+        enum Edit {
+            InsertAfter(usize, String),
+            Replace(usize, String),
+        }
+        let mut edits: Vec<Edit> = Vec::new();
+        for i in 0..assistant.parts.len() {
+            if let Some(opencode_kit::model::Part::Tool(tool)) = assistant.parts.get(i)
+                && hooked_tools.iter().any(|t| t.as_str() == tool.name.as_ref())
+            {
+                let output = tool.payload.output(&tool.status).map(|c| cap_text(&c, 8000)).unwrap_or_default();
+                let input_val = tool.payload.input();
+                let input_str = cap_text(&input_val.to_string(), 8000);
+                let body = json!({
+                    "toolId": tool.id.as_ref(),
+                    "toolName": tool.name.as_ref(),
+                    "status": format!("{:?}", tool.status),
+                    "input": input_str,
+                    "output": output,
+                });
+                let expected = fence_markdown(TOOL_HOOK_LANG, &body.to_string());
+                match assistant.parts.get(i + 1) {
+                    Some(opencode_kit::model::Part::Text { text }) if *text == expected.as_str() => {}
+                    Some(opencode_kit::model::Part::Text { text }) if text.to_string().starts_with(&prefix) => {
+                        edits.push(Edit::Replace(i + 1, expected));
+                    }
+                    _ => edits.push(Edit::InsertAfter(i, expected)),
+                }
+            }
+        }
+        if edits.is_empty() {
+            continue;
+        }
+        let mut rebuilt: Vec<opencode_kit::model::Part> = Vec::with_capacity(assistant.parts.len() + edits.len());
+        for idx in 0..assistant.parts.len() {
+            if let Some(Edit::Replace(_, expected)) = edits.iter().find(|e| matches!(e, Edit::Replace(at, _) if *at == idx)) {
+                rebuilt.push(opencode_kit::model::Part::Text { text: opencode_kit::model::ProseText::settled(expected) });
+                continue;
+            }
+            if let Some(part) = assistant.parts.get(idx).cloned() {
+                rebuilt.push(part);
+            }
+            for e in &edits {
+                if let Edit::InsertAfter(at, expected) = e
+                    && *at == idx
+                {
+                    rebuilt.push(opencode_kit::model::Part::Text { text: opencode_kit::model::ProseText::settled(expected) });
+                }
+            }
+        }
+        assistant.parts = opencode_kit::model::Parts::from_vec(rebuilt);
+        changed = true;
+    }
+    if changed {
+        state.touch_rows();
+    }
+    changed
+}
+
+// ---- Event hooks (permission-gated + audited) --------------------------------
+
+fn hook_permissions_path() -> PathBuf {
+    crate::projects::config_dir().join("script-plugin-hooks.json")
+}
+
+pub fn ensure_hook_permissions_loaded(state: &mut State) {
+    if state.script_plugin_hooks_loaded {
+        return;
+    }
+    let list: Vec<String> = std::fs::read_to_string(hook_permissions_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    state.script_plugin_hooks_allowed = list.into_iter().collect();
+    state.script_plugin_hooks_loaded = true;
+}
+
+pub fn set_plugin_hooks_allowed(state: &mut State, id: &str, on: bool) -> Result<(), String> {
+    ensure_hook_permissions_loaded(state);
+    let mut next = state.script_plugin_hooks_allowed.clone();
+    if on {
+        next.insert(id.to_owned());
+    } else {
+        next.remove(id);
+    }
+    let text = serde_json::to_string_pretty(&next.iter().cloned().collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+    let path = hook_permissions_path();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    state.script_plugin_hooks_allowed = next;
+    state.touch_chrome();
+    Ok(())
+}
+
+/// Dispatches mapped timeline events to permission-granted `OnEvent` hooks with audit logging.
+/// Borrows of `state.script_plugins` and `RefCell`s are all released before entering any VM.
+pub fn on_timeline_event(state: &mut State, event: &pi_protocol::event::Event) {
+    let hook_name = match event.ty() {
+        "tool_execution_start" => "tool_call",
+        "tool_execution_end" => "tool_result",
+        "message_end" => "message",
+        _ => return,
+    };
+    ensure_hook_permissions_loaded(state);
+    struct Job {
+        script: Rc<Script>,
+        handler: JsFn,
+        audit: Rc<RefCell<Vec<String>>>,
+        logs: Rc<RefCell<Vec<String>>>,
+        label: String,
+    }
+    let mut jobs: Vec<Job> = Vec::new();
+    for inst in &state.script_plugins.instances {
+        if inst.load_error.is_some() || !state.script_plugin_hooks_allowed.contains(&inst.id) {
+            continue;
+        }
+        let Some(script) = inst.script.clone() else { continue };
+        let hooks = inst.event_hooks.borrow();
+        for h in hooks.iter().filter(|h| h.events.iter().any(|e| e == hook_name)) {
+            jobs.push(Job {
+                script: Rc::clone(&script),
+                handler: h.handler.clone(),
+                audit: Rc::clone(&inst.audit),
+                logs: Rc::clone(&inst.logs),
+                label: format!("{}:{hook_name}", inst.id),
+            });
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let mut map = match json_to_data(event.raw(), 0) {
+        Data::Map(m) => m,
+        _ => BTreeMap::new(),
+    };
+    map.insert("eventName".into(), Data::String(hook_name.to_owned()));
+    let args = [Data::Map(map)];
+    for job in jobs {
+        let started = Instant::now();
+        let result = job.script.spawn_fn(&job.handler, &args, None);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let line = match &result {
+            Ok(()) => format!("{hook_name} ok ({ms:.1}ms) · {}", job.label),
+            Err(e) => format!("{hook_name} ERR ({ms:.1}ms) · {}: {}", job.label, cap_text(&e.to_string(), 120)),
+        };
+        {
+            let mut a = job.audit.borrow_mut();
+            a.push(line);
+            while a.len() > MAX_AUDIT_LINES {
+                a.remove(0);
+            }
+        }
+        if let Err(e) = result {
+            push_log_bounded(&job.logs, format!("OnEvent {hook_name}: {e}"));
+        }
+    }
+}
+
+// ---- Signature trust & update review install ---------------------------------
+
+pub fn trust_store_path() -> PathBuf {
+    crate::projects::config_dir().join("trusted-publishers.json")
+}
+
+pub fn ensure_trust_loaded(state: &mut State) {
+    if state.plugin_trust_loaded {
+        return;
+    }
+    state.plugin_trust = TrustStore::load(&trust_store_path());
+    state.plugin_trust_loaded = true;
+}
+
+pub fn refresh_plugin_signatures(state: &mut State) {
+    ensure_trust_loaded(state);
+    for inst in &state.script_plugins.instances {
+        let res = signature::verify_plugin_dir(&inst.dir, &state.plugin_trust);
+        *inst.signature.borrow_mut() = res;
+    }
+}
+
+pub fn verify_plugin_trust(state: &mut State) {
+    ensure_trust_loaded(state);
+    refresh_plugin_signatures(state);
+    state.touch_chrome();
+}
+
+/// Adds a cryptographically valid plugin signer key to the trusted publisher store.
+pub fn trust_signer_of(state: &mut State, plugin_id: &str) -> Result<String, String> {
+    ensure_trust_loaded(state);
+    let (pubkey, fp) = {
+        let Some(inst) = state.script_plugins.instances.iter().find(|i| i.id == plugin_id) else {
+            return Err("plugin not found".into());
+        };
+        let sig = inst.signature.borrow();
+        if !matches!(sig.status, SignatureStatus::ValidUntrusted | SignatureStatus::ValidTrusted) {
+            return Err("refusing to trust a key from an invalid or unsigned plugin".into());
+        }
+        (sig.public_key_base64.clone(), sig.key_fingerprint.clone())
+    };
+    let pubkey = pubkey.ok_or_else(|| "signature has no public key".to_owned())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    state.plugin_trust.upsert(&format!("publisher-{fp}"), &pubkey, now)?;
+    state.plugin_trust.save(&trust_store_path())?;
+    refresh_plugin_signatures(state);
+    state.touch_chrome();
+    Ok(fp)
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingPluginInstall {
+    pub source_dir: PathBuf,
+    pub target_dir: PathBuf,
+    pub review: signature::UpdateReview,
+    pub source_fingerprint: String,
+}
+
+fn package_fnv_hash(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn safe_folder_component(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err(format!("plugin id `{raw}` cannot form a safe folder name"));
+    }
+    Ok(cleaned)
+}
+
+pub fn request_install_review(state: &mut State, source_dir: &Path) -> Result<(), String> {
+    let plugins_root = crate::projects::config_dir().join("plugins");
+    request_install_review_in(state, &plugins_root, source_dir)
+}
+
+fn request_install_review_in(state: &mut State, plugins_root: &Path, source_dir: &Path) -> Result<(), String> {
+    let source = std::fs::canonicalize(source_dir).map_err(|e| format!("{}: {e}", source_dir.display()))?;
+    if !source.join("plugin.toml").is_file() {
+        return Err("Selected folder has no plugin.toml (not a PsychoScript plugin)".into());
+    }
+    let manifest_text = std::fs::read_to_string(source.join("plugin.toml")).map_err(|e| e.to_string())?;
+    let manifest = parse_manifest(&manifest_text)?;
+    let plugins_root = plugins_root.to_path_buf();
+    let target = state
+        .script_plugins
+        .instances
+        .iter()
+        .find(|i| i.id == manifest.id)
+        .map(|i| i.dir.clone())
+        .unwrap_or_else(|| plugins_root.join(safe_folder_component(&manifest.id).unwrap_or_else(|_| "plugin".into())));
+    if let Ok(canon_target) = std::fs::canonicalize(&target)
+        && canon_target == source {
+            return Err("This folder is already installed at that location; edit files to hot-reload".into());
+        }
+    // Verify target is directly inside the managed plugins root.
+    let canon_root = std::fs::canonicalize(&plugins_root).unwrap_or_else(|_| plugins_root.clone());
+    let canon_target_parent = std::fs::canonicalize(target.parent().unwrap_or(&target)).unwrap_or_default();
+    if canon_target_parent != canon_root {
+        return Err(format!("target plugin folder must be directly inside {}", canon_root.display()));
+    }
+    ensure_trust_loaded(state);
+    let review = signature::review_update(&target, &source, &state.plugin_trust)?;
+    let fp = package_fnv_hash(&signature::canonical_package_bytes(&source)?);
+    state.pending_plugin_install = Some(PendingPluginInstall {
+        source_dir: source,
+        target_dir: target,
+        review,
+        source_fingerprint: fp,
+    });
+    state.touch_chrome();
+    Ok(())
+}
+
+pub fn cancel_pending_plugin_install(state: &mut State) {
+    state.pending_plugin_install = None;
+    state.touch_chrome();
+}
+
+pub fn apply_pending_plugin_install(state: &mut State) -> Result<String, String> {
+    let plugins_root = crate::projects::config_dir().join("plugins");
+    apply_pending_plugin_install_in(state, &plugins_root)
+}
+
+fn apply_pending_plugin_install_in(state: &mut State, plugins_root: &Path) -> Result<String, String> {
+    let Some(pending) = state.pending_plugin_install.clone() else {
+        return Err("no pending plugin install to apply".into());
+    };
+    ensure_trust_loaded(state);
+    let fresh_fp = package_fnv_hash(&signature::canonical_package_bytes(&pending.source_dir)?);
+    if fresh_fp != pending.source_fingerprint {
+        // Source changed during review: refresh review and require explicit second confirmation.
+        let review = signature::review_update(&pending.target_dir, &pending.source_dir, &state.plugin_trust)?;
+        state.pending_plugin_install = Some(PendingPluginInstall { review, source_fingerprint: fresh_fp, ..pending });
+        state.touch_chrome();
+        return Err("Source files changed during review; review refreshed — click Confirm again to apply".into());
+    }
+    let target = pending.target_dir.clone();
+    let parent = target.parent().ok_or_else(|| "target has no parent".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let stage = parent.join(format!(".stage-{}-{}", std::process::id(), package_fnv_hash(pending.source_fingerprint.as_bytes())));
+    let _ = std::fs::remove_dir_all(&stage);
+    if let Err(e) = copy_filtered_tree(&pending.source_dir, &stage) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
+    let bak = parent.join(format!(".bak-{}-{}", std::process::id(), package_fnv_hash(pending.source_fingerprint.as_bytes())));
+    let _ = std::fs::remove_dir_all(&bak);
+    let had_target = target.exists();
+    if had_target && let Err(e) = std::fs::rename(&target, &bak) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(format!("cannot stage old plugin aside: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&stage, &target) {
+        if had_target {
+            let _ = std::fs::rename(&bak, &target);
+        }
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(format!("cannot move new plugin into place: {e}"));
+    }
+    if had_target {
+        let _ = std::fs::remove_dir_all(&bak);
+    }
+    let id = pending.review.new_version.clone().unwrap_or_default();
+    state.pending_plugin_install = None;
+    scan_root(state, plugins_root);
+    state.touch_chrome();
+    Ok(id)
+}
+
+fn copy_filtered_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    fn walk(src: &Path, dst: &Path, count: &mut usize, bytes: &mut u64) -> Result<(), String> {
+        std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink inside plugin folder: {name}"));
+            }
+            if meta.is_dir() {
+                if name == ".git" || name == ".psbc" || name.starts_with(".stage-") || name.starts_with(".bak-") {
+                    continue;
+                }
+                walk(&path, &dst.join(&name), count, bytes)?;
+            } else if meta.is_file() {
+                if name.ends_with(".psbc") {
+                    continue;
+                }
+                *count += 1;
+                *bytes += meta.len();
+                if *count > 512 || *bytes > 64 * 1024 * 1024 {
+                    return Err("plugin folder exceeds 512 files / 64 MiB install limit".into());
+                }
+                std::fs::copy(&path, dst.join(&name)).map_err(|e| format!("copy {name}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    walk(src, dst, &mut count, &mut bytes)
 }
 
 pub fn ensure_demo(root: &Path) -> std::io::Result<PathBuf> {
@@ -1678,6 +2375,7 @@ module.exports = { render(v){ return 1; }, probe() { host.notify("hi"); return h
             panels: Rc::new(RefCell::new(Vec::new())),
             commands: Rc::new(RefCell::new(Vec::new())),
             code_blocks: Rc::new(RefCell::new(Vec::new())),
+            hook_regs: HookBridgeRegs::default(),
             unsupported: Rc::new(RefCell::new(Vec::new())),
             dark_flag: Rc::new(std::cell::Cell::new(true)),
             is_define_window: Rc::new(std::cell::Cell::new(false)),
@@ -1848,4 +2546,140 @@ module.exports = plugin.defineWindow((ctx) => {
         std::fs::remove_dir_all(root).ok();
     }
 
+
+    #[test]
+    fn tool_custom_entry_and_event_hooks_are_bridged_gated_and_rendered() {
+        let root = temp_root("m3-hooks");
+        let _ = std::fs::remove_dir_all(&root);
+        let js = r#"
+const plugin = require("@opencode/plugin");
+const ui = require("@opencode/ui");
+module.exports = plugin.defineWindow(ctx => {
+  ctx.AddToolRender({ id: "tr", tools: ["bash"], render(view, props) {
+    return ui.text("TOOLCARD:" + props.toolName + ":" + props.output, {});
+  } });
+  ctx.AddCustomEntry({ id: "ce", customTypes: ["my-card"], render(view, props) {
+    return ui.text("CUSTOMCARD:" + props.content, {});
+  } });
+  ctx.OnEvent({ events: ["tool_call"], handler(e) { if (e.throwOnHook) throw new Error("hook boom"); } });
+});
+"#;
+        write_plugin(&root, "hooktest", "id=\"hooktest\"\nname=\"HookTest\"\nversion=\"1.0.0\"\ncontract=\"1.0\"\nentry=\"init.js\"\n", js);
+        let mut state = State::default();
+        scan_root(&mut state, &root);
+        assert_eq!(state.script_plugins.instances.len(), 1);
+        let inst = &state.script_plugins.instances[0];
+        assert_eq!(inst.tool_renders.borrow().len(), 1);
+        assert_eq!(inst.custom_entry_renders.borrow().len(), 1);
+        assert_eq!(inst.event_hooks.borrow().len(), 1);
+
+        let ev_tool = match pi_protocol::record::decode(r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{"command":"ls"}}"#).unwrap() {
+            pi_protocol::record::Record::Event(e) => e,
+            _ => panic!("expected event"),
+        };
+        let ev_msg = match pi_protocol::record::decode(r#"{"type":"message_end","message":{"role":"assistant","content":[]}}"#).unwrap() {
+            pi_protocol::record::Record::Event(e) => e,
+            _ => panic!("expected event"),
+        };
+        on_timeline_event(&mut state, &ev_tool);
+        assert!(state.script_plugins.instances[0].audit.borrow().is_empty(), "event hook blocked by default permission");
+        state.script_plugin_hooks_allowed.insert("hooktest".into());
+        state.script_plugin_hooks_loaded = true;
+        on_timeline_event(&mut state, &ev_tool);
+        on_timeline_event(&mut state, &ev_msg);
+        assert_eq!(state.script_plugins.instances[0].audit.borrow().len(), 1, "only subscribed tool_call hook fires");
+
+        let ev_err = match pi_protocol::record::decode(r#"{"type":"tool_execution_start","toolCallId":"t2","toolName":"bash","throwOnHook":true}"#).unwrap() {
+            pi_protocol::record::Record::Event(e) => e,
+            _ => panic!("expected event"),
+        };
+        on_timeline_event(&mut state, &ev_err);
+
+        let mut assistant = opencode_kit::model::Assistant { id: "m1".into(), ..opencode_kit::model::Assistant::default() };
+        assistant.parts = opencode_kit::model::Parts::from_vec(vec![opencode_kit::model::Part::tool(
+            "t1",
+            "bash",
+            opencode_kit::model::ToolStatus::Completed,
+            Vec::new(),
+            opencode_kit::model::ToolPayload::new("bash", json!({"command":"ls"}), json!({"output":"file.txt"})),
+        )]);
+        state.transcript.messages.push(opencode_kit::model::Message::Assistant(assistant));
+        assert!(ensure_tool_hook_parts(&mut state));
+        assert!(!ensure_tool_hook_parts(&mut state), "second pass is a no-op");
+        let fence_code = {
+            let opencode_kit::model::Message::Assistant(a) = &state.transcript.messages[0] else { panic!() };
+            assert_eq!(a.parts.len(), 2);
+            let opencode_kit::model::Part::Text { text } = a.parts.get(1).unwrap() else { panic!() };
+            let s = text.to_string();
+            s.trim_start_matches("```pi-rune-tool\n").trim_end_matches("\n```").to_owned()
+        };
+        let rendered = with_code_blocks_scope(&state, None, || {
+            render_cb_markdown(false, TOOL_HOOK_LANG, "k", &fence_code, false)
+        });
+        assert!(rendered.is_some(), "tool.render hook produced native El card");
+        // Verify through the real `TimelineHost` seam used by session-view rows.
+        let pal = opencode_ui::palette::pal(false);
+        assert!(<State as session_view::TimelineHost>::code_block_lang(&state, TOOL_HOOK_LANG));
+        let via_host = <State as session_view::TimelineHost>::code_block(
+            &state, &pal, TOOL_HOOK_LANG, "host-k", &fence_code, false, 0, text("native"),
+        );
+        assert!(via_host.is_some(), "TimelineHost::code_block routes tool hook fence to plugin card");
+
+        assert!(has_custom_entry_hook(&state, "my-card"));
+        assert!(!has_custom_entry_hook(&state, "other"));
+        let ce_md = custom_entry_fence_markdown("my-card", "Hello entry", &Value::Null);
+        let ce_code = ce_md.trim_start_matches("```pi-rune-custom-entry\n").trim_end_matches("\n```");
+        let ce_el = with_code_blocks_scope(&state, None, || {
+            render_cb_markdown(false, CUSTOM_ENTRY_HOOK_LANG, "ck", ce_code, false)
+        });
+        assert!(ce_el.is_some());
+        let other_ce = custom_entry_fence_markdown("other", "x", &Value::Null);
+        let other_code = other_ce.trim_start_matches("```pi-rune-custom-entry\n").trim_end_matches("\n```");
+        let other_el = with_code_blocks_scope(&state, None, || {
+            render_cb_markdown(false, CUSTOM_ENTRY_HOOK_LANG, "ck2", other_code, false)
+        });
+        assert!(other_el.is_none(), "unregistered customType falls back to native");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_review_reconfirms_if_source_changes_then_applies_atomically() {
+        let tmp = temp_root("m3-install-review");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let plugins_root = tmp.join("plugins");
+        std::fs::create_dir_all(&plugins_root).unwrap();
+        let old_dir = plugins_root.join("my-p");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("plugin.toml"), "id=\"my-p\"\nname=\"MyP\"\nversion=\"1.0.0\"\ncontract=\"1.0\"\nentry=\"init.js\"\n").unwrap();
+        std::fs::write(old_dir.join("init.js"), "// v1\nmodule.exports = { render() { return null; } };\n").unwrap();
+
+        let src = tmp.join("candidate");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("plugin.toml"), "id=\"my-p\"\nname=\"MyP\"\nversion=\"2.0.0\"\ncontract=\"1.0\"\nentry=\"init.js\"\ncapabilities=[\"server-write\"]\n").unwrap();
+        std::fs::write(src.join("init.js"), "// v2\nmodule.exports = { render() { return null; } };\n").unwrap();
+
+        let mut state = State::default();
+        scan_root(&mut state, &plugins_root);
+        state.plugin_trust_loaded = true;
+        request_install_review_in(&mut state, &plugins_root, &src).unwrap();
+        let pending = state.pending_plugin_install.clone().unwrap();
+        assert_eq!(pending.review.new_version.as_deref(), Some("2.0.0"));
+        assert!(pending.review.requires_reapproval, "added server-write capability triggers reapproval");
+        assert_eq!(pending.review.added_capabilities, vec!["server-write".to_owned()]);
+
+        std::fs::write(src.join("extra.js"), "// new module added mid-review\n").unwrap();
+        let err1 = apply_pending_plugin_install_in(&mut state, &plugins_root).unwrap_err();
+        assert!(err1.contains("changed during review"), "{err1}");
+        assert!(state.pending_plugin_install.is_some(), "refreshed review stays pending for second confirm");
+
+        apply_pending_plugin_install_in(&mut state, &plugins_root).unwrap();
+        assert!(state.pending_plugin_install.is_none());
+        let updated = std::fs::read_to_string(old_dir.join("init.js")).unwrap();
+        assert!(updated.contains("v2"));
+        assert!(old_dir.join("extra.js").is_file());
+        let entries: Vec<_> = std::fs::read_dir(&plugins_root).unwrap().filter_map(Result::ok).collect();
+        assert_eq!(entries.len(), 1, "no leftover .bak or .stage folders in plugins root");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

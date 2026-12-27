@@ -21,11 +21,18 @@ pub fn open(state: &mut State) {
 }
 
 pub fn refresh(state: &mut State) {
-    state.diagnostics.stderr = state
-        .supervisor
-        .as_ref()
-        .map(|sup| sup.stderr_tail())
-        .unwrap_or_default();
+    // Avoid cloning up to 200 strings every poll frame while the panel is idle.
+    match state.supervisor.as_ref() {
+        Some(sup) => {
+            let changed = sup.with_stderr_tail(|lines| {
+                (lines != state.diagnostics.stderr.as_slice()).then(|| lines.to_vec())
+            });
+            if let Some(lines) = changed {
+                state.diagnostics.stderr = lines;
+            }
+        }
+        None => state.diagnostics.stderr.clear(),
+    }
 }
 
 pub fn copy_all(state: &mut State, tx: &mut Tx) {

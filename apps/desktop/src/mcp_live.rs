@@ -536,11 +536,11 @@ pub fn live_chip(p: &Pal, live: &LiveServer, index: usize) -> El {
     let (label, color) = if state_l == "connected" {
         (format!("{} · {}", t("Connected"), live.tools.len()), p.success)
     } else if needs_auth {
-        (t("Sign-in required"), p.warning)
+        (t("Sign-in required").into_owned(), p.warning)
     } else if state_l == "failed" || state_l == "error" {
-        (t("Connection failed"), p.danger)
+        (t("Connection failed").into_owned(), p.danger)
     } else if state_l == "disabled" || !live.enabled {
-        (t("Disabled"), p.muted)
+        (t("Disabled").into_owned(), p.muted)
     } else {
         (live.state.clone(), p.muted)
     };

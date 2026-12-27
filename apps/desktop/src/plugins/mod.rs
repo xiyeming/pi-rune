@@ -2,6 +2,7 @@
 //! with host-rendered declarative UI panels.
 
 pub mod manifest;
+pub mod signature;
 pub mod supervisor;
 pub mod ui;
 
@@ -556,10 +557,6 @@ fn palette_action(entry: &PluginEntry, item: &PaletteItem) -> PaletteAction {
     }
 }
 
-pub fn trigger_palette(state: &mut State, action: &PaletteAction) {
-    trigger_palette_parts(state, &action.plugin_id, &action.action_id, action.panel.as_deref());
-}
-
 pub fn trigger_palette_parts(
     state: &mut State,
     plugin_id: &str,
@@ -1026,14 +1023,14 @@ pub fn panel(state: &State, p: &Pal, key: &str) -> El {
         );
     } else if !state.plugins.panels.contains_key(key) {
         let message = match status {
-            Status::Running | Status::Failed(_) => crate::i18n::t("Waiting for plugin…"),
+            Status::Running | Status::Failed(_) => crate::i18n::t("Waiting for plugin…").into_owned(),
             Status::Stopped => state
                 .plugins
                 .entries
                 .iter()
                 .find(|entry| entry.id == plugin_id)
                 .and_then(|entry| entry.error.clone())
-                .unwrap_or_else(|| crate::i18n::t("Plugin is not running.")),
+                .unwrap_or_else(|| crate::i18n::t("Plugin is not running.").into_owned()),
         };
         body = body
             .grow(1.0)
@@ -1433,7 +1430,7 @@ fn approval_capability_label(capability: &str) -> String {
         "prompt.send" => "Send prompt",
         _ => return capability.to_owned(),
     };
-    crate::i18n::t(key)
+    crate::i18n::t(key).into_owned()
 }
 
 /// Translates the host-generated sentences in an approval summary, keeping technical payloads
@@ -1446,10 +1443,10 @@ fn approval_summary(request: &PluginApproval) -> String {
         return format!("{}: {}", crate::i18n::t("Send a prompt to pi"), rest);
     }
     match request.summary.as_str() {
-        "Read the system clipboard" => crate::i18n::t("Read the system clipboard"),
-        "fs.read file" => crate::i18n::t("Read file"),
-        "fs.list directory" => crate::i18n::t("List directory"),
-        "fs.write file" => crate::i18n::t("Write file"),
+        "Read the system clipboard" => crate::i18n::t("Read the system clipboard").into_owned(),
+        "fs.read file" => crate::i18n::t("Read file").into_owned(),
+        "fs.list directory" => crate::i18n::t("List directory").into_owned(),
+        "fs.write file" => crate::i18n::t("Write file").into_owned(),
         _ => request.summary.clone(),
     }
 }

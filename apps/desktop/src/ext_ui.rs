@@ -94,7 +94,7 @@ const TEMPLATES: [(&str, &str, &str, &str); 3] = [
 ];
 
 fn t(s: &str) -> String {
-    crate::i18n::t(s)
+    crate::i18n::t(s).into_owned()
 }
 
 fn origin_of_path(path: &str, cwd: Option<&str>) -> &'static str {
@@ -568,7 +568,7 @@ pub fn view(state: &State, p: &Pal) -> El {
         let st = crate::trust::status_for_project(project_dir, &state.trust_overrides);
         if !st.resources.is_empty() && !st.effective_trusted() {
             untrusted_trust_notice = true;
-            warnings.push(crate::i18n::t("Project trust not granted: pi skipped this folder's local settings, MCP servers, extensions or skills.").to_owned());
+            warnings.push(crate::i18n::t("Project trust not granted: pi skipped this folder's local settings, MCP servers, extensions or skills.").into_owned());
         }
     }
 
@@ -1520,6 +1520,22 @@ pub fn view(state: &State, p: &Pal) -> El {
     }
     let script_count = state.script_plugins.instances.len();
     let script_actions = vec![
+        ghost(p, "script-plugins-install", &t("Install / update…"), |_s, tx| {
+            let options = rune::FileDialogOptions { title: t("Select PsychoScript plugin folder"), ..Default::default() };
+            tx.open_folder(options, |s: &mut State, answer, _tx| {
+                if let Ok(Some(dir)) = answer {
+                    if let Err(err) = crate::script_plugins::request_install_review(s, &dir) {
+                        s.note_fault(format!("plugin review: {err}"), None);
+                    } else {
+                        s.ext.collapsed.remove("script-plugins");
+                        s.touch_chrome();
+                    }
+                }
+            });
+        }),
+        ghost(p, "script-plugins-verify", &t("Verify signatures"), |s, _tx| {
+            crate::script_plugins::verify_plugin_trust(s);
+        }),
         ghost(p, "script-plugins-rescan", &t("Rescan"), |s, _tx| crate::script_plugins::refresh_discovery(s)),
         ghost(p, "script-plugins-demo", &t("Load demo"), |s, _tx| {
             let root = crate::projects::config_dir().join("plugins");
@@ -1557,8 +1573,66 @@ pub fn view(state: &State, p: &Pal) -> El {
                 status_line = format!("{} · 未桥接: {}", status_line, unimpl.iter().take(4).cloned().collect::<Vec<_>>().join(", "));
             }
             let logs_tip = inst.logs.borrow().iter().rev().take(5).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-            let sub = col().w_full().child(text(status_line).font(CODE).color(if inst.error_message().is_some() { p.danger } else { p.muted }).wrap());
-            let sub = if logs_tip.is_empty() { sub } else { sub.help(logs_tip) };
+            let mut sub = col().w_full().child(text(status_line).font(CODE).color(if inst.error_message().is_some() { p.danger } else { p.muted }).wrap());
+            if !logs_tip.is_empty() { sub = sub.help(logs_tip); }
+
+            let (sig_status, sig_fp, sig_detail) = {
+                let sig = inst.signature.borrow();
+                (sig.status, sig.key_fingerprint.clone(), sig.detail.clone())
+            };
+            let (sig_text, sig_color) = match sig_status {
+                crate::plugins::signature::SignatureStatus::Unsigned => (t("Signature: unsigned"), p.muted),
+                crate::plugins::signature::SignatureStatus::Invalid => (format!("{}: {sig_detail}", t("Signature: INVALID")), p.danger),
+                crate::plugins::signature::SignatureStatus::ValidUntrusted => (format!("{} · fp {sig_fp}", t("Signature: valid (untrusted key)")), p.warning),
+                crate::plugins::signature::SignatureStatus::ValidTrusted => (format!("{} · fp {sig_fp}", t("Signature: trusted")), p.success),
+            };
+            sub = sub.child(text(sig_text).font(CODE).color(sig_color));
+
+            let n_hooks = inst.event_hooks.borrow().len();
+            if n_hooks > 0 {
+                let audit = inst.audit.borrow();
+                let audit_tip = audit.iter().rev().take(15).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+                let audit_line = format!(
+                    "{}: {n_hooks} · {} {}",
+                    t("Event hooks"),
+                    t("audit entries"),
+                    audit.len()
+                );
+                sub = sub.child(text(audit_line).font(CODE).color(p.muted).help(audit_tip));
+            }
+
+            let mut mini_actions = row().w_full().gap(6.0).py(2.0);
+            let mut has_mini = false;
+            if sig_status == crate::plugins::signature::SignatureStatus::ValidUntrusted {
+                has_mini = true;
+                let pid = inst.id.clone();
+                let fp_help = format!("{}: {sig_fp}", t("Key fingerprint (verify before trusting)"));
+                mini_actions = mini_actions.child(
+                    ghost(p, &format!("script-trust-key-{index}"), &t("Trust signer key"), move |s, _tx| {
+                        match crate::script_plugins::trust_signer_of(s, &pid) {
+                            Ok(fp) => s.note_said(t("Publisher key trusted"), fp.to_string()),
+                            Err(e) => s.note_fault(e, None),
+                        }
+                    }).help(fp_help),
+                );
+            }
+            if n_hooks > 0 {
+                has_mini = true;
+                let pid = inst.id.clone();
+                let allowed = state.script_plugin_hooks_allowed.contains(&inst.id);
+                let label = if allowed { format!("{}: ON", t("Hooks")) } else { format!("{}: OFF", t("Hooks")) };
+                mini_actions = mini_actions.child(
+                    ghost(p, &format!("script-hooks-toggle-{index}"), &label, move |s, _tx| {
+                        let next = !s.script_plugin_hooks_allowed.contains(&pid);
+                        if let Err(e) = crate::script_plugins::set_plugin_hooks_allowed(s, &pid, next) {
+                            s.note_fault(e, None);
+                        }
+                    }).help(t("Allow or revoke OnEvent tool/message hooks for this plugin (default off).")),
+                );
+            }
+            if has_mini {
+                sub = sub.child(mini_actions);
+            }
             let open_btn = {
                 let kit = opencode_ui::palette::kit(p);
                 opencode_ui::widgets::button(t("Open panel"), rune_kit::ButtonVariant::Ghost)
@@ -1626,6 +1700,10 @@ pub fn view(state: &State, p: &Pal) -> El {
                 .child(uninstall_btn)
         }).collect()
     };
+    let mut script_rows = script_rows;
+    if let Some(pending) = state.pending_plugin_install.as_ref() {
+        script_rows.insert(0, pending_install_review_card(p, pending));
+    }
     if !state.ext.collapsed.contains("script-plugins") {
         page = page
             .child(section_head(state, p, "script-plugins", "Script plugins (PsychoScript)", script_count, script_actions))
@@ -1634,6 +1712,59 @@ pub fn view(state: &State, p: &Pal) -> El {
         page = page.child(section_head(state, p, "script-plugins", "Script plugins (PsychoScript)", script_count, script_actions));
     }
     page
+}
+
+fn pending_install_review_card(p: &Pal, pending: &crate::script_plugins::PendingPluginInstall) -> El {
+    use crate::plugins::signature::SignatureStatus;
+    let r = &pending.review;
+    let border = if r.requires_reapproval { p.warning } else { p.accent };
+    let title = if pending.review.old_version.is_some() {
+        format!("{} v{} → v{}", t("Update review"), r.old_version.as_deref().unwrap_or("?"), r.new_version.as_deref().unwrap_or("?"))
+    } else {
+        format!("{} v{}", t("Install review"), r.new_version.as_deref().unwrap_or("?"))
+    };
+    let (sig_note, sig_color) = match r.after.status {
+        SignatureStatus::ValidTrusted => (t("Signature: trusted"), p.success),
+        SignatureStatus::ValidUntrusted => (t("Signature: valid but signer key is NOT trusted yet"), p.warning),
+        SignatureStatus::Invalid => (t("Signature: INVALID (do not install unless you trust source)"), p.danger),
+        SignatureStatus::Unsigned => (t("Signature: unsigned"), p.warning),
+    };
+    let mut buttons = row().gap(8.0);
+    let kit = opencode_ui::palette::kit(p);
+    buttons = buttons
+        .child(
+            opencode_ui::widgets::button(t("Confirm install/update"), rune_kit::ButtonVariant::Contrast)
+                .on_press(|s: &mut State| {
+                    match crate::script_plugins::apply_pending_plugin_install(s) {
+                        Ok(_) => s.note_said(t("Plugin installed / updated"), ""),
+                        Err(err) => s.note_fault(err, None),
+                    }
+                })
+                .build(&kit)
+                .key("script-install-confirm"),
+        )
+        .child(
+            opencode_ui::widgets::button(t("Cancel"), rune_kit::ButtonVariant::Ghost)
+                .on_press(|s: &mut State| crate::script_plugins::cancel_pending_plugin_install(s))
+                .build(&kit)
+                .key("script-install-cancel"),
+        );
+    col()
+        .key("script-pending-review")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(8.0)
+        .border(1.0, border)
+        .child(text(title).font(LABEL).color(p.text))
+        .child(text(r.summary.clone()).font(CODE).color(p.text).wrap())
+        .child(text(sig_note).font(LABEL).color(sig_color).wrap())
+        .children(r.requires_reapproval.then(|| {
+            text(t("Caution: this update adds permissions/capabilities, changes plugin id, or lacks a trusted signature."))
+                .font(LABEL).color(p.warning).wrap()
+        }))
+        .child(buttons)
 }
 
 fn open_copy_menu(state: &mut State, tx: &mut Tx) {

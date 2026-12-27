@@ -135,6 +135,16 @@ pub fn menu_for_project(state: &State, path: &Path) -> Menu {
         }
         menu = menu.item(item);
     }
+    let cur_spec = state
+        .project_target_defaults
+        .get(&path.to_string_lossy().into_owned())
+        .cloned();
+    menu = menu.separator().item(Item::new("default_target:local", "默认新建：本机").checked(cur_spec.as_deref() == Some("local")));
+    for pr in &state.server_profiles {
+        let spec = format!("server:{}", pr.id);
+        let checked = cur_spec.as_deref() == Some(spec.as_str());
+        menu = menu.item(Item::new(format!("default_target:{spec}"), format!("默认新建：远端 {}", pr.display_name())).checked(checked));
+    }
     menu
 }
 
@@ -146,6 +156,15 @@ pub fn open_project_menu(state: &mut State, path: &Path, at: [f32; 2], tx: &mut 
         let Some(picked) = picked else { return };
         let target = target.clone();
         match picked {
+            p if p.starts_with("default_target:") => {
+                let spec = p.trim_start_matches("default_target:");
+                let dir = crate::projects::config_dir();
+                if crate::servers::save_project_target_default(&dir, s, &target, spec).is_ok() {
+                    s.project_target_defaults = crate::servers::load_string_map(&crate::servers::project_targets_path(&dir));
+                    s.project_targets_loaded = true;
+                }
+                s.touch_chrome();
+            }
             "switch" => crate::pi::switch_project(s, &target),
             "new_session" => crate::pi::new_session_in_project(s, &target),
             "import_session" => crate::host::import_sessions_into(target, tx),
@@ -159,11 +178,11 @@ pub fn open_project_menu(state: &mut State, path: &Path, at: [f32; 2], tx: &mut 
                 let name = s.projects.list.iter().find(|p| p.path == target).map(|p| p.name.clone())
                     .unwrap_or_else(|| target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
                 s.confirm = Some(crate::state::Confirm {
-                    title: crate::i18n::t("Remove from list?"),
+                    title: crate::i18n::t("Remove from list?").into_owned(),
                     subject: name,
                     detail: target.display().to_string(),
-                    note: crate::i18n::t("Only removes this project from the sidebar list; the directory and session files stay on disk."),
-                    ok: crate::i18n::t("Remove"),
+                    note: crate::i18n::t("Only removes this project from the sidebar list; the directory and session files stay on disk.").into_owned(),
+                    ok: crate::i18n::t("Remove").into_owned(),
                     danger: false,
                     action: crate::state::ConfirmAction::ForgetProject(target),
                 });
@@ -173,11 +192,11 @@ pub fn open_project_menu(state: &mut State, path: &Path, at: [f32; 2], tx: &mut 
                 let name = s.projects.list.iter().find(|p| p.path == target).map(|p| p.name.clone())
                     .unwrap_or_else(|| target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
                 s.confirm = Some(crate::state::Confirm {
-                    title: crate::i18n::t("Delete project sessions?"),
+                    title: crate::i18n::t("Delete project sessions?").into_owned(),
                     subject: name,
                     detail: target.display().to_string(),
-                    note: crate::i18n::t("Deletes this project's pi session history files (.jsonl); the project source directory stays untouched."),
-                    ok: crate::i18n::t("Delete"),
+                    note: crate::i18n::t("Deletes this project's pi session history files (.jsonl); the project source directory stays untouched.").into_owned(),
+                    ok: crate::i18n::t("Delete").into_owned(),
                     danger: true,
                     action: crate::state::ConfirmAction::DeleteProjectSessions(target),
                 });
@@ -206,11 +225,11 @@ pub fn ask_close(state: &mut State) {
         return;
     };
     state.confirm = Some(crate::state::Confirm {
-        title: crate::i18n::t("Close project?"),
+        title: crate::i18n::t("Close project?").into_owned(),
         subject: project.name.clone(),
         detail: project.path.display().to_string(),
-        note: crate::i18n::t("pi stops and returns to a fresh session view. The project and its sessions stay in the list."),
-        ok: crate::i18n::t("Close project"),
+        note: crate::i18n::t("pi stops and returns to a fresh session view. The project and its sessions stay in the list.").into_owned(),
+        ok: crate::i18n::t("Close project").into_owned(),
         danger: false,
         action: crate::state::ConfirmAction::CloseProject,
     });
@@ -520,6 +539,9 @@ pub fn confirm_with_tx(state: &mut State, tx: &mut Tx) {
                 Ok(()) => state.note_said(crate::i18n::t("Plugin uninstalled"), id),
                 Err(err) => state.note_fault(format!("plugin: {err}"), None),
             }
+        }
+        crate::state::ConfirmAction::RemoteServerDelete(id) => {
+            crate::server_ui::confirm_delete_server(state, &id);
         }
         crate::state::ConfirmAction::ScriptPluginUninstall { id, dir } => {
             match crate::script_plugins::uninstall_instance(state, &id, &dir) {

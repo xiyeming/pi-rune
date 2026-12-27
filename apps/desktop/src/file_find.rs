@@ -13,7 +13,6 @@ use rune::{El, Key, KeyEvent, TextEdit, TextHighlight, Tx, col, row, text};
 
 use crate::file_viewer::{FileView, Kind};
 use crate::state::State;
-use serde_json::json;
 use crate::text_search::{Match, Matcher, Options};
 
 #[derive(Clone, Debug, Default)]
@@ -341,7 +340,7 @@ pub fn bar(view: &FileView, p: &Pal) -> Option<El> {
     }
     let has_matches = !find.matches.is_empty();
     let count = if find.error.is_some() {
-        crate::i18n::t("Invalid regex")
+        crate::i18n::t("Invalid regex").into_owned()
     } else if find.query.text.is_empty() {
         String::new()
     } else if has_matches {
@@ -384,7 +383,7 @@ pub fn bar(view: &FileView, p: &Pal) -> Option<El> {
         .center_y()
         .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0).color(p.icon_muted))
         .child(field)
-        .child(toggle_button(p, "file-find-case", "Aa", crate::i18n::t("Match case").as_str(), find.case_sensitive)
+        .child(toggle_button(p, "file-find-case", "Aa", crate::i18n::t("Match case").as_ref(), find.case_sensitive)
             .on_press(|s: &mut State| {
                 if let Some(v) = active_view_mut(s) {
                     v.find.case_sensitive = !v.find.case_sensitive;
@@ -392,7 +391,7 @@ pub fn bar(view: &FileView, p: &Pal) -> Option<El> {
                 }
                 s.touch_chrome();
             }))
-        .child(toggle_button(p, "file-find-regex", ".*", crate::i18n::t("Use regular expression").as_str(), find.regex)
+        .child(toggle_button(p, "file-find-regex", ".*", crate::i18n::t("Use regular expression").as_ref(), find.regex)
             .on_press(|s: &mut State| {
                 if let Some(v) = active_view_mut(s) {
                     v.find.regex = !v.find.regex;
@@ -400,7 +399,7 @@ pub fn bar(view: &FileView, p: &Pal) -> Option<El> {
                 }
                 s.touch_chrome();
             }))
-        .child(toggle_button(p, "file-find-word", "Ab", crate::i18n::t("Match whole word").as_str(), find.whole_word)
+        .child(toggle_button(p, "file-find-word", "Ab", crate::i18n::t("Match whole word").as_ref(), find.whole_word)
             .on_press(|s: &mut State| {
                 if let Some(v) = active_view_mut(s) {
                     v.find.whole_word = !v.find.whole_word;
@@ -544,51 +543,6 @@ pub fn take_refocus(state: &mut State) -> bool {
     false
 }
 
-/// Selecting a match in the editor should also paint the match highlight even before refresh.
-pub fn mark_selected(state: &mut State, start: usize, end: usize) {
-    if let Some(view) = active_view_mut(state)
-        && let Some(at) = view.find.matches.iter().position(|m| m.start == start && m.end == end)
-    {
-        view.find.active = at;
-    }
-}
-
-/// Small helper for tests and project jump: selection range in the active file.
-pub fn active_selection(state: &State) -> Option<(usize, usize)> {
-    active_view(state).map(|view| {
-        let (a, b) = (view.edit.anchor, view.edit.focus);
-        (a.min(b), a.max(b))
-    })
-}
-
-/// Sets the active match index by byte range (used after project-search jumps).
-pub fn select_range_in_active(state: &mut State, start: usize, end: usize) {
-    let Some(view) = active_view_mut(state) else { return };
-    view.find.open = true;
-    refresh(view);
-    if let Some(at) = view.find.matches.iter().position(|m| m.start == start && m.end == end) {
-        view.find.active = at;
-    } else if let Some(at) = view.find.matches.iter().position(|m| m.start >= start) {
-        view.find.active = at;
-    }
-    let len = view.edit.text.len();
-    view.edit.set_selection(start.min(len), end.min(len));
-}
-
-/// Test/helper JSON summary of the active find state.
-pub fn debug_state(state: &State) -> serde_json::Value {
-    let Some(view) = active_view(state) else { return json!({}) };
-    json!({
-        "open": view.find.open,
-        "replace_open": view.find.replace_open,
-        "query": view.find.query.text,
-        "matches": view.find.matches.len(),
-        "active": view.find.active,
-        "error": view.find.error,
-        "highlights": highlights(view, &opencode_ui::palette::pal(true)).len(),
-    })
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -607,6 +561,8 @@ mod tests {
             bytes: text.len(),
             large_lines: None,
             large_rev: 0,
+            blame_open: false,
+            remote_readonly: false,
             find: FileFindState::default(),
             scroll_y: rune::Live::new(0.0),
             drag_anchor: None,

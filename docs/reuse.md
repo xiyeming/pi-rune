@@ -121,7 +121,7 @@ session_view::read_only(state, p, &state.session_id, Some(&state.transcript))
 |---|---|
 | `message_end` (user) | `messages.push(Message::User { id, text: ProseText::settled(..) })` + `touch_rows` |
 | `message_start` (assistant) | `messages.push(Message::Assistant(..))`, `open_reply = Some(len-1)` |
-| `text_delta` / `thinking_delta` | `parts.update(i, |p| text.push_str(delta))` + `touch_text` |
+| `text_delta` / `thinking_delta` | `parts.update(i, \|p\| text.push_str(delta))` + `touch_text` |
 | `text_end` / `thinking_end` | `parts.set(i, Part::Text { ProseText::settled(content) })` |
 | `toolcall_end` | `parts.set(i, Part::tool(id, name, status, .., ToolPayload::new(name, input, Null)))` |
 | `tool_execution_end` | rewrite that part's payload, keeping `payload.input()` for the row's title |

@@ -38,18 +38,6 @@ pub enum Record {
     Unknown(Value),
 }
 
-impl Record {
-    /// The `type` string as sent, for logging and for the unknown arm.
-    pub fn type_name(&self) -> &str {
-        match self {
-            Record::Response(_) => "response",
-            Record::Event(e) => e.ty(),
-            Record::ExtensionUi(_) => "extension_ui_request",
-            Record::Unknown(v) => v.get("type").and_then(Value::as_str).unwrap_or(""),
-        }
-    }
-}
-
 /// A command's answer.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Response {

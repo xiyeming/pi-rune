@@ -1409,9 +1409,9 @@ pub fn panel(state: &State, p: &Pal) -> El {
                 let mut menu = opencode_ui::popup::Menu::new(crate::i18n::t("Filter by source"));
                 for (label, src) in [
                     (crate::i18n::t("All"), None),
-                    ("Zed".to_owned(), Some(tasks::TaskSource::Zed)),
-                    ("VS Code".to_owned(), Some(tasks::TaskSource::VsCode)),
-                    ("Make".to_owned(), Some(tasks::TaskSource::Makefile)),
+                    (std::borrow::Cow::Borrowed("Zed"), Some(tasks::TaskSource::Zed)),
+                    (std::borrow::Cow::Borrowed("VS Code"), Some(tasks::TaskSource::VsCode)),
+                    (std::borrow::Cow::Borrowed("Make"), Some(tasks::TaskSource::Makefile)),
                     (crate::i18n::t("Custom"), Some(tasks::TaskSource::Custom)),
                 ] {
                     let id = src.map_or("all", |v| v.label());
@@ -1442,8 +1442,8 @@ pub fn panel(state: &State, p: &Pal) -> El {
     {
         let tag_label = match ts.tag_filters.as_slice() {
             [] => crate::i18n::t("All tags"),
-            [one] => format!("#{one}"),
-            [first, rest @ ..] => format!("#{first} +{}", rest.len()),
+            [one] => format!("#{one}").into(),
+            [first, rest @ ..] => format!("#{first} +{}", rest.len()).into(),
         };
         chips = chips.child(
             row()
@@ -1668,7 +1668,7 @@ pub fn panel(state: &State, p: &Pal) -> El {
             Some(RunStatus::Running) => (crate::i18n::t("Running"), p.accent),
             Some(RunStatus::Succeeded) => (crate::i18n::t("Succeeded"), p.success),
             Some(RunStatus::Failed) => (crate::i18n::t("Failed"), p.danger),
-            None => (String::new(), p.faint),
+            None => (std::borrow::Cow::Borrowed(""), p.faint),
         };
         let expanded = ts.expanded_log.as_deref() == Some(task.label.as_str());
         let mut card = col()
@@ -2084,11 +2084,11 @@ fn env_rows_editor(rows: &[EnvRow], p: &Pal, in_task: bool) -> El {
                                     format!("{key_now}={value_now}")
                                 };
                                 s.confirm = Some(crate::state::Confirm {
-                                    title: crate::i18n::t("Delete this environment variable?"),
+                                    title: crate::i18n::t("Delete this environment variable?").into_owned(),
                                     subject,
                                     detail: String::new(),
-                                    note: crate::i18n::t("The variable is removed from this environment."),
-                                    ok: crate::i18n::t("Delete"),
+                                    note: crate::i18n::t("The variable is removed from this environment.").into_owned(),
+                                    ok: crate::i18n::t("Delete").into_owned(),
                                     danger: true,
                                     action: crate::state::ConfirmAction::DeleteEnvVar { in_task, index: idx },
                                 });

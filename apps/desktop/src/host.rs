@@ -7,7 +7,7 @@
 use opencode_kit::model::Attachment;
 use opencode_ui::palette::Pal;
 use pi_protocol::Command;
-use rune::{El, Tx};
+use rune::{El, Tx, el, row, text};
 use session_view::composer::ComposerHost;
 use opencode_pickers::{Effort, PickerHost, Selection};
 
@@ -29,7 +29,32 @@ impl ComposerHost for State {
     }
 
     fn composer_placeholder(&self) -> String {
-        crate::i18n::t("Ask anything, / for commands, @ for context...")
+        if crate::pi::is_compacting(self) {
+            return crate::i18n::t("Compacting context… messages can be sent once it finishes").into_owned();
+        }
+        crate::i18n::t("Ask anything, / for commands, @ for context...").into_owned()
+    }
+
+    fn composer_before_editor(&self, p: &Pal) -> Option<El> {
+        if !crate::pi::is_compacting(self) {
+            return None;
+        }
+        Some(
+            row()
+                .key("compact-in-progress-banner")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .px(12.0)
+                .pt(10.0)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(p.accent))
+                .child(
+                    text(crate::i18n::t("Compacting context; sending is paused until it finishes (drafts are kept)"))
+                        .font(rune::TextStyle::new(12.0, 500.0).lh(18.0))
+                        .color(p.muted)
+                        .wrap(),
+                ),
+        )
     }
 
     fn composer_send(&mut self, _tx: &mut Tx) {
@@ -170,7 +195,7 @@ pub(crate) fn thinking_level_label(level: &str) -> String {
             None => "Default".to_owned(),
         }
     };
-    crate::i18n::t(&raw)
+    crate::i18n::t(&raw).into_owned()
 }
 
 fn level_chip(state: &State, p: &Pal) -> El {
@@ -346,18 +371,27 @@ impl PickerHost for State {
 
     /// A pick landed. pi changes model by command, not by tagging the next prompt, so send it now
     /// and let `set_model`'s response confirm.
+    fn picker_fallback_model(&self) -> Option<opencode_kit::model::ModelRef> {
+        if let Some(last) = self.last_model_by_scope.get(&crate::pi::catalog_scope_for_active(self)).filter(|m| !m.id.is_empty()) {
+            return Some(last.clone());
+        }
+        let m = self.pickers.catalog.models.iter().find(|m| !m.hidden()).or_else(|| self.pickers.catalog.models.first())?;
+        Some(opencode_kit::model::ModelRef {
+            id: m.id().to_owned(),
+            provider: m.provider().to_owned(),
+            variant: self.identity.thinking.clone().unwrap_or_default(),
+        })
+    }
+
     fn picker_changed(&mut self, _scope: &str) {
         let pick = self.selection();
 
-        // The effort chip is pi's thinking level: a variant pick is a `set_thinking_level`, and
-        // `thinking_level_changed` is what makes the chip read back afterwards.
+        // Effort changes queue too when no child exists yet; applied before the first prompt.
         let level = pick.model.variant.clone();
         if self.identity.thinking.as_deref() != Some(level.as_str()) && !level.is_empty() {
+            self.pending_thinking_pick = Some(level.clone());
             if let Some(supervisor) = self.supervisor.as_mut() {
-                supervisor.send(
-                    "set_thinking_level",
-                    &Command::set_thinking_level(level.clone()),
-                );
+                supervisor.send("set_thinking_level", &Command::set_thinking_level(level.clone()));
             }
             self.identity.thinking = Some(level);
             self.touch_chrome();
@@ -367,19 +401,19 @@ impl PickerHost for State {
             return;
         }
         let changed = match &self.current_model {
-            Some(current) => {
-                current.id != pick.model.id || current.provider != pick.model.provider
-            }
+            Some(current) => current.id != pick.model.id || current.provider != pick.model.provider,
             None => true,
         };
-        if !changed {
+        if !changed && self.pending_model_pick.is_none() {
             return;
         }
+        // Record as pending until `set_model` confirms (or `get_state` reports the same model), so
+        // a stale get_state response never reverts the chip mid-switch. On a lazy draft this stays
+        // queued and is written to the child's stdin before the first Prompt on spawn.
+        self.pending_model_pick = Some((pick.model.provider.clone(), pick.model.id.clone()));
         if let Some(supervisor) = self.supervisor.as_mut() {
             supervisor.send("set_model", &Command::set_model(&pick.model.provider, &pick.model.id));
         }
-        // Optimistic: the chip shows the pick at once; `get_state`/`set_model` correct it if pi
-        // disagrees.
         self.current_model = Some(pick.model);
         self.touch_chrome();
     }
@@ -451,7 +485,7 @@ impl opencode_ui::toast::ToastHost for State {
             crate::state::Notice::Open(_) => ("toast-open", "Open".to_owned()),
             crate::state::Notice::Reveal(_) => ("toast-reveal", "Show in folder".to_owned()),
             crate::state::Notice::Unhide(_) => ("toast-undo", "Undo".to_owned()),
-            crate::state::Notice::OpenUrl(_) => ("toast-release", crate::i18n::t("Open release")),
+            crate::state::Notice::OpenUrl(_) => ("toast-release", crate::i18n::t("Open release").into_owned()),
             crate::state::Notice::OpenSession(_) => ("toast-open-session", "Open".to_owned()),
             crate::state::Notice::CopyLink(_) => ("toast-copy-link", "复制配对链接".to_owned()),
             crate::state::Notice::CopyToken(_) => ("toast-copy-token", "复制令牌".to_owned()),

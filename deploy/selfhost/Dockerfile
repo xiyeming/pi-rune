@@ -2,6 +2,19 @@
 # Build context MUST be the pi-client repository root (see docker-compose.yml).
 
 FROM rust:1-bookworm AS builder
+# Keep in sync with OPENCODE_REF in .github/workflows/ci.yml and release.yml.
+ARG OPENCODE_REF=e654298e91eaaa9c7f85722807dbd5a3b9f2ac2d
+
+# Cargo resolves every workspace member manifest even for `-p pi-rune-server`, and apps/desktop
+# declares path deps at ../../../opencode/packages/desktop/... — from /src/apps/desktop that
+# resolves to /opencode, so a sparse checkout of packages/desktop must exist there.
+RUN git init /opencode \
+    && git -C /opencode remote add origin https://github.com/anomalyco/opencode.git \
+    && git -C /opencode sparse-checkout init --cone \
+    && git -C /opencode sparse-checkout set packages/desktop \
+    && git -C /opencode fetch --depth 1 origin "$OPENCODE_REF" \
+    && git -C /opencode checkout --detach FETCH_HEAD
+
 WORKDIR /src
 COPY . /src
 # Only builds pi-rune-server and its lightweight non-GUI deps (pi-protocol, pi-supervisor).

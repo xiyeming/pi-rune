@@ -35,6 +35,10 @@ pub enum Action {
     /// A pi command, by name (`"compact"`), filled into the composer.
     Command(String),
     NewSession,
+    NewLocalSession,
+    NewServerSession(String),
+    AddRemoteServer,
+    ManageRemoteServers,
     ToggleRemote,
     StartRemotePublic,
     CopyRemoteLink,
@@ -137,7 +141,7 @@ pub fn items(state: &State) -> Vec<Item> {
 
     out.push(Item {
         title: "远程访问：开启/关闭 Web 服务".into(),
-        note: crate::i18n::t("手机浏览器远程控制（查看/切换可在 设置→安全→远程访问）"),
+        note: crate::i18n::t("手机浏览器远程控制（查看/切换可在 设置→安全→远程访问）").into_owned(),
         keywords: "remote web serve phone lan tailscale 远程 手机 网页".into(),
         action: Action::ToggleRemote,
     });
@@ -158,7 +162,7 @@ pub fn items(state: &State) -> Vec<Item> {
     if !state.commands.iter().any(|command| command.name == "compact") {
         out.push(Item {
             title: "/compact".into(),
-            note: crate::i18n::t("Compact the current context"),
+            note: crate::i18n::t("Compact the current context").into_owned(),
             keywords: "compact compress context summary 压缩 摘要".into(),
             action: Action::Command("compact".into()),
         });
@@ -172,7 +176,7 @@ pub fn items(state: &State) -> Vec<Item> {
     if !state.commands.iter().any(|command| command.name == "reload") {
         out.push(Item {
             title: "/reload".into(),
-            note: crate::i18n::t("Reload pi resources"),
+            note: crate::i18n::t("Reload pi resources").into_owned(),
             keywords: "reload resources refresh extensions skills prompts themes context 重新加载 刷新 资源".into(),
             action: Action::Command("reload".into()),
         });
@@ -216,6 +220,34 @@ pub fn items(state: &State) -> Vec<Item> {
             ));
         }
     }
+    out.push(Item::action(
+        "New local session",
+        "Start a new session on this machine (local pi)",
+        Action::NewLocalSession,
+        "new local session 本地 本机",
+    ));
+    out.push(Item::action(
+        "Add remote server…",
+        "Add a pi-rune-server URL and token",
+        Action::AddRemoteServer,
+        "add server pi-rune-server 服务器",
+    ));
+    out.push(Item::action(
+        "Manage remote servers…",
+        "Edit, test or delete pi-rune-server profiles in Settings",
+        Action::ManageRemoteServers,
+        "manage remote servers 管理服务器 远端配置",
+    ));
+    for profile in &state.server_profiles {
+        let sid = profile.id.clone();
+        let name = profile.display_name().to_owned();
+        out.push(Item::action(
+            &format!("New remote session · {name}"),
+            "Create a session running on this pi-rune-server",
+            Action::NewServerSession(sid),
+            format!("remote server 远程 远端 {}", name.to_lowercase()),
+        ));
+    }
     out
 }
 
@@ -225,7 +257,12 @@ pub fn items(state: &State) -> Vec<Item> {
 /// a search engine, and a deterministic order beats a clever one that reshuffles as you type.
 pub fn filtered(state: &State) -> Vec<Item> {
     let query = state.palette.as_ref().map_or("", |p| p.query.text.as_str()).trim().to_lowercase();
-    let mut scored: Vec<(i32, Item)> = items(state)
+    let all = items(state);
+    if query.is_empty() {
+        // Every item ties at 0 and the sort below is stable: `all` is already the result.
+        return all;
+    }
+    let mut scored: Vec<(i32, Item)> = all
         .into_iter()
         .filter_map(|item| {
             let mut best = score(&item.title.to_lowercase(), &query);
@@ -385,6 +422,15 @@ pub fn run(state: &mut State, tx: &mut Tx) {
             None => state.note_said("远程连接尚未开启", "先在命令面板选「远程访问：开启/关闭 Web 服务」"),
         },
         Action::NewSession => crate::pi::new_session(state),
+        Action::NewLocalSession => crate::pi::new_session_with_target(state, None, crate::servers::SessionTarget::Local),
+        Action::NewServerSession(server_id) => {
+            crate::pi::new_session_with_target(state, None, crate::servers::SessionTarget::Server { server_id: server_id.clone(), workspace: String::new() });
+        }
+        Action::AddRemoteServer => crate::server_ui::open_add_modal(state),
+        Action::ManageRemoteServers => {
+            state.settings_page = Some(crate::settings::Page::General);
+            state.touch_chrome();
+        }
         Action::Model => {
             state.pickers.menu = opencode_pickers::menu::State::Model;
             rune::Tracked::set(&mut state.pickers.search, TextEdit::new(""));
@@ -509,7 +555,7 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                                 .min_w(0.0),
                         )
                         .children((!item.note.is_empty()).then(|| {
-                            text(if matches!(item.action, Action::Command(_)) { item.note.clone() } else { crate::i18n::t(&item.note) })
+                            text(if matches!(item.action, Action::Command(_)) { item.note.clone() } else { crate::i18n::t(&item.note).into_owned() })
                                 .font(UI_SMALL)
                                 .color(p.muted)
                                 .truncate()
@@ -623,7 +669,10 @@ mod tests {
                 "/handoff",
                 "/reload",
                 "/compact",
-                "/review"
+                "/review",
+                "New local session",
+                "Add remote server…",
+                "Manage remote servers…"
             ]
         );
     }

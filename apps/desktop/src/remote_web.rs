@@ -213,11 +213,6 @@ pub fn poll_remote_link_commit(state: &State) -> bool {
 #[cfg(test)]
 static TEST_REMOTE_PREP_TICK: AtomicBool = AtomicBool::new(false);
 
-#[cfg(test)]
-pub fn set_test_remote_prep_tick(on: bool) {
-    TEST_REMOTE_PREP_TICK.store(on, Ordering::Relaxed);
-}
-
 pub fn random_token() -> String {
     // CSPRNG-backed 128-bit token via OS RNG (getrandom). Never derive tokens from clock/pid hashes.
     let mut bytes = [0u8; 16];
@@ -999,11 +994,6 @@ pub fn toggle_from_palette(state: &mut crate::state::State) {
     }
 }
 
-
-/// True when either the Web server is actually listening or remote_enabled is latched on.
-pub fn chat_connected(state: &State) -> bool {
-    status().running || state.prefs.remote_enabled
-}
 
 /// One-click real-time toggle from the conversation header: turns remote access on (opening LAN
 /// bind so a phone on Wi-Fi can connect immediately) or off (also stopping any public tunnel).
@@ -3181,6 +3171,9 @@ done"#;
 
     #[test]
     fn non_loopback_requires_token_and_urls_format() {
+        // `start_server` calls `stop_server()` first even when token validation fails: hold the
+        // shared server lock so parallel tests never have their server torn down underneath them.
+        let _g = global_server_test_lock();
         let res = start_server(ServeOptions {
             bind: "0.0.0.0".into(),
             port: 0,
@@ -3331,7 +3324,7 @@ done"#;
             || {},
         );
         let mut state = State::default();
-        state.supervisor = Some(sup);
+        state.supervisor = Some(sup.into());
 
         // Put an open permission dialog on the desktop side.
         let req = UiRequest::from_value(&json!({

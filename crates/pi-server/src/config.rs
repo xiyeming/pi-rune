@@ -275,22 +275,26 @@ impl ServerConfig {
     }
 
     pub fn pub_usage() -> &'static str {
-        "pi-rune-server — 纯 Rust 无界面自建部署服务端\n\
-用法: pi-rune-server [选项]\n\
-  --bind <IP>               监听地址，默认 127.0.0.1（公网/局域网监听必须非弱令牌，推荐仅回环 + HTTPS 反代）\n\
-  --port <端口>             默认 4179（0 表示随机可用端口）\n\
-  --workspace <目录>        允许的工作区根目录（可重复多次；会话 cwd 只允许落在这些目录内）\n\
-  --state-dir <目录>        状态目录（令牌文件 0600、guard 配置、独立 sessions/ 存储），默认 ~/.local/share/pi-rune-server\n\
-  --token-file <文件>       从文件读令牌（不存在则自动生成强随机令牌并以 0600 写入，推荐）\n\
-  --token <字符串>          直接指定令牌（注意会出现在 ps 命令行里，多用户主机不推荐）\n\
-  --policy <模式>           guarded(默认,guard smart 审批) | strict(每次工具都审批) | readonly(只允许 read 工具) | auto(关闭审批,慎用)\n\
-  --max-sessions <N>        最大同时存活会话子进程数，默认 8（超出拒绝新建，防内存耗尽）\n\
-  --idle-timeout <秒>       空闲会话子进程自动回收秒数，默认 1800（30 分钟；0 禁用；磁盘历史保留可随时恢复）\n\
-  --behind-proxy            反向代理（Caddy/Nginx）后启用：仅对可信回环代理采信 X-Forwarded-For 真实 IP 做限速\n\
-  --public-base <URL>       对外访问基准 URL（如 https://pi.example.com），自动把该域名加入 Host 白名单\n\
-  --extra-host <域名>       追加允许的 Host 域名（可重复多次）\n\
-  --allow-project-extensions 允许加载项目内 .pi/extensions（默认禁用防恶意项目代码自启，仅强制加载 guard）\n\
-  --pi-bin <路径>           pi 可执行文件路径，默认从 PATH 查找 `pi`\n"
+        r#"pi-rune-server — standalone headless Rust server for self-hosted Pi remote access
+用法: pi-rune-server [选项]
+  --bind <IP>               监听地址，默认 127.0.0.1（公网/局域网监听必须非弱令牌，推荐仅回环 + HTTPS 反代）
+  --port <端口>             默认 4179（0 表示随机可用端口）
+  --workspace <目录>        允许的工作区根目录（可重复多次；别名 --workspace-root / --dir；会话 cwd 只允许落在这些目录内）
+  --state-dir <目录>        状态目录（令牌文件 0600、guard 配置、独立 sessions/ 存储），默认 ~/.local/share/pi-rune-server
+  --token-file <文件>       从文件读令牌（不存在则自动生成强随机令牌并以 0600 写入，推荐）
+  --token <字符串>          直接指定令牌（注意会出现在 ps 命令行里，多用户主机不推荐）
+  --policy <模式>           guarded(默认,guard smart 审批) | strict(每次工具都审批) | readonly(只允许 read 工具) | auto(关闭审批,慎用)
+  --max-sessions <N>        最大同时存活会话子进程数，默认 8（超出拒绝新建，防内存耗尽）
+  --idle-timeout <秒>       空闲会话子进程自动回收秒数，默认 1800（30 分钟；0 禁用；磁盘历史保留可随时恢复）
+  --behind-proxy            反向代理（Caddy/Nginx）后启用：仅对可信回环代理采信 X-Forwarded-For 真实 IP 做限速
+  --public-base <URL>       对外访问基准 URL（如 https://pi.example.com），自动把该域名加入 Host 白名单
+  --extra-host <域名>       追加允许的 Host 域名（可重复多次）
+  --allow-project-extensions 允许加载项目内 .pi/extensions（默认禁用防恶意项目代码自启，仅强制加载 guard）
+  --pi-bin <路径>           pi 可执行文件路径，默认从 PATH 查找 `pi`
+环境变量:
+  PI_RUNE_SERVER_TOKEN      未传 --token/--token-file 时使用的访问令牌
+  PI_RUNE_TRUSTED_PROXIES   额外可信代理 IP（逗号分隔，追加到默认 127.0.0.1, ::1；用于 --behind-proxy 限速 XFF 判定）
+  PI_RUNE_REMOTE_HOSTS      额外允许的 Host 域名（逗号分隔，等价于可传多次的 --extra-host）"#
     }
 }
 
@@ -410,6 +414,14 @@ mod tests {
             .iter().map(|s| s.to_string()).collect();
         let c_ro = ServerConfig::from_args(&args_ro, None).unwrap().unwrap();
         assert_eq!(c_ro.policy, PolicyKind::ReadOnly);
+
+        // Duplicate workspace flags (including aliases) collapse to one canonical root.
+        let args_dup: Vec<String> = [
+            "--port", "0", "--state-dir", tmp.to_str().unwrap(),
+            "--workspace", ws.to_str().unwrap(), "--dir", ws.to_str().unwrap(),
+        ].iter().map(|s| s.to_string()).collect();
+        let c_dup = ServerConfig::from_args(&args_dup, None).unwrap().unwrap();
+        assert_eq!(c_dup.workspaces.len(), 1, "workspace roots must be deduplicated");
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -38,11 +38,6 @@ impl Backoff {
         self.failures
     }
 
-    /// A run that stayed up long enough earns a fresh ladder.
-    pub fn observe_stable(&mut self) {
-        self.failures = 0;
-    }
-
     /// The child exited after `uptime`.
     ///
     /// `gave_up` is set when the last spawn attempt itself failed (binary missing, EACCES): those

@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,12 +12,16 @@ use pi_protocol::command::Command;
 use pi_protocol::ui::UiResponse;
 use serde_json::{Value, json};
 
-use crate::auth::{ClientIpResolver, LoginLimiter, authorized, constant_time_eq};
+use crate::auth::{ClientIpResolver, LoginLimiter, authorized, constant_time_eq, presented_tokens};
 use crate::config::{ServerConfig, compute_badge, ensure_private_dir, random_hex, write_private_file, WEB_CSS, WEB_HTML, WEB_JS};
+use crate::control;
 use crate::jsonl::{read_jsonl_messages_page, recent_session_files};
+use crate::metrics::{self, Metrics};
 use crate::session::{
-    SessionRegistry, http_models_json, http_set_model, http_tail_json, parse_web_command_body, push_frame, spawn_session,
+    SessionRegistry, canonical_in_workspaces, http_models_json, http_set_model, http_tail_json, parse_web_command_body,
+    push_frame, spawn_session_in_workspaces,
 };
+use crate::tokens::{Principal, Scope, TokenStore};
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_KEEPALIVE_REQS: usize = 64;
@@ -36,7 +40,52 @@ pub struct AppState {
     pub recent_cache: Mutex<Option<(Instant, Vec<Value>)>>,
     pub files_cache: Mutex<HashMap<PathBuf, (Instant, Vec<WFile>)>>,
     pub active_http: AtomicUsize,
+    pub tokens: TokenStore,
+    pub extra_workspaces: Arc<RwLock<Vec<PathBuf>>>,
+    pub metrics: Metrics,
     pub stop: Arc<AtomicBool>,
+}
+
+impl AppState {
+    /// Original `--workspace` roots plus runtime-added extra roots (originals are never removed).
+    pub fn effective_workspaces(&self) -> Vec<PathBuf> {
+        let extra = self.extra_workspaces.read().map(|g| g.clone()).unwrap_or_default();
+        merge_roots(&self.cfg.workspaces, &extra)
+    }
+
+    pub fn authenticate(&self, headers: &BTreeMap<String, String>) -> Option<Principal> {
+        let master = self.token.lock().map(|t| t.clone()).unwrap_or_default();
+        if authorized(headers, &master) {
+            return Some(Principal::master());
+        }
+        for candidate in presented_tokens(headers) {
+            if let Some(rec) = self.tokens.authenticate_token(candidate) {
+                return Some(Principal::from_record(&rec));
+            }
+        }
+        None
+    }
+}
+
+fn merge_roots(base: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = base.to_vec();
+    for p in extra {
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+/// `/metrics` authorization decision: loopback direct peer bypasses auth; remote peers need admin.
+pub fn metrics_access_decision(peer_ip: IpAddr, has_credentials: bool, is_admin: bool) -> Result<(), u16> {
+    if peer_ip.is_loopback() {
+        return Ok(());
+    }
+    if is_admin {
+        return Ok(());
+    }
+    if has_credentials { Err(403) } else { Err(401) }
 }
 
 #[derive(Clone)]
@@ -230,6 +279,8 @@ pub struct ServerHandle {
     stop: Arc<AtomicBool>,
     accept_join: Option<thread::JoinHandle<()>>,
     reaper_join: Option<thread::JoinHandle<()>>,
+    control_join: Option<thread::JoinHandle<()>>,
+    control_socket: Option<PathBuf>,
     pub token: String,
     stopped: bool,
 }
@@ -254,6 +305,12 @@ impl ServerHandle {
         }
         if let Some(h) = self.reaper_join.take() {
             let _ = h.join();
+        }
+        if let Some(h) = self.control_join.take() {
+            let _ = h.join();
+        }
+        if let Some(p) = &self.control_socket {
+            let _ = fs::remove_file(p);
         }
         self.state.registry.shutdown_all();
     }
@@ -324,10 +381,16 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         }
     }
 
+    #[cfg(unix)]
+    let (control_listener, control_socket_path) = control::bind_control_socket(&cfg.state_dir)?;
+
     let token_now = cfg.token.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let ip_resolver = ClientIpResolver { behind_proxy: cfg.behind_proxy, trusted_proxies: cfg.trusted_proxies.clone() };
     let idle_secs = cfg.idle_timeout_secs;
+    let initial_extra = control::initial_extra_workspaces(&cfg.state_dir);
+    let initial_effective = merge_roots(&cfg.workspaces, &initial_extra);
+    let token_store = TokenStore::load(&cfg.state_dir, &initial_effective);
     let state = Arc::new(AppState {
         cfg,
         token: Mutex::new(token_now.clone()),
@@ -340,8 +403,23 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         recent_cache: Mutex::new(None),
         files_cache: Mutex::new(HashMap::new()),
         active_http: AtomicUsize::new(0),
+        tokens: token_store,
+        extra_workspaces: Arc::new(RwLock::new(initial_extra)),
+        metrics: Metrics::default(),
         stop: Arc::clone(&stop),
     });
+
+    #[cfg(unix)]
+    let (control_join, control_socket) = {
+        let st_ctl = Arc::clone(&state);
+        let sock_cleanup = control_socket_path.clone();
+        let join = thread::Builder::new().name("pi-srv-control".into()).spawn(move || {
+            control::run_control_socket(control_listener, sock_cleanup, st_ctl);
+        }).map_err(|e| e.to_string())?;
+        (Some(join), Some(control_socket_path))
+    };
+    #[cfg(not(unix))]
+    let (control_join, control_socket): (Option<thread::JoinHandle<()>>, Option<PathBuf>) = (None, None);
 
     let st_accept = Arc::clone(&state);
     let accept_join = thread::Builder::new()
@@ -362,7 +440,7 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
                             continue;
                         }
                         let app = Arc::clone(&st_accept);
-                        let _ = thread::Builder::new().name("pi-srv-conn".into()).spawn(move || {
+                        let spawned = thread::Builder::new().name("pi-srv-conn".into()).spawn(move || {
                             struct Guard(Arc<AppState>);
                             impl Drop for Guard {
                                 fn drop(&mut self) { self.0.active_http.fetch_sub(1, Ordering::SeqCst); }
@@ -370,6 +448,9 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
                             let _g = Guard(Arc::clone(&app));
                             handle_conn(stream, peer.ip(), app);
                         });
+                        if spawned.is_err() {
+                            st_accept.active_http.fetch_sub(1, Ordering::SeqCst);
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(20));
@@ -404,6 +485,8 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         stop,
         accept_join: Some(accept_join),
         reaper_join,
+        control_join,
+        control_socket,
         token: token_now,
         stopped: false,
     })
@@ -501,6 +584,7 @@ fn audit(state: &AppState, ip: IpAddr, action: &str) {
 }
 
 fn handle_request(stream: &mut TcpStream, peer_ip: IpAddr, req: &HttpRequest, keep: bool, state: &Arc<AppState>) -> bool {
+    state.metrics.http_requests_total.fetch_add(1, Ordering::Relaxed);
     if !state.cfg.trust_all_hosts_for_tests {
         let host_hdr = req.headers.get("host").map(String::as_str).unwrap_or("");
         if !host_is_allowed(host_hdr, &state.local_ips, &state.extra_hosts) {
@@ -534,27 +618,58 @@ fn handle_request(stream: &mut TcpStream, peer_ip: IpAddr, req: &HttpRequest, ke
         write_response(stream, 204, "image/x-icon", b"", keep, &[]);
         return false;
     }
+    if (req.path == "/metrics" || req.path == "/api/metrics") && req.method == "GET" {
+        let principal = state.authenticate(&req.headers);
+        let is_admin = principal.as_ref().map(Principal::is_admin).unwrap_or(false);
+        let has_creds = !presented_tokens(&req.headers).is_empty();
+        return match metrics_access_decision(peer_ip, has_creds, is_admin) {
+            Ok(()) => {
+                write_response(stream, 200, metrics::CONTENT_TYPE, metrics::render_metrics(state).as_bytes(), keep, &[]);
+                false
+            }
+            Err(code) => {
+                write_json(stream, code, keep, json!({ "error": "metrics require admin" }));
+                false
+            }
+        };
+    }
+
     if req.path == "/api/login" && req.method == "POST" {
         let now = Instant::now();
         let client_ip = state.ip_resolver.resolve(peer_ip, &req.headers);
         if let Some(rem) = state.login_guard.lock_remaining(client_ip, now) {
+            state.metrics.rate_limit_rejections_total.fetch_add(1, Ordering::Relaxed);
             write_response(stream, 429, "application/json; charset=utf-8", b"{\"error\":\"too many login attempts\"}", keep, &[("Retry-After".into(), rem.to_string())]);
             return false;
         }
         let tok_expected = state.token.lock().map(|t| t.clone()).unwrap_or_default();
-        let ok = serde_json::from_slice::<Value>(&req.body).ok()
-            .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned))
-            .map(|t| constant_time_eq(t.as_bytes(), tok_expected.as_bytes()))
+        let presented = serde_json::from_slice::<Value>(&req.body).ok()
+            .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned));
+        let master_ok = presented.as_deref()
+            .map(|t| !tok_expected.is_empty() && constant_time_eq(t.as_bytes(), tok_expected.as_bytes()))
             .unwrap_or(false);
-        if ok {
+        let secondary_ok = if master_ok { false } else {
+            presented.as_deref().and_then(|t| state.tokens.authenticate_token(t)).is_some()
+        };
+        if master_ok || secondary_ok {
             state.login_guard.clear(client_ip, now);
             audit(state, client_ip, "login_success");
             let secure = req.headers.get("x-forwarded-proto").map(|v| v.eq_ignore_ascii_case("https")).unwrap_or(false);
-            let mut cookie = format!("pw_token={tok_expected}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800");
-            if secure { cookie.push_str("; Secure"); }
-            write_response(stream, 200, "application/json", b"{\"ok\":true}", keep, &[("Set-Cookie".into(), cookie)]);
+            let cookie_val = if master_ok { tok_expected.clone() } else { presented.clone().unwrap_or_default() };
+            let cookie_safe = cookie_val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'));
+            if master_ok || cookie_safe {
+                let mut cookie = format!("pw_token={cookie_val}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800");
+                if secure { cookie.push_str("; Secure"); }
+                write_response(stream, 200, "application/json", b"{\"ok\":true}", keep, &[("Set-Cookie".into(), cookie)]);
+            } else {
+                write_json(stream, 200, keep, json!({ "ok": true }));
+            }
         } else {
+            state.metrics.login_failures_total.fetch_add(1, Ordering::Relaxed);
             let locked = state.login_guard.record_failure(client_ip, now);
+            if locked {
+                state.metrics.rate_limit_rejections_total.fetch_add(1, Ordering::Relaxed);
+            }
             audit(state, client_ip, if locked { "login_failed_locked" } else { "login_failed" });
             thread::sleep(Duration::from_millis(100));
             if locked {
@@ -566,46 +681,100 @@ fn handle_request(stream: &mut TcpStream, peer_ip: IpAddr, req: &HttpRequest, ke
         return false;
     }
 
-    let tok_now = state.token.lock().map(|t| t.clone()).unwrap_or_default();
-    if !authorized(&req.headers, &tok_now) {
+    let Some(principal) = state.authenticate(&req.headers) else {
         write_json(stream, 401, keep, json!({ "error": "unauthorized" }));
         return false;
-    }
+    };
 
     if req.path == "/api/logout" && req.method == "POST" {
         write_response(stream, 200, "application/json", b"{\"ok\":true}", keep, &[("Set-Cookie".into(), "pw_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0".into())]);
         return false;
     }
+
+    if req.path == "/api/admin" || req.path.starts_with("/api/admin/") {
+        if !principal.is_admin() {
+            write_json(stream, 403, keep, json!({ "error": "admin scope required" }));
+            return false;
+        }
+        handle_admin_request(stream, peer_ip, req, keep, state);
+        return false;
+    }
+
+    // Allowed for readonly scope tokens as well (confined to effective + token workspaces below),
+    // so handle it before the generic `allows_route` gate which only lists overview/session GETs.
+    if req.path == "/api/file-content" && req.method == "GET" {
+        handle_file_content(stream, req, keep, state, &principal);
+        return false;
+    }
+
+    if !principal.allows_route(&req.method, &req.path) {
+        write_json(stream, 403, keep, json!({ "error": "token scope does not allow this operation" }));
+        return false;
+    }
+
     if req.path == "/api/overview" && req.method == "GET" {
         let limit = query_param(&req.query, "recent").and_then(|s| s.parse::<usize>().ok()).unwrap_or(80).min(300);
-        let recent = recent_cached(state, limit);
+        let effective = state.effective_workspaces();
+        let visible_roots: Vec<PathBuf> = if principal.is_master || principal.workspaces.is_empty() {
+            effective.clone()
+        } else {
+            principal.workspaces.iter().filter(|r| canonical_in_workspaces(r, &effective).is_some()).cloned().collect()
+        };
+        let default_cwd = visible_roots.first().map(|p| p.to_string_lossy()).unwrap_or_default();
+        let recent: Vec<Value> = recent_cached(state, limit).into_iter().filter(|v| value_cwd_allowed(&principal, v)).collect();
+        let summaries: Vec<Value> = state.registry.summaries().into_iter().filter(|v| value_cwd_allowed(&principal, v)).collect();
         write_json(stream, 200, keep, json!({
-            "defaultCwd": state.cfg.workspaces.first().map(|p| p.to_string_lossy()).unwrap_or_default(),
-            "sessions": state.registry.summaries(),
+            "defaultCwd": default_cwd,
+            "sessions": summaries,
             "recentFiles": recent,
             "activeDesktop": Value::Null,
             "badge": state.badge,
-            "workspaces": state.cfg.workspaces.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            "workspaces": visible_roots.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
         }));
         return false;
     }
     if req.path == "/api/files" && req.method == "GET" {
-        let cwd_param = query_param(&req.query, "cwd").map(PathBuf::from).unwrap_or_else(|| state.cfg.workspaces[0].clone());
+        let effective = state.effective_workspaces();
+        let cwd_param = query_param(&req.query, "cwd").map(PathBuf::from)
+            .or_else(|| principal.workspaces.first().cloned())
+            .unwrap_or_else(|| effective[0].clone());
         let q = query_param(&req.query, "q").unwrap_or_default();
-        let Some(canon_root) = crate::session::canonical_in_workspaces(&cwd_param, &state.cfg.workspaces) else {
+        let Some(canon_root) = canonical_in_workspaces(&cwd_param, &effective) else {
             write_json(stream, 403, keep, json!({ "error": "cwd outside allowed workspaces" }));
             return false;
         };
+        if !principal.allows_cwd(&canon_root) {
+            write_json(stream, 403, keep, json!({ "error": "cwd outside token workspaces" }));
+            return false;
+        }
         let files = search_workspace_files(state, &canon_root, &q, 40);
         write_json(stream, 200, keep, json!({ "files": files }));
         return false;
     }
     if req.path == "/api/sessions" && req.method == "POST" {
         let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
-        let cwd = body.get("cwd").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| state.cfg.workspaces[0].clone());
+        let effective = state.effective_workspaces();
+        let default_cwd = principal.workspaces.first().and_then(|r| canonical_in_workspaces(r, &effective))
+            .unwrap_or_else(|| effective[0].clone());
+        let cwd_raw = body.get("cwd").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or(default_cwd);
+        let Some(canon_cwd) = canonical_in_workspaces(&cwd_raw, &effective) else {
+            write_json(stream, 403, keep, json!({ "error": "cwd outside allowed workspaces" }));
+            return false;
+        };
+        if !principal.allows_cwd(&canon_cwd) {
+            write_json(stream, 403, keep, json!({ "error": "cwd outside token workspaces" }));
+            return false;
+        }
         let resume = body.get("sessionPath").and_then(Value::as_str).map(str::to_owned);
-        match spawn_session(&state.cfg, &state.registry, cwd, resume) {
+        match spawn_session_in_workspaces(&state.cfg, &state.registry, canon_cwd, resume, &effective) {
             Ok((s, reused)) => {
+                if !principal.allows_cwd(&s.cwd) {
+                    write_json(stream, 403, keep, json!({ "error": "session cwd outside token workspaces" }));
+                    return false;
+                }
+                if !reused {
+                    state.metrics.sessions_created_total.fetch_add(1, Ordering::Relaxed);
+                }
                 audit(state, peer_ip, if reused { "session_reuse" } else { "session_spawn" });
                 write_json(stream, 200, keep, session_spawn_response(&s, reused));
             }
@@ -622,6 +791,10 @@ fn handle_request(stream: &mut TcpStream, peer_ip: IpAddr, req: &HttpRequest, ke
             write_json(stream, 404, keep, json!({ "error": "session not found" }));
             return false;
         };
+        if !principal.allows_cwd(&session.cwd) {
+            write_json(stream, 403, keep, json!({ "error": "session outside token workspaces" }));
+            return false;
+        }
         match (action, req.method.as_str()) {
             ("command", "POST") => {
                 match parse_web_command_body(&req.body) {
@@ -657,6 +830,7 @@ fn handle_request(stream: &mut TcpStream, peer_ip: IpAddr, req: &HttpRequest, ke
                     p.remove(req_id);
                 }
                 push_frame(&session.bus, json!({ "type": "web_ui_resolved", "id": req_id }));
+                crate::session::push_full_frame(&session.bus, json!({ "type": "web_ui_resolved", "id": req_id }));
                 audit(state, peer_ip, "ui_reply");
                 write_json(stream, 200, keep, json!({ "ok": true }));
             }
@@ -691,7 +865,9 @@ fn handle_request(stream: &mut TcpStream, peer_ip: IpAddr, req: &HttpRequest, ke
                 write_json(stream, code, keep, v);
             }
             ("events", "GET") => {
-                handle_sse(stream, &session, state);
+                let full = query_param(&req.query, "full").as_deref() == Some("1");
+                let live = query_param(&req.query, "live").as_deref() == Some("1");
+                handle_sse(stream, &session, state, full, live);
                 return true;
             }
             _ => write_json(stream, 404, keep, json!({ "error": "not found" })),
@@ -701,6 +877,220 @@ fn handle_request(stream: &mut TcpStream, peer_ip: IpAddr, req: &HttpRequest, ke
 
     write_json(stream, 404, keep, json!({ "error": "not found" }));
     false
+}
+
+const MAX_FILE_CONTENT_BYTES: usize = 512 * 1024;
+
+fn handle_file_content(stream: &mut TcpStream, req: &HttpRequest, keep: bool, state: &AppState, principal: &Principal) {
+    let Some(path_raw) = query_param(&req.query, "path").filter(|s| !s.is_empty()) else {
+        write_json(stream, 400, keep, json!({ "error": "missing path query parameter" }));
+        return;
+    };
+    let effective: Vec<PathBuf> = state.effective_workspaces().into_iter()
+        .map(|r| fs::canonicalize(&r).unwrap_or(r))
+        .collect();
+
+    let requested = PathBuf::from(&path_raw);
+    let candidate = if requested.is_absolute() {
+        requested
+    } else {
+        let base = if let Some(cwd_raw) = query_param(&req.query, "cwd").filter(|s| !s.is_empty()) {
+            let Ok(canon_cwd) = fs::canonicalize(PathBuf::from(&cwd_raw)) else {
+                write_json(stream, 403, keep, json!({ "error": "cwd outside allowed workspaces" }));
+                return;
+            };
+            if !canon_cwd.is_dir() || !effective.iter().any(|r| canon_cwd.starts_with(r)) {
+                write_json(stream, 403, keep, json!({ "error": "cwd outside allowed workspaces" }));
+                return;
+            }
+            if !principal.allows_cwd(&canon_cwd) {
+                write_json(stream, 403, keep, json!({ "error": "cwd outside token workspaces" }));
+                return;
+            }
+            canon_cwd
+        } else {
+            let mut roots = principal.workspaces.clone();
+            if roots.is_empty() { roots = effective.clone(); }
+            let found = roots.into_iter().find_map(|r| {
+                let c = fs::canonicalize(&r).ok()?;
+                (c.is_dir() && effective.iter().any(|er| c.starts_with(er)) && principal.allows_cwd(&c)).then_some(c)
+            });
+            let Some(base) = found else {
+                write_json(stream, 403, keep, json!({ "error": "no allowed workspace for relative path" }));
+                return;
+            };
+            base
+        };
+        base.join(&requested)
+    };
+
+    let canon = match fs::canonicalize(&candidate) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = if e.kind() == std::io::ErrorKind::NotFound { 404 } else { 403 };
+            write_json(stream, code, keep, json!({ "error": format!("cannot resolve file: {e}") }));
+            return;
+        }
+    };
+    let matched_root = effective.iter().filter(|r| canon.starts_with(r)).max_by_key(|r| r.components().count());
+    let Some(root) = matched_root else {
+        write_json(stream, 403, keep, json!({ "error": "path outside allowed workspaces" }));
+        return;
+    };
+    if !principal.allows_cwd(&canon) {
+        write_json(stream, 403, keep, json!({ "error": "path outside token workspaces" }));
+        return;
+    }
+
+    let meta = match fs::metadata(&canon) {
+        Ok(m) => m,
+        Err(e) => {
+            write_json(stream, 404, keep, json!({ "error": format!("cannot stat file: {e}") }));
+            return;
+        }
+    };
+    if !meta.is_file() {
+        write_json(stream, 400, keep, json!({ "error": "path is not a regular file" }));
+        return;
+    }
+    let size = meta.len();
+    let mtime_ms = meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+
+    let mut buf = Vec::new();
+    match fs::File::open(&canon).and_then(|f| f.take((MAX_FILE_CONTENT_BYTES + 1) as u64).read_to_end(&mut buf)) {
+        Ok(_) => {}
+        Err(e) => {
+            let code = match e.kind() {
+                std::io::ErrorKind::NotFound => 404,
+                std::io::ErrorKind::PermissionDenied => 403,
+                _ => 500,
+            };
+            write_json(stream, code, keep, json!({ "error": format!("cannot read file: {e}") }));
+            return;
+        }
+    }
+    let truncated = buf.len() > MAX_FILE_CONTENT_BYTES;
+    buf.truncate(MAX_FILE_CONTENT_BYTES);
+
+    if buf[..buf.len().min(8192)].contains(&0) {
+        write_json(stream, 200, keep, json!({
+            "path": canon.to_string_lossy(),
+            "binary": true,
+            "size": size,
+            "content": Value::Null,
+            "truncated": false,
+        }));
+        return;
+    }
+
+    // Trim an incomplete trailing UTF-8 sequence left by the 512 KiB cut, decode other lossily.
+    let content = match std::str::from_utf8(&buf) {
+        Ok(s) => s.to_owned(),
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&buf[..e.valid_up_to()]).into_owned(),
+        Err(_) => String::from_utf8_lossy(&buf).into_owned(),
+    };
+    let rel = canon.strip_prefix(root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path_raw.clone());
+    write_json(stream, 200, keep, json!({
+        "path": canon.to_string_lossy(),
+        "rel": rel,
+        "size": size,
+        "mtimeMs": mtime_ms,
+        "truncated": truncated,
+        "binary": false,
+        "content": content,
+    }));
+}
+
+fn handle_admin_request(stream: &mut TcpStream, _peer_ip: IpAddr, req: &HttpRequest, keep: bool, state: &Arc<AppState>) {
+    if req.path == "/api/admin/tokens" && req.method == "GET" {
+        write_json(stream, 200, keep, Value::Array(state.tokens.list_metadata()));
+        return;
+    }
+    if req.path == "/api/admin/tokens" && req.method == "POST" {
+        let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+        let Some(name) = body.get("name").and_then(Value::as_str) else {
+            write_json(stream, 400, keep, json!({ "error": "missing name" }));
+            return;
+        };
+        let Some(scope_raw) = body.get("scope").and_then(Value::as_str) else {
+            write_json(stream, 400, keep, json!({ "error": "missing scope" }));
+            return;
+        };
+        let Some(scope) = Scope::parse(scope_raw) else {
+            write_json(stream, 400, keep, json!({ "error": format!("invalid scope: {scope_raw}") }));
+            return;
+        };
+        let mut ws_paths = Vec::new();
+        match body.get("workspaces") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    let Some(p) = item.as_str() else {
+                        write_json(stream, 400, keep, json!({ "error": "workspaces must contain path strings" }));
+                        return;
+                    };
+                    ws_paths.push(PathBuf::from(p));
+                }
+            }
+            Some(_) => {
+                write_json(stream, 400, keep, json!({ "error": "workspaces must be an array of paths" }));
+                return;
+            }
+        }
+        let effective = state.effective_workspaces();
+        match state.tokens.create(name, scope, &ws_paths, &effective) {
+            Ok((plaintext, rec)) => {
+                let mut v = rec.metadata_json();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("token".into(), Value::String(plaintext));
+                }
+                write_json(stream, 200, keep, v);
+            }
+            Err(e) => write_json(stream, 400, keep, json!({ "error": e })),
+        }
+        return;
+    }
+    if req.path == "/api/admin/tokens/revoke" && req.method == "POST" {
+        let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+        let Some(id) = body.get("id").and_then(Value::as_str) else {
+            write_json(stream, 400, keep, json!({ "error": "missing id" }));
+            return;
+        };
+        revoke_token_response(stream, id, keep, state);
+        return;
+    }
+    if let Some(id) = req.path.strip_prefix("/api/admin/tokens/") && req.method == "DELETE" && !id.is_empty() && !id.contains('/') {
+        revoke_token_response(stream, id, keep, state);
+        return;
+    }
+    if req.path == "/api/admin/reload" && req.method == "POST" {
+        write_json(stream, 200, keep, control::reload_all(state));
+        return;
+    }
+    write_json(stream, 404, keep, json!({ "error": "not found" }));
+}
+
+fn revoke_token_response(stream: &mut TcpStream, id: &str, keep: bool, state: &AppState) {
+    match state.tokens.revoke(id) {
+        Ok(true) => write_json(stream, 200, keep, json!({ "ok": true })),
+        Ok(false) => write_json(stream, 404, keep, json!({ "error": "token not found" })),
+        Err(e) => write_json(stream, 500, keep, json!({ "error": e })),
+    }
+}
+
+fn value_cwd_allowed(principal: &Principal, item: &Value) -> bool {
+    if principal.is_master || principal.workspaces.is_empty() {
+        return true;
+    }
+    let Some(raw) = item.get("cwd").and_then(Value::as_str) else { return false };
+    let p = PathBuf::from(raw);
+    let canon = fs::canonicalize(&p).unwrap_or(p);
+    principal.allows_cwd(&canon)
 }
 
 fn session_spawn_response(s: &crate::session::WebSession, reused: bool) -> Value {
@@ -781,7 +1171,27 @@ fn search_workspace_files(state: &Arc<AppState>, root: &Path, query: &str, limit
     scored.into_iter().take(limit.min(50)).map(|(_, f)| json!({ "path": f.path, "name": f.name, "dir": f.dir, "isImage": f.is_image })).collect()
 }
 
-fn handle_sse(stream: &mut TcpStream, session: &Arc<crate::session::WebSession>, state: &Arc<AppState>) {
+/// Subscribes a channel to the session bus: `full` taps lossless native `full_subs` (never web
+/// history), otherwise taps web `subs` and replays `history` unless `live` is set. Extracted so the
+/// subscription/replay semantics are unit-testable without sockets.
+pub fn subscribe_bus(bus: &Arc<std::sync::Mutex<crate::session::BusState>>, full: bool, live: bool) -> mpsc::Receiver<Value> {
+    let (tx, rx) = mpsc::channel();
+    if let Ok(mut b) = bus.lock() {
+        if full {
+            b.full_subs.push(tx);
+        } else {
+            if !live {
+                for item in &b.history {
+                    let _ = tx.send(item.clone());
+                }
+            }
+            b.subs.push(tx);
+        }
+    }
+    rx
+}
+
+fn handle_sse(stream: &mut TcpStream, session: &Arc<crate::session::WebSession>, state: &Arc<AppState>, full: bool, live: bool) {
     // Per-session SSE connection cap (prevents fd/thread exhaustion via infinite SSE opens).
     let subs_count = session.sse_subs.fetch_add(1, Ordering::SeqCst);
     if subs_count >= state.cfg.max_sessions.saturating_mul(16).max(16) as u64 {
@@ -789,24 +1199,25 @@ fn handle_sse(stream: &mut TcpStream, session: &Arc<crate::session::WebSession>,
         write_json(stream, 429, false, json!({ "error": "too many SSE subscribers" }));
         return;
     }
-    struct SseGuard<'a>(&'a std::sync::atomic::AtomicU64);
+    state.metrics.sse_connections_current.fetch_add(1, Ordering::SeqCst);
+    struct SseGuard<'a> {
+        subs: &'a std::sync::atomic::AtomicU64,
+        global: &'a AtomicUsize,
+    }
     impl Drop for SseGuard<'_> {
-        fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
-    }
-    let _sg = SseGuard(&session.sse_subs);
-
-    let (tx, rx) = mpsc::channel();
-    if let Ok(mut b) = session.bus.lock() {
-        for item in &b.history {
-            let _ = tx.send(item.clone());
+        fn drop(&mut self) {
+            self.subs.fetch_sub(1, Ordering::SeqCst);
+            self.global.fetch_sub(1, Ordering::SeqCst);
         }
-        b.subs.push(tx);
     }
+    let _sg = SseGuard { subs: &session.sse_subs, global: &state.metrics.sse_connections_current };
+
+    let rx = subscribe_bus(&session.bus, full, live);
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: keep-alive\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() { return; }
     let _ = stream.flush();
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    if let Ok(mut sup) = session.sup.lock() {
+    if !live && let Ok(mut sup) = session.sup.lock() {
         sup.send("sse_connect", &Command::GetMessages);
     }
     while !state.stop.load(Ordering::Relaxed) && !session.stop.load(Ordering::Relaxed) {
@@ -830,6 +1241,33 @@ fn handle_sse(stream: &mut TcpStream, session: &Arc<crate::session::WebSession>,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_subscriptions_are_live_only_and_lossless_for_desktop_backend() {
+        use pi_protocol::ui::UiRequest;
+        let bus = std::sync::Arc::new(std::sync::Mutex::new(crate::session::BusState {
+            history: std::collections::VecDeque::new(),
+            subs: Vec::new(),
+            full_subs: Vec::new(),
+        }));
+        // Pre-existing web history must replay to web non-live, never to full/live.
+        crate::session::push_frame(&bus, serde_json::json!({"type":"response","id":"old-1","command":"get_state","success":true}));
+        let web_rx = subscribe_bus(&bus, false, false);
+        let live_web_rx = subscribe_bus(&bus, false, true);
+        let full_rx = subscribe_bus(&bus, true, true);
+        assert!(web_rx.try_recv().is_ok(), "default web SSE replays history");
+        assert!(live_web_rx.try_recv().is_err(), "?live=1 web SSE skips history");
+        assert!(full_rx.try_recv().is_err(), "full native SSE never replays web-format history");
+
+        // Non-dialog setStatus & widget round-trip losslessly for full subs while web record_to_json drops them.
+        let raw_ui = serde_json::json!({"type":"extension_ui_request","id":"u1","method":"setStatus","statusKey":"k","statusText":"hi"});
+        let req = UiRequest::from_value(&raw_ui).unwrap();
+        crate::session::push_full_frame(&bus, crate::session::full_ui_request_json(&req));
+        let got = full_rx.try_recv().unwrap();
+        let back = UiRequest::from_value(&got).unwrap();
+        assert_eq!(back, req);
+        assert!(crate::session::record_to_json(&pi_protocol::record::Record::ExtensionUi(req)).is_none(), "web projection still skips status chips");
+    }
+
     use super::*;
     use crate::config::random_hex;
 
@@ -897,6 +1335,66 @@ done
         ];
         for e in extra { args.push((*e).to_string()); }
         ServerConfig::from_args(&args, None).unwrap().unwrap()
+    }
+
+    #[test]
+    fn full_live_sse_streams_native_frames_over_tcp_without_web_replay() {
+        use std::io::{BufRead, BufReader, Write};
+        let root = std::env::temp_dir().join(format!("pi-srv-sse-{}", random_hex(6)));
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let script = write_fake_pi(&root, &ws.join("s.jsonl"));
+        let cfg = make_cfg(&root, &ws, &script, &[]);
+        let tok = cfg.token.clone();
+        let handle = start(cfg).unwrap();
+        let addr = handle.local_addr;
+
+        let (st, body, _) = http_one(addr, "POST", "/api/sessions", &format!("Authorization: Bearer {tok}\r\n"), "{}");
+        assert_eq!(st, 200, "spawn session: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let sid = v["sessionId"].as_str().unwrap().to_owned();
+        let session = handle.state.registry.get(&sid).unwrap();
+
+        // Open full live SSE socket and read headers.
+        let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET /api/sessions/{sid}/events?live=1&full=1 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        assert!(status_line.contains("200"), "SSE headers: {status_line}");
+        loop {
+            let mut h = String::new();
+            reader.read_line(&mut h).unwrap();
+            if h == "\r\n" || h == "\n" { break; }
+        }
+
+        // Give server a moment to register subscriber after writing headers (already registered before headers).
+        // Push a web-only frame (must NOT reach full subscriber) and a native setStatus frame (must reach).
+        push_frame(&session.bus, json!({"type":"response","id":"web-only-1","command":"get_state","success":true}));
+        let raw_ui = json!({"type":"extension_ui_request","id":"u-sse","method":"setStatus","statusKey":"sk","statusText":"native-status"});
+        let req_ui = pi_protocol::ui::UiRequest::from_value(&raw_ui).unwrap();
+        crate::session::push_full_frame(&session.bus, crate::session::full_ui_request_json(&req_ui));
+
+        let mut received = String::new();
+        // Read lines until native-status frame arrives (must be first data frame, no web-only replay).
+        loop {
+            let mut l = String::new();
+            reader.read_line(&mut l).unwrap();
+            received.push_str(&l);
+            if l.contains("native-status") { break; }
+        }
+        assert!(!received.contains("web-only-1"), "full SSE must not receive web-only push_frame: {received}");
+        assert!(received.contains("statusKey") && received.contains("native-status"));
+
+        drop(reader);
+        drop(stream);
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1054,6 +1552,14 @@ done
         // 6th failure for 203.0.113.50 -> 429 only for that IP.
         assert_eq!(http_one(addr_b, "POST", "/api/login", "X-Forwarded-For: 203.0.113.50\r\n", r#"{"token":"wrong-password"}"#).0, 429);
         assert_eq!(http_one(addr_b, "POST", "/api/login", "X-Forwarded-For: 198.51.100.77\r\n", r#"{"token":"wrong-password"}"#).0, 401);
+
+        // Login rate-limit rejections feed the Prometheus counter.
+        let (mc, mb, _) = http_one(addr_b, "GET", "/metrics", "", "");
+        assert_eq!(mc, 200);
+        let rl_line = mb.lines().find(|l| l.starts_with("pi_rune_rate_limit_rejections_total ")).unwrap_or("");
+        let rl_val: u64 = rl_line.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        assert!(rl_val >= 1, "rate limit rejection counter wired: {rl_line}");
+
         hb.stop();
     }
 
@@ -1110,5 +1616,574 @@ done
         let mut out = Vec::new();
         s.read_to_end(&mut out).unwrap();
         String::from_utf8_lossy(&out).split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0)
+    }
+
+    fn bearer(tok: &str) -> String {
+        format!("Authorization: Bearer {tok}\r\n")
+    }
+
+    fn mint_token(addr: std::net::SocketAddr, master: &str, body: &str) -> (u16, Value) {
+        let (code, text, _) = http_one(addr, "POST", "/api/admin/tokens", &bearer(master), body);
+        (code, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn metrics_auth_decision_loopback_vs_remote_admin() {
+        let lo_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let lo_v6: IpAddr = "::1".parse().unwrap();
+        let remote: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(metrics_access_decision(lo_v4, false, false), Ok(()));
+        assert_eq!(metrics_access_decision(lo_v6, false, false), Ok(()));
+        assert_eq!(metrics_access_decision(remote, false, false), Err(401));
+        assert_eq!(metrics_access_decision(remote, true, false), Err(403));
+        assert_eq!(metrics_access_decision(remote, true, true), Ok(()));
+    }
+
+    #[test]
+    fn multi_token_mint_list_revoke_and_token_file_security() {
+        use crate::tokens::hash_token;
+
+        let root = std::env::temp_dir().join(format!("pi-srv-tok-{}", random_hex(6)));
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let dummy = root.join("fake");
+        fs::write(&dummy, "#!/bin/sh\nsleep 30\n").unwrap();
+        let cfg = make_cfg(&root, &ws, &dummy, &[]);
+        let master = cfg.token.clone();
+        let h = start(cfg).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], h.port()));
+
+        assert_eq!(http_one(addr, "GET", "/api/admin/tokens", "", "").0, 401);
+        assert_eq!(http_one(addr, "POST", "/api/admin/reload", "", "{}").0, 401);
+
+        let (code, full_v) = mint_token(addr, &master, r#"{"name":"full-a","scope":"full"}"#);
+        assert_eq!(code, 200, "mint full: {full_v}");
+        let full_plain = full_v["token"].as_str().unwrap().to_owned();
+        let full_id = full_v["id"].as_str().unwrap().to_owned();
+
+        let (code, ro_v) = mint_token(addr, &master, r#"{"name":"ro-a","scope":"read_only"}"#);
+        assert_eq!(code, 200);
+        assert_eq!(ro_v["scope"], "readonly", "read_only alias normalized");
+        let ro_plain = ro_v["token"].as_str().unwrap().to_owned();
+        let ro_id = ro_v["id"].as_str().unwrap().to_owned();
+
+        let (code, adm_v) = mint_token(addr, &master, r#"{"name":"adm","scope":"admin"}"#);
+        assert_eq!(code, 200);
+        let adm_plain = adm_v["token"].as_str().unwrap().to_owned();
+
+        assert_eq!(http_one(addr, "GET", "/api/admin/tokens", &bearer(&full_plain), "").0, 403);
+        assert_eq!(http_one(addr, "GET", "/api/admin/tokens", &bearer(&ro_plain), "").0, 403);
+        assert_eq!(http_one(addr, "POST", "/api/admin/tokens", &bearer(&full_plain), r#"{"name":"x","scope":"full"}"#).0, 403);
+        assert_eq!(http_one(addr, "POST", "/api/admin/reload", &bearer(&full_plain), "{}").0, 403);
+        assert_eq!(http_one(addr, "POST", "/api/admin/reload", &bearer(&ro_plain), "{}").0, 403);
+
+        let (ls, list_body, _) = http_one(addr, "GET", "/api/admin/tokens", &bearer(&adm_plain), "");
+        assert_eq!(ls, 200);
+        let list_v: Value = serde_json::from_str(&list_body).unwrap();
+        let arr = list_v.as_array().expect("token list is a JSON array");
+        assert_eq!(arr.len(), 3);
+        for item in arr {
+            assert!(item.get("token").is_none() && item.get("token_hash").is_none(), "metadata only: {item}");
+            for k in ["id", "name", "scope", "workspaces", "created_at"] {
+                assert!(item.get(k).is_some(), "missing {k}");
+            }
+        }
+        for secret in [&full_plain, &ro_plain, &adm_plain] {
+            assert!(!list_body.contains(secret), "list never leaks plaintext");
+        }
+        assert!(!list_body.contains(&hash_token(&full_plain)), "list never leaks hashes");
+
+        let disk = fs::read_to_string(h.state.tokens.path()).unwrap();
+        assert!(!disk.contains(&full_plain) && !disk.contains(&ro_plain));
+        assert!(disk.contains(&hash_token(&full_plain)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(h.state.tokens.path()).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Newly minted plaintext works immediately; full cannot admin.
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&full_plain), "").0, 200);
+        assert_eq!(http_one(addr, "POST", "/api/sessions", &bearer(&full_plain), r#"{"cwd":"/etc"}"#).0, 403);
+
+        // Revoke via DELETE with secondary admin token: only target loses access.
+        assert_eq!(http_one(addr, "DELETE", &format!("/api/admin/tokens/{full_id}"), &bearer(&adm_plain), "").0, 200);
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&full_plain), "").0, 401);
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&ro_plain), "").0, 200);
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&master), "").0, 200);
+
+        // Revoke via POST alias with master.
+        assert_eq!(http_one(addr, "POST", "/api/admin/tokens/revoke", &bearer(&master), &format!(r#"{{"id":"{ro_id}"}}"#)).0, 200);
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&ro_plain), "").0, 401);
+        assert_eq!(http_one(addr, "DELETE", "/api/admin/tokens/nonexistent", &bearer(&master), "").0, 404);
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&master), "").0, 200);
+
+        h.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn readonly_and_workspace_scoped_tokens_enforced_everywhere() {
+        let root = std::env::temp_dir().join(format!("pi-srv-sc-{}", random_hex(6)));
+        let ws_root = root.join("ws-root");
+        let proj_a = ws_root.join("proj-a");
+        let proj_b = ws_root.join("proj-b");
+        let outside = root.join("outside");
+        for d in [&proj_a, &proj_b, &outside] { fs::create_dir_all(d).unwrap(); }
+
+        let dummy_for_cfg = root.join("dummy-cfg");
+        fs::write(&dummy_for_cfg, "#!/bin/sh\nexit 0\n").unwrap();
+        let cfg0 = make_cfg(&root, &ws_root, &dummy_for_cfg, &[]);
+        let sroot = fs::canonicalize(cfg0.session_root()).unwrap();
+        let f_a = sroot.join("a.jsonl");
+        write_session_jsonl(&f_a, "pa", 5, &proj_a);
+        let script = write_fake_pi(&root, &f_a);
+        let cfg = make_cfg(&root, &ws_root, &script, &[]);
+        let master = cfg.token.clone();
+        let h = start(cfg).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], h.port()));
+        let mh = bearer(&master);
+
+        let (_, b_a, _) = http_one(addr, "POST", "/api/sessions", &mh, &format!("{{\"cwd\":\"{}\",\"sessionPath\":\"{}\"}}", proj_a.display(), f_a.display()));
+        let sid_a = serde_json::from_str::<Value>(&b_a).unwrap()["sessionId"].as_str().unwrap().to_owned();
+        let (_, b_b, _) = http_one(addr, "POST", "/api/sessions", &mh, &format!("{{\"cwd\":\"{}\"}}", proj_b.display()));
+        let sid_b = serde_json::from_str::<Value>(&b_b).unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (_, ro_v) = mint_token(addr, &master, r#"{"name":"ro","scope":"readonly"}"#);
+        let ro = ro_v["token"].as_str().unwrap().to_owned();
+        let rh = bearer(&ro);
+
+        assert_eq!(http_one(addr, "GET", "/api/overview", &rh, "").0, 200);
+        assert_eq!(http_one(addr, "GET", &format!("/api/sessions/{sid_a}/messages"), &rh, "").0, 200);
+        assert_eq!(http_one(addr, "GET", &format!("/api/sessions/{sid_a}/messages?rpc=1"), &rh, "").0, 200);
+        assert_eq!(http_one(addr, "GET", &format!("/api/sessions/{sid_a}/models"), &rh, "").0, 200);
+
+        let ro_id = ro_v["id"].as_str().unwrap();
+        let ro_forbidden: Vec<(&str, String, String)> = vec![
+            ("POST", "/api/sessions".into(), r#"{"cwd":"/tmp"}"#.into()),
+            ("POST", "/api/sessions".into(), format!(r#"{{"cwd":"{}"}}"#, proj_a.display())),
+            ("POST", format!("/api/sessions/{sid_a}/command"), r#"{"command":{"type":"prompt","message":"hi"}}"#.into()),
+            ("POST", format!("/api/sessions/{sid_a}/command"), r#"{"command":{"type":"bash","command":"id"}}"#.into()),
+            ("POST", format!("/api/sessions/{sid_a}/reply"), r#"{"id":"x","confirmed":true}"#.into()),
+            ("POST", format!("/api/sessions/{sid_a}/set-model"), r#"{"provider":"fake","modelId":"m2"}"#.into()),
+            ("POST", format!("/api/sessions/{sid_a}/close"), "{}".into()),
+            ("GET", "/api/admin/tokens".into(), String::new()),
+            ("POST", "/api/admin/tokens".into(), r#"{"name":"x","scope":"full"}"#.into()),
+            ("DELETE", format!("/api/admin/tokens/{ro_id}"), String::new()),
+            ("POST", "/api/admin/reload".into(), "{}".into()),
+            ("GET", format!("/api/files?cwd={}", proj_a.to_string_lossy()), String::new()),
+        ];
+        for (m, p, body) in ro_forbidden {
+            assert_eq!(http_one(addr, m, &p, &rh, &body).0, 403, "readonly must get 403 on {m} {p}");
+        }
+
+        // Workspace-scoped full token: confined to proj_a for create, :id routes and overview.
+        let (_, ws_v) = mint_token(addr, &master, &format!(r#"{{"name":"wa","scope":"full","workspaces":["{}"]}}"#, proj_a.display()));
+        let wt = ws_v["token"].as_str().unwrap().to_owned();
+        let wh = bearer(&wt);
+
+        // Default cwd resolves inside allowed workspace when allowed root differs from primary root.
+        let (sc, sb, _) = http_one(addr, "POST", "/api/sessions", &wh, "{}");
+        assert_eq!(sc, 200, "restricted default cwd spawn: {sb}");
+        assert_eq!(http_one(addr, "POST", "/api/sessions", &wh, &format!(r#"{{"cwd":"{}"}}"#, proj_a.display())).0, 200);
+        assert_eq!(http_one(addr, "POST", "/api/sessions", &wh, &format!(r#"{{"cwd":"{}"}}"#, proj_b.display())).0, 403);
+        assert_eq!(http_one(addr, "POST", "/api/sessions", &wh, &format!(r#"{{"cwd":"{}"}}"#, outside.display())).0, 403);
+
+        assert_eq!(http_one(addr, "GET", &format!("/api/sessions/{sid_a}/messages"), &wh, "").0, 200);
+        assert_eq!(http_one(addr, "GET", &format!("/api/sessions/{sid_a}/models"), &wh, "").0, 200);
+        assert_eq!(http_one(addr, "GET", &format!("/api/sessions/{sid_b}/messages"), &wh, "").0, 403);
+        assert_eq!(http_one(addr, "GET", &format!("/api/sessions/{sid_b}/models"), &wh, "").0, 403);
+        assert_eq!(http_one(addr, "GET", &format!("/api/sessions/{sid_b}/events"), &wh, "").0, 403);
+        assert_eq!(http_one(addr, "POST", &format!("/api/sessions/{sid_b}/command"), &wh, r#"{"command":{"type":"prompt","message":"x"}}"#).0, 403);
+        assert_eq!(http_one(addr, "POST", &format!("/api/sessions/{sid_b}/reply"), &wh, r#"{"id":"q","confirmed":true}"#).0, 403);
+        assert_eq!(http_one(addr, "POST", &format!("/api/sessions/{sid_b}/set-model"), &wh, r#"{"provider":"fake","modelId":"m2"}"#).0, 403);
+        assert_eq!(http_one(addr, "POST", &format!("/api/sessions/{sid_b}/close"), &wh, "{}").0, 403);
+        assert!(h.state.registry.get(&sid_b).is_some(), "cross-workspace close blocked");
+
+        let (_, ov_b, _) = http_one(addr, "GET", "/api/overview", &wh, "");
+        let ov: Value = serde_json::from_str(&ov_b).unwrap();
+        let ids: Vec<&str> = ov["sessions"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
+        assert!(ids.contains(&sid_a.as_str()) && !ids.contains(&sid_b.as_str()), "overview sessions filtered: {ids:?}");
+        let visible_ws: Vec<&str> = ov["workspaces"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(visible_ws, vec![fs::canonicalize(&proj_a).unwrap().to_string_lossy().as_ref()]);
+        assert_eq!(http_one(addr, "GET", &format!("/api/files?cwd={}", proj_b.to_string_lossy()), &wh, "").0, 403);
+
+        // Token workspace roots outside server roots cannot be minted.
+        let (bad_ws_code, _) = mint_token(addr, &master, &format!(r#"{{"name":"bad","scope":"full","workspaces":["{}"]}}"#, outside.display()));
+        assert_eq!(bad_ws_code, 400);
+        let (bad_root_code, _) = mint_token(addr, &master, r#"{"name":"bad2","scope":"full","workspaces":["/etc"]}"#);
+        assert_eq!(bad_root_code, 400);
+
+        h.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn query_encode(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn get_file_content(addr: std::net::SocketAddr, query: &str, hdr: &str) -> (u16, Value) {
+        let (code, body, _) = http_one(addr, "GET", &format!("/api/file-content?{query}"), hdr, "");
+        let v = serde_json::from_str(&body).unwrap_or(Value::Null);
+        (code, v)
+    }
+
+    #[test]
+    fn file_content_endpoint_reads_text_and_enforces_jail() {
+        let root = std::env::temp_dir().join(format!("pi-srv-fc-{}", random_hex(6)));
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let text = "fn main() { println!(\"hi\"); }\n";
+        fs::write(ws.join("hello.txt"), text).unwrap();
+        let rel_text = "hello relative 世界";
+        fs::write(ws.join("sub").join("rel.txt"), rel_text).unwrap();
+        fs::write(ws.join("my file.txt"), "space ok").unwrap();
+        fs::write(outside.join("secret.txt"), "outside-secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape.txt")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(ws.join("hello.txt"), ws.join("inside-link.txt")).unwrap();
+
+        // 512 KiB cap cutting mid-character: 524286 'a's then 3-byte '中' then 3-byte '文' plus tail.
+        let cap = 512 * 1024;
+        let mut big_bytes = vec![b'a'; cap - 2];
+        big_bytes.extend_from_slice("中文".as_bytes());
+        big_bytes.extend_from_slice(&[b'b'; 100]);
+        fs::write(ws.join("big.txt"), &big_bytes).unwrap();
+        fs::write(ws.join("exact.txt"), vec![b'x'; cap]).unwrap();
+
+        let mut bin = b"binary prefix ".to_vec();
+        bin.push(0);
+        bin.extend_from_slice(&[0xff, 0xfe, 1, 2, 3]);
+        fs::write(ws.join("blob.bin"), &bin).unwrap();
+
+        let dummy = root.join("fake");
+        fs::write(&dummy, "#!/bin/sh\nexit 0\n").unwrap();
+        let cfg = make_cfg(&root, &ws, &dummy, &[]);
+        let master = cfg.token.clone();
+        let h = start(cfg).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], h.port()));
+        let mh = bearer(&master);
+        let canon_ws = fs::canonicalize(&ws).unwrap();
+        let canon_hello = fs::canonicalize(ws.join("hello.txt")).unwrap();
+
+        // Unauthenticated / invalid credentials -> 401.
+        assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&canon_hello.to_string_lossy())), "").0, 401);
+        assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&canon_hello.to_string_lossy())), &bearer("wrong-token")).0, 401);
+
+        // Valid absolute path -> exact content/metadata.
+        let (code, v) = get_file_content(addr, &format!("path={}", query_encode(&canon_hello.to_string_lossy())), &mh);
+        assert_eq!(code, 200, "body={v}");
+        assert_eq!(v["content"], text);
+        assert_eq!(v["size"], text.len() as u64);
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["binary"], false);
+        assert_eq!(v["path"], canon_hello.to_string_lossy().as_ref());
+        assert_eq!(v["rel"], "hello.txt");
+        assert!(v["mtimeMs"].as_u64().unwrap_or(0) > 0);
+
+        // Cookie auth also works.
+        let (cc, _) = get_file_content(addr, &format!("path={}", query_encode(&canon_hello.to_string_lossy())), &format!("Cookie: pw_token={master}\r\n"));
+        assert_eq!(cc, 200);
+
+        // Relative path resolved against cwd param (with URL-encoded space too).
+        let (rc, rv) = get_file_content(addr, &format!("path=sub/rel.txt&cwd={}", query_encode(&ws.to_string_lossy())), &mh);
+        assert_eq!(rc, 200, "rel body={rv}");
+        assert_eq!(rv["content"], rel_text);
+        assert_eq!(rv["rel"], "sub/rel.txt");
+        let (_, sv) = get_file_content(addr, &format!("path={}&cwd={}", query_encode("my file.txt"), query_encode(&ws.to_string_lossy())), &mh);
+        assert_eq!(sv["content"], "space ok");
+        // Relative path without cwd resolves against first allowed workspace.
+        let (dc, dv) = get_file_content(addr, "path=hello.txt", &mh);
+        assert_eq!(dc, 200);
+        assert_eq!(dv["content"], text);
+
+        // Out-of-workspace targets, symlink escape, and disallowed cwd -> 403.
+        assert_eq!(get_file_content(addr, "path=/etc/passwd", &mh).0, 403);
+        assert_eq!(get_file_content(addr, &format!("path=../outside/secret.txt&cwd={}", query_encode(&ws.to_string_lossy())), &mh).0, 403);
+        assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&outside.join("secret.txt").to_string_lossy())), &mh).0, 403);
+        assert_eq!(get_file_content(addr, &format!("path=hello.txt&cwd={}", query_encode(&outside.to_string_lossy())), &mh).0, 403);
+        #[cfg(unix)]
+        {
+            assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&canon_ws.join("escape.txt").to_string_lossy())), &mh).0, 403, "symlink escaping workspace -> 403");
+            assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&canon_ws.join("inside-link.txt").to_string_lossy())), &mh).0, 200, "symlink inside workspace stays allowed");
+        }
+
+        // Nonexistent file -> 404; directory -> 400; missing path -> 400.
+        let (nc, nv) = get_file_content(addr, &format!("path={}", query_encode(&canon_ws.join("does-not-exist.txt").to_string_lossy())), &mh);
+        assert_eq!(nc, 404);
+        assert!(nv["error"].is_string());
+        assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&canon_ws.join("sub").to_string_lossy())), &mh).0, 400);
+        assert_eq!(get_file_content(addr, "", &mh).0, 400);
+
+        // Truncation at 512 KiB with clean UTF-8 boundary.
+        let (bc, bv) = get_file_content(addr, &format!("path={}", query_encode(&canon_ws.join("big.txt").to_string_lossy())), &mh);
+        assert_eq!(bc, 200);
+        assert_eq!(bv["truncated"], true);
+        assert_eq!(bv["binary"], false);
+        assert_eq!(bv["size"], big_bytes.len() as u64);
+        let content = bv["content"].as_str().unwrap();
+        assert!(content.len() <= 512 * 1024, "content bytes {} <= cap", content.len());
+        assert_eq!(content.len(), cap - 2, "incomplete trailing UTF-8 char trimmed without replacement char");
+        assert!(content.bytes().all(|b| b == b'a'));
+
+        // Exactly 512 KiB is not truncated.
+        let (_, ev) = get_file_content(addr, &format!("path={}", query_encode(&canon_ws.join("exact.txt").to_string_lossy())), &mh);
+        assert_eq!(ev["truncated"], false);
+        assert_eq!(ev["content"].as_str().map(str::len), Some(cap));
+
+        // Binary detection via NUL byte.
+        let (xb, xv) = get_file_content(addr, &format!("path={}", query_encode(&canon_ws.join("blob.bin").to_string_lossy())), &mh);
+        assert_eq!(xb, 200);
+        assert_eq!(xv["binary"], true);
+        assert!(xv["content"].is_null());
+        assert_eq!(xv["size"], bin.len() as u64);
+        assert_eq!(xv["truncated"], false);
+
+        h.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_content_scoped_tokens_and_workspace_confinement() {
+        let root = std::env::temp_dir().join(format!("pi-srv-fcs-{}", random_hex(6)));
+        let ws_root = root.join("ws-root");
+        let proj_a = ws_root.join("proj-a");
+        let proj_b = ws_root.join("proj-b");
+        for d in [&proj_a, &proj_b] { fs::create_dir_all(d).unwrap(); }
+        fs::write(proj_a.join("a.txt"), "alpha-content").unwrap();
+        fs::write(proj_b.join("b.txt"), "beta-content").unwrap();
+
+        let dummy = root.join("fake");
+        fs::write(&dummy, "#!/bin/sh\nexit 0\n").unwrap();
+        let cfg = make_cfg(&root, &ws_root, &dummy, &[]);
+        let master = cfg.token.clone();
+        let h = start(cfg).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], h.port()));
+
+        let a_abs = fs::canonicalize(proj_a.join("a.txt")).unwrap().to_string_lossy().into_owned();
+        let b_abs = fs::canonicalize(proj_b.join("b.txt")).unwrap().to_string_lossy().into_owned();
+
+        // Workspace-scoped readonly token: allowed in proj_a, denied in proj_b (also a server workspace).
+        let (mc, ro_v) = mint_token(addr, &master, &format!(r#"{{"name":"ro-a","scope":"readonly","workspaces":["{}"]}}"#, proj_a.display()));
+        assert_eq!(mc, 200, "mint scoped readonly: {ro_v}");
+        let rh = bearer(ro_v["token"].as_str().unwrap());
+        let (rc, rv) = get_file_content(addr, &format!("path={}", query_encode(&a_abs)), &rh);
+        assert_eq!(rc, 200, "readonly scoped inside token root: {rv}");
+        assert_eq!(rv["content"], "alpha-content");
+        // Relative path default cwd falls back to principal's first allowed workspace (proj_a, not ws_root).
+        let (rrc, rrv) = get_file_content(addr, "path=a.txt", &rh);
+        assert_eq!(rrc, 200);
+        assert_eq!(rrv["content"], "alpha-content");
+        assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&b_abs)), &rh).0, 403);
+        assert_eq!(get_file_content(addr, &format!("path=b.txt&cwd={}", query_encode(&proj_b.to_string_lossy())), &rh).0, 403);
+        // Symlink inside token root pointing into sibling workspace root also escapes token jail.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(proj_b.join("b.txt"), proj_a.join("link-to-b.txt")).unwrap();
+            assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&proj_a.join("link-to-b.txt").to_string_lossy())), &rh).0, 403);
+        }
+
+        // Unscoped readonly token can read inside effective workspaces.
+        let (_, ro_all_v) = mint_token(addr, &master, r#"{"name":"ro-all","scope":"readonly"}"#);
+        let ro_all_h = bearer(ro_all_v["token"].as_str().unwrap());
+        assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&b_abs)), &ro_all_h).0, 200);
+
+        // full / admin scoped tokens can also read within their roots.
+        let (_, full_v) = mint_token(addr, &master, &format!(r#"{{"name":"f-a","scope":"full","workspaces":["{}"]}}"#, proj_a.display()));
+        let fh = bearer(full_v["token"].as_str().unwrap());
+        assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&a_abs)), &fh).0, 200);
+        assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&b_abs)), &fh).0, 403);
+
+        let (_, adm_v) = mint_token(addr, &master, r#"{"name":"adm","scope":"admin"}"#);
+        assert_eq!(get_file_content(addr, &format!("path={}", query_encode(&a_abs)), &bearer(adm_v["token"].as_str().unwrap())).0, 200);
+
+        h.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metrics_loopback_exposition_counters_and_slot_gauge_return_to_zero() {
+        let root = std::env::temp_dir().join(format!("pi-srv-met-{}", random_hex(6)));
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let script = write_fake_pi(&root, &ws.join("s.jsonl"));
+        let cfg = make_cfg(&root, &ws, &script, &[]);
+        let master = cfg.token.clone();
+        let h = start(cfg).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], h.port()));
+
+        let (code, body, head) = http_one(addr, "GET", "/metrics", "", "");
+        assert_eq!(code, 200, "loopback unauth metrics 200");
+        assert!(head.to_ascii_lowercase().contains("content-type: text/plain; version=0.0.4; charset=utf-8"), "headers: {head}");
+        for name in [
+            "pi_rune_sessions_active",
+            "pi_rune_sessions_created_total",
+            "pi_rune_http_requests_total",
+            "pi_rune_login_failures_total",
+            "pi_rune_rate_limit_rejections_total",
+            "pi_rune_http_connections_current",
+            "pi_rune_sse_connections_current",
+            "pi_rune_child_rss_bytes",
+            "pi_rune_tokens_configured",
+        ] {
+            assert!(body.contains(&format!("# TYPE {name} ")), "missing TYPE for {name}: {body}");
+            assert!(body.contains(&format!("# HELP {name} ")), "missing HELP for {name}");
+        }
+        assert!(body.ends_with('\n'));
+        assert!(!body.contains(&master), "tokens never in metrics");
+
+        assert_eq!(http_one(addr, "POST", "/api/login", "", r#"{"token":"definitely-wrong"}"#).0, 401);
+        let (sc, sb, _) = http_one(addr, "POST", "/api/sessions", &bearer(&master), &format!(r#"{{"cwd":"{}"}}"#, ws.display()));
+        assert_eq!(sc, 200, "spawn: {sb}");
+        let _ = mint_token(addr, &master, r#"{"name":"m1","scope":"readonly"}"#);
+
+        let (mc, mbody, _) = http_one(addr, "GET", "/api/metrics", "", "");
+        assert_eq!(mc, 200, "/api/metrics alias");
+        let metric_val = |name: &str| -> u64 {
+            mbody.lines().find_map(|l| l.strip_prefix(&format!("{name} "))).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+        };
+        assert!(metric_val("pi_rune_sessions_active") >= 1);
+        assert!(metric_val("pi_rune_sessions_created_total") >= 1);
+        assert!(metric_val("pi_rune_login_failures_total") >= 1);
+        assert_eq!(metric_val("pi_rune_tokens_configured"), 1);
+        assert_eq!(metric_val("pi_rune_sse_connections_current"), 0);
+        #[cfg(target_os = "linux")]
+        assert!(metric_val("pi_rune_child_rss_bytes") > 0, "Linux /proc VmRSS sum for live pi child");
+        // During a scrape its own connection occupies 1 slot; once requests finish RAII returns to 0.
+        assert!(metric_val("pi_rune_http_connections_current") <= 1);
+        let mut idle = false;
+        for _ in 0..50 {
+            if h.state.active_http.load(Ordering::SeqCst) == 0 {
+                idle = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(idle, "connection slot gauge returns to 0 after requests");
+
+        h.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn control_call(sock: &Path, raw: &str) -> Value {
+        use std::os::unix::net::UnixStream;
+        let mut s = UnixStream::connect(sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
+        let payload = if raw.ends_with('\n') { raw.to_owned() } else { format!("{raw}\n") };
+        s.write_all(payload.as_bytes()).unwrap();
+        let mut reader = std::io::BufReader::new(s);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad control response {line:?}: {e}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_control_socket_hot_reload_and_add_workspace_without_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("pi-srv-ctl-{}", random_hex(6)));
+        let ws = root.join("ws");
+        let extra = root.join("extra-ws");
+        let extra2 = root.join("extra-ws-2");
+        for d in [&ws, &extra, &extra2] { fs::create_dir_all(d).unwrap(); }
+        let script = write_fake_pi(&root, &ws.join("s.jsonl"));
+        let cfg = make_cfg(&root, &ws, &script, &[]);
+        let master = cfg.token.clone();
+        let state_dir = cfg.state_dir.clone();
+        let h = start(cfg).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], h.port()));
+        let sock = state_dir.join("control.sock");
+        assert!(sock.exists(), "control socket bound before start returns");
+        assert_eq!(fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // External tokens.json edit + reload_tokens authenticates immediately without restart.
+        let ext_tok = format!("ext-token-{}", random_hex(16));
+        let ext_hash = crate::tokens::hash_token(&ext_tok);
+        let tokens_path = state_dir.join("tokens.json");
+        fs::write(&tokens_path, json!([{
+            "id": "ext01", "name": "external", "token_hash": ext_hash, "scope": "full", "workspaces": [], "created_at": 100
+        }]).to_string()).unwrap();
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&ext_tok), "").0, 401, "not active until reload");
+        let r = control_call(&sock, r#"{"cmd":"reload_tokens"}"#);
+        assert_eq!(r["ok"], true, "reload resp: {r}");
+        assert_eq!(r["count"], 1);
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&ext_tok), "").0, 200);
+
+        // Malformed JSON and invalid entry keep previous valid tokens; socket survives bad requests.
+        fs::write(&tokens_path, b"{not json").unwrap();
+        let r_bad = control_call(&sock, r#"{"cmd":"reload_tokens"}"#);
+        assert_eq!(r_bad["ok"], false);
+        assert!(r_bad.get("error").is_some());
+        assert_eq!(control_call(&sock, "this is not json").get("ok"), Some(&Value::Bool(false)));
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&ext_tok), "").0, 200, "bad reload keeps prior tokens");
+        fs::write(&tokens_path, r#"[{"id":"x","token_hash":"short","scope":"full"}]"#).unwrap();
+        assert_eq!(control_call(&sock, r#"{"cmd":"reload_tokens"}"#)["ok"], false);
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&ext_tok), "").0, 200);
+
+        // Missing file reload clears secondary tokens cleanly.
+        fs::remove_file(&tokens_path).unwrap();
+        let r0 = control_call(&sock, r#"{"cmd":"reload_tokens"}"#);
+        assert_eq!(r0, json!({ "ok": true, "count": 0 }));
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&ext_tok), "").0, 401);
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&master), "").0, 200);
+
+        // add_workspace rejects nonexistent / non-dir, persists valid dir, and cwd checks use it.
+        assert_eq!(control_call(&sock, r#"{"cmd":"add_workspace","path":"/definitely/not/existing/xyz"}"#)["ok"], false);
+        let plain_file = root.join("a-file");
+        fs::write(&plain_file, b"x").unwrap();
+        assert_eq!(control_call(&sock, &format!(r#"{{"cmd":"add_workspace","path":"{}"}}"#, plain_file.display()))["ok"], false);
+
+        assert_eq!(http_one(addr, "POST", "/api/sessions", &bearer(&master), &format!(r#"{{"cwd":"{}"}}"#, extra.display())).0, 403, "extra not allowed before add");
+        let added = control_call(&sock, &format!(r#"{{"cmd":"add_workspace","path":"{}"}}"#, extra.display()));
+        assert_eq!(added["ok"], true, "add workspace: {added}");
+        let canon_extra = fs::canonicalize(&extra).unwrap();
+        assert!(added["workspaces"].as_array().unwrap().iter().any(|p| p.as_str() == canon_extra.to_str()));
+        let canon_ws = fs::canonicalize(&ws).unwrap();
+        assert!(added["workspaces"].as_array().unwrap().iter().any(|p| p.as_str() == canon_ws.to_str()));
+
+        let ew_path = state_dir.join("extra-workspaces.json");
+        let ew_raw = fs::read_to_string(&ew_path).unwrap();
+        assert!(ew_raw.contains(canon_extra.to_str().unwrap()));
+        assert_eq!(fs::metadata(&ew_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(control::initial_extra_workspaces(&state_dir).contains(&canon_extra), "startup loader reads persisted extras");
+        assert_eq!(http_one(addr, "POST", "/api/sessions", &bearer(&master), &format!(r#"{{"cwd":"{}"}}"#, extra.display())).0, 200, "extra cwd accepted after add");
+
+        // Token workspace inside newly added workspace is accepted by admin mint.
+        let (ws_mint_code, _) = mint_token(addr, &master, &format!(r#"{{"name":"ew","scope":"full","workspaces":["{}"]}}"#, extra.display()));
+        assert_eq!(ws_mint_code, 200);
+
+        // HTTP admin reload reloads both extra-workspaces.json and tokens.json; originals never removed.
+        let http_tok = format!("http-reloaded-{}", random_hex(16));
+        fs::write(&ew_path, json!([extra2.to_string_lossy()]).to_string()).unwrap();
+        fs::write(&tokens_path, json!([{
+            "id": "http1", "name": "via-http", "token_hash": crate::tokens::hash_token(&http_tok), "scope": "readonly"
+        }]).to_string()).unwrap();
+        let (rc, rb, _) = http_one(addr, "POST", "/api/admin/reload", &bearer(&master), "{}");
+        assert_eq!(rc, 200);
+        let rv: Value = serde_json::from_str(&rb).unwrap();
+        assert_eq!(rv["ok"], true, "http reload: {rv}");
+        assert_eq!(rv["count"], 1);
+        assert_eq!(http_one(addr, "GET", "/api/overview", &bearer(&http_tok), "").0, 200);
+        assert_eq!(http_one(addr, "POST", "/api/sessions", &bearer(&master), &format!(r#"{{"cwd":"{}"}}"#, extra2.display())).0, 200);
+        assert_eq!(http_one(addr, "POST", "/api/sessions", &bearer(&master), &format!(r#"{{"cwd":"{}"}}"#, ws.display())).0, 200, "original --workspace retained");
+
+        h.stop();
+        assert!(!sock.exists(), "socket cleaned up on shutdown");
+        let _ = fs::remove_dir_all(&root);
     }
 }

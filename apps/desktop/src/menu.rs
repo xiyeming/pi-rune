@@ -163,8 +163,8 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
             let mut out: Vec<Item> = Vec::new();
             for (name, note) in [
                 ("compact", crate::i18n::t("Compact the current context")),
-                ("handoff", "Handoff 交接上下文到新会话".into()),
-                ("remote", "手机远程连接：开启/关闭".into()),
+                ("handoff", crate::i18n::t("Handoff 交接上下文到新会话")),
+                ("remote", crate::i18n::t("手机远程连接：开启/关闭")),
                 ("reload", crate::i18n::t("Reload pi resources")),
             ] {
                 let builtin_matches = needle.is_empty()
@@ -175,7 +175,7 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
                     out.push(Item {
                         value: format!("/{name}"),
                         label: format!("/{name}"),
-                        note,
+                        note: note.into_owned(),
                         group: "builtin".into(),
                     });
                 }
@@ -214,7 +214,10 @@ pub fn items(state: &State, open: &Open) -> Vec<Item> {
                 group: String::new(),
             })
             .collect(),
-        Open::Mention { query, .. } => crate::files::rank(query, &state.files, MENTION_LIMIT)
+        Open::Mention { query, .. } => {
+            let pool = if crate::pi::active_is_remote_server(state) { &state.remote_files_cache } else { &state.files };
+            crate::files::rank(query, pool, MENTION_LIMIT)
+        }
             .into_iter()
             .map(|path| Item {
                 // Plain path (no synthetic leading `@`): a real filename starting with `@` keeps it.
@@ -307,7 +310,7 @@ pub fn accept_text(state: &mut State, index: usize) {
             // Image files go in as real image attachments (thumbnail in the composer + an image
             // block on the wire), not a text pill that pi only sees as a path string.
             let abs = state.cwd.as_deref().map(std::path::Path::new).map(|root| root.join(&path)).unwrap_or_else(|| path.clone().into());
-            let is_image = abs.is_file()
+            let is_image = !crate::pi::active_is_remote_server(state) && abs.is_file()
                 && abs.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
                     matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
                 });
@@ -417,8 +420,8 @@ pub fn view(state: &State, p: &Pal) -> Option<El> {
         }
         let value = item.value.clone();
         let localised = matches!(open_for_rows, Open::Add | Open::Levels);
-        let label = if localised { crate::i18n::t(&item.label) } else { item.label.clone() };
-        let note = if localised { crate::i18n::t(&item.note) } else { item.note.clone() };
+        let label = if localised { crate::i18n::t(&item.label).into_owned() } else { item.label.clone() };
+        let note = if localised { crate::i18n::t(&item.note).into_owned() } else { item.note.clone() };
         list = list.child(
             row()
                 .key(format!("menu-{index}"))
@@ -476,12 +479,12 @@ fn section_heading(p: &Pal, source: &str) -> El {
         "extension" => crate::i18n::t("Extension commands"),
         "prompt" => crate::i18n::t("Prompt templates"),
         "skill" => crate::i18n::t("Skills"),
-        other => other.to_owned(),
+        other => std::borrow::Cow::Borrowed(other),
     };
     row()
         .key(format!("menu-section-{source}"))
         .role("heading")
-        .label(label.to_owned())
+        .label(label.as_ref())
         .w_full()
         .h(30.0)
         .px(8.0)
@@ -489,10 +492,86 @@ fn section_heading(p: &Pal, source: &str) -> El {
         .pb(2.0)
         .center_y()
         .child(
-            text(label.to_owned())
+            text(label.as_ref())
                 .font(rune::TextStyle::new(12.0, 440.0).lh(18.0).tracking(0.05))
                 .color(p.faint),
         )
+}
+
+pub fn mention_query(state: &State) -> Option<String> {
+    match open(state) {
+        Some(Open::Mention { query, .. }) => Some(query),
+        _ => None,
+    }
+}
+
+/// Keeps `@` suggestions sourced from the remote server's `/api/files` for remote sessions.
+pub fn poll_remote_files(state: &mut State) -> bool {
+    let active_remote = crate::pi::active_is_remote_server(state);
+    if !active_remote {
+        if state.remote_files_cache.is_empty() {
+            return false;
+        }
+        state.remote_files_cache.clear();
+        state.remote_files_query_key.clear();
+        return true;
+    }
+    let Some(query) = mention_query(state) else { return false };
+    let Some(profile) = crate::pi::active_server_profile(state) else { return false };
+
+    // Deliver completed fetch if its key still matches current session/cwd/query.
+    let cwd = state.remote_cwd.clone()
+        .or_else(|| state.server_overviews.get(&profile.id).map(|o| o.default_cwd.clone()))
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| profile.default_workspace.clone());
+    let current_key = format!("{}:{cwd}:{query}", profile.id);
+    if let Some(rx) = state.remote_files_rx.as_ref() {
+        match rx.try_recv() {
+            Ok((k, res)) => {
+                state.remote_files_rx = None;
+                if (k == current_key || k.starts_with(&format!("{}:{cwd}:", profile.id)))
+                    && let Ok(list) = res {
+                        state.remote_files_cache = list;
+                        state.touch_chrome();
+                        return true;
+                    }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.remote_files_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    if state.remote_files_rx.is_none()
+        && (state.remote_files_query_key != current_key || state.remote_files_cache.is_empty())
+        && state.remote_files_last_at.map(|t| t.elapsed() >= std::time::Duration::from_millis(120)).unwrap_or(true)
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.remote_files_rx = Some(rx);
+        state.remote_files_query_key = current_key.clone();
+        state.remote_files_last_at = Some(std::time::Instant::now());
+        let rp = crate::remote_backend::RemoteServerProfile {
+            base_url: profile.base_url.clone(),
+            token: profile.token.clone(),
+            workspace: profile.default_workspace.clone(),
+        };
+        let waker = state.pi_waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pi-remote-files".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let res = crate::remote_backend::fetch_remote_files(&rp, &cwd, &query, std::time::Duration::from_secs(10));
+                let _ = tx.send((current_key, res));
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        if spawned.is_err() {
+            state.remote_files_rx = None;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -226,16 +226,24 @@ pub fn scan_in(root: &Path, cwd: &Path) -> Vec<Session> {
     let Ok(entries) = std::fs::read_dir(dir_in(root, cwd)) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
+    // Sort and truncate by mtime *before* opening session files: previously every `.jsonl` in
+    // the directory was read to EOF even though only `LIMIT` newest entries are ever shown.
+    let mut candidates: Vec<(std::fs::DirEntry, SystemTime)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            Some((entry, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
+        })
+        .collect();
+    candidates.sort_by_key(|(_, updated)| std::cmp::Reverse(*updated));
+    candidates.truncate(LIMIT);
+    let mut out = Vec::with_capacity(candidates.len());
+    for (entry, updated) in candidates {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let updated = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let (id, stamp, name, title) = read_head(&path);
         // Created: the header's timestamp, else the `2026-01-01T00-00-00-000Z` file-name stamp,
         // else the mtime — a session always has *some* creation time.
@@ -246,8 +254,6 @@ pub fn scan_in(root: &Path, cwd: &Path) -> Vec<Session> {
             .unwrap_or(updated);
         out.push(Session { path, id, name, title, created, updated });
     }
-    out.sort_by_key(|session| std::cmp::Reverse(session.updated));
-    out.truncate(LIMIT);
     out
 }
 
@@ -266,6 +272,15 @@ fn read_head(path: &Path) -> (String, String, Option<String>, String) {
     let mut name = None;
     let mut title = String::new();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
+        // Skip DOM parsing for lines whose `type` cannot be read here (assistant/tool/custom
+        // entries, or `message` once the title is known). A false positive merely parses one
+        // extra line; the parsed `type` match below remains authoritative.
+        let interesting = line.contains("\"session\"")
+            || line.contains("\"session_info\"")
+            || (title.is_empty() && line.contains("\"message\""));
+        if !interesting {
+            continue;
+        }
         let Ok(entry) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -554,9 +569,13 @@ pub fn apply_order(sessions: &mut [Session], order: &[PathBuf]) {
     if order.is_empty() {
         return;
     }
-    let rank = |path: &Path| order.iter().position(|ordered| ordered == path);
-    sessions.sort_by(|left, right| match (rank(&left.path), rank(&right.path)) {
-        (Some(a), Some(b)) => a.cmp(&b),
+    let mut rank: std::collections::HashMap<&Path, usize> =
+        std::collections::HashMap::with_capacity(order.len());
+    for (index, path) in order.iter().enumerate() {
+        rank.entry(path.as_path()).or_insert(index);
+    }
+    sessions.sort_by(|left, right| match (rank.get(left.path.as_path()), rank.get(right.path.as_path())) {
+        (Some(a), Some(b)) => a.cmp(b),
         // Remembered rows come first, in their order; the rest keep the scan's newest-first.
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -880,6 +899,40 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "id-9");
         assert_eq!(found[0].title, "from another install");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn scan_truncates_to_limit_by_mtime_and_skips_noise_lines() {
+        let scratch = std::env::temp_dir().join(format!("pi-scan-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let workspace = scratch.join("ws");
+        let dir = dir_in(&scratch, &workspace);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..(LIMIT + 15) {
+            let path = dir.join(format!("2026-03-01T00-00-{i:02}-000Z_id-{i:03}.jsonl"));
+            let mut body = format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"id-{i:03}\",\"timestamp\":\"2026-03-01T00:00:{i:02}.000Z\"}}\n\
+                 {{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"content\":\"session mention {i}\"}}}}\n"
+            );
+            if i == LIMIT + 14 {
+                // Newest file has a rename after a large non-session_info line; title stays unnamed.
+                body.push_str("{\"type\":\"custom\",\"data\":{\"padding\":\"xxxxxxxx\"}}\n{\"type\":\"session_info\",\"name\":\"renamed newest\"}\n");
+            } else if i % 2 == 0 {
+                body.push_str(&format!("{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"prompt {i}\"}}}}\n"));
+            }
+            std::fs::write(&path, body).unwrap();
+            // Distinct increasing mtimes (oldest i=0 .. newest i=LIMIT+14).
+            let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000 + i as u64);
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(mtime)).unwrap();
+        }
+        let found = scan_in(&scratch, &workspace);
+        assert_eq!(found.len(), LIMIT);
+        assert_eq!(found[0].id, format!("id-{:03}", LIMIT + 14));
+        assert_eq!(found[0].title, "renamed newest");
+        assert_eq!(found.last().unwrap().id, format!("id-{:03}", 15));
+        assert!(found.iter().all(|s| s.id != "id-000"), "oldest entries are truncated before reading");
         let _ = std::fs::remove_dir_all(&scratch);
     }
 

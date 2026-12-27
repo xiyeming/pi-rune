@@ -82,19 +82,6 @@ impl Default for Config {
     }
 }
 
-impl Config {
-    /// A session in `cwd`.
-    pub fn in_dir(cwd: impl Into<PathBuf>) -> Self {
-        Self { cwd: Some(cwd.into()), ..Self::default() }
-    }
-
-    /// Appends pi flags (`--model`, `--name`, `--no-session`, …).
-    pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.args.extend(args.into_iter().map(Into::into));
-        self
-    }
-}
-
 /// Where the child is in its lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -112,11 +99,6 @@ pub enum Status {
 impl Status {
     pub fn is_live(&self) -> bool {
         matches!(self, Status::Starting | Status::Running)
-    }
-
-    /// Live, or about to be — the state where a command is worth queuing.
-    pub fn will_be_live(&self) -> bool {
-        self.is_live() || matches!(self, Status::Retrying { .. })
     }
 }
 
@@ -201,6 +183,11 @@ impl Supervisor {
     /// The tail of pi's stderr, for the diagnostics panel.
     pub fn stderr_tail(&self) -> Vec<String> {
         lock(&self.stderr).clone()
+    }
+
+    /// Borrows the stderr tail under the lock so callers can skip cloning when unchanged.
+    pub fn with_stderr_tail<R>(&self, f: impl FnOnce(&[String]) -> R) -> R {
+        f(&lock(&self.stderr))
     }
 
     /// Sends a command, returning the id pi will echo.

@@ -12,13 +12,16 @@ use opencode_kit::model::{
 use pi_protocol::event::{AssistantEventKind, Event, EventKind};
 use pi_protocol::record::{Record, Response};
 use pi_protocol::response;
-use pi_protocol::ui::{UiBody, UiRequest};
+use pi_protocol::ui::UiRequest;
 use serde_json::{Value, json};
 
 use crate::state::{Dialog, State};
 
 /// Applies one record. Returns whether anything visible changed.
 pub fn apply(state: &mut State, record: Record) -> bool {
+    if let Record::Event(event) = &record {
+        crate::script_plugins::on_timeline_event(state, event);
+    }
     match record {
         Record::Response(response) => apply_response(state, response),
         Record::Event(event) => apply_event(state, &event),
@@ -41,8 +44,26 @@ fn apply_response(state: &mut State, response: Response) -> bool {
         let what = response.error.as_deref().unwrap_or("failed");
         if response.command == "compact" {
             // Let the auto-compaction watcher retry on a later turn instead of latching forever.
-            state.compact_requested = false;
+            crate::pi::mark_compact_requested(state, false);
+            if state.compaction.is_none() {
+                state.pi_is_compacting = false;
+            }
             state.compact_latched_session = None;
+            if let Some(sup) = state.supervisor.as_mut() {
+                sup.send("state", &pi_protocol::Command::GetState);
+            }
+        }
+        if response.command == "set_model" {
+            state.pending_model_pick = None;
+            if let Some(sup) = state.supervisor.as_mut() {
+                sup.send("state", &pi_protocol::Command::GetState);
+            }
+        }
+        if response.command == "set_thinking_level" {
+            state.pending_thinking_pick = None;
+            if let Some(sup) = state.supervisor.as_mut() {
+                sup.send("levels", &pi_protocol::Command::GetAvailableThinkingLevels);
+            }
         }
         // A rejected queued prompt already cleared the composer on send: hand the words (and
         // attachments, when still empty) back so nothing the user typed is lost.
@@ -174,7 +195,13 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             state.identity.session_id = parsed.session_id;
             state.identity.session_file = parsed.session_file;
             if file_changed {
-                crate::pi::reload_todos(state);
+                if state.supervisor.as_ref().is_some_and(|sup| sup.is_remote()) {
+                    if let Some(sup) = state.supervisor.as_mut() {
+                        sup.send("entries", &pi_protocol::Command::GetEntries { since: None });
+                    }
+                } else {
+                    crate::pi::reload_todos(state);
+                }
             }
             // An export asked for on a closed session waits for it to be the loaded one.
             if let Some(wanted) = state.pending_export.clone()
@@ -184,7 +211,14 @@ fn apply_response(state: &mut State, response: Response) -> bool {
                 crate::session_menu::export_to(state, &wanted.output);
             }
             state.identity.session_name = parsed.session_name;
-            state.identity.thinking = parsed.thinking_level.clone();
+            if let Some(pth) = state.pending_thinking_pick.clone() {
+                if parsed.thinking_level.as_deref() == Some(pth.as_str()) {
+                    state.pending_thinking_pick = None;
+                    state.identity.thinking = parsed.thinking_level.clone();
+                }
+            } else {
+                state.identity.thinking = parsed.thinking_level.clone();
+            }
             state.identity.steering_mode = parsed
                 .steering_mode
                 .clone()
@@ -193,16 +227,56 @@ fn apply_response(state: &mut State, response: Response) -> bool {
                 .follow_up_mode
                 .clone()
                 .unwrap_or_else(|| "one-at-a-time".into());
-            state.identity.model = parsed.model.as_ref().map(|m| m.label().to_owned());
-            let level = parsed.thinking_level.unwrap_or_default();
-            state.current_model = parsed.model.map(|m| opencode_kit::model::ModelRef {
+            let model_label_before_move = parsed.model.as_ref().map(|m| m.label().to_owned());
+            let variant_effort = parsed.thinking_level.unwrap_or_default();
+            let candidate_model = parsed.model.map(|m| opencode_kit::model::ModelRef {
                 id: m.id,
                 provider: m.provider,
-                variant: level.clone(),
+                variant: if variant_effort.is_empty() { state.identity.thinking.clone().unwrap_or_default() } else { variant_effort },
             });
+            let apply_model = if let Some((pp, pid)) = state.pending_model_pick.clone() {
+                if let Some(cm) = &candidate_model
+                    && cm.provider == pp
+                    && cm.id == pid
+                {
+                    state.pending_model_pick = None;
+                    true
+                } else {
+                    // Older get_state snapshot arrived before our set_model took effect: keep optimistic pick.
+                    false
+                }
+            } else if candidate_model.is_none() {
+                // Only trust a null model when the catalog itself has no models (backend genuinely
+                // has none configured / or list not known yet); otherwise keep the non-empty model
+                // rather than flashing "Select model".
+                state.pickers.catalog.models.is_empty()
+            } else {
+                true
+            };
+            if apply_model {
+                if candidate_model.is_some() {
+                    state.identity.model = model_label_before_move.clone();
+                }
+                if candidate_model.is_none() {
+                    state.identity.model = None;
+                }
+                state.current_model = candidate_model;
+                if let Some(cm) = state.current_model.clone() {
+                    crate::pi::remember_active_model(state, &cm);
+                }
+            }
+            if state.current_model.as_ref().is_none_or(|m| m.id.is_empty()) && state.pending_model_pick.is_none()
+                && let Some(fb) = <State as opencode_pickers::PickerHost>::picker_fallback_model(state) {
+                    state.current_model = Some(fb);
+                }
             // pi's level list is per model, so it is asked for again whenever `get_state` lands.
             if let Some(supervisor) = state.supervisor.as_mut() {
                 supervisor.send("levels", &pi_protocol::Command::GetAvailableThinkingLevels);
+            }
+            if parsed.is_compacting {
+                state.pi_is_compacting = true;
+            } else if state.compaction.is_none() {
+                state.pi_is_compacting = false;
             }
             state.streaming = parsed.is_streaming;
             state.identity_loaded = true;
@@ -291,9 +365,19 @@ fn apply_response(state: &mut State, response: Response) -> bool {
                     )
                 })
                 .collect();
+            let cache_entry = (models.clone(), order.clone());
             let catalog = &mut *state.pickers.catalog;
             catalog.set_models(models);
             catalog.set_provider_order(order);
+            let scope_key = crate::pi::catalog_scope_for_active(state);
+            state.model_catalog_cache.insert(scope_key, cache_entry);
+            if state.current_model.as_ref().is_none_or(|m| m.id.is_empty()) && state.pending_model_pick.is_none()
+                && let Some(fb) = <State as opencode_pickers::PickerHost>::picker_fallback_model(state) {
+                    if let Some(cat_m) = state.pickers.catalog.models.iter().find(|cm| cm.provider() == fb.provider && cm.id() == fb.id) {
+                        state.identity.model = Some(cat_m.name.to_string());
+                    }
+                    state.current_model = Some(fb);
+                }
             state.touch_chrome();
             true
         }
@@ -304,12 +388,16 @@ fn apply_response(state: &mut State, response: Response) -> bool {
                 return false;
             };
             let level = state.identity.thinking.clone().unwrap_or_default();
+            state.pending_model_pick = None;
             state.identity.model = Some(parsed.label().to_owned());
             state.current_model = Some(opencode_kit::model::ModelRef {
                 id: parsed.id,
                 provider: parsed.provider,
                 variant: level,
             });
+            if let Some(m) = state.current_model.clone() {
+                crate::pi::remember_active_model(state, &m);
+            }
             if let Some(supervisor) = state.supervisor.as_mut() {
                 supervisor.send("state", &pi_protocol::Command::GetState);
                 supervisor.send("levels", &pi_protocol::Command::GetAvailableThinkingLevels);
@@ -340,7 +428,14 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             state.touch_chrome();
             true
         }
-        Some("set_thinking_level") => false,
+        Some("set_thinking_level") => {
+            state.pending_thinking_pick = None;
+            if let Some(sup) = state.supervisor.as_mut() {
+                sup.send("levels", &pi_protocol::Command::GetAvailableThinkingLevels);
+            }
+            state.touch_chrome();
+            true
+        }
         Some("commands") => {
             let Some(parsed) = response.into_parsed::<response::Commands>() else {
                 return false;
@@ -352,8 +447,12 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             true
         }
         Some("compact") => {
-            state.compact_requested = false;
+            crate::pi::mark_compact_requested(state, false);
             request_stats(state);
+            // Reconcile `is_compacting` (clears the SSE-attach fallback if compaction has ended).
+            if let Some(sup) = state.supervisor.as_mut() {
+                sup.send("state", &pi_protocol::Command::GetState);
+            }
             true
         }
         Some("steer_mode" | "follow_mode") => {
@@ -521,7 +620,7 @@ pub fn history(state: &mut State, messages: &[Value]) -> bool {
             // Our tool rows own tool output; a `toolResult` message would duplicate it.
             "toolResult" => {}
             "custom" => {
-                out.extend(crate::subagents::notices_from_custom(&id, message));
+                out.extend(custom_entry_messages(state, &id, message));
             }
             "bashExecution" => {
                 let command = message.get("command").and_then(Value::as_str).unwrap_or("");
@@ -734,11 +833,10 @@ fn apply_shell_delta(state: &mut State, id: &str, delta: &str) -> bool {
             };
             let input = tool.payload.input();
             let mut meta = tool.payload.metadata();
-            let previous = meta.get("output").and_then(Value::as_str).unwrap_or("");
-            let mut output = String::with_capacity(previous.len() + delta.len());
-            output.push_str(previous);
-            output.push_str(delta);
-            meta["output"] = json!(output);
+            match meta.get_mut("output") {
+                Some(Value::String(out)) => out.push_str(delta),
+                _ => meta["output"] = Value::String(delta.to_owned()),
+            }
             meta["status"] = json!("running");
             meta["opencode-kit.shellMessage"] = json!(true);
             tool.payload = ToolPayload::new("shell", input, meta);
@@ -897,6 +995,9 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
                 created,
             }));
             state.compaction = Some(id);
+            // `compaction` now tracks the in-flight run; clear the pre-start RPC latch.
+            crate::pi::mark_compact_requested(state, false);
+            state.pi_is_compacting = true;
             state.touch_rows();
             state.touch_chrome();
             true
@@ -915,21 +1016,24 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
             let failure_message = failure.clone();
             let error = failure.map(|message| ("compaction".to_owned(), message));
 
-            let Some(index) = state
-                .compaction
+            // Clear the compacting flags unconditionally BEFORE looking up the transcript card:
+            // an early `return` on a missing card used to leave compaction latched forever (which
+            // would now block sending permanently).
+            let active_id = state.compaction.take();
+            crate::pi::mark_compact_requested(state, false);
+            state.pi_is_compacting = false;
+
+            let index = active_id
                 .as_deref()
-                .and_then(|id| state.transcript.messages.iter().position(|m| m.id() == id))
-            else {
-                return false;
-            };
-            if let Some(Message::Compaction(compaction)) = state.transcript.messages.get_mut(index) {
+                .and_then(|id| state.transcript.messages.iter().position(|m| m.id() == id));
+            if let Some(index) = index
+                && let Some(Message::Compaction(compaction)) = state.transcript.messages.get_mut(index)
+            {
                 compaction.status = status;
                 compaction.summary = summary;
                 compaction.tokens = tokens;
                 compaction.error = error;
             }
-            state.compaction = None;
-            state.compact_requested = false;
             if status == CompactionStatus::Completed {
                 // Reflect the compacted context immediately: pi reports `percent: null` until the
                 // next assistant turn, so seed from `estimatedTokensAfter` and reload messages.
@@ -948,6 +1052,11 @@ fn apply_event(state: &mut State, event: &Event) -> bool {
                     sup.send("state", &pi_protocol::Command::GetState);
                 }
                 request_stats(state);
+            } else if state.supervisor.is_some() {
+                // Even on abort/failure reconcile `is_compacting` with pi's authoritative state.
+                if let Some(sup) = state.supervisor.as_mut() {
+                    sup.send("state", &pi_protocol::Command::GetState);
+                }
             }
             if status == CompactionStatus::Failed
                 && !aborted
@@ -1164,16 +1273,52 @@ fn apply_message_end(state: &mut State, message: &Value) -> bool {
             true
         }
         "custom" => {
-            let notices = crate::subagents::notices_from_custom(&state.next_id(), message);
-            if notices.is_empty() {
+            let base_id = state.next_id();
+            let msgs = custom_entry_messages(state, &base_id, message);
+            if msgs.is_empty() {
                 return false;
             }
-            state.transcript.messages.extend(notices);
+            state.transcript.messages.extend(msgs);
             state.touch_rows();
             true
         }
         _ => false,
     }
+}
+
+/// Custom extension messages: `subagent-notify` keeps its notice cards, internal todo snapshots and
+/// `display: false` entries stay hidden, plugin `AddCustomEntry` renderers draw a native hook card,
+/// and other `display: true` custom messages surface as a titled Markdown card instead of vanishing.
+fn custom_entry_messages(state: &State, base_id: &str, message: &Value) -> Vec<Message> {
+    let Some(custom_type) = message.get("customType").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    if custom_type == "subagent-notify" {
+        return crate::subagents::notices_from_custom(base_id, message);
+    }
+    let display = message.get("display").and_then(Value::as_bool).unwrap_or(true);
+    if custom_type == "pi-rune-todos" || !display {
+        return Vec::new();
+    }
+    let text = content_text(message);
+    let details = message.get("details").cloned().unwrap_or(Value::Null);
+    let md = if crate::script_plugins::has_custom_entry_hook(state, custom_type) {
+        crate::script_plugins::custom_entry_fence_markdown(custom_type, &text, &details)
+    } else {
+        let body = if text.trim().is_empty() { details.to_string() } else { text.clone() };
+        if body.trim().is_empty() {
+            return Vec::new();
+        }
+        format!("`{custom_type}`\n\n{body}")
+    };
+    let mut a = Assistant {
+        id: base_id.to_owned(),
+        created: timestamp(message),
+        completed: OptTimestamp::some(timestamp(message)),
+        ..Assistant::default()
+    };
+    a.parts = opencode_kit::model::Parts::from_vec(vec![Part::Text { text: ProseText::settled(&md) }]);
+    vec![Message::Assistant(a)]
 }
 
 /// The visible text of a message whose content is a block list.
@@ -1305,14 +1450,6 @@ fn apply_ui(state: &mut State, request: UiRequest) -> bool {
 fn request_stats(state: &mut State) {
     if let Some(supervisor) = state.supervisor.as_mut() {
         supervisor.send("stats", &pi_protocol::Command::GetSessionStats);
-    }
-}
-
-/// The answer to send when the user picks option `at` in a `select`.
-pub fn select_answer(request: &UiRequest, at: usize) -> Option<String> {
-    match &request.body {
-        UiBody::Select { options, .. } => options.get(at).cloned(),
-        _ => None,
     }
 }
 
@@ -2314,5 +2451,25 @@ mod tests {
         assert_eq!(files.len(), 1, "recovered image attachment stored for user bubble");
         assert_eq!(files[0].mime, "image/png");
         assert_eq!(&files[0].bytes[..8], b"\x89PNG\r\n\x1a\n");
+    }
+}
+
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod custom_entry_display_tests {
+    #[test]
+    fn display_true_custom_entries_become_cards_and_hidden_ones_stay_out() {
+        let mut state = crate::state::State::default();
+        let msgs = vec![
+            serde_json::json!({"role":"custom","type":"custom","id":"c1","customType":"my-ext","display":true,"content":"Extension card body"}),
+            serde_json::json!({"role":"custom","type":"custom","id":"c2","customType":"secret","display":false,"content":"hidden"}),
+            serde_json::json!({"role":"custom","type":"custom","id":"c3","customType":"pi-rune-todos","content":"{}"}),
+        ];
+        assert!(super::history(&mut state, &msgs));
+        assert_eq!(state.transcript.messages.len(), 1, "only display:true non-internal custom entry rendered");
+        let opencode_kit::model::Message::Assistant(a) = &state.transcript.messages[0] else { panic!("expected assistant card") };
+        let opencode_kit::model::Part::Text { text } = a.parts.first().unwrap() else { panic!("text part") };
+        assert!(text.to_string().contains("Extension card body"));
     }
 }

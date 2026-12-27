@@ -12,11 +12,26 @@ services:
       - "127.0.0.1:4179:4179"
     environment:
       HOME: /data
-      # Set your fixed public HTTPS origin so Host header check allows it:
-      # (compose command override example: append --public-base https://pi.example.com below)
-    command:
-      - "--public-base"
-      - "https://pi.example.com"
+    # By default the image's CMD runs (bind 0.0.0.0:4179, /data state, guarded policy, --behind-proxy).
+    # Compose `command:` REPLACES CMD entirely (it does not append arguments to it), so to set a
+    # fixed public HTTPS origin for the Host header check, uncomment the FULL list below:
+    # command:
+    #   - "pi-rune-server"
+    #   - "--bind"
+    #   - "0.0.0.0"
+    #   - "--port"
+    #   - "4179"
+    #   - "--state-dir"
+    #   - "/data"
+    #   - "--workspace"
+    #   - "/workspaces"
+    #   - "--token-file"
+    #   - "/data/server-token"
+    #   - "--policy"
+    #   - "guarded"
+    #   - "--behind-proxy"
+    #   - "--public-base"
+    #   - "https://pi.example.com"
     volumes:
       - pirune-data:/data
       # Mount ONLY specific project directories (read-write). Never mount / or /var/run/docker.sock!

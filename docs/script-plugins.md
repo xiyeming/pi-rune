@@ -23,16 +23,55 @@ Registered on `@rune/ui` (and inherited by `@opencode/ui`), wired via `NodeArgs:
 
 | Component | Props | Callback |
 | --- | --- | --- |
-| `ui.button` | `text`, `icon`, `variant` (`contrast`/`primary`/`ghost`/`outline`/`danger`/…), `size` (`small`/`normal`/`large`), `disabled`, `loading` | `onPress(e)` |
+| `ui.button` | `text`, `icon`, `variant` (`contrast`/`primary`/`ghost`/`outline`/`danger`/…), `size` (`small`/`normal`/`large`), `disabled`, `loading`, `reply` | `onPress(e)`; optional session reply |
+| `ui.table` | `columns` (`"key"` or `{key,label,width}`), `rows` (objects or arrays, max 200), `striped` (default `true`), `compact`, `replyField` (default `"reply"`) | `onRowPress(e)` with `e.index` and `e.row` |
+| `ui.progress` | `value`, `max` (default 100), `label`, `tone` (`success`/`warning`/`danger`/`muted`), `color`, `showValue` (default `true`) | — |
+| `ui.checkbox` | `checked`, `disabled`, `label` | `onChange(e)` — next value in `e.checked` |
+| `ui.textInput` | `id`/`name` (or `label`) buffer key, `value`, `placeholder`, `label`, `disabled`, `sendOnSubmit` | `onChange(e)` / `onSubmit(e)` with `e.value` and `e.text`; `sendOnSubmit: true` also sends non-blank Enter input to the current session |
+| `ui.tabs` | `tabs` (`"label"` or `{label, value}`), `active` (value, label, or index) | `onChange(e)` (or `onPress`) with `e.index`, `e.value`, `e.label` |
 | `ui.iconButton` | `icon` (`plus`, `check`, `copy`, `close`, `code`, `eye`, `fork`, `terminal`, `arrow-up`, `chevron-down`, …), `size` (`small` 24 / `normal` 28), `disabled`, `pressed`/`active`, `color`, `title` | `onPress(e)` |
 | `ui.switch` | `checked`, `disabled`, `label` (accessibility label) | `onChange(e)` — read next value from `e.checked` (fields are top-level on the JS event) |
 | `ui.badge` | `text`, `tone` (`accent`/`success`/`warning`/`danger`/`neutral`/`info`) | optional `onPress(e)` |
 
+**Sending a message to the current session (user clicks only):** a `ui.button` with `reply` / `sendToSession` / `sendMessage` (a non-empty string, or `true` to use the button text) — and a `ui.table` row whose `replyField` entry is a non-empty string — sends that text into the current session **only on a real user click**, via `El::chain_on_press` alongside `onPress`/`onRowPress`. Plugin JS cannot trigger it from the background.
+
 ### Precompilation & preview
 
 - Uninstall: each row under Settings › Extensions › Script plugins has an **Uninstall** button (confirm to remove the `plugins/<folder>` directory, drop the VM instance, and close its right-sidebar tab). Folders containing only `plugin.toml` are skipped by the legacy `plugin.json` scanner.
-- `.psbc` cache: `pi-client --precompile-script-plugins [dir]` or the Settings `.psbc` button; fingerprinted so source edits fall back to source automatically. Hot reload replaces old `JsFn` handles on VM `start`.
+- `.psbc` cache: `pi-client --precompile-script-plugins [dir]` (recognised at any CLI argument position; the optional directory argument must not start with `-`) or the Settings `.psbc` button; fingerprinted so source edits fall back to source automatically. Hot reload replaces old `JsFn` handles on VM `start`.
 - Screenshot of the bundled `AddCodeBlock` demo replacing a ```` ```pill ```` fence while keeping a Rust fence native:
   ```bash
   XDG_CONFIG_HOME=$(mktemp -d) ./target/debug/pi-client --scene script-fence --snap /tmp/script-fence.png
   ```
+
+
+### Tool render & custom entry hooks (`ctx.AddToolRender`, `ctx.AddCustomEntry`)
+
+Plugins can render native `ui.*` cards for tool calls and custom extension entries directly inside the timeline — bridged through `TimelineHost`'s existing `code_block` seam (pi-rune does **not** fork `session-view`):
+
+- **`ctx.AddToolRender({ id?, tools: ["bash"] | "bash", render(view, props) })`**: for each `Tool` part whose tool name is listed, pi-rune places a tiny single-line JSON payload fence (`pi-rune-tool`) immediately after it (kept fresh by `ensure_tool_hook_parts`; idempotent). Props passed to `render`:
+  - `toolName` (string), `toolId` (string), `status` (string such as `"Completed"`), `input` (parsed JSON value when it fits the size cap, else JSON string), `output` (string, capped at 8,000 chars).
+  - Return an `El` (`ui.*` tree) to draw a card right below the native tool row; return `null` (or let it throw — error is logged in the plugin's Settings log tooltip) to fall back to native rendering.
+- **`ctx.AddCustomEntry({ id?, customTypes: ["my-type"] | customType: "my-type", render(view, props) })`**: custom session messages (`role == "custom"`) with `display: true` render your native card via a `pi-rune-custom-entry` fence. Props: `{ customType, content, details }`. Without a matching plugin hook, non-internal `display: true` custom entries still render a titled Markdown card instead of silently disappearing. `customType: "pi-rune-todos"` and `display: false` entries always stay hidden.
+- Both registrations live on `JsFn` handles cleared on hot-reload `start` and version `code_blocks_version` so timeline memo rows refresh.
+
+### Event hooks (`ctx.OnEvent` / alias `ctx.AddEventHook`)
+
+- Signature: `ctx.OnEvent({ events: ["tool_call", "tool_result", "message"], handler(e) })` (also accepts `"tool_execution_start"` / `"tool_execution_end"` / `"message_end"` aliases and `run` instead of `handler`).
+- Mapping: `tool_call` = before tool execution (`tool_execution_start`), `tool_result` = after tool execution (`tool_execution_end`), `message` = `message_end`. `e` is the native pi event object plus `e.eventName`.
+- **Runtime permission (default off)**: declaring hooks never enables them by itself. Under **Settings › Extensions › Script plugins**, a plugin with hooks shows a **`Hooks: OFF / ON`** toggle. Allowed plugin ids persist in `<config>/script-plugin-hooks.json` and take effect immediately without reloading the VM.
+- **Observation-only + sandboxed**: handlers run via `script.spawn_fn(..., tx: None)` inside the VM's 200 ms watchdog / 64 MiB heap. Hooks **cannot synchronously veto or rewrite** a tool call. JS exceptions never break the reducer or timeline.
+- **Audit log**: every permitted dispatch records one line (event name, `ok`/`ERR`, elapsed ms, plugin id) into a bounded 100-entry per-plugin audit buffer. Settings shows hook count + audit count; hover that line for the latest 15 entries (JS errors also appear in the row's log tooltip).
+
+### Minisign signatures, publisher trust & reviewed updates
+
+- **What is signed**: `canonical_package_bytes(dir)` — regular files sorted by `/`-separated relative path, each encoded as `u32_le path_len || path_bytes || u64_le file_len || file_bytes`. Excluded from hashing: directories `.psbc`, `.git`, `data`, `plugin-data` and files `plugin.minisig`, `plugin.minisig.pub`, `signature.json`, `state.json`, `*.psbc` (so caches and runtime state never break signatures). Symlinks are rejected. Limits: ≤256 files, ≤8 MiB/file, ≤16 MiB total.
+- **Signature format**: detached minisign **prehashed** signature (`ED`, Ed25519 over Blake2b-512 — `minisign -H -Sm …`; legacy `"Ed"` is rejected) stored at `<plugin>/plugin.minisig`. Because minisign `.minisig` files do not embed the full public key, key resolution is, in order:
+  1. Embedded `key=<base64_pub>` token on line 1 untrusted comment (or a `public key: <base64>` line after line 4), with matching 8-byte `key_id`;
+  2. `<plugin>/plugin.minisig.pub` alongside `plugin.minisig`;
+  3. Trying publisher keys already in your TrustStore (standard external `minisign` output works once the publisher is trusted).
+- **Trust decisions**: verification only proves *cryptographic validity* for a key. `ValidTrusted` requires that exact canonical public key in `<config>/trusted-publishers.json` (atomic save, mode `0600`). Settings shows per-row badges: `unsigned` / `INVALID` (red) / `valid (untrusted key)` (amber, with display fingerprint) / `trusted` (green, with fingerprint). **Trust signer key** is offered only for cryptographically valid signatures and shows the key fingerprint in its tooltip so you can verify it out-of-band before trusting.
+- **Install / update review flow**: **Settings › Extensions › Script plugins › Install / update…** picks a source folder containing `plugin.toml`:
+  1. Computes `review_update(existing_dir_for_id_or_target, source_dir)` against your TrustStore: version change, added/modified/removed file counts, added/removed `plugin.json` permissions and `plugin.toml` capabilities, before/after signature status, and `requires_reapproval` caution. New folders also get a full review card.
+  2. On **Confirm**, the client re-hashes `canonical_package_bytes` (FNV-1a source fingerprint). If any source file changed during review, the review refreshes and you must confirm a **second** time.
+  3. Files copy to a staging sibling (symlinks rejected, `.git`/`.psbc` skipped, ≤512 files / ≤64 MiB), then swap atomically by rename (old folder moved to `.bak` and restored on failure), then rescan/reload the VM.

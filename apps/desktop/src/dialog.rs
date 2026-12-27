@@ -1021,7 +1021,6 @@ fn override_fg(
         }
     }
     out.push((target, color));
-    out.sort_by_key(|(range, _)| range.start);
     out
 }
 
@@ -1042,6 +1041,10 @@ fn highlighted_code_spans(p: &Pal, lang: &str, source: &str, refs: &[Range<usize
     }
     for range in refs {
         fg = override_fg(fg, range.clone(), p.v2.text_code_path);
+    }
+    if !refs.is_empty() {
+        // `override_fg` is order-independent; one final stable sort replaces one sort per path.
+        fg.sort_by_key(|(range, _)| range.start);
     }
     // File references keep only the theme's code-path ink, like Markdown code links. A filled
     // block behind every path looked like a text selection and fought the syntax colours.
@@ -1498,7 +1501,7 @@ fn permission_subagent_block(state: &State, p: &Pal, permission: &PermissionAsk)
     let (_, display) = permission_code(permission);
     let title = match workflow.as_deref() {
         Some(name) => format!("{} · {name}", crate::i18n::t("Run workflow")),
-        None => crate::i18n::t("Start subagent"),
+        None => crate::i18n::t("Start subagent").into_owned(),
     };
     let mut list = col().key("permission-subagent-list").w_full().gap(1.0).padding(4.0);
     for (index, task) in tasks.iter().enumerate() {
@@ -1666,7 +1669,7 @@ fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
     let hint_font = rune::TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
     let selected = state.menu_index.min(permission.options.len().saturating_sub(1));
     let question = if permission.question.is_empty() {
-        crate::i18n::t("Permission request")
+        crate::i18n::t("Permission request").into_owned()
     } else {
         permission.question.clone()
     };
@@ -1674,7 +1677,7 @@ fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
     let context = if permission.tool.is_empty() {
         kind
     } else {
-        format!("{kind} · {}", permission.tool)
+        format!("{kind} · {}", permission.tool).into()
     };
     let header = row()
         .key("permission-header")
@@ -1760,7 +1763,7 @@ fn permission_face(state: &State, p: &Pal, permission: &PermissionAsk) -> El {
             &label,
             variant,
             slot == selected,
-            crate::i18n::t(permission_option_note(index)),
+            crate::i18n::t(permission_option_note(index)).into_owned(),
             index,
         ));
     }
@@ -1834,7 +1837,7 @@ pub enum Answer {
 
 pub(crate) fn ghost(p: &Pal, key: &str, label: &str, answer: Answer, autofocus: bool) -> El {
     let k = kit(p);
-    let mut b = button(crate::i18n::t(label).to_owned(), ButtonVariant::Ghost)
+    let mut b = button(crate::i18n::t(label).into_owned(), ButtonVariant::Ghost)
         .on_press(move |s: &mut State, tx: &mut Tx| crate::dialog::answer(s, answer.clone(), tx))
         .build(&k)
         .key(key);
@@ -1846,7 +1849,7 @@ pub(crate) fn ghost(p: &Pal, key: &str, label: &str, answer: Answer, autofocus: 
 
 pub(crate) fn filled(p: &Pal, key: &str, label: &str, answer: Answer) -> El {
     let k = kit(p);
-    button(crate::i18n::t(label).to_owned(), ButtonVariant::Contrast)
+    button(crate::i18n::t(label).into_owned(), ButtonVariant::Contrast)
         .on_press(move |s: &mut State, tx: &mut Tx| crate::dialog::answer(s, answer.clone(), tx))
         .build(&k)
         .key(key)

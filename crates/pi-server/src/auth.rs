@@ -36,6 +36,25 @@ pub fn authorized(headers: &BTreeMap<String, String>, expected: &str) -> bool {
     false
 }
 
+/// Candidate tokens from `Authorization: Bearer` and `pw_token` cookie (never URL query).
+pub fn presented_tokens(headers: &BTreeMap<String, String>) -> Vec<&str> {
+    let mut out = Vec::new();
+    if let Some(h) = headers.get("authorization")
+        && let Some(rest) = h.strip_prefix("Bearer ") {
+            let t = rest.trim();
+            if !t.is_empty() { out.push(t); }
+        }
+    if let Some(c) = headers.get("cookie") {
+        for part in c.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=')
+                && k == "pw_token" && !v.is_empty() {
+                    out.push(v);
+                }
+        }
+    }
+    out
+}
+
 /// Resolves real client IP for rate limiting. X-Forwarded-For is ONLY honored when `behind_proxy`
 /// is enabled AND the direct TCP peer is in `trusted_proxies` — preventing external XFF spoofing.
 pub struct ClientIpResolver {

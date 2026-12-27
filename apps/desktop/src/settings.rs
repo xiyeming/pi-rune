@@ -284,6 +284,13 @@ pub struct Prefs {
     pub terminal_persistent: bool,
     pub remote_enabled: bool,
     pub remote_bind: String,
+    pub remote_server_enabled: bool,
+    pub remote_server_url: String,
+    pub remote_server_token: String,
+    pub remote_server_cwd: String,
+    pub new_session_target: String,
+    pub last_session_target: String,
+    pub session_origin_filter: String,
     pub remote_port: u16,
     pub remote_token: String,
     pub remote_cf_domain: String,
@@ -872,6 +879,13 @@ impl Default for Prefs {
             terminal_persistent: true,
             remote_enabled: false,
             remote_bind: "127.0.0.1".to_owned(),
+            remote_server_enabled: false,
+            remote_server_url: String::new(),
+            remote_server_token: String::new(),
+            remote_server_cwd: String::new(),
+            new_session_target: "local".to_owned(),
+            last_session_target: "local".to_owned(),
+            session_origin_filter: "all".to_owned(),
             remote_port: crate::remote_web::DEFAULT_PORT,
             remote_token: String::new(),
             remote_cf_domain: String::new(),
@@ -1100,6 +1114,13 @@ pub fn load(dir: &std::path::Path) -> Prefs {
         terminal_persistent: value.get("terminal_persistent").and_then(serde_json::Value::as_bool).unwrap_or(true),
         remote_enabled: value.get("remote_enabled").and_then(serde_json::Value::as_bool).unwrap_or(false),
         remote_bind: value.get("remote_bind").and_then(serde_json::Value::as_str).unwrap_or("127.0.0.1").to_owned(),
+        remote_server_enabled: value.get("remote_server_enabled").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        remote_server_url: value.get("remote_server_url").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+        remote_server_token: value.get("remote_server_token").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+        remote_server_cwd: value.get("remote_server_cwd").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+        new_session_target: value.get("new_session_target").and_then(serde_json::Value::as_str).unwrap_or("local").to_owned(),
+        last_session_target: value.get("last_session_target").and_then(serde_json::Value::as_str).unwrap_or("local").to_owned(),
+        session_origin_filter: value.get("session_origin_filter").and_then(serde_json::Value::as_str).unwrap_or("all").to_owned(),
         remote_port: value.get("remote_port").and_then(serde_json::Value::as_u64).map(|p| (p as u16).clamp(1024, 65535)).unwrap_or(crate::remote_web::DEFAULT_PORT),
         remote_token: value.get("remote_token").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
         remote_cf_domain: value.get("remote_cf_domain").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
@@ -1216,6 +1237,13 @@ pub fn save(dir: &std::path::Path, prefs: &Prefs) -> Result<(), String> {
         "terminal_persistent": prefs.terminal_persistent,
         "remote_enabled": prefs.remote_enabled,
         "remote_bind": prefs.remote_bind,
+        "remote_server_enabled": prefs.remote_server_enabled,
+        "remote_server_url": prefs.remote_server_url,
+        "remote_server_token": prefs.remote_server_token,
+        "remote_server_cwd": prefs.remote_server_cwd,
+        "new_session_target": prefs.new_session_target,
+        "last_session_target": prefs.last_session_target,
+        "session_origin_filter": prefs.session_origin_filter,
         "remote_port": prefs.remote_port,
         "remote_token": prefs.remote_token,
         "remote_cf_domain": prefs.remote_cf_domain,
@@ -1684,7 +1712,7 @@ fn remote_web_rows(state: &State, p: &Pal) -> Vec<El> {
         }));
     }
     let token_text = if state.prefs.remote_token.is_empty() {
-        t("开启时自动生成").to_owned()
+        t("开启时自动生成").into_owned()
     } else {
         state.prefs.remote_token.clone()
     };
@@ -1704,7 +1732,7 @@ fn remote_web_rows(state: &State, p: &Pal) -> Vec<El> {
     let lan_label = if st.running {
         st.pairing_url()
     } else {
-        t("未开启（开启后生成含令牌的配对链接）").to_owned()
+        t("未开启（开启后生成含令牌的配对链接）").into_owned()
     };
     let lan_copy = lan_label.clone();
     let lan_open = lan_label.clone();
@@ -2294,7 +2322,7 @@ fn general(state: &State, p: &Pal) -> El {
             "hidden-sessions",
             &crate::i18n::t("Hidden sessions"),
             &if hidden == 0 {
-                crate::i18n::t("None hidden. `Remove from list` puts a session here.")
+                crate::i18n::t("None hidden. `Remove from list` puts a session here.").into_owned()
             } else {
                 format!(
                     "{hidden} {}",
@@ -2376,17 +2404,35 @@ fn general(state: &State, p: &Pal) -> El {
         "compact-threshold",
         &crate::i18n::t("Compaction threshold"),
         &crate::i18n::t("Context percentage at which auto-compaction triggers while idle."),
-        rune_kit::Slider::new("compact-threshold", threshold)
-            .range(50.0..=95.0)
-            .step(5.0)
-            .width(220.0)
-            .value_text(format!("{threshold:.0}%"))
-            .on_change(move |s: &mut State, v, _| {
-                s.prefs.compact_threshold = v.round() as u8;
-                crate::settings::save_prefs(s);
-                s.touch_chrome();
-            })
-            .build(&kit),
+        row()
+            .key("compact-threshold-control")
+            .gap(12.0)
+            .center_y()
+            .child(
+                rune_kit::Slider::new("compact-threshold", threshold)
+                    .range(50.0..=95.0)
+                    .step(5.0)
+                    .width(200.0)
+                    // `value_text` is only aria-valuetext on rune-kit's Slider, never drawn on
+                    // screen; the visible percentage label is added beside it below.
+                    .value_text(format!("{threshold:.0}%"))
+                    .on_change(move |s: &mut State, v, _| {
+                        s.prefs.compact_threshold = v.round() as u8;
+                        crate::settings::save_prefs(s);
+                        s.touch_chrome();
+                    })
+                    .build(&kit),
+            )
+            .child(
+                row()
+                    .key("compact-threshold-percent")
+                    .w(44.0)
+                    .child(
+                        text(format!("{threshold:.0}%"))
+                            .font(rune::TextStyle::new(13.0, 500.0).mono().lh(20.0))
+                            .color(p.text),
+                    ),
+            ),
     ));
     interface_rows.push(setting(
         p,
@@ -2467,6 +2513,11 @@ fn general(state: &State, p: &Pal) -> El {
         ))
         .child(section(p, &crate::i18n::t("Sessions"), list(p, "sessions", session_rows)))
         .child(section(p, &crate::i18n::t("Startup"), list(p, "startup", startup_rows)))
+        .child(remote_server_section(state, p))
+}
+
+fn remote_server_section(state: &State, p: &Pal) -> El {
+    crate::server_ui::settings_section(state, p)
 }
 
 /// CSS family lists for `(sans, mono)`: a chosen name goes first, then the theme's own stack.
@@ -2535,9 +2586,9 @@ fn appearance(state: &State, p: &Pal) -> El {
             .iter()
             .find(|(candidate, _)| candidate == key)
             .map(|(_, label)| label.clone())
-            .unwrap_or_else(|| crate::i18n::t(state.prefs.background.label()))
+            .unwrap_or_else(|| crate::i18n::t(state.prefs.background.label()).into_owned())
     } else {
-        crate::i18n::t(state.prefs.background.label())
+        crate::i18n::t(state.prefs.background.label()).into_owned()
     };
     let backgrounds = row()
         .key("background-select")
@@ -2936,7 +2987,7 @@ fn appearance(state: &State, p: &Pal) -> El {
         .value_text(if blur < 0.5 {
             crate::i18n::t("Off")
         } else {
-            format!("{blur:.0}")
+            format!("{blur:.0}").into()
         })
         .on_change(|s: &mut State, value, _committed| {
             s.prefs.panel_blur = value;
@@ -2958,10 +3009,10 @@ fn appearance(state: &State, p: &Pal) -> El {
         &crate::i18n::t("Choose…"),
         |_s, tx| {
             let options = rune::FileDialogOptions {
-                title: crate::i18n::t("Background image or video"),
+                title: crate::i18n::t("Background image or video").into_owned(),
                 filters: vec![
                     (
-                        crate::i18n::t("Images and videos"),
+                        crate::i18n::t("Images and videos").into_owned(),
                         vec![
                             "png".into(), "jpg".into(), "jpeg".into(), "webp".into(),
                             "gif".into(), "svg".into(), "avif".into(),
@@ -3045,7 +3096,7 @@ fn appearance(state: &State, p: &Pal) -> El {
         &crate::i18n::t("Background image or video"),
         &match &media {
             Some(path) => path.clone(),
-            None => crate::i18n::t("An image, an animated GIF or WebP, or a video behind the panels."),
+            None => crate::i18n::t("An image, an animated GIF or WebP, or a video behind the panels.").into_owned(),
         },
         media_controls,
     ));
@@ -3165,7 +3216,7 @@ fn notifications(state: &State, p: &Pal) -> El {
         ));
     }
     let custom_sound = if prefs.notification_sound_file.trim().is_empty() {
-        crate::i18n::t("No custom audio file chosen")
+        crate::i18n::t("No custom audio file chosen").into_owned()
     } else {
         prefs.notification_sound_file.clone()
     };
@@ -3292,10 +3343,10 @@ fn about(state: &State, p: &Pal) -> El {
     let config = crate::projects::config_dir();
     let sessions = crate::sessions::sessions_root();
     let (update_desc, update_url) = match &state.update_status {
-        crate::updates::UpdateStatus::Idle => (crate::i18n::t("Not checked yet"), None),
-        crate::updates::UpdateStatus::Checking => (crate::i18n::t("Checking for updates…"), None),
-        crate::updates::UpdateStatus::UpToDate => (crate::i18n::t("Up to date"), None),
-        crate::updates::UpdateStatus::Failed => (crate::i18n::t("Update check failed"), None),
+        crate::updates::UpdateStatus::Idle => (crate::i18n::t("Not checked yet").into_owned(), None),
+        crate::updates::UpdateStatus::Checking => (crate::i18n::t("Checking for updates…").into_owned(), None),
+        crate::updates::UpdateStatus::UpToDate => (crate::i18n::t("Up to date").into_owned(), None),
+        crate::updates::UpdateStatus::Failed => (crate::i18n::t("Update check failed").into_owned(), None),
         crate::updates::UpdateStatus::Available(found) => (
             format!("{} v{}", crate::i18n::t("New version"), found.latest),
             Some(found.url.clone()),
@@ -3368,8 +3419,8 @@ fn shortcuts(state: &State, p: &Pal) -> El {
         .map(|spec| {
             (
                 spec.id.to_owned(),
-                crate::i18n::t(spec.label),
-                crate::i18n::t(spec.description),
+                crate::i18n::t(spec.label).into_owned(),
+                crate::i18n::t(spec.description).into_owned(),
             )
         })
         .collect();
@@ -3399,7 +3450,7 @@ fn shortcuts(state: &State, p: &Pal) -> El {
         let recording = state.shortcut_recording.as_deref() == Some(id.as_str());
         let current = crate::shortcuts::binding_for(state, id);
         let label_now = if recording {
-            crate::i18n::t("Press keys…")
+            crate::i18n::t("Press keys…").into_owned()
         } else {
             crate::shortcuts::display(&current)
         };
@@ -3737,6 +3788,13 @@ mod tests {
             terminal_persistent: true,
             remote_enabled: false,
             remote_bind: "127.0.0.1".to_owned(),
+            remote_server_enabled: false,
+            remote_server_url: String::new(),
+            remote_server_token: String::new(),
+            remote_server_cwd: String::new(),
+            new_session_target: "local".to_owned(),
+            last_session_target: "local".to_owned(),
+            session_origin_filter: "all".to_owned(),
             remote_port: crate::remote_web::DEFAULT_PORT,
             remote_token: String::new(),
             remote_cf_domain: String::new(),
@@ -3912,5 +3970,31 @@ mod background_exclusivity_tests {
         }
         assert!(state.prefs.background_media.is_none());
         assert!(state.background_media.is_none());
+    }
+}
+
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod remote_server_prefs_tests {
+    #[test]
+    fn remote_server_prefs_roundtrip_and_default_off() {
+        assert!(!super::Prefs::default().remote_server_enabled);
+        let dir = std::env::temp_dir().join(format!("pi-prefs-rs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = super::Prefs {
+            remote_server_enabled: true,
+            remote_server_url: "https://pi.example.com".into(),
+            remote_server_token: "tok123".into(),
+            remote_server_cwd: "/srv/work".into(),
+            ..super::Prefs::default()
+        };
+        super::save(&dir, &p).unwrap();
+        let loaded = super::load(&dir);
+        assert!(loaded.remote_server_enabled);
+        assert_eq!(loaded.remote_server_url, "https://pi.example.com");
+        assert_eq!(loaded.remote_server_token, "tok123");
+        assert_eq!(loaded.remote_server_cwd, "/srv/work");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

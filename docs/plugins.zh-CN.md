@@ -1,8 +1,8 @@
 # pi-rune 插件系统设计
 
-> 状态：**M1 + 部分 M2 已实现**：清单解析与子进程 JSONL 运行时、声明式右侧面板、Palette 贡献、设置贡献行（switch/input/select，持久化到 `plugins-data/<id>/settings.json` 并推送 `settings.changed`）、插件快捷键贡献（接入设置→快捷键可录制/重置）、宿主对话框 `dialog.confirm/select/input/editor`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`notify`、`storage.*`、`open.*`、`prompt.send`，以及插件安装/替换/卸载、崩溃重试、日志和示例 Todo 插件 `examples/plugins/example.todo/`。文件查看器贡献 `contributes.fileViewers` 已实现（按扩展名匹配，打开文件时发 `file.open` 事件并渲染插件返回的 JSON UI，示例见 `examples/plugins/example.todo/`）。主题贡献 `contributes.themes`（按 token 覆盖调色板，出现在 Appearance 配色方案）与背景贡献 `contributes.backgrounds`（WGSL 文件，出现在背景下拉菜单）也已实现；同时转发 `agent.start`/`agent.settled`/`transcript.changed` 事件。尚未实现：内嵌 JS 运行时、消息/工具渲染钩子与签名更新。本文回答三个问题：**如何实现**、**能实现哪些能力**、**插件怎么写**。
+> 状态：**M1 + 部分 M2 已实现**：清单解析与子进程 JSONL 运行时、声明式右侧面板、Palette 贡献、设置贡献行（switch/input/select，持久化到 `plugins-data/<id>/settings.json` 并推送 `settings.changed`）、插件快捷键贡献（接入设置→快捷键可录制/重置）、宿主对话框 `dialog.confirm/select/input/editor`、`state.get`、`fs.read/list/write`、`net.fetch`、`clipboard.read/write`、`notify`、`storage.*`、`open.*`、`prompt.send`，以及插件安装/替换/卸载、崩溃重试、日志和示例 Todo 插件 `examples/plugins/example.todo/`。文件查看器贡献 `contributes.fileViewers` 已实现（按扩展名匹配，打开文件时发 `file.open` 事件并渲染插件返回的 JSON UI，示例见 `examples/plugins/example.todo/`）。主题贡献 `contributes.themes`（按 token 覆盖调色板，出现在 Appearance 配色方案）与背景贡献 `contributes.backgrounds`（WGSL 文件，出现在背景下拉菜单）也已实现；同时转发 `agent.start`/`agent.settled`/`transcript.changed` 事件。已另行落地：进程内 PsychoScript 内嵌 JS 运行时（独立 `plugin.toml` 清单 `entry`/`contract`，见 [script-plugins.zh-CN.md](script-plugins.zh-CN.md)）；已落地工具渲染钩子 `ctx.AddToolRender`、自定义条目渲染 `ctx.AddCustomEntry`（另为未匹配插件的 `display:true` 自定义条目提供原生 Markdown 卡片）、带运行时权限开关与审计日志的 `ctx.OnEvent` 事件钩子，以及 minisign 签名校验、发布者信任库与安装/更新差异审查；尚未实现运行时主题/背景校验、同步拦截否决工具执行的中间件与自动签名更新市场。本文回答三个问题：**如何实现**、**能实现哪些能力**、**插件怎么写**。
 > 现有基础：pi 扩展（TypeScript，运行在 `pi` 进程内）已经可用；`pi-rune` 客户端已有命令面板、设置中心、右侧面板、终端、运行面板、文件查看器、自定义快捷键、通知等可挂载点。
-> **pi-rune 内置 pi 扩展：** `pi-rune-guard`（权限审批）与 `pi-rune-todos`（会话 Todo 列表 / `todowrite`）编译进桌面二进制，释放到 `~/.config/pi-rune/extensions/`，通过 `pi -e` 自动加载，用户无需单独安装。客户端插件仍为可选项，放在 `~/.config/pi-rune/plugins/`。
+> **pi-rune 内置 pi 扩展：** `pi-rune-guard`（权限审批）、`pi-rune-todos`（会话 Todo 列表 / `todowrite`）、`pi-rune-reload`（`/reload` 热重载）、`pi-rune-term`（共享 tmux 终端工具）与 `pi-rune-history`（压缩后历史原话检索/读取）共 5 个扩展编译进桌面二进制，释放到 `~/.config/pi-rune/extensions/`，通过 `pi -e` 自动加载，用户无需单独安装。客户端插件仍为可选项，放在 `~/.config/pi-rune/plugins/`。
 > **内置技能：** `pi-rune-tasks`（运行面板 `.pi-rune/tasks.json` 自定义任务）与 `pi-rune-plugins`（客户端插件 / pi 扩展开发）同样编译进二进制，释放到 `~/.config/pi-rune/skills/<name>/SKILL.md`，通过 `--skill` 自动加载到每个 pi 子进程，可直接用 `/skill:pi-rune-tasks`、`/skill:pi-rune-plugins` 调用，也会按中英文描述自动路由。
 
 
@@ -281,13 +281,15 @@ UI 线程（Rune）
 - 插件日志面板/调试模式（`PIRUNE_PLUGIN_DEBUG=1` 打印 JSONL 收发）。
 - `render` 增量优化：只有 `panels.render` 的 panel 重绘，按键事件只上报命中动作。
 
-### M3：可选嵌入式运行时与钩子
-- 若需要更低延迟/单文件插件：接入 Rune 仓库的 `rune-psychoscript`（参考 `opencode-rune/crates/opencode-plugin-runtime` 的 JS 清单/宿主绑定/UI 树实现），保持同一份清单与协议，`main` 支持 `{ "script": "main.js" }`。
-- 受控的消息/工具渲染钩子：`tool.render` 允许插件返回声明式卡片替换某工具行（需确认 session-view 扩展点，不破坏现有 timeline）。
-- 事件钩子：工具调用前/后、消息渲染前，允许插件修改/拦截（高风险，需要权限与审计）。
+### M3：嵌入式运行时与钩子
+- ~~内嵌 JS 运行时~~：**已落地**为独立的进程内 PsychoScript 运行时（独立 `plugin.toml` 清单，`entry` + `contract`），见 [script-plugins.zh-CN.md](script-plugins.zh-CN.md)。
+- 工具渲染钩子 `ctx.AddToolRender`（在原工具行下方渲染原生 `ui.*` 卡片，返回 `null` 不影响原生行）：**已落地**（利用 `TimelineHost::code_block` 既有接缝桥接，未 fork `session-view`）。
+- 自定义条目渲染 `ctx.AddCustomEntry` 与非内部 `display:true` 自定义条目卡片：**已落地**。
+- 事件钩子 `ctx.OnEvent`（工具执行前 `tool_call`、执行后 `tool_result`、消息结束 `message`）：**已落地**为默认关闭、按插件授权并记录审计日志的**观察型异步钩子**（不能同步否决工具执行，受 200ms VM 看门狗保护）。同步拦截中间件属未实现的未来项。
 
-### M4：插件市场与签名（可选）
-- 中心化索引、版本约束、权限升级审批、签名校验（minisign/ed25519）与自动更新。
+### M4：插件市场与签名
+- minisign（Ed25519 prehashed）签名校验、信任发布者库（`trusted-publishers.json` 0600）、文件/权限/capability 差异审查与原子替换安装：**已落地**。
+- 剩余未做：中心化插件市场/索引、自动签名更新源与热重载时的权限升级弹窗。
 
 ## 6. 插件开发实现文档（开发者指南）
 
@@ -445,7 +447,8 @@ export default function (pi: ExtensionAPI) {
 
 ## 8. 与现有代码的衔接清单
 
-- `view.rs` 的右侧栏改造成可以按贡献动态追加页签（当前 `Tab::{Changes, Files, Run}` 固定）；插件页签渲染 `plugins::panel(state, p, id)`。
+以下为 M1 前的衔接规划（**已全部落地**，右侧栏现支持动态页签，另有 PsychoScript 进程内插件路径）：
+- `view.rs` 右侧栏支持按贡献动态追加页签；插件页签渲染 `plugins::panel(state, p, id)`。
 - `palette.rs` 的 `items()` 合并 `plugins::palette_items(state)`，在 `run()` 里处理插件动作。
 - `settings.rs` 的 `Page::Extensions` 增加 Plugins 区块（列出插件清单、开关、权限、状态、重启、打开目录）。
 - `keys.rs` 把插件注册的快捷键接入自定义快捷键分发（`shortcuts.rs` AKTIONS 改为动态集合 + 默认值）。
@@ -456,4 +459,4 @@ export default function (pi: ExtensionAPI) {
 
 ## 9. 下一步
 
-M1 的实现只需新增一个 `plugins` 模块与少量接入点，不改变现有 `pi` 协议与核心会话渲染；建议先实现「清单 + 右侧 Todo 示例插件 + 设置页启停 + 声明式 UI 基础组件」作为可运行原型，再扩到设置/快捷键/背景/文件查看器和安装分发。
+M1/M2 子进程插件、PsychoScript 工具/自定义条目渲染钩子、带权限与审计的事件钩子、minisign 签名信任与安装/更新审查均已落地。后续重点：主题/背景运行时校验，以及 M4 插件市场索引与自动签名更新源。

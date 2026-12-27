@@ -40,6 +40,26 @@ pub enum Kind {
 const LARGE_PREVIEW_BYTES: usize = 512 * 1024;
 const LARGE_PREVIEW_LINES: usize = 5_000;
 
+pub struct BlameOutcome {
+    pub generation: u64,
+    pub line: usize,
+    pub rel: String,
+    pub fingerprint: String,
+    pub result: Result<crate::git_blame::BlameLine, String>,
+}
+
+#[derive(Default)]
+pub struct BlameUiState {
+    pub rel: String,
+    pub line: usize,
+    pub fingerprint: String,
+    pub text: String,
+    pub commit: String,
+    pub pending: bool,
+    pub generation: u64,
+    pub rx: Option<std::sync::mpsc::Receiver<BlameOutcome>>,
+}
+
 pub struct FileView {
     pub rel: String,
     pub abs: PathBuf,
@@ -53,6 +73,10 @@ pub struct FileView {
     pub large_lines: Option<Vec<usize>>,
     /// Bumped whenever the large-view content is reloaded from disk.
     pub large_rev: u64,
+    /// Whether inline git blame strip is shown for this file's cursor line.
+    pub blame_open: bool,
+    /// Read-only preview fetched from a remote `pi-rune-server` (`/api/file-content`); never written locally.
+    pub remote_readonly: bool,
     /// This file's Ctrl+F / Ctrl+H find-and-replace state.
     pub find: crate::file_find::FileFindState,
     /// The code editor's vertical scroll offset, shared with the wheel viewport so a press can
@@ -117,6 +141,8 @@ impl FileView {
             bytes: bytes.len(),
             large_lines: large,
             large_rev: 0,
+            blame_open: false,
+            remote_readonly: false,
             find: crate::file_find::FileFindState::default(),
             scroll_y: rune::Live::new(0.0),
             drag_anchor: None,
@@ -165,6 +191,9 @@ pub fn open(state: &mut State, rel: &str) -> Result<(), String> {
 }
 
 fn write_back(view: &mut FileView) -> Result<(), String> {
+    if view.remote_readonly {
+        return Err("远端文件为只读预览，不能保存到本地磁盘".into());
+    }
     let tmp = view.abs.with_extension("pi-rune-edit.tmp");
     std::fs::write(&tmp, view.edit.text.as_bytes())
         .and_then(|()| std::fs::rename(&tmp, &view.abs))
@@ -240,6 +269,10 @@ pub fn poll(state: &mut State) -> bool {
 }
 
 pub fn save(state: &mut State) {
+    if active_view_ref_in(state).is_some_and(|v| v.remote_readonly) {
+        state.note_said("远端文件只读", "该文件通过 HTTP 从远端服务器读取，仅用于预览，不在本机写盘");
+        return;
+    }
     let in_tab = state.active_file.is_some();
     let saved = if in_tab {
         state.active_file.and_then(|i| state.open_files.get_mut(i)).and_then(|view| {
@@ -259,6 +292,489 @@ pub fn save(state: &mut State) {
         state.note_fault(err, None);
     }
     state.touch_chrome();
+}
+
+
+#[derive(Clone, Debug)]
+pub struct RemoteFileData {
+    pub path: String,
+    pub content: String,
+    pub binary: bool,
+    pub truncated: bool,
+}
+
+/// Fetches a remote file via `/api/file-content` in a background thread (never touches local disk).
+pub fn open_remote_path(state: &mut crate::state::State, path: &str, line: Option<u32>) -> bool {
+    let Some(profile) = crate::pi::active_server_profile(state) else { return false };
+    let rp = crate::remote_backend::RemoteServerProfile {
+        base_url: profile.base_url.clone(),
+        token: profile.token.clone(),
+        workspace: profile.default_workspace.clone(),
+    };
+    let cwd = state.remote_cwd.clone().unwrap_or(profile.default_workspace.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.remote_file_rx = Some(rx);
+    state.touch_chrome();
+    let path_owned = path.to_owned();
+    let waker = state.pi_waker.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pi-remote-file".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let res = crate::remote_backend::fetch_file_content(&rp, &path_owned, &cwd, std::time::Duration::from_secs(15));
+            let _ = tx.send((path_owned, line, res));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    spawned.is_ok()
+}
+
+pub fn poll_remote_file(state: &mut crate::state::State) -> bool {
+    let outcome = state.remote_file_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+    let Some((path, line, res)) = outcome else { return false };
+    state.remote_file_rx = None;
+    match res {
+        Ok(data) if data.binary => {
+            state.note_said("远端二进制文件", "二进制文件暂不支持文本预览");
+            true
+        }
+        Ok(data) => {
+            let content = data.content;
+            let mut view = FileView {
+                rel: data.path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("remote-file").to_owned(),
+                abs: std::path::PathBuf::from(&data.path),
+                kind: Kind::Text,
+                edit: TextEdit::new(&content),
+                saved_text: content,
+                preview: false,
+                image: None,
+                bytes: data.path.len(),
+                large_lines: None,
+                large_rev: 0,
+                blame_open: false,
+                remote_readonly: true,
+                find: Default::default(),
+                scroll_y: rune::Live::new(0.0),
+                drag_anchor: None,
+                scroll_hit_needs_correction: false,
+                click_run: None,
+                disk_stamp: None,
+            };
+            view.rel = format!("remote/{}", view.rel);
+            if let Some(l) = line {
+                let off = crate::file_links::line_byte_offset(&view.edit.text, l);
+                view.edit.set_selection(off, off);
+            }
+            if state.file_view.as_ref().is_none_or(|v| !v.is_dirty()) {
+                state.file_view = Some(view);
+                state.active_file = None;
+            } else {
+                state.open_files.push(view);
+                state.active_file = Some(state.open_files.len() - 1);
+            }
+            if data.truncated {
+                state.note_said("已打开远端文件（前 512 KiB）", "内容过大已截断预览");
+            }
+            state.touch_chrome();
+            true
+        }
+        Err(err) => {
+            state.note_fault(format!("读取远端文件失败 {path}: {err}"), None);
+            true
+        }
+    }
+}
+
+fn active_view_ref_in(state: &State) -> Option<&FileView> {
+    if let Some(i) = state.active_file {
+        state.open_files.get(i)
+    } else {
+        state.file_view.as_ref()
+    }
+}
+
+fn active_view_mut_in(state: &mut State) -> Option<&mut FileView> {
+    if let Some(i) = state.active_file {
+        state.open_files.get_mut(i)
+    } else {
+        state.file_view.as_mut()
+    }
+}
+
+fn cursor_line(text: &str, focus: usize) -> usize {
+    let upto = focus.min(text.len());
+    text.get(..upto).unwrap_or("").bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+fn line_byte_offset(text: &str, line_1based: usize) -> usize {
+    if line_1based <= 1 {
+        return 0;
+    }
+    let mut line = 1usize;
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            line += 1;
+            if line == line_1based {
+                return idx + 1;
+            }
+        }
+    }
+    text.len()
+}
+
+fn file_fingerprint(view: &FileView) -> String {
+    match std::fs::metadata(&view.abs).and_then(|m| m.modified()) {
+        Ok(t) => t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+fn age_label(author_time: Option<i64>) -> String {
+    let Some(t) = author_time else { return String::new() };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(t);
+    let age = (now - t).max(0);
+    if age < 3600 { format!("{}m", age / 60) }
+    else if age < 86_400 { format!("{}h", age / 3600) }
+    else if age < 30 * 86_400 { format!("{}d", age / 86_400) }
+    else { format!("{}mo", age / (30 * 86_400)) }
+}
+
+/// Polls cursor-line inline blame (background `git blame` worker + bounded cache). Zero blocking.
+pub fn poll_blame(state: &mut State) -> bool {
+    // Deliver finished background result first.
+    let mut finished = None;
+    if let Some(rx) = state.blame_ui.rx.as_ref()
+        && let Ok(res) = rx.try_recv() {
+            finished = Some(res);
+        }
+    let mut changed = false;
+    if let Some(BlameOutcome { generation, line, rel, fingerprint: fp, result: res }) = finished
+        && generation == state.blame_ui.generation {
+            state.blame_ui.pending = false;
+            if rel == state.blame_ui.rel {
+                match res {
+                    Ok(bl) => {
+                        if let Some(cwd) = state.cwd.as_deref() {
+                            state.blame_cache.insert(
+                                Path::new(cwd),
+                                &rel,
+                                &fp,
+                                line,
+                                line,
+                                vec![bl.clone()],
+                            );
+                        }
+                        state.blame_ui.line = line;
+                        state.blame_ui.text = crate::git_blame::format_summary(&bl, &age_label(bl.author_time));
+                        state.blame_ui.commit = bl.commit;
+                        changed = true;
+                    }
+                    Err(err) => {
+                        state.blame_ui.text = format!("blame: {err}");
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+    let Some(view) = active_view_ref_in(state) else { return changed };
+    if !view.blame_open || matches!(view.kind, Kind::Image | Kind::Binary) || view.large_lines.is_some() {
+        return changed;
+    }
+    let line = cursor_line(&view.edit.text, view.edit.focus).min(view.edit.text.lines().count().max(1));
+    let rel = view.rel.clone();
+    let fp = file_fingerprint(view);
+    if state.blame_ui.rel == rel && state.blame_ui.line == line && state.blame_ui.fingerprint == fp && (state.blame_ui.pending || !state.blame_ui.text.is_empty()) {
+        return changed;
+    }
+    if state.blame_ui.pending {
+        return changed;
+    }
+    // Cache lookup before spawning git.
+    if let Some(cwd) = state.cwd.as_deref()
+        && let Some(hit) = state.blame_cache.get(Path::new(cwd), &rel, &fp, line, line)
+        && let Some(bl) = hit.first()
+    {
+        state.blame_ui.text = crate::git_blame::format_summary(bl, &age_label(bl.author_time));
+        state.blame_ui.commit = bl.commit.clone();
+        state.blame_ui.rel = rel;
+        state.blame_ui.line = line;
+        state.blame_ui.fingerprint = fp;
+        state.blame_ui.pending = false;
+        return true;
+    }
+    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return changed };
+    state.blame_ui.rel = rel.clone();
+    state.blame_ui.line = line;
+    state.blame_ui.fingerprint = fp.clone();
+    state.blame_ui.text = "blame: loading…".to_owned();
+    state.blame_ui.generation = state.blame_ui.generation.wrapping_add(1);
+    let generation = state.blame_ui.generation;
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.blame_ui.rx = Some(rx);
+    state.blame_ui.pending = true;
+    let waker = state.pi_waker.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pi-git-blame".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let res = crate::git_blame::run_blame(&cwd, &rel, line, line).and_then(|mut v| {
+                if v.is_empty() { Err("no blame line".into()) } else { Ok(v.remove(0)) }
+            });
+            let _ = tx.send(BlameOutcome { generation, line, rel, fingerprint: fp, result: res });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    if spawned.is_err() {
+        state.blame_ui.pending = false;
+        state.blame_ui.text = "blame: worker unavailable".into();
+    }
+    true
+}
+
+fn editor_with_extras(view: &FileView, p: &Pal, state: &State, inner: El) -> El {
+    let mut out = col().key("file-editor-extras").w_full().h_full().shrink().min_h(0.0);
+    if view.blame_open {
+        let label = if state.blame_ui.text.is_empty() { "blame: …".to_owned() } else { state.blame_ui.text.clone() };
+        out = out.child(
+            row()
+                .key("file-blame-strip")
+                .w_full()
+                .shrink_by(0.0)
+                .h(24.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .fill(p.layer2.alpha(0.85))
+                .border(0.5, p.border)
+                .help("Click to copy commit hash (uncommitted lines have no commit)")
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    if !s.blame_ui.commit.is_empty() {
+                        tx.copy(s.blame_ui.commit.clone());
+                        s.note_said("Commit hash copied", s.blame_ui.commit.chars().take(8).collect::<String>());
+                    }
+                })
+                .child(text(label).font(opencode_ui::style::CODE).color(p.muted).grow(1.0).shrink().truncate_fade()),
+        );
+    }
+    if let Some(card) = conflict_resolution_card(view, p, state) {
+        out = out.child(card.shrink_by(0.0));
+    }
+    out.child(col().w_full().grow(1.0).shrink().min_h(0.0).child(inner))
+}
+
+fn cbtn(p: &Pal, key: &str, label: &str, f: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    row()
+        .key(key.to_owned())
+        .h(24.0)
+        .px(7.0)
+        .center_y()
+        .radius(4.0)
+        .fill(p.layer2)
+        .border(0.5, p.border)
+        .hover(p.hover)
+        .hit()
+        .on_press(f)
+        .child(text(label.to_owned()).font(opencode_ui::style::UI_SMALL).color(p.text))
+}
+
+fn snippet_preview(s: &str, max_lines: usize) -> String {
+    let lines: Vec<String> = s.lines().take(max_lines).map(|l| {
+        if l.chars().count() > 110 { format!("{}…", l.chars().take(110).collect::<String>()) } else { l.to_owned() }
+    }).collect();
+    if s.lines().count() > max_lines { format!("{}\n…", lines.join("\n")) } else { lines.join("\n") }
+}
+
+/// Applies a guided resolution choice to the active editor buffer (`hunk_idx: None` = all hunks).
+pub fn resolve_conflict_in_view(view: &mut FileView, hunk_idx: Option<usize>, choice: crate::git_conflict::HunkChoice) -> bool {
+    let next = match hunk_idx {
+        Some(i) => crate::git_conflict::resolve_selected(&view.edit.text, &[(i, choice)]),
+        None => crate::git_conflict::resolve_all(&view.edit.text, &choice),
+    };
+    if next == view.edit.text {
+        return false;
+    }
+    view.edit.replace_text(next);
+    crate::file_find::refresh(view);
+    true
+}
+
+fn conflict_resolution_card(view: &FileView, p: &Pal, state: &State) -> Option<El> {
+    if !state.conflict_card_open || !crate::git_conflict::has_unresolved_markers(&view.edit.text) {
+        return None;
+    }
+    use crate::git_conflict::{HunkChoice, Segment, parse_conflict_segments};
+    let segs = parse_conflict_segments(&view.edit.text);
+    let hunks: Vec<crate::git_conflict::ConflictHunk> = segs.into_iter().filter_map(|s| match s { Segment::Conflict(h) => Some(h), _ => None }).collect();
+    if hunks.is_empty() {
+        return None;
+    }
+    let active = state.conflict_active_hunk.min(hunks.len() - 1);
+    let h = &hunks[active];
+    let rel = view.rel.clone();
+
+    let jump_btn = {
+        let start_line = h.start_line;
+        let end_line = h.end_line;
+        cbtn(p, "conf-jump", &crate::i18n::t("Jump"), move |s, _tx| {
+            if let Some(v) = active_view_mut_in(s) {
+                let start = line_byte_offset(&v.edit.text, start_line);
+                let end = line_byte_offset(&v.edit.text, end_line + 1);
+                v.edit.set_selection(start.min(v.edit.text.len()), end.min(v.edit.text.len()));
+            }
+            s.touch_chrome();
+        })
+    };
+
+    let choice_button = |key: &str, label: &str, choice: HunkChoice, help: &str| {
+        let rel_check = rel.clone();
+        let c = choice.clone();
+        cbtn(p, key, label, move |s, _tx| {
+            if let Some(v) = active_view_mut_in(s).filter(|v| v.rel == rel_check) {
+                let _ = resolve_conflict_in_view(v, Some(active), c.clone());
+            }
+            s.touch_chrome();
+        })
+        .help(help.to_owned())
+    };
+
+    let all_button = |key: &str, label: &str, choice: HunkChoice, help: &str| {
+        let c = choice.clone();
+        cbtn(p, key, label, move |s, _tx| {
+            if let Some(v) = active_view_mut_in(s) {
+                let _ = resolve_conflict_in_view(v, None, c.clone());
+            }
+            s.touch_chrome();
+        })
+        .help(help.to_owned())
+    };
+
+    let row1 = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(choice_button("conf-cur", "Ours", HunkChoice::Ours, "Keep current branch (ours) for this hunk"))
+        .child(choice_button("conf-th", "Theirs", HunkChoice::Theirs, "Keep incoming (theirs) for this hunk"))
+        .child(choice_button("conf-both1", "Ours→Theirs", HunkChoice::BothOursThenTheirs, "Keep both sides in order ours then theirs"))
+        .child(choice_button("conf-both2", "Theirs→Ours", HunkChoice::BothTheirsThenOurs, "Keep both sides in order theirs then ours"))
+        .child(jump_btn)
+        .child(
+            cbtn(p, "conf-prev", "‹", move |s, _tx| {
+                let n = crate::git_conflict::hunk_count(active_view_ref_in(s).map(|v| v.edit.text.as_str()).unwrap_or(""));
+                if n > 0 { s.conflict_active_hunk = (active + n - 1) % n; }
+                s.touch_chrome();
+            }).help("Previous conflict hunk"),
+        )
+        .child(
+            cbtn(p, "conf-next", "›", move |s, _tx| {
+                let n = crate::git_conflict::hunk_count(active_view_ref_in(s).map(|v| v.edit.text.as_str()).unwrap_or(""));
+                if n > 0 { s.conflict_active_hunk = (active + 1) % n; }
+                s.touch_chrome();
+            }).help("Next conflict hunk"),
+        )
+        .child(el().grow(1.0).w(4.0))
+        .child(
+            row().h(22.0).px(4.0).center_y().hit().help("Hide conflict helper").on_press(|s: &mut State| {
+                s.conflict_card_open = false;
+                s.touch_chrome();
+            }).child(text("×").font(UI).color(p.muted)),
+        );
+
+    let ai_current = rel.clone();
+    let ai_all = rel.clone();
+    let row2 = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(all_button("conf-all-cur", "All Ours", HunkChoice::Ours, "Resolve all hunks in this file to ours (still needs Save & git add)"))
+        .child(all_button("conf-all-th", "All Theirs", HunkChoice::Theirs, "Resolve all hunks in this file to theirs (still needs Save & git add)"))
+        .child(
+            cbtn(p, "conf-save-add", "Save & git add", move |s, _tx| {
+                let mut done_rel = None;
+                let mut err = None;
+                if let Some(v) = active_view_mut_in(s) {
+                    if crate::git_conflict::has_unresolved_markers(&v.edit.text) {
+                        err = Some("Unresolved conflict markers remain; resolve them first".to_owned());
+                    } else {
+                        match write_back(v) {
+                            Ok(()) => done_rel = Some(v.rel.clone()),
+                            Err(e) => err = Some(e),
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    s.note_fault(e, None);
+                } else if let Some(rel) = done_rel {
+                    crate::git_ops::run_async(s, "git add (resolved)", vec!["add".into(), "--".into(), rel]);
+                    s.conflict_card_open = false;
+                }
+                s.touch_chrome();
+            }).help("Write resolved buffer atomically and run `git add` in background (refuses leftover markers)"),
+        );
+    let row3 = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            cbtn(p, "conf-ai-one", "AI current hunk", move |s, _tx| {
+                let saved_rel = ai_current.clone();
+                let mut prompt = None;
+                if let Some(v) = active_view_mut_in(s).filter(|v| v.rel == saved_rel) {
+                    if v.is_dirty() && write_back(v).is_err() { return; }
+                    prompt = Some(crate::git_conflict::build_ai_conflict_prompt(&v.rel, &v.edit.text, &[active]));
+                }
+                if let Some(p) = prompt
+                    && crate::pi::send_prompt_text(s, p) {
+                        s.note_said("Conflict sent to AI", format!("hunk #{}", active + 1));
+                    }
+                s.touch_chrome();
+            }).help("Save buffer, then ask AI to explain & resolve the selected conflict hunk in the file"),
+        )
+        .child(
+            cbtn(p, "conf-ai-all", "AI all conflicts", move |s, _tx| {
+                let mut prompt = None;
+                if let Some(v) = active_view_mut_in(s).filter(|v| v.rel == ai_all) {
+                    if v.is_dirty() && write_back(v).is_err() { return; }
+                    prompt = Some(crate::git_conflict::build_ai_conflict_prompt(&v.rel, &v.edit.text, &[]));
+                }
+                if let Some(p) = prompt
+                    && crate::pi::send_prompt_text(s, p) {
+                        s.note_said("Conflicts sent to AI", "all hunks");
+                    }
+                s.touch_chrome();
+            }).help("Save buffer, then ask AI to explain & resolve all conflicts in this file"),
+        );
+
+    Some(
+        col()
+            .key("file-conflict-card")
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .gap(5.0)
+            .fill(p.warning.alpha(0.08))
+            .border(1.0, p.warning.alpha(0.5))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(text(format!("Merge conflict · {} hunks · #{} (lines {}–{})", hunks.len(), active + 1, h.start_line, h.end_line)).font(opencode_ui::style::UI_SMALL).color(p.warning))
+                    .child(text(format!("Ours: {}   |   Theirs: {}", h.ours_label, h.theirs_label)).font(opencode_ui::style::UI_SMALL).color(p.muted).grow(1.0).shrink().truncate_fade()),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(14.0)
+                    .child(col().grow(1.0).child(text(format!("Ours: {}", snippet_preview(&h.ours, 2))).font(opencode_ui::style::CODE).color(p.text)))
+                    .child(col().grow(1.0).child(text(format!("Theirs: {}", snippet_preview(&h.theirs, 2))).font(opencode_ui::style::CODE).color(p.text))),
+            )
+            .child(row1)
+            .child(row2)
+            .child(row3),
+    )
 }
 
 fn code_base(state: &State, p: &Pal) -> rune::Color {
@@ -606,7 +1122,7 @@ pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) 
                     },
                 ),
             );
-            crate::file_find::wrap(content, crate::file_find::bar(view, p))
+            editor_with_extras(view, p, state, crate::file_find::wrap(content, crate::file_find::bar(view, p)))
         }
     }
 }
@@ -750,8 +1266,15 @@ pub fn toggle_preview(view: &mut FileView) {
 }
 
 /// Preview/Source toggle + Save button for a given open view.
-pub fn header_actions(view: &FileView, p: &Pal) -> Vec<El> {
+pub fn header_actions(view: &FileView, state: &State, p: &Pal) -> Vec<El> {
     let mut out = Vec::new();
+    if view.remote_readonly {
+        out.push(
+            row().key("remote-readonly-badge").h(24.0).px(8.0).radius(6.0).center_y()
+                .fill(p.accent.alpha(0.15))
+                .child(text("远端 · 只读").font(opencode_ui::style::UI_SMALL).color(p.accent)),
+        );
+    }
     if !matches!(view.kind, Kind::Image | Kind::Binary) && view.large_lines.is_none() {
         let rel = view.rel.clone();
         out.push(
@@ -777,6 +1300,50 @@ pub fn header_actions(view: &FileView, p: &Pal) -> Vec<El> {
                 })
                 .child(text("批注选中").font(UI).color(p.text)),
         );
+    }
+    if !matches!(view.kind, Kind::Image | Kind::Binary) && view.large_lines.is_none() {
+        let blame_on = view.blame_open;
+        out.push(
+            row()
+                .key("file-blame-toggle")
+                .h(26.0)
+                .px(10.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if blame_on { p.accent.alpha(0.2) } else { p.layer2 })
+                .border(1.0, p.border)
+                .hover(p.hover)
+                .hit()
+                .help(crate::i18n::t("Toggle inline git blame for the current cursor line"))
+                .on_press(move |s: &mut State| {
+                    if let Some(v) = active_view_mut_in(s) {
+                        v.blame_open = !v.blame_open;
+                        s.blame_ui.rel.clear();
+                    }
+                    s.touch_chrome();
+                })
+                .child(text(crate::i18n::t("Blame")).font(UI).color(p.text)),
+        );
+        if crate::git_conflict::has_unresolved_markers(&view.edit.text) {
+            out.push(
+                row()
+                    .key("file-conflict-toggle")
+                    .h(26.0)
+                    .px(10.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if state.conflict_card_open { p.warning.alpha(0.2) } else { p.layer2 })
+                    .border(1.0, p.warning)
+                    .hover(p.hover)
+                    .hit()
+                    .help("Guided merge/rebase conflict resolution")
+                    .on_press(|s: &mut State| {
+                        s.conflict_card_open = !s.conflict_card_open;
+                        s.touch_chrome();
+                    })
+                    .child(text(format!("{} ({})", crate::i18n::t("Conflict"), crate::git_conflict::hunk_count(&view.edit.text))).font(UI).color(p.warning)),
+            );
+        }
     }
     if matches!(view.kind, Kind::Markdown | Kind::Csv) {
         let preview = view.preview;
@@ -895,5 +1462,71 @@ mod tests {
         assert_eq!(super::word_bounds("故障 FAULT", 8), ("故障 ".len(), "故障 FAULT".len()));
         assert_eq!(super::line_bounds("one\ntwo\nthree", 5), (4, 7));
         assert_eq!(super::line_bounds("one\ntwo", 99), (4, 7));
+    }
+}
+
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod blame_and_conflict_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_conflict_in_view_resolves_selected_or_all_and_marks_dirty() {
+        let content = "head\n<<<<<<< ours\nkeep me\n=======\ntake incoming\n>>>>>>> inc\ntail\n";
+        let dir = std::env::temp_dir().join(format!("pi-conflict-view-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("c.txt");
+        std::fs::write(&path, content).unwrap();
+        let mut view = FileView {
+            rel: "c.txt".into(), abs: path.clone(), kind: Kind::Text, edit: TextEdit::new(content),
+            saved_text: content.into(), preview: false, image: None, bytes: content.len(),
+            large_lines: None, large_rev: 0, blame_open: false, remote_readonly: false, find: Default::default(),
+            scroll_y: rune::Live::new(0.0), drag_anchor: None, scroll_hit_needs_correction: false,
+            click_run: None, disk_stamp: None,
+        };
+        assert_eq!(cursor_line(&view.edit.text, 8), 2);
+        assert!(resolve_conflict_in_view(&mut view, Some(0), crate::git_conflict::HunkChoice::Theirs));
+        assert!(view.edit.text.contains("take incoming") && !view.edit.text.contains("keep me"));
+        assert!(!crate::git_conflict::has_unresolved_markers(&view.edit.text));
+        assert!(view.is_dirty(), "resolution in editor marks buffer dirty for review before saving");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_blame_background_lookup_and_cache_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("pi-blame-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = |args: &[&str]| {
+            assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "git {args:?}");
+        };
+        g(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "hello\nworld\n").unwrap();
+        g(&["add", "a.txt"]);
+        g(&["-c", "user.name=Blame Author", "-c", "user.email=b@e", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "first"]);
+
+        let mut state = crate::state::State::default();
+        state.cwd = Some(dir.to_string_lossy().into_owned());
+        crate::file_viewer::open(&mut state, "a.txt").unwrap();
+        assert!(active_view_mut_in(&mut state).is_some());
+        active_view_mut_in(&mut state).unwrap().blame_open = true;
+        state.blame_ui.rel.clear();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        poll_blame(&mut state);
+        while state.blame_ui.pending && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            poll_blame(&mut state);
+        }
+        assert!(!state.blame_ui.pending, "background blame finished within deadline");
+        assert!(state.blame_ui.text.contains("Blame Author"), "got blame text: {}", state.blame_ui.text);
+        assert!(!state.blame_ui.commit.is_empty());
+        let cached_commit = state.blame_ui.commit.clone();
+        // Force lookup again with empty summary: cache serves immediately without pending worker.
+        state.blame_ui.text.clear();
+        poll_blame(&mut state);
+        assert!(!state.blame_ui.pending && state.blame_ui.commit == cached_commit, "served from BlameCache");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

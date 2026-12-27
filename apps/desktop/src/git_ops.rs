@@ -249,7 +249,11 @@ pub fn open_git_menu(state: &mut State, tx: &mut Tx) {
 /// Right-click menu on a change row: stage (track), unstage, discard this file, copy path.
 pub fn open_change_menu(state: &mut State, path: String, status: char, at: [f32; 2], tx: &mut Tx) {
     let staged = matches!(status, 'M' | 'A' | 'D' | 'R') && status != '?';
+    let is_conflict = status == 'U' || state.git_panel.changes.iter().any(|c| c.path == path && c.conflict);
     let mut menu = Menu::new(path.clone());
+    if is_conflict {
+        menu = menu.item(Item::new("resolve-conflict", crate::i18n::t("Resolve conflict (guided)…")));
+    }
     if status == '?' {
         menu = menu.item(Item::new("stage", crate::i18n::t("Track change (git add)")));
     } else {
@@ -268,6 +272,13 @@ pub fn open_change_menu(state: &mut State, path: String, status: char, at: [f32;
         let Some(action) = picked else { return };
         let p = path.clone();
         match action {
+            "resolve-conflict" => {
+                s.conflict_card_open = true;
+                if let Err(err) = crate::file_viewer::open(s, &p) {
+                    s.note_fault(err, None);
+                    s.git_panel.open_diff_request = Some(p.clone());
+                }
+            }
             "stage" => run_async(s, "git add", vec!["add".into(), "--".into(), p]),
             "unstage" => run_async(s, "git restore --staged", vec!["restore".into(), "--staged".into(), "--".into(), p]),
             "discard" => confirm(s, "Discard changes to this file?", &p, "Uncommitted changes to this file will be lost. This cannot be undone.", "Discard", crate::state::ConfirmAction::GitDiscardFile(p.clone())),

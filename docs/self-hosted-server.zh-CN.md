@@ -25,11 +25,11 @@
 
 | 维度 | 桌面内置 `--serve`（现状） | 新独立 `pi-rune-server`（本方案） | 选型理由 |
 |---|---|---|---|
-| 依赖与构建 | 耦合 `apps/desktop`（GUI/Rune/OpenCode crates） | 仅依赖 `pi-protocol` + `pi-supervisor` + `serde` + `ignore` + `getrandom` | **零 GUI 依赖**，release 二进制实测仅 **约 3.6 MB**，Docker 多阶段构建几分钟完成 |
+| 依赖与构建 | 耦合 `apps/desktop`（GUI/Rune/OpenCode crates） | 仅依赖 `pi-protocol` + `pi-supervisor` + `serde_json` + `ignore` + `getrandom` | **零 GUI 依赖**，release 二进制实测仅 **约 3.6 MB**，Docker 多阶段构建几分钟完成 |
 | 内存安全语言约束 | 工作区 `#![forbid(unsafe_code)]` | 同样 `#![forbid(unsafe_code)]`，无任何 `unsafe` | Rust 安全保证贯穿全栈 |
 | 工作区目录圈定（CWD 白名单） | 传入任意 `cwd` 基本只检查目录存在 | `--workspace <目录>` 白名单（可多个），**所有会话 `cwd` canonicalize 后必须落在白名单根目录内**，否则 403 | 即使令牌泄露，攻击者也不能把工作目录指到 `/etc` 或别人私有目录去读写 |
 | 会话文件恢复范围（`sessionPath`） | 宽松 | **只允许恢复本服务端 `<state>/sessions` 目录内的 `.jsonl`** | 隔离主机上其它用户的会话文件，防路径穿越 |
-| 令牌管理 | 常经 `--token` 命令行参数（`ps` 可见） | `--token-file`（0600 权限，文件不存在自动生成 32 位强随机令牌）、环境变量、或默认持久化 `<state>/server-token`（0600） | 避免令牌出现在进程列表；非回环监听强制令牌 ≥ 24 字符，拒绝弱密码 |
+| 令牌管理 | 常经 `--token` 命令行参数（`ps` 可见） | 主令牌 `--token-file` / `<state>/server-token`（0600）+ **多令牌 scope 与哈希存储** `<state>/tokens.json`（只存 SHA-256 哈希、0600、支持只读/限 workspace/在线吊销） | 避免令牌出现在进程列表；非回环监听强制主令牌 ≥ 24 字符；协作者只给最小 scope 令牌 |
 | 权限护栏（工具审批） | 加载桌面 5 个扩展 + skills | 默认挂载同一套 `pi-rune-guard.js`（server 独立 `permissions.json`，默认 `smart` 模式），并提供 `--policy` 四档 | 手机端**权限审批卡片照常弹出**；且默认加 `--no-extensions` **禁止项目内自动加载 `.pi/extensions` 代码**（官方明确 `--no-extensions` 仍保留显式 `-e` 参数，guard 不受影响） |
 | RPC 命令白名单 | 有，桌面版已加固 | **同样严格白名单**：禁 `Bash`（直接执行 shell）、`ExportHtml`（任意路径写文件）、`NewSession`/`SwitchSession`/`Fork` 等；`Prompt` 走 AI + guard 审批 | 防止绕过权限弹窗直接通过协议接口执行 shell 或写任意文件 |
 | 并发与 DoS 防护 | 每连接一线程无总上限、无子进程数上限、无闲置回收、SSE 无上限 | **总 HTTP 连接线程硬上限（默认 128）** 超限直接回 503 不新建线程；**并行会话子进程上限（默认 8）**；**闲置子进程超时自动回收（默认 30 分钟，磁盘历史保留）**；单会话 SSE 订阅数上限；头 32KB / 体 12MB 上限与 413 拒绝后关连接 | 公网暴露不被「开几千个连接/子进程/大 body」拖垮内存或 CPU |
@@ -50,7 +50,7 @@
 ### 3.1 最核心的安全事实（使用前必须理解）
 1. **Pi 编程助手本质上是一个远程代码执行代理。** 拿到有效令牌并能和 AI 对话的人，可以让 AI 通过工具读写工作区文件、执行 shell（经审批或策略许可）。因此**令牌安全等级等同于服务器上该运行用户的 SSH 私钥安全等级**。
 2. **Guard 审批是护栏而非绝对沙箱。** `guard` 默认 `smart` 模式会在危险 shell 命令、工作区外写入、敏感路径访问时弹审批卡到手机，由人点「允许」才执行；但它挡不住社会工程学诱导用户乱点批准，也不能替代 Linux 权限/容器边界。因此部署层建议叠加 systemd 沙箱或 Docker 隔离（下文第 7 节），限制进程即便被绕过也只能碰指定目录。
-3. **单令牌身份模型（诚实边界）：** 当前版本是「一个服务端实例一个访问令牌（代表同一个 owner）」，没有按用户划分的 RBAC 多租户权限。不要给互不信任的多个用户共享同一个实例和同一个令牌。需要多人隔离时：**给每个用户/团队起一个独立的 `pi-rune-server` 实例或容器**（不同 `--state-dir`、不同端口、不同 `--workspace` 目录、不同 Unix 用户运行），各自反代不同子域名。
+3. **主令牌 + 多令牌 scope（能力边界而非 OS 多租户沙箱）：** 主令牌代表 owner（`admin` 权限、不受 workspace 限制、行为与旧版完全兼容），另可签发带 `admin`/`full`/`readonly` scope 和 workspace 白名单的次级令牌，支持单独吊销与在线重载。这些 scope 限制的是 HTTP 能力范围，不是操作系统账号隔离：不要把同一个实例开放给彼此有恶意或强对抗的多租户；需要 OS 级硬隔离时仍应**给每个用户/团队起一个独立的实例或容器**（不同 `--state-dir`、端口、`--workspace` 与 Unix 用户）。
 
 ### 3.2 威胁与对策清单（均有实现与测试支撑）
 | 攻击面 | 防护实现 | 对应测试 |
@@ -72,14 +72,17 @@
 
 ```
 crates/pi-server/
-├── Cargo.toml        # 纯非 GUI 依赖：pi-protocol, pi-supervisor, serde, serde_json, ignore, getrandom
+├── Cargo.toml        # 纯非 GUI 依赖：pi-protocol, pi-supervisor, serde_json, ignore, getrandom, sha2
 └── src/
-    ├── lib.rs        # #![forbid(unsafe_code)]，导出 5 个模块
-    ├── config.rs     # CLI 解析、令牌文件/自动生成(0600)、工作区校验、guard 扩展与 permissions.json 物化、防伪盾
-    ├── auth.rs       # 常量时间比较、Bearer/Cookie 鉴权、可信代理 XFF 解析、按 IP + 全局限速器（时间可注入单测）
+    ├── lib.rs        # #![forbid(unsafe_code)]，导出各子模块
+    ├── config.rs     # CLI 解析、主令牌文件/自动生成(0600)、工作区校验、guard 扩展与 permissions.json 物化、防伪盾
+    ├── auth.rs       # 常量时间比较、Bearer/Cookie 候选令牌提取、可信代理 XFF 解析、按 IP + 全局限速器
+    ├── tokens.rs     # Scope(admin/full/readonly)、Principal 路由与工作区权限、SHA-256 哈希 TokenStore(RwLock) 与 tokens.json 0600 原子持久化
+    ├── control.rs    # extra-workspaces.json 持久化/热加载、reload_tokens/add_workspace 控制命令、Unix control.sock(0600) 非阻塞控制线程
+    ├── metrics.rs    # Prometheus 文本渲染、原子计数器/连接与 SSE 仪表、Linux /proc VmRSS 纯 std 汇总
     ├── jsonl.rs      # 字节偏移游标分页读 .jsonl、会话标题/首条提问元信息、最近历史扫描（限服务端 session 目录）
-    ├── session.rs    # SessionRegistry、pi 子进程启动参数（--session-dir/--no-extensions/-e guard/--tools read）、泵线程缓存、RPC 白名单、HTTP 同步 tail/models/set-model
-    ├── server.rs     # TCP keep-alive 严格解析、连接并发槽位 RAII 限制、路由、安全响应头、SSE 心跳、闲置子进程清扫、集成测试
+    ├── session.rs    # SessionRegistry、pi 子进程启动参数（--session-dir/--no-extensions/-e guard/--tools read）、泵线程缓存、RPC 白名单、有效 workspace 根启动
+    ├── server.rs     # TCP keep-alive 严格解析、连接并发槽位 RAII 限制、scope/工作区鉴权路由、Admin API、/metrics、SSE 心跳、集成测试
     └── main.rs       # 纯 CLI 入口与 --help、启动告警（公网绑定提示 / auto 策略提示）
 ```
 
@@ -107,7 +110,8 @@ crates/pi-server/
 - 服务端默认 `--bind 127.0.0.1`，外部直接 TCP 连不上本机端口，只能经 Caddy 443 进入。
 - 启动时加 `--behind-proxy`：让限速器信任来自 `127.0.0.1` 的 Caddy 传来的 `X-Forwarded-For` 真实客户端 IP。
 - 启动时加 `--public-base https://你的域名`：自动把该域名加进 Host 白名单并在终端打印完整配对链接（不必手动 `--extra-host`）。临时换域名也可随时追加 `--extra-host`（可多次传）。
-- 若不用 `--public-base`，也可通过环境变量 `PI_RUNE_REMOTE_HOSTS="域名1,域名2"` 传入额外白名单域名。
+- 若不用 `--public-base`，也可通过环境变量 `PI_RUNE_REMOTE_HOSTS="域名1,域名2"` 传入额外白名单域名（等价于可重复传 `--extra-host`）。
+- 完整环境变量与参数别名（`pi-rune-server --help` 也可查看）：`--workspace` 支持别名 `--workspace-root` / `--dir`；`PI_RUNE_SERVER_TOKEN` 在未传 `--token` / `--token-file` 时作为访问令牌；`PI_RUNE_TRUSTED_PROXIES`（逗号分隔 IP）向可信代理默认白名单（`127.0.0.1, ::1`）追加额外代理 IP，用于 `--behind-proxy` 下的 XFF 真实客户端 IP 判定；默认 `--state-dir` 优先取 `$XDG_DATA_HOME/pi-rune-server`，未设置时为 `~/.local/share/pi-rune-server`。
 - Caddy 回源带 `X-Forwarded-Proto https` 时，服务端自动给 Cookie 加 `Secure`，确保 Cookie 只在加密 HTTPS 连接上发送。
 
 ---
@@ -171,12 +175,12 @@ sudo -u pirune HOME=/var/lib/pi-rune-server pi --list-models | head
 ### 方案 B：Docker / Docker Compose 加固容器部署
 
 本仓已提供 `deploy/selfhost/Dockerfile` 与 `deploy/selfhost/docker-compose.yml`：
-- 多阶段构建：第一阶段 `rust:1-bookworm` 只编译 `pi-rune-server` 包；第二阶段 `node:22-bookworm-slim` 按官方 quickstart 命令 `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` 安装 Pi CLI。
+- 多阶段构建：第一阶段 `rust:1-bookworm` 先把固定版本 `anomalyco/opencode`（`packages/desktop`，`ARG OPENCODE_REF`，默认与 CI 的 `OPENCODE_REF` 一致）稀疏检出到 `/opencode`——Cargo 解析工作区任何成员 `-p` 时都会读取 `apps/desktop/Cargo.toml` 的 `../../../opencode/...` 路径依赖，缺少该稀疏检出会导致容器构建失败——然后只编译 `pi-rune-server` 包；第二阶段 `node:22-bookworm-slim` 按官方 quickstart 命令 `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` 安装 Pi CLI。仓库根目录新增 `.dockerignore` 排除 `/target`（本地可能达 20GB+）、`.git` 与 `dist`，避免把数 GB 构建产物塞进 Docker 构建上下文。
 - 以非 root 用户 `pirune`（uid 10001，`HOME=/data`）运行；镜像入口用 `tini` 正确转发信号与回收僵尸进程。
 
 步骤：
 1. 编辑 `deploy/selfhost/docker-compose.yml`：
-   - `command` 里的 `--public-base` 改成你的域名 `https://pi.example.com`；
+   - 默认不覆盖 `command`，直接使用镜像 `CMD`（已带 `--bind 0.0.0.0`、`--workspace /workspaces`、`--token-file /data/server-token`、`--policy guarded`、`--behind-proxy`）。若要设置固定域名 `--public-base`，取消注释 compose 里给出的**完整** `command:` 列表并把末尾 `https://pi.example.com` 改成你的域名——注意 Compose 的 `command:` 是**整体替换**镜像 `CMD` 而非追加参数，且容器内必须保留 `--bind 0.0.0.0`（默认 `127.0.0.1` 会导致映射端口不可达）；
    - volumes 的 `./workspaces:/workspaces` 改成你要挂载的**具体项目目录**（例如 `/srv/projects/my-app:/workspaces`），并在宿主机把该目录 `chown -R 10001:10001` 授权给容器内 `pirune` 用户。
 2. 加固项已在 Compose 默认开启：
    - 端口只发布到宿主机回环 `127.0.0.1:4179:4179`（公网无法直连容器端口，只能走宿主机 Caddy）；
@@ -216,7 +220,7 @@ sudo -u pirune HOME=/var/lib/pi-rune-server pi --list-models | head
 
 ## 8. 日常运维与安全操作
 
-- **更换/轮换令牌（一键踢出所有设备）**：编辑或重写令牌文件内容（建议至少 32 位随机十六进制）后重启服务：
+- **轮换主令牌（踢出所有主令牌设备）**：编辑或重写主令牌文件内容（建议至少 32 位随机十六进制）后重启服务（次级令牌请用下面的吊销接口单独踢出，无需重启）：
   ```bash
   sudo -u pirune sh -c 'umask 077; openssl rand -hex 16 > /var/lib/pi-rune-server/server-token'
   sudo systemctl restart pi-rune-server
@@ -227,6 +231,147 @@ sudo -u pirune HOME=/var/lib/pi-rune-server pi --list-models | head
 - **调整资源限额**：会话多开 `--max-sessions`（默认 8）与 `MemoryMax`（默认 4G）一起按比例调；注意每个 `pi` 子进程约占几十到几百 MB RSS（视扩展与会话大小）。
 
 ---
+
+### 8.1 多令牌 scope 与管理 API（Admin API）
+
+所有 `/api/admin/*` 接口都要求 **`admin` scope**：主令牌天然是 `admin`，也可签发次级 `admin` 令牌。未认证/无效令牌返回 `401`，非 `admin` 令牌返回 `403`。
+
+| 方法与路由 | 行为与返回 |
+|---|---|
+| `GET /api/admin/tokens` | 返回 **JSON 数组**，每项只含元数据 `id`、`name`、`scope`、`workspaces`、`created_at`——绝不返回 `token_hash` 或明文令牌 |
+| `POST /api/admin/tokens` | body：`{"name":"...","scope":"full\|readonly\|admin","workspaces":["/可选目录"]}`。用 `random_hex(32)` 生成 256-bit 强随机明文令牌，只把 SHA-256 哈希写入 `tokens.json` 并更新内存；返回 `{"id","token","name","scope","workspaces","created_at"}`，**明文 `token` 仅本次返回一次**。`workspaces` 省略或 `[]` 表示全部服务端工作区 |
+| `DELETE /api/admin/tokens/<id>` | 立即从 `tokens.json` 和内存移除该令牌；下一次请求即失效，其他次级令牌与主令牌不受影响，运行中的会话不中断 |
+| `POST /api/admin/tokens/revoke` | DELETE 的等价别名，body：`{"id":"<令牌id>"}` |
+| `POST /api/admin/reload` | 在线重载 `extra-workspaces.json` 与 `tokens.json`；成功返回 `{"ok":true,"count":N,"workspaces":[...]}`；跨平台（含 Windows/macOS）和远程管理员均可用 |
+
+三种 scope 语义：
+
+| scope | 允许范围 | 明确拒绝（403） |
+|---|---|---|
+| `admin` | 一切接口，含 `/api/admin/*` 令牌管理与重载（次级 `admin` 若带非空 `workspaces`，会话操作仍受工作区限制；**主令牌不受工作区限制**） | — |
+| `full` | 允许工作区内的会话创建、`/command`（`prompt` 等白名单 RPC）、`/reply`、关闭、`/models`、`/set-model`、`/messages`、`/events` SSE、`/overview`、`/files` | 所有 `/api/admin/*` |
+| `readonly`（输入别名 `read_only` 在签发和加载时都接受） | **仅限**：`GET /api/overview`、`GET /api/sessions/<id>/messages`（含 `?rpc=1`）、`GET /api/sessions/<id>/models`、`GET /api/sessions/<id>/events`、`GET /api/file-content`（另允许 `POST /api/logout` 清 Cookie） | `POST /api/sessions` 新建、一切 `/command`（含 `prompt`/bash/model）、`/reply`、`/set-model`、`/close`、`/api/files` 以及所有 `/api/admin/*` |
+
+次级令牌通过 `Authorization: Bearer <token>` 鉴权（也支持 `pw_token` Cookie 或 `POST /api/login` 提交 `{"token":"..."}` 换 Cookie）。常量时间比较用于主令牌及次级令牌的 SHA-256 哈希比对。
+
+**工作区限制规则**：带非空 `workspaces` 的次级令牌：
+- 新建会话的 `cwd` canonicalize 后必须等于或位于其某个允许目录内（且该允许目录本身必须在服务端原始或追加的有效工作区根内）；受限令牌未传 `cwd` 时默认使用其第一个允许根目录；
+- 访问其工作区之外的会话时，**所有 `/api/sessions/<id>/...` 路由统一返回 403**（含 `messages`/`models`/`events`/`command`/`reply`/`set-model`/`close`）；
+- `/api/overview` 中只出现允许范围内的会话、最近文件与工作区根。
+
+签发/吊销示例：
+
+```bash
+MASTER=$(sudo cat /var/lib/pi-rune-server/server-token)
+# 签发 full 令牌（把返回 JSON 里的 token 字段立即保存好，服务端不存明文）
+curl -s -X POST -H "Authorization: Bearer $MASTER" -H "Content-Type: application/json" \
+  -d '{"name":"mobile-full","scope":"full"}' http://127.0.0.1:4179/api/admin/tokens
+
+# 签发仅限 project-a 的只读审阅令牌
+curl -s -X POST -H "Authorization: Bearer $MASTER" -H "Content-Type: application/json" \
+  -d '{"name":"reviewer","scope":"readonly","workspaces":["/srv/pi-workspaces/project-a"]}' \
+  http://127.0.0.1:4179/api/admin/tokens
+
+# 查看元数据列表与吊销
+curl -s -H "Authorization: Bearer $MASTER" http://127.0.0.1:4179/api/admin/tokens
+curl -s -X DELETE -H "Authorization: Bearer $MASTER" http://127.0.0.1:4179/api/admin/tokens/<id>
+```
+
+### 8.2 `tokens.json` 格式与「外部编辑 + 在线重载」流程
+
+次级令牌持久化在 `<state>/tokens.json`（文件 `0600`，状态目录 `0700`），内存中放在共享 `RwLock` 中供所有请求线程读取。磁盘上**只存 SHA-256 十六进制哈希**，绝不存次级令牌明文。
+
+标准格式为 JSON 数组（加载时也兼容 `{"tokens":[...]}` 对象包装）：
+
+```json
+[
+  {
+    "id": "a1b2c3d4",
+    "name": "reviewer",
+    "token_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "scope": "readonly",
+    "workspaces": ["/srv/pi-workspaces/project-a"],
+    "created_at": 1766000000
+  }
+]
+```
+
+字段说明：
+- `id`：唯一标识。通过 Admin API 签发生成的 `id` 为不重复的 8 位短十六进制；外部手写若省略 `id`，自动取 `token_hash` 前 12 位。重复 `id` 会判为无效。
+- `token_hash`：64 位十六进制 SHA-256（小写或大写输入均可，加载后统一小写比对）。计算命令：`printf %s "$TOKEN" | sha256sum`（macOS 用 `shasum -a 256`）。
+- `scope`：`admin` / `full` / `readonly`（输入兼容 `read_only`），未知 scope 判为无效。
+- `workspaces`：可选字符串数组，每个路径 canonicalize 后必须是已存在目录且等于/位于服务端有效 workspace 根目录内；空数组或省略 = 不限制（全部有效服务端工作区）。
+- `created_at`：Unix 秒时间戳（省略默认 `0`）。
+
+外部手工改令牌文件的安全流程（不重启、不打断会话）：
+1. 用脚本生成完整 JSON，先写临时文件 `chmod 600` 再原子 `mv` 替换 `<state>/tokens.json`（避免半截文件被读到）。若删除 `tokens.json` 后重载，则清空全部次级令牌。
+2. 调用 `POST /api/admin/reload` 或下方 Unix Socket 的 `reload_tokens`；服务启动时也会自动加载 `tokens.json`。
+3. **失败保护**：若文件是畸形 JSON、非法 scope、非 64 位 hex 哈希、重复 `id` 或越界 `workspaces`，重载返回 `{"ok":false,"error":"..."}`，**继续保留重载前已加载的有效令牌**，绝不会因一次写坏文件把鉴权清空。文件不存在不算错误，返回 `{"ok":true,"count":0}`。
+
+### 8.3 在线热重载与追加工作区：为什么用 `control.sock` 而不是 `SIGHUP`
+
+本 crate 强制 `#![forbid(unsafe_code)]`：在 POSIX 系统上注册信号处理器（`libc` 的 `sigaction`/`signal` 及 signal handler FFI）必须写 `unsafe` 代码，而 Rust 标准库没有安全可移植的 `SIGHUP` 注册 API。因此本服务端**刻意不使用 `SIGHUP`**，改用「本地 Unix Domain Socket + 受 `admin` 保护的 HTTP 接口」，热重载只替换令牌表与工作区根列表，**绝不重启或打断正在运行的 `pi` 子进程和活动会话**。
+
+#### Unix 控制套接字 `<state>/control.sock`（仅 Unix，`#[cfg(unix)]`）
+- 启动时先删除残留的旧 socket 文件再 `bind`，权限设为 **`0600`**（位于 `0700` 状态目录内），正常退出服务时自动删除。只有同 Unix 用户（或 root）能连接——请把 socket 写权限视同本机管理员权限。
+- 协议：每连接一行 JSON 请求，返回一行 JSON 响应（行尾 `\n`）。读取使用非阻塞 socket + **整体 2 秒截止时间**和 64 KiB 上限，客户端只连不发或一直不发换行也不会挂死控制线程。所有控制操作共享同一个 `AppState`，不影响子进程。
+
+| 请求行 | 成功响应 | 失败/边界 |
+|---|---|---|
+| `{"cmd":"reload_tokens"}` | `{"ok":true,"count":N}` | 立即重读 `tokens.json`；文件不存在返回 `count:0` 并清空次级令牌；JSON 或字段非法返回 `{"ok":false,"error":"..."}` 并保留旧令牌 |
+| `{"cmd":"add_workspace","path":"/srv/new-project"}` | `{"ok":true,"workspaces":["/原始根","/srv/new-project"]}` | canonicalize 后要求 `is_dir`；路径不存在或是普通文件返回 `{"ok":false,"error":"..."}` |
+
+`add_workspace` 会先把追加根列表持久化到 `<state>/extra-workspaces.json`（权限 `0600`，JSON 字符串数组），成功后再更新共享的 `Arc<RwLock<Vec<PathBuf>>>`；服务重启时也会从该文件加载。会话 `cwd` 校验同时检查「原始 `--workspace` 根 + 运行时追加根」；**原始 `--workspace` 根永远不会被移除**。
+
+用 Python 标准库调用示例（`socat - UNIX-CONNECT:...` 或支持 UDS 的 `nc -U` 亦可）：
+
+```bash
+python3 - <<'PY'
+import json, socket
+for req in [
+    {"cmd": "reload_tokens"},
+    {"cmd": "add_workspace", "path": "/srv/new-project"},
+]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(3)
+        s.connect("/var/lib/pi-rune-server/control.sock")
+        s.sendall((json.dumps(req) + "\n").encode())
+        print(s.makefile().readline().strip())
+PY
+```
+
+#### HTTP 重载接口（全平台 / 远程可用）
+- `POST /api/admin/reload`（需 `admin` scope）：依次重载 `extra-workspaces.json` 与 `tokens.json`，适合 Windows/macOS（无 Unix socket）和远程管理员。
+- 远程追加工作区（无法本机连 socket 时）：以 `0600` 权限写好 `<state>/extra-workspaces.json`（已存在目录路径的 JSON 字符串数组），再调用 `POST /api/admin/reload`；非目录/不存在条目会使重载返回 `ok:false` 并保留旧列表。
+
+### 8.4 本机只读 Prometheus `/metrics` 监控
+
+- 路由：`GET /metrics`（别名 `GET /api/metrics`）。
+- 鉴权规则：
+  - **直连 TCP 对端 IP 是回环地址**（`127.0.0.1` 或 `::1`，看 socket 直连对端、不看 `X-Forwarded-For`）时，**无需任何令牌**直接返回 `200`；本机 Prometheus 抓取零配置。
+  - 非回环直连对端必须提供 **`admin` 凭据**：无凭据/无效令牌返回 `401`，非 `admin` 令牌返回 `403`。
+- 响应 `Content-Type` 为 `text/plain; version=0.0.4; charset=utf-8`，标准 Prometheus 文本格式（含 `# HELP` 与 `# TYPE` 行，末尾带换行），**绝不包含任何令牌、令牌哈希、prompt 或文件路径**。
+
+| 指标名 | 类型 | 含义 |
+|---|---|---|
+| `pi_rune_sessions_active` | gauge | 当前存活的 `pi` 子进程会话数 |
+| `pi_rune_sessions_created_total` | counter | 累计新拉起会话数（同一 `.jsonl` 去重复用不计新增） |
+| `pi_rune_http_requests_total` | counter | 累计处理的 HTTP 请求数（每请求递增） |
+| `pi_rune_login_failures_total` | counter | `/api/login` 失败登录次数 |
+| `pi_rune_rate_limit_rejections_total` | counter | 登录限速器拒绝次数（触发锁定后的 `429`） |
+| `pi_rune_http_connections_current` | gauge | 当前占用的 HTTP 连接槽位数（RAII Guard 获取/释放自动增减，请求全部结束后回到 0；抓取当次自身短暂占 1 个槽） |
+| `pi_rune_sse_connections_current` | gauge | 当前活跃的 SSE 事件流连接数 |
+| `pi_rune_child_rss_bytes` | gauge | 存活 `pi` 子进程常驻内存 RSS 总和（字节）。**Linux 特有**：用纯 `std::fs` 读取 `/proc/<pid>/status` 的 `VmRSS` × 1024（只统计 PPID 为本进程且 cwd 匹配存活会话的直接子进程）；非 Linux 平台恒为 `0` |
+| `pi_rune_tokens_configured` | gauge | 当前内存中配置的次级令牌数量 |
+
+本机 Prometheus 抓取配置示例：
+
+```yaml
+scrape_configs:
+  - job_name: pi-rune-server
+    static_configs:
+      - targets: ['127.0.0.1:4179']
+```
 
 ## 9. 验证矩阵与诚实边界（哪些测过了、哪些还没做）
 
@@ -244,7 +389,11 @@ sudo -u pirune HOME=/var/lib/pi-rune-server pi --list-models | head
      - `/models`、`/set-model` 成功与失败 400 错误透传；
      - 子进程 argv 含 `--no-extensions`、`--session-dir` 与 guard `-e`；
      - 登录限速不被人为伪造 XFF 绕过、反代下不同客户端 IP 桶互不干扰；
-     - 同一 socket 两条流水线请求都返回 200（keep-alive 游标正确），重复 `Content-Length` 与 `Transfer-Encoding` 均 400。
+     - 同一 socket 两条流水线请求都返回 200（keep-alive 游标正确），重复 `Content-Length` 与 `Transfer-Encoding` 均 400；
+     - 多令牌签发/元数据列表（不含明文与哈希）/DELETE 与 POST 吊销、`tokens.json` 不含明文且权限 `0600`、非 admin 403、被吊销令牌立即 401 而主令牌仍 200；
+     - `readonly`（含 `read_only` 别名）可读 overview/messages/models 但对建会话、`/command`、`/reply`、`/set-model`、`/api/admin/*` 全 403；workspace 受限令牌越界建会话与跨工作区访问所有 `:id` 接口均 403；
+     - Unix `control.sock`（0600）外部写入 `tokens.json` 后 `reload_tokens` 立即生效、畸形 JSON/坏字段重载保留旧令牌、异常请求后控制线程存活；`add_workspace` 拒绝不存在/非目录路径、持久化 `extra-workspaces.json` 0600 并使额外目录 `cwd` 建会话通过；HTTP `/api/admin/reload` 同时热加载两者；
+     - `/metrics` 回环无鉴权 200 含全部 `# HELP`/`# TYPE` 指标名且不泄露令牌、计数器与连接槽位 RAII 归零校验、`metrics_access_decision` 对模拟非回环 IP 返回 401/403。
 2. **真实 `pi` CLI 冒烟（本机 release 二进制 + 真实 Pi 1.11）**：
    - 自动令牌文件权限实测 `0o600`；
    - 拉起真实 `pi` 子进程，`/models` 纯 HTTP 返回 **6 个真实模型**（当前模型 `Kimi K3.2 Flash`）；
@@ -253,19 +402,22 @@ sudo -u pirune HOME=/var/lib/pi-rune-server pi --list-models | head
    - 重启令牌复用一致。
 
 ### 尚未实现 / 适用边界（如实告知，不假装企业级多租户）
-- **单令牌 owner 模型**：没有多用户账号系统/RBAC（多租户请按「一用户一实例/容器」隔离，见 3.1）。
+- **能力 scope 而非多租户账号系统**：已实现主令牌 + 次级令牌的 `admin`/`full`/`readonly` scope、哈希存储、workspace 白名单、单独吊销与在线重载；但没有用户账号数据库/登录用户体系，也不能替代 OS 级多租户隔离（互不信任租户请仍按「一用户一实例/容器」隔离，见 3.1）。
 - **TLS 外置**：二进制本身不提供内置 rustls 监听（推荐 Caddy 或 Tailscale serve，更稳更易自动续证）。
-- **令牌/限速状态位置**：令牌在启动时读入内存（改 token 文件需重启生效）；登录限速计数存内存，进程重启清零（单机防爆破足够）。
+- **主令牌轮换与限速状态**：**主令牌**文件/CLI/env 的修改仍在重启后生效（重启也会使旧主令牌 Cookie 全部失效）；**次级令牌**在 `tokens.json` 中支持免重启热重载与秒级吊销。登录限速计数存内存，进程重启清零（单机防爆破足够）。
+- **热重载与 RSS 指标的平台差异**：Unix `control.sock` 仅在 Unix 平台提供（Windows 用 `POST /api/admin/reload`）；`pi_rune_child_rss_bytes` 只在 Linux 通过 `/proc` 计算真实 RSS，其他平台输出 `0`。
 - **systemd/Docker 模板部署运行**：配置文件本身遵循通用 systemd 指令（多数新版 systemd 支持 `ProtectSystem=strict`、`MemoryMax` 等）；本次在 Linux 开发机上完成了模板编写与对应程序行为验证，unit 文件已通过本机 `systemd-analyze verify` 语法零告警校验，但**没有在真实多租户公网 VPS 上以 `pirune` 用户完整启动跑过一轮**，上生产前请在你的目标发行版执行 `systemd-analyze verify pi-rune-server.service` 检查后启动测试一次。
 - **旧版 systemd 或特殊内核**：`SystemCallArchitectures=native` 等指令需 systemd ≥ 230（现代发行版均满足）。
 
 ---
 
-## 10. 后续演进路线（可选 Phase 2，当前不需要就不过度设计）
-1. **按令牌哈希与权限 scope 的多令牌**：把明文 token 在磁盘只存哈希（随机 256-bit 令牌用 HMAC-SHA256  keyed-hash 即可，无需慢哈希 Argon2），支持「只读模型/限某 workspace 的协作者令牌」与在线吊销单个令牌而不踢掉所有人。
-2. **管理 API 在线重载令牌**：支持 `SIGHUP` 或受保护的本地 Unix Socket 控制通道重载令牌与追加 workspace，避免重启打断活动会话。
-3. **async 运行时（tokio + axum）**：若需支撑数百并发在线 SSE 连接而不占用等量线程，再切到 async；自用/小团队当前 128 连接上限的多线程模型更简单可靠。
-4. **指标监控**：本地回环只读的 `/metrics`（会话数、子进程 RSS、活跃连接数、限流命中数）接入 Prometheus/Grafana。
+## 10. 后续可选演进方向
+
+原 Phase 2 规划中的三项能力——**按 SHA-256 哈希存储与 scope/workspace 限制的多令牌（含在线单独吊销）、免重启的令牌与工作区在线热重载（Unix `control.sock` + `POST /api/admin/reload`，替代 `SIGHUP`）、本机回环免鉴权的只读 `/metrics`**——均已实现并测试（见 8.1–8.4），不再列为待办。
+
+未来如有更大规模需求再考虑（当前不过度设计）：
+1. **async 运行时（tokio + axum）**：若需支撑数百至上千并发在线 SSE 连接而不占用等量线程，再切到 async；自用/小团队当前 128 连接硬上限的多线程模型更简单可靠。
+2. **多实例集中管理**：多实例场景可用外部编排器统一管理各实例的 `admin` API 与 `/metrics`，本进程内保持零数据库依赖。
 
 
 ---
@@ -286,7 +438,7 @@ sudo -u pirune HOME=/var/lib/pi-rune-server pi --list-models | head
 | `macos-x64` | `pi-rune-server-<版本>-macos-x64.tar.gz` | `macos-15-intel` Intel Mac |
 | `windows-x64` | `pi-rune-server-<版本>-windows-x64.zip` | `windows-latest` MSVC（`.zip` 内含 `pi-rune-server.exe`） |
 
-- **每个压缩包内含**：可执行二进制、`README-server.txt`（快速启动与 API 连接说明），Linux/macOS 包还附带 `deploy/pi-rune-server.service`（加固 systemd 单元）和 `deploy/Caddyfile.example`（反代模板），下载解压就有现成服务模板。
+- **每个压缩包内含**：可执行二进制、`README-server.txt`（快速启动与 API 连接说明），全部 5 个平台的压缩包均附带 `deploy/pi-rune-server.service`（加固 systemd 单元，仅 Linux 使用）和 `deploy/Caddyfile.example`（反代模板），下载解压就有现成服务模板。
 - **校验文件**：每个压缩包旁边生成 `.sha256`（格式兼容标准 `sha256sum -c`）。下载后可在同目录执行：
   ```bash
   sha256sum -c pi-rune-server-<版本>-linux-x64.tar.gz.sha256   # 输出“成功 / OK”
@@ -321,7 +473,7 @@ curl -s "$BASE/api/health"
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/overview?recent=5"
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions/<sessionId>/models"
 
-# 3. 新建会话（cwd 必须在服务端 --workspace 白名单内）
+# 3. 新建会话（cwd 必须在服务端 --workspace 或已追加的额外工作区根内，且符合令牌 scope/工作区限制）
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"cwd":"/srv/pi-workspaces"}' "$BASE/api/sessions"
 
@@ -332,13 +484,33 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 # 5. 订阅实时 SSE 流（消息增量、权限弹窗 extension_ui_request 都从这里推；也可直接定时 HTTP GET /messages?rpc=1 拉取）
 curl -N -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions/<sessionId>/events"
 ```
+`/events` SSE 查询参数：默认（不带参数）会先回放最近 ≤400 条网页格式历史帧便于浏览器初始化；`?live=1` 跳过历史回放并关闭连接时的自动 `sse_connect` `GetMessages`；`?live=1&full=1` 订阅独立的**无损原生 pi 帧流**（`full_subs`：原始 `Event` JSON、`Response` JSON，以及包含 `setStatus`/`setWidget`/`setTitle`/`set_editor_text` 在内的全部原生 `extension_ui_request`，并附带轻量的 `web_ui_resolved` 广播帧供跨客户端同步关闭已答复权限卡）。桌面原生远端后端即用此通道。
+
 权限弹窗回复接口：`POST /api/sessions/<sessionId>/reply`，body 如 `{"id":"<requestId>","confirmed":true}` 或 `{"id":"...","value":"允许一次"}`（字符串选项）。
 
-### 3）桌面 GUI 客户端（`pi-client` 窗口本身）——边界如实说明
-- **目前桌面 GUI 窗口本身不支持「填一个 `pi-rune-server` 的 HTTP 地址，把窗口后端直接换成那台远程服务器」。** 桌面窗口当前的会话后端是它本机拉起的 `pi` 进程（或 M6 通过 SSH 在远端机器拉起的 `pi`），桌面内置的 `remote_web` 模块是**服务端**角色，不是远端 HTTP 客户端角色。
-- 如果你想在桌面窗口里直接操作**那台自建服务器/VPS 上的代码**，现在就有两条现成路径：
-  - **M6 SSH 远端模式（推荐用于桌面原生体验）**：在桌面 pi-rune 里给项目绑定 SSH 到 VPS，桌面会直接在 VPS 上通过 SSH 拉起 `pi --mode rpc` 并在桌面窗口里实时渲染对话、diff、终端——不经过 `pi-rune-server` 的 HTTP 端口，同样端到端加密。此时 VPS 上无需额外开 HTTP 端口。
-  - **并排使用**：桌面 Chrome/系统浏览器开一个标签页访问 `pi-rune-server` 的 HTTPS 链接（或用 pi-rune 右键地球菜单里的「打开预览」），和桌面窗口一起用。
-- 如果未来希望「桌面原生 GUI 直接以 HTTP/SSE 连接自建 `pi-rune-server`」（像聊天客户端连远程后端那样），需要给桌面 `State` 增加一个「远端会话后端适配器」把 `pi::poll` 的来源从本地 `Supervisor` 抽象成 `HTTP /command + HTTP 拉取 + SSE`——协议基础（`/command`、`/messages`、`/models`、`/events`）本服务端已经全部具备，但属于一个独立的后续特性，本次未混入实现。
+工作区文件检索与读取接口：
+- `GET /api/files?cwd=<目录>&q=<关键词>`：在指定工作区根内检索文件名（仅 `admin`/`full` scope 可用，`readonly` 返回 `403`）。
+- `GET /api/file-content?path=<绝对或相对路径>&cwd=<可选工作区根>`：读取单个文本文件内容，供远端桌面端点开文件链接预览。允许 **`admin`**、**`full`**、**`readonly`** 三种 scope 令牌及主令牌调用（未带或无效凭证返回 `401`），并同时受令牌自身 `workspaces` 白名单与服务端有效工作区根限制。`path` 为相对路径时相对于 `cwd`（若给定且允许）或调用方第一个允许的工作区根解析。`path` 与 `cwd` canonicalize 后都必须落在服务端有效工作区根及令牌允许根内：越界路径、`..` 逃逸以及指向工作区外的符号链接均返回 `403`。
+  - 普通文件成功响应 `200`：`{"path": "<canonical 路径>", "rel": "<相对匹配工作区根的路径>", "size": <总字节数>, "mtimeMs": <修改时间 Unix 毫秒>, "truncated": bool, "binary": false, "content": "<文本>"}`。超过 **512 KiB** 的文本只返回前 512 KiB 并置 `truncated: true`（在合法 UTF-8 字符边界截断）。前 8 KiB 内出现 NUL 字节则判定为二进制，返回 `{"path": "...", "binary": true, "size": <字节数>, "content": null, "truncated": false}`。
+  - 错误码：文件不存在返回 `404`；目录或非普通文件返回 `400`；缺少 `path` 参数返回 `400`。
 
-> 提醒：以上 GitHub Actions workflow 修改是在本地完成的并通过 YAML 解析与打包脚本实测；**只有推送到 GitHub（推 main 或打 tag）后才会真正在 GitHub 云端跑 Actions 并上传 Release 资产**。
+### 3）桌面 GUI 客户端（`pi-client` 窗口本身）——已支持原生 HTTP/SSE 远端后端
+
+桌面窗口**已经可以直接连接 `pi-rune-server` 作为原生会话后端**（`apps/desktop/src/remote_backend.rs` 的 `AgentSupervisor` 包装本地 `Supervisor` 或 `RemoteSupervisor` 放在同一 `state.supervisor` 插槽，对话流式时间线、插队/排队、模型/思考等级、审批弹窗全部走原生 Rune 界面渲染）：
+
+1. **多服务器配置支持快捷入口与设置双入口（共用同一个编辑弹窗）**：
+   - **快捷入口（不跳页面，浮在当前会话上方，不丢草稿）**：点击会话标题栏的**服务器图标**打开菜单，可在任意服务器新建会话、就地「编辑」某台服务器配置、「添加远端服务器…」或「管理全部服务器…」；也可点侧栏项目 `+` 旁的 **`▾` 小箭头**选目标或菜单底部的「添加远端服务器… / 管理远端服务器…」。命令面板（`Ctrl/Cmd+K`）也有 `Add remote server…`、`Manage remote servers…` 与每台服务器的 `New remote session · <名称>` 项。
+   - **设置页**：**设置 → 常规 → 远端服务器（pi-rune-server）** 提供完整列表管理（添加 / 编辑 / 测试刷新 / 删除确认 / 设全局默认目标、项目默认目标与全局默认目标「本机 / 上次选择的目标」）。
+   - 配置文件为 `<config>/remote-servers.json`（文件权限 `0600`、目录 `0700`、临时文件原子 rename；旧 `settings.json` 单地址/令牌字段自动迁移成第一个配置一次）。弹窗里**令牌默认遮罩**（显示 `已设置（N 位）`，点「显示 / 修改」才展开输入框，避免光标错位），URL 校验 `http(s)://`，**测试连接**在后台请求 `/api/health` + `/api/overview`，返回策略、可选工作区下拉和延迟，并对 401 与 Host 白名单 403 给出针对性提示。交互式桌面会话请用 **`full` 或 `admin` 权限**令牌（`readonly` 令牌能读概览/消息/`file-content`，但 `/command` POST 会 403，桌面会给出明确错误提示）。修改 URL/令牌只作用于新连接，已运行会话保持原连接跑完当前回合。
+2. **本地与多台远程并发混跑与显式标识**：
+   - 每个会话/草稿携带自己的 `SessionOrigin` 与 `SessionTarget`（`SessionState` 泊车/恢复原样保留）。侧栏每行显示 **`本地`（灰）/ `远程`（蓝）/ `SSH`（绿）胶囊徽标**，会话标题栏有点徽标，输入框下方有「运行位置」chip 条（远端会话旁附服务端 cwd 与审批策略提示）；侧栏搜索下方有 **`全部 / 本地 / 远程`** 筛选片。
+   - 服务端 `recentFiles` 与存活 `sessions` 合并去重成 `.jsonl` 行，按项目↔远端目录映射（显式绑定或工作区根目录匹配）并入对应本地项目树下，匹配不上的放「远程会话（其他目录）」组。远端行后台运行/等待输入/未读/错误状态与通知照常工作。
+3. **新建会话选本地还是远程**：
+   - 项目 **`+`** 主体按默认目标建懒草稿，旁侧 **`▾`** 显式选「本地 / SSH（若已绑定）/ 某台远端服务器」；`Ctrl/Cmd+N`、`/new` 遵循项目默认（项目右键菜单也可直接选「默认新建：本机 / 远端 …」）→ 全局默认。
+   - 草稿**尚未开始**（未启动后端且无消息）时，输入框下方「运行位置」chip 可点击下拉切换目标（纯懒启动状态修改，零进程开销）；发出首条消息建立后端后 chip 锁定只读（悬停提示需新建会话或 Handoff 换机器）。斜杠支持 `/new local` 与 `/new remote [服务器名]`。
+4. **隔离、生命周期与远端文件闭环**：
+   - 本地子进程上限（`MAX_LIVE_SESSIONS = 6` 与 10 分钟空闲休眠）只统计本机/SSH 子进程；HTTP 远端会话走独立的 24 个附加连接上限，远端标签不会挤占或触发回收本地 `pi`，本地回收也不会误断远端流。
+   - 侧栏本地 `.jsonl` 行仍打开本地 `pi`。远端行「隐藏」存独立的 `remote-hidden.json`（键为 `server_id + remote_path`），远端行**绝不触发本地文件删除或本地 `hidden.json` 写入**；本阶段不开放删除服务端 `.jsonl` 永久文件。当前已连接的远端会话可用右键「重命名当前远端会话…」（走 `SetSessionName` RPC）。
+   - 远端 Todo 通过白名单内 `GetEntries`（tag `"entries"`）拉取；远端会话里 `@` 文件补全改为后台请求服务端 `GET /api/files?cwd=…&q=…`（不会把本机路径插进远端 prompt，也不会把远端图片路径误当本地图片附件）；远端回复里的 Markdown 文件链接与 `read`/`edit`/`write` 工具行文件按钮改走后台 `GET /api/file-content`，在桌面以**只读预览**打开（头部标 `远端 · 只读`，`Ctrl+S` 拒绝写本地盘，超 512 KiB 提示截断）。
+   - `NewSession`/`SwitchSession` RPC 映射为 `/api/sessions` 新建/恢复并等 SSE 重连后才回应。服务端策略拒绝的命令（裸 `Bash` `!` shell 直执、`ExportHtml`、`Fork`/`Clone`）作为普通失败 RPC 弹 fault，不静默丢失。
+   - 桌面断开只断 HTTP/SSE，忙碌的服务端子进程留给 `--idle-timeout` 回收器（合上笔记本不打断回合）。其他浏览器答完权限卡时服务端把 `web_ui_resolved` 同时推给 `full_subs`，桌面收到后自动关闭对应弹窗。非内网环境请走 Caddy HTTPS。查看远端会话时本地文件/Git 面板顶部显示「此面板显示本地工作区」提示条。

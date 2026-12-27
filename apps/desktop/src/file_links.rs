@@ -160,6 +160,10 @@ pub fn line_byte_offset(text: &str, line: u32) -> usize {
 /// Opens a workspace-relative path in an existing or new viewer and optionally selects `line`.
 /// Mirrors `project_search::open_match`'s tab/modal reuse so dirty buffers stay untouched.
 pub fn open_rel_in_viewer(state: &mut State, rel: &str, line: Option<u32>, tx: &mut Tx) -> Result<(), String> {
+    if crate::pi::active_is_remote_server(state) && crate::file_viewer::open_remote_path(state, rel, line) {
+        tx.instant();
+        return Ok(());
+    }
     let rel = rel.replace('\\', "/");
     tx.instant();
     let already_tab = state.open_files.iter().position(|v| v.rel == rel);
@@ -185,6 +189,16 @@ pub fn open_rel_in_viewer(state: &mut State, rel: &str, line: Option<u32>, tx: &
 
 /// Entry point for `TimelineHost::open_link` / `open_external`.
 pub fn open_link(state: &mut State, raw: &str, tx: &mut Tx) {
+    if crate::pi::active_is_remote_server(state) {
+        let trimmed = raw.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("mailto:")) {
+            let (path_part, line) = split_line_suffix(trimmed);
+            if !path_part.trim().is_empty() && crate::file_viewer::open_remote_path(state, &path_part, line) {
+                tx.instant();
+                return;
+            }
+        }
+    }
     let cwd = state.cwd.as_deref().map(PathBuf::from);
     match classify_link(cwd.as_deref(), raw) {
         LinkTarget::External(url) => {
@@ -209,6 +223,10 @@ pub fn open_link(state: &mut State, raw: &str, tx: &mut Tx) {
 
 /// Opens a tool call's target file (read/edit/write) in the internal viewer.
 pub fn open_tool_file(state: &mut State, path: &str, line: Option<u32>, tx: &mut Tx) {
+    if crate::pi::active_is_remote_server(state) && crate::file_viewer::open_remote_path(state, path, line.or(Some(1))) {
+        tx.instant();
+        return;
+    }
     let cwd = state.cwd.as_deref().map(PathBuf::from);
     let target = classify_link(cwd.as_deref(), path);
     match target {

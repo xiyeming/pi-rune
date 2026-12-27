@@ -36,6 +36,9 @@ pub struct SetModelRes {
 pub struct BusState {
     pub history: VecDeque<Value>,
     pub subs: Vec<mpsc::Sender<Value>>,
+    /// Lossless native-pi subscribers (`?full=1`): get every Event/Response/ExtensionUi (including
+    /// setStatus/setWidget) without web replay history, for native desktop remote backends.
+    pub full_subs: Vec<mpsc::Sender<Value>>,
 }
 
 pub struct WebSession {
@@ -132,6 +135,19 @@ impl SessionRegistry {
         let order = self.order.lock().map(|o| o.clone()).unwrap_or_default();
         order.iter().filter_map(|id| map.get(id)).map(|s| session_summary_json(s)).collect()
     }
+
+    pub fn live_child_count(&self) -> usize {
+        let map = self.map.lock().map(|m| m.clone()).unwrap_or_default();
+        map.values().filter(|s| !s.stop.load(Ordering::Relaxed)
+            && s.sup.lock().map(|sup| sup.status().is_live()).unwrap_or(false)).count()
+    }
+
+    pub fn live_session_cwds(&self) -> Vec<PathBuf> {
+        let map = self.map.lock().map(|m| m.clone()).unwrap_or_default();
+        map.values().filter(|s| !s.stop.load(Ordering::Relaxed)
+            && s.sup.lock().map(|sup| sup.status().is_live()).unwrap_or(false))
+            .map(|s| s.cwd.clone()).collect()
+    }
 }
 
 pub fn session_summary_json(s: &WebSession) -> Value {
@@ -175,8 +191,19 @@ pub fn spawn_session(
     cwd_raw: PathBuf,
     resume_raw: Option<String>,
 ) -> Result<(Arc<WebSession>, bool), (u16, String)> {
-    let cwd = canonical_in_workspaces(&cwd_raw, &cfg.workspaces)
-        .ok_or_else(|| (403, format!("工作目录不在允许的 workspace 根目录内（{}）", cfg.workspaces.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))))?;
+    spawn_session_in_workspaces(cfg, registry, cwd_raw, resume_raw, &cfg.workspaces)
+}
+
+/// Spawn with caller-supplied effective workspace roots (original `--workspace` plus runtime extras).
+pub fn spawn_session_in_workspaces(
+    cfg: &ServerConfig,
+    registry: &SessionRegistry,
+    cwd_raw: PathBuf,
+    resume_raw: Option<String>,
+    allowed_roots: &[PathBuf],
+) -> Result<(Arc<WebSession>, bool), (u16, String)> {
+    let cwd = canonical_in_workspaces(&cwd_raw, allowed_roots)
+        .ok_or_else(|| (403, format!("工作目录不在允许的 workspace 根目录内（{}）", allowed_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))))?;
 
     let resume_canon = match &resume_raw {
         Some(raw) => Some(validate_session_file(raw, &cfg.session_root())?),
@@ -255,7 +282,7 @@ pub fn spawn_session(
         busy: AtomicBool::new(false),
         last_active_ms: AtomicU64::new(now_epoch_ms()),
         sup: Arc::new(Mutex::new(sup)),
-        bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new() })),
+        bus: Arc::new(Mutex::new(BusState { history: VecDeque::new(), subs: Vec::new(), full_subs: Vec::new() })),
         stop: Arc::new(AtomicBool::new(false)),
         pending_dialogs: Arc::new(Mutex::new(HashSet::new())),
         msg_cache: Arc::new(Mutex::new(MsgSnap::default())),
@@ -269,6 +296,77 @@ pub fn spawn_session(
     registry.insert(Arc::clone(&session));
     spawn_pump(&session);
     Ok((session, false))
+}
+
+/// Serializes a `UiRequest` in pi's native `extension_ui_request` keys (lossless via `from_value`).
+pub fn full_ui_request_json(req: &UiRequest) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), Value::String("extension_ui_request".into()));
+    obj.insert("id".into(), Value::String(req.id.clone()));
+    obj.insert("method".into(), json!(req.method));
+    if let Some(ms) = req.timeout_ms {
+        obj.insert("timeout".into(), json!(ms));
+    }
+    match &req.body {
+        UiBody::Select { title, options } => {
+            obj.insert("title".into(), json!(title));
+            obj.insert("options".into(), json!(options));
+        }
+        UiBody::Confirm { title, message } => {
+            obj.insert("title".into(), json!(title));
+            obj.insert("message".into(), json!(message));
+        }
+        UiBody::Input { title, placeholder } => {
+            obj.insert("title".into(), json!(title));
+            if let Some(p) = placeholder { obj.insert("placeholder".into(), json!(p)); }
+        }
+        UiBody::Editor { title, prefill } => {
+            obj.insert("title".into(), json!(title));
+            if let Some(p) = prefill { obj.insert("prefill".into(), json!(p)); }
+        }
+        UiBody::Notify { message, level } => {
+            obj.insert("message".into(), json!(message));
+            obj.insert("notifyType".into(), json!(format!("{level:?}").to_lowercase()));
+        }
+        UiBody::Status { key, text } => {
+            obj.insert("statusKey".into(), json!(key));
+            if let Some(t) = text { obj.insert("statusText".into(), json!(t)); }
+        }
+        UiBody::Widget { key, lines, placement } => {
+            obj.insert("widgetKey".into(), json!(key));
+            if let Some(ls) = lines { obj.insert("widgetLines".into(), json!(ls)); }
+            obj.insert("widgetPlacement".into(), json!(match placement {
+                pi_protocol::ui::WidgetPlacement::AboveEditor => "aboveEditor",
+                pi_protocol::ui::WidgetPlacement::BelowEditor => "belowEditor",
+            }));
+        }
+        UiBody::Title { title } => { obj.insert("title".into(), json!(title)); }
+        UiBody::EditorText { text } => { obj.insert("text".into(), json!(text)); }
+    }
+    Value::Object(obj)
+}
+
+/// Sends a frame only to `full_subs` (native desktop backend subscribers); no web history replay.
+pub fn push_full_frame(bus: &Arc<Mutex<BusState>>, v: Value) {
+    if let Ok(mut b) = bus.lock() {
+        b.full_subs.retain(|tx| tx.send(v.clone()).is_ok());
+    }
+}
+
+fn full_record_json(rec: &Record) -> Value {
+    match rec {
+        Record::Event(e) => e.raw().clone(),
+        Record::Unknown(v) => v.clone(),
+        Record::Response(r) => json!({
+            "type": "response",
+            "id": r.id,
+            "command": r.command,
+            "success": r.success,
+            "data": r.data,
+            "error": r.error,
+        }),
+        Record::ExtensionUi(req) => full_ui_request_json(req),
+    }
 }
 
 pub fn push_frame(bus: &Arc<Mutex<BusState>>, v: Value) {
@@ -365,6 +463,7 @@ fn spawn_pump(session: &Arc<WebSession>) {
                             && let Ok(mut p) = pending.lock() {
                                 p.insert(req.id.clone());
                             }
+                    push_full_frame(&bus, full_record_json(&rec));
                     if let Some(v) = record_to_json(&rec) {
                         track_meta(&sess, &v);
                         push_frame(&bus, v);
@@ -463,6 +562,8 @@ pub fn remote_command_allowed(cmd: &Command) -> bool {
             | Command::GetSessionStats
             | Command::GetTree
             | Command::GetLastAssistantText
+            | Command::GetEntries { .. }
+            | Command::SetSessionName { .. }
             | Command::GetCommands
     )
 }

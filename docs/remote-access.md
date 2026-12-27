@@ -96,8 +96,9 @@ pi-client --serve [--bind <addr>] [--port <port>] [--token <secret>] [--dir <def
 ```
 
 - Defaults come from `settings.json` (`127.0.0.1:4179` out of the box).
-- Non-loopback `--bind` **refuses an empty token**. `--port 0` binds an ephemeral free port (printed at startup).
-- `Ctrl+C` stops the server and shuts down all child `pi` processes.
+- `--token` falls back to the saved `remote_token` in `settings.json` when omitted or blank; if still blank it **auto-generates a random token** and prints it at startup (so `--bind 0.0.0.0` from the CLI never runs tokenless). `--port 0` binds an ephemeral free port (printed at startup).
+- `Ctrl+C` stops the server process; child `pi` processes exit when their stdin pipe closes (EOF).
+- Run `pi-client --help` for all CLI flags. (`--precompile-script-plugins [dir]` works at any argument position; `--help` does not open the GUI.)
 
 ## 6. Mobile UI & Security Model
 

@@ -46,7 +46,7 @@
 ## 复查方法
 
 ```sh
-cargo test                                   # 87 个测试，含上述全部守卫
+cargo test --workspace                        # 全部单元与集成测试，含上述守卫
 cargo clippy --all-targets                   # 本仓库零告警
 pi-client --selftest                         # 真实 pi 往返，退出后无残留进程
 cargo run -p pi-client-desktop -- --snap --scene demo

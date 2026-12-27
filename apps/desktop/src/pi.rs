@@ -13,6 +13,8 @@ use rune::{Tx, Waker};
 use crate::apply;
 use crate::state::State;
 
+pub use crate::remote_backend::AgentSupervisor;
+
 
 /// Starts pi in `dir` (defaulting to the process working directory) and asks for its state.
 pub fn start(state: &mut State, waker: Waker, dir: Option<PathBuf>) {
@@ -113,46 +115,104 @@ pub(crate) fn split_launch_args(input: &str) -> Vec<String> {
 
 /// Spawns a pi child in `project`, optionally resuming `resume` before asking for its state.
 pub(crate) fn spawn_child(state: &mut State, project: &std::path::Path, waker: Waker, resume: Option<&std::path::Path>) {
+    // Backwards-compatible entry point: explicit local `resume` files run locally; drafts use their target.
+    let target = if resume.is_some() {
+        crate::servers::SessionTarget::Local
+    } else {
+        state.session_target.clone()
+    };
+    spawn_child_target(state, project, waker, target, resume.map(Path::to_path_buf), None);
+}
+
+fn spawn_child_target(
+    state: &mut State,
+    project: &Path,
+    waker: Waker,
+    target: crate::servers::SessionTarget,
+    local_resume: Option<PathBuf>,
+    remote_session_path: Option<String>,
+) {
     let wake = {
         let waker = waker.clone();
         move || waker()
     };
-    state.pi_waker = Some(waker);
+    state.pi_waker = Some(waker.clone());
+    if !state.server_profiles_loaded {
+        let dir = crate::projects::config_dir();
+        state.server_profiles = crate::servers::load_or_migrate_profiles(&dir, &state.prefs);
+        state.server_profiles_loaded = true;
+    }
+
+    if let crate::servers::SessionTarget::Server { server_id, workspace } = &target {
+        let Some(profile) = state.server_profiles.iter().find(|p| p.id.as_str() == server_id.as_str()).cloned() else {
+            state.note_fault("该会话绑定的远端服务器配置不存在（可能已被删除）", None);
+            return;
+        };
+        let rp = crate::remote_backend::RemoteServerProfile {
+            base_url: profile.base_url.clone(),
+            token: profile.token.clone(),
+            workspace: if workspace.trim().is_empty() { profile.default_workspace.clone() } else { workspace.clone() },
+        };
+        let rc_target = crate::remote_backend::RemoteConnectTarget {
+            session_id: state.pending_remote_attach_id.take(),
+            session_path: remote_session_path,
+        };
+        match crate::remote_backend::RemoteSupervisor::spawn(rp, rc_target, waker) {
+            Ok(remote) => {
+                let mut agent_sup = crate::remote_backend::AgentSupervisor::Remote(remote);
+                flush_pending_picks_into(&mut agent_sup, state.pending_model_pick.clone(), state.pending_thinking_pick.clone());
+                state.supervisor = Some(agent_sup);
+                state.session_origin = crate::servers::SessionOrigin::Server {
+                    server_id: profile.id.clone(),
+                    server_name: profile.display_name().to_owned(),
+                    server_url: profile.base_url.clone(),
+                };
+                state.session_target = target.clone();
+                state.history_pending = true;
+                state.touch_chrome();
+            }
+            Err(err) => {
+                state.note_fault(format!("remote server backend failed: {err}"), None);
+            }
+        }
+        return;
+    }
+
     let extra: Vec<String> = std::env::var("PI_CLIENT_PI_ARGS")
         .ok()
         .map(|raw| split_launch_args(&raw))
         .unwrap_or_default();
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
     args.extend(extra.clone());
-    if crate::ssh::should_spawn_remote(resume)
-        && let Some(remote) = crate::ssh::lookup(project)
-    {
-        // Remote pi runs on the SSH host: never pass local -e/--skill paths, local guard env or
-        // local sandbox wrappers. A `resume` path that does not exist locally is a remote .jsonl.
-        if let Some(remote_file) = resume {
+
+    let use_ssh = matches!(target, crate::servers::SessionTarget::Ssh)
+        || (local_resume.is_some() && crate::ssh::should_spawn_remote(local_resume.as_deref()));
+    if use_ssh && let Some(remote) = crate::ssh::lookup(project) {
+        if let Some(remote_file) = local_resume.as_deref() {
             args.push("--session".to_owned());
             args.push(remote_file.to_string_lossy().into_owned());
         }
         let cfg = crate::ssh::supervisor_config(&remote, args);
-        let mut supervisor = Supervisor::spawn(cfg, wake);
-        supervisor.send("state", &Command::GetState);
-        supervisor.send("messages", &Command::GetMessages);
-        supervisor.send("models", &Command::GetAvailableModels);
-        supervisor.send("commands", &Command::GetCommands);
-        supervisor.send("levels", &Command::GetAvailableThinkingLevels);
+        let mut agent_sup = crate::remote_backend::AgentSupervisor::Local(Supervisor::spawn(cfg, wake));
+        flush_pending_picks_into(&mut agent_sup, state.pending_model_pick.clone(), state.pending_thinking_pick.clone());
+        agent_sup.send("state", &Command::GetState);
+        agent_sup.send("messages", &Command::GetMessages);
+        agent_sup.send("models", &Command::GetAvailableModels);
+        agent_sup.send("commands", &Command::GetCommands);
+        agent_sup.send("levels", &Command::GetAvailableThinkingLevels);
         state.history_pending = true;
-        state.supervisor = Some(supervisor);
-        state.note_said("SSH 远端 pi", format!("{} · {}", remote.host, remote.remote_cwd));
+        state.session_origin = crate::servers::SessionOrigin::Ssh { host: remote.host.clone() };
+        state.session_target = crate::servers::SessionTarget::Ssh;
+        state.supervisor = Some(agent_sup);
         state.touch_chrome();
         return;
     }
+
     crate::trust::apply_launch_override(
         &mut args,
         state.trust_overrides.get(&crate::trust::path_key(project)).copied(),
     );
-    if let Some(file) = resume {
-        // Resume directly at process start: one fewer RPC round-trip than spawning a fresh
-        // session and sending switch_session, and history is loaded before the first state query.
+    if let Some(file) = local_resume.as_deref() {
         args.push("--session".to_owned());
         args.push(file.to_string_lossy().into_owned());
     }
@@ -171,7 +231,7 @@ pub(crate) fn spawn_child(state: &mut State, project: &std::path::Path, waker: W
     if let Some(warning) = launch.warning {
         state.note_fault(warning, None);
     }
-    let mut supervisor = Supervisor::spawn(
+    let local_sup = Supervisor::spawn(
         Config {
             program: launch.program,
             args: launch.args,
@@ -180,13 +240,17 @@ pub(crate) fn spawn_child(state: &mut State, project: &std::path::Path, waker: W
         },
         wake,
     );
-    supervisor.send("state", &Command::GetState);
-    supervisor.send("messages", &Command::GetMessages);
-    supervisor.send("models", &Command::GetAvailableModels);
-    supervisor.send("commands", &Command::GetCommands);
-    supervisor.send("levels", &Command::GetAvailableThinkingLevels);
+    let mut agent_sup = crate::remote_backend::AgentSupervisor::Local(local_sup);
+    flush_pending_picks_into(&mut agent_sup, state.pending_model_pick.clone(), state.pending_thinking_pick.clone());
+    agent_sup.send("state", &Command::GetState);
+    agent_sup.send("messages", &Command::GetMessages);
+    agent_sup.send("models", &Command::GetAvailableModels);
+    agent_sup.send("commands", &Command::GetCommands);
+    agent_sup.send("levels", &Command::GetAvailableThinkingLevels);
     state.history_pending = true;
-    state.supervisor = Some(supervisor);
+    state.session_origin = crate::servers::SessionOrigin::Local;
+    state.session_target = crate::servers::SessionTarget::Local;
+    state.supervisor = Some(agent_sup);
     state.touch_chrome();
 }
 
@@ -259,20 +323,57 @@ pub fn open_session_key(state: &mut State, key: crate::runtime::SessionKey) {
     let project = crate::runtime::project_of(state, &key);
     park_active_session(state);
     ensure_workspace(state, &project);
+    let prev_model = state.current_model.clone();
+    let prev_origin = state.session_origin.clone();
     let existing = state.runtimes.remove(&key);
+    let had_existing = existing.is_some();
     let restore = existing.map(|runtime| runtime.state).unwrap_or_default();
     restore.restore(state);
+    if !had_existing {
+        let proj = project.clone();
+        match &key {
+            crate::runtime::SessionKey::File(_) => {
+                state.session_origin = crate::servers::SessionOrigin::Local;
+                state.session_target = crate::servers::SessionTarget::Local;
+                state.remote_cwd = None;
+                let fb = if matches!(prev_origin, crate::servers::SessionOrigin::Local) { prev_model.clone() } else { None };
+                seed_model_and_catalog_for_scope(state, "local", fb);
+            }
+            crate::runtime::SessionKey::Remote { server_id, remote_path } => {
+                let ws = crate::servers::remote_cwd_for_path(state, server_id, remote_path).unwrap_or_default();
+                state.session_target = crate::servers::SessionTarget::Server { server_id: server_id.clone(), workspace: ws };
+                state.session_origin = state.session_target.preview_origin(&state.server_profiles);
+                let sk = crate::servers::scope_key_for_target(&state.session_target, &proj);
+                seed_model_and_catalog_for_scope(state, &sk, None);
+            }
+            crate::runtime::SessionKey::Draft { .. } => {
+                let t = crate::servers::resolve_default_target(&state.prefs, &proj, &state.project_target_defaults, &state.server_profiles);
+                state.session_target = t.clone();
+                state.session_origin = t.preview_origin(&state.server_profiles);
+                let sk = crate::servers::scope_key_for_target(&t, &proj);
+                let fb = if crate::servers::scope_key_for_origin(&prev_origin) == sk { prev_model.clone() } else { None };
+                seed_model_and_catalog_for_scope(state, &sk, fb);
+            }
+        }
+    }
     state.active_session = Some(key.clone());
     state.last_sessions.insert(project.clone(), key.clone());
     state.session_selecting = false;
     state.session_selection.clear();
     state.touch_rows();
     state.touch_chrome();
-    if let Some(file) = key.path().map(std::path::Path::to_path_buf)
-        && state.supervisor.is_none()
-        && let Some(waker) = state.pi_waker.clone()
-    {
-        spawn_child(state, &project, waker, Some(&file));
+    if state.supervisor.is_none() && let Some(waker) = state.pi_waker.clone() {
+        match &key {
+            crate::runtime::SessionKey::File(file) => {
+                spawn_child_target(state, &project, waker, crate::servers::SessionTarget::Local, Some(file.clone()), None);
+            }
+            crate::runtime::SessionKey::Remote { server_id, remote_path, .. } => {
+                let t = state.session_target.clone();
+                spawn_child_target(state, &project, waker, t, None, Some(remote_path.clone()));
+                let _ = server_id;
+            }
+            crate::runtime::SessionKey::Draft { .. } => {}
+        }
     }
 }
 
@@ -437,6 +538,43 @@ pub fn new_session(state: &mut State) {
         state.note_said("New session", "open a project first");
         return;
     };
+    if !state.server_profiles_loaded {
+        let dir = crate::projects::config_dir();
+        state.server_profiles = crate::servers::load_or_migrate_profiles(&dir, &state.prefs);
+        state.server_profiles_loaded = true;
+    }
+    if !state.project_targets_loaded {
+        let dir = crate::projects::config_dir();
+        state.project_target_defaults = crate::servers::load_string_map(&crate::servers::project_targets_path(&dir));
+        state.project_targets_loaded = true;
+    }
+    let target = crate::servers::resolve_default_target(
+        &state.prefs,
+        &project,
+        &state.project_target_defaults,
+        &state.server_profiles,
+    );
+    new_session_with_target(state, Some(project), target);
+}
+
+/// Creates a lazy draft explicitly bound to `target` (no process spawned until first prompt).
+pub fn new_session_with_target(
+    state: &mut State,
+    project: Option<PathBuf>,
+    target: crate::servers::SessionTarget,
+) {
+    let Some(project) = project
+        .or_else(|| crate::runtime::active_project(state))
+        .or_else(|| state.projects.list.first().map(|p| p.path.clone()))
+    else {
+        state.note_said("New session", "open a project first");
+        return;
+    };
+    if !state.server_profiles_loaded {
+        let dir = crate::projects::config_dir();
+        state.server_profiles = crate::servers::load_or_migrate_profiles(&dir, &state.prefs);
+        state.server_profiles_loaded = true;
+    }
     let old_model = state.current_model.clone();
     let old_commands = state.commands.clone();
     let old_levels = state.thinking_levels.clone();
@@ -445,19 +583,54 @@ pub fn new_session(state: &mut State) {
     let id = state.next_draft_id;
     state.next_draft_id += 1;
     let key = crate::runtime::SessionKey::Draft { project: project.clone(), id };
+    let origin = target.preview_origin(&state.server_profiles);
+    let prev_origin = state.session_origin.clone();
+    let sk = crate::servers::scope_key_for_target(&target, &project);
     let fresh = crate::runtime::SessionState {
+        origin,
+        target: target.clone(),
+        remote_cwd: None,
         session_id: "new".into(),
-        current_model: old_model,
+        current_model: None,
+        pending_model_pick: None,
+        pending_thinking_pick: None,
         commands: old_commands,
         thinking_levels: old_levels,
         ..crate::runtime::SessionState::default()
     };
     fresh.restore(state);
+    let fb = if crate::servers::scope_key_for_origin(&prev_origin) == sk { old_model } else { None };
+    seed_model_and_catalog_for_scope(state, &sk, fb);
     state.active_session = Some(key.clone());
     state.last_sessions.insert(project.clone(), key);
     state.projects.active = Some(project);
     state.touch_rows();
     state.touch_chrome();
+}
+
+/// Changes the execution target of an *unstarted* draft (no child/remote session attached yet).
+/// Once a backend is attached or messages exist, target is locked for the session's lifetime.
+pub fn set_draft_target(state: &mut State, target: crate::servers::SessionTarget) -> bool {
+    if state.supervisor.is_some() || !state.transcript.messages.is_empty() || state.identity.session_file.is_some() {
+        return false;
+    }
+    if !state.server_profiles_loaded {
+        let dir = crate::projects::config_dir();
+        state.server_profiles = crate::servers::load_or_migrate_profiles(&dir, &state.prefs);
+        state.server_profiles_loaded = true;
+    }
+    let proj = crate::runtime::active_project(state).unwrap_or_default();
+    let new_scope = crate::servers::scope_key_for_target(&target, &proj);
+    let old_scope = crate::servers::scope_key_for_target(&state.session_target, &proj);
+    if new_scope != old_scope {
+        state.pending_model_pick = None;
+        state.pending_thinking_pick = None;
+        seed_model_and_catalog_for_scope(state, &new_scope, None);
+    }
+    state.session_origin = target.preview_origin(&state.server_profiles);
+    state.session_target = target;
+    state.touch_chrome();
+    true
 }
 
 /// Creates a fresh lazy draft in `project` (right-click or project row `+`), regardless of
@@ -509,6 +682,23 @@ pub fn delete_project_sessions(state: &mut State, project: &Path) {
 
 /// Migrates the active draft key once pi reports the session file it created.
 pub fn sync_active_session_key(state: &mut State) {
+    let remote_sid = match (&state.session_origin, state.supervisor.as_ref().is_some_and(|s| s.is_remote())) {
+        (crate::servers::SessionOrigin::Server { server_id, .. }, true) => Some(server_id.clone()),
+        _ => None,
+    };
+    if let Some(server_id) = remote_sid {
+        let Some(file) = state.identity.session_file.clone() else { return };
+        let project = crate::runtime::active_project(state).unwrap_or_default();
+        let new_key = crate::runtime::SessionKey::Remote { server_id: server_id.clone(), remote_path: file };
+        if state.active_session.as_ref() != Some(&new_key) {
+            state.last_sessions.insert(project, new_key.clone());
+            state.active_session = Some(new_key);
+            // Refresh sidebar overview soon so the new session's title/file appears.
+            state.server_last_fetch.remove(&server_id);
+            state.touch_chrome();
+        }
+        return;
+    }
     let Some(file) = state.identity.session_file.clone() else { return };
     let new_key = crate::runtime::SessionKey::File(PathBuf::from(&file));
     let Some(old) = state.active_session.clone() else { return };
@@ -522,16 +712,6 @@ pub fn sync_active_session_key(state: &mut State) {
         state.active_session = Some(new_key);
         state.sessions_dirty = true;
     }
-}
-
-/// Saves the active session under its current key (used by background polling and project close).
-pub fn park_active_for_background(state: &mut State) {
-    park_active_session(state);
-}
-
-/// Restores a captured session state into the active State (used by background polling).
-pub fn restore_session_state(state: &mut State, session: crate::runtime::SessionState) {
-    session.restore(state);
 }
 
 /// Adds `dir` to the list and opens it.
@@ -609,7 +789,11 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     // source, so it is asked for once the flag is set rather than on a timer.
     if state.sessions_dirty {
         state.sessions_dirty = false;
-        refresh_sessions(state);
+        refresh_sessions_async(state);
+    }
+    if crate::git_panel::has_pending() || has_pending_session_scan() {
+        // Backup wake in case no waker is attached (headless states); completion also calls waker.
+        tx.wake_after(std::time::Duration::from_millis(100));
     }
     // Clock-driven chrome: the header's dot while a turn streams, and a background preset that
     // moves. Two things are needed, and both come from Rune's own contract (`Tx::wake_after`):
@@ -650,6 +834,14 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::file_viewer::poll(state);
     changed |= crate::mcp_live::poll(state, tx);
     changed |= crate::script_plugins::poll(state, tx);
+    changed |= crate::git_panel::poll(state);
+    changed |= poll_session_scans(state);
+    changed |= crate::servers::poll_servers(state);
+    changed |= crate::server_ui::poll_modal(state);
+    changed |= crate::menu::poll_remote_files(state);
+    changed |= crate::file_viewer::poll_remote_file(state);
+    changed |= crate::file_viewer::poll_blame(state);
+    if state.blame_ui.pending { tx.wake_after(std::time::Duration::from_millis(100)); }
     if state.pick_project_for_prompt {
         state.pick_project_for_prompt = false;
         let options = rune::FileDialogOptions { title: "Open project".to_owned(), ..Default::default() };
@@ -801,12 +993,12 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             if pct < threshold - 10.0 {
                 state.compact_latched_session = None;
             } else if pct >= threshold
-                && state.compaction.is_none()
-                && !state.compact_requested
+                && !is_compacting(state)
+                && state.supervisor.is_some()
                 && !state.streaming
                 && state.compact_latched_session.as_deref() != state.identity.session_id.as_deref()
             {
-                state.compact_requested = true;
+                mark_compact_requested(state, true);
                 state.compact_latched_session = state.identity.session_id.clone();
                 if let Some(sup) = state.supervisor.as_mut() {
                     sup.send("auto_compact", &pi_protocol::Command::Compact { custom_instructions: None });
@@ -878,11 +1070,12 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     {
         if head_changed {
             crate::git_panel::after_branch_change(state);
+            changed = true;
         } else {
+            // Offloaded to background git worker; git_panel::poll() reports actual changes above.
             crate::git_panel::refresh(state);
         }
         state.git_panel.last_poll = Some(std::time::Instant::now());
-        changed = true;
     }
 
     let active_was_streaming = state.streaming;
@@ -950,7 +1143,9 @@ fn poll_agent(state: &mut State) -> bool {
         Vec::new()
     };
     // The queue is bounded on purpose; if it ever had to drop, say so rather than let rows vanish.
-    let dropped = supervisor.queue().dropped();
+    let dropped = supervisor.dropped_records();
+    let remote_cwd_now = supervisor.remote_cwd();
+    let resolved_dialogs = supervisor.take_resolved_dialogs();
 
     changed |= restarted;
 
@@ -967,20 +1162,26 @@ fn poll_agent(state: &mut State) -> bool {
         state.pending_dialogs.clear();
         state.pending_cancels.clear();
         state.evicted = 0;
-        if let Some(supervisor) = state.supervisor.as_mut() {
-            supervisor.send("state", &Command::GetState);
-            supervisor.send("messages", &Command::GetMessages);
-            supervisor.send("models", &Command::GetAvailableModels);
-            supervisor.send("commands", &Command::GetCommands);
-            supervisor.send("levels", &Command::GetAvailableThinkingLevels);
-    supervisor.send("levels", &Command::GetAvailableThinkingLevels);
-    supervisor.send("commands", &Command::GetCommands);
-    supervisor.send("levels", &Command::GetAvailableThinkingLevels);
-        }
+        supervisor.send("state", &Command::GetState);
+        supervisor.send("messages", &Command::GetMessages);
+        supervisor.send("models", &Command::GetAvailableModels);
+        supervisor.send("commands", &Command::GetCommands);
+        supervisor.send("levels", &Command::GetAvailableThinkingLevels);
         state.history_pending = true;
         state.touch_rows();
         state.touch_chrome();
     }
+
+    if remote_cwd_now.is_some() && state.remote_cwd != remote_cwd_now {
+        state.remote_cwd = remote_cwd_now;
+    }
+    for id in resolved_dialogs {
+        if state.dialog.as_ref().is_some_and(|d| d.request.id == id) {
+            state.dialog = state.pending_dialogs.pop_front();
+            changed = true;
+        }
+    }
+    if changed { state.touch_chrome(); }
 
     if dropped > state.dropped_seen {
         state.dropped_seen = dropped;
@@ -1018,6 +1219,9 @@ fn poll_agent(state: &mut State) -> bool {
     for record in records {
         crate::remote_web::broadcast_live_record(&record);
         changed |= apply::apply(state, record);
+    }
+    if crate::script_plugins::ensure_tool_hook_parts(state) {
+        changed = true;
     }
 
     // Every append can push the transcript past its budget; doing it once per frame keeps the
@@ -1134,7 +1338,7 @@ fn session_title(state: &State, runtime: &crate::runtime::SessionRuntime) -> Str
                 .path()
                 .and_then(|path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
         })
-        .unwrap_or_else(|| crate::i18n::t("Session"))
+        .unwrap_or_else(|| crate::i18n::t("Session").into_owned())
 }
 
 /// Polls every background session by swapping its session fields into the active `State` for one
@@ -1228,14 +1432,26 @@ fn poll_background(state: &mut State) -> BackgroundPoll {
         runtime.state = crate::runtime::SessionState::capture(state);
         if matches!(runtime.key, crate::runtime::SessionKey::Draft { .. })
             && let Some(file) = runtime.state.identity.session_file.clone()
+            && let crate::runtime::SessionKey::Draft { project, .. } = &runtime.key
         {
-            let new_key = crate::runtime::SessionKey::File(std::path::PathBuf::from(&file));
-            if let crate::runtime::SessionKey::Draft { project, .. } = &runtime.key {
-                state.last_sessions.insert(project.clone(), new_key.clone());
+            let project = project.clone();
+            if let crate::servers::SessionOrigin::Server { server_id, .. } = &runtime.state.origin {
+                // Remote background draft: migrate to a `Remote` key (never a local `File` key).
+                let new_key = crate::runtime::SessionKey::Remote {
+                    server_id: server_id.clone(),
+                    remote_path: file,
+                };
+                state.last_sessions.insert(project, new_key.clone());
+                state.server_last_fetch.remove(server_id);
+                migrated.push((runtime.key.clone(), new_key.clone()));
+                runtime.key = new_key;
+            } else {
+                let new_key = crate::runtime::SessionKey::File(std::path::PathBuf::from(&file));
+                state.last_sessions.insert(project, new_key.clone());
+                migrated.push((runtime.key.clone(), new_key.clone()));
+                runtime.key = new_key;
+                state.sessions_dirty = true;
             }
-            migrated.push((runtime.key.clone(), new_key.clone()));
-            runtime.key = new_key;
-            state.sessions_dirty = true;
         }
         runtime.was_streaming = now_streaming;
         runtime.had_dialog = now_dialog;
@@ -1278,11 +1494,56 @@ fn enforce_live_cap(state: &mut State) {
             supervisor.shutdown();
         }
     }
+    while crate::runtime::live_remote_count(state) > crate::runtime::MAX_LIVE_REMOTE_SESSIONS {
+        let Some(key) = crate::runtime::oldest_idle_remote_runtime(state) else {
+            break;
+        };
+        if let Some(runtime) = state.runtimes.get_mut(&key)
+            && let Some(mut supervisor) = runtime.state.supervisor.take()
+        {
+            supervisor.shutdown();
+        }
+    }
+}
+
+/// How long a `compact_requested` latch without a `compaction_start` event is trusted before
+/// auto-releasing, so a dropped reply or child restart can never disable sending permanently.
+const COMPACT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether pi is compacting right now (either event-confirmed, client RPC in flight, or reported by `get_state`).
+pub fn is_compacting(state: &State) -> bool {
+    if state.compaction.is_some() || state.pi_is_compacting {
+        return true;
+    }
+    state.compact_requested
+        && state.compact_since.is_none_or(|t| t.elapsed() < COMPACT_REQUEST_TIMEOUT)
+}
+
+pub(crate) fn mark_compact_requested(state: &mut State, requested: bool) {
+    state.compact_requested = requested;
+    state.compact_since = if requested { Some(std::time::Instant::now()) } else { None };
+}
+
+fn reject_send_while_compacting(state: &mut State) {
+    let now = std::time::Instant::now();
+    let should_toast = state.last_compact_send_warn.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(3));
+    if should_toast {
+        state.last_compact_send_warn = Some(now);
+        state.note_said(
+            "Compacting context",
+            "Context compaction is in progress; your draft is kept and can be sent when it finishes.",
+        );
+    }
+    state.touch_chrome();
 }
 
 /// Sends the composer's text and attachments. Mid-run it steers instead of failing: pi rejects a
 /// plain prompt while streaming and requires an explicit behaviour.
 pub fn submit(state: &mut State) {
+    if is_compacting(state) {
+        reject_send_while_compacting(state);
+        return;
+    }
     if state.projects.active.is_none() && crate::runtime::active_project(state).is_none() {
         state.pick_project_for_prompt = true;
         state.touch_chrome();
@@ -1291,6 +1552,26 @@ pub fn submit(state: &mut State) {
     let Some((tag, command)) = command_for(state) else {
         return;
     };
+    if tag == "new_local" || tag == "new_remote" {
+        let raw = state.composer.text.trim().to_owned();
+        state.composer = rune::TextEdit::default();
+        state.clear_attachments();
+        if tag == "new_local" {
+            new_session_with_target(state, None, crate::servers::SessionTarget::Local);
+        } else {
+            let want_name = raw.strip_prefix("/new remote").unwrap_or("").trim().to_owned();
+            let found = if want_name.is_empty() {
+                state.server_profiles.first().cloned()
+            } else {
+                state.server_profiles.iter().find(|p| p.id == want_name || p.name == want_name).cloned()
+            };
+            match found {
+                Some(p) => new_session_with_target(state, None, crate::servers::SessionTarget::Server { server_id: p.id, workspace: p.default_workspace }),
+                None => state.note_fault("未找到匹配的远端服务器；请在设置 › 常规添加 pi-rune-server", None),
+            }
+        }
+        return;
+    }
     if tag == "remote" {
         let sub = state.composer.text.trim().strip_prefix("/remote").map(str::trim).unwrap_or("").to_owned();
         state.composer = rune::TextEdit::default();
@@ -1339,7 +1620,7 @@ pub fn submit(state: &mut State) {
         state.remember_prompt_draft(id);
     }
     if tag == "compact" {
-        state.compact_requested = sent.is_some();
+        mark_compact_requested(state, sent.is_some());
     }
     if let Some(id) = sent.as_deref()
         && let Some(command) = bash_command.as_deref()
@@ -1350,6 +1631,129 @@ pub fn submit(state: &mut State) {
     // The bytes are on their way to pi; holding them here would only grow the window.
     state.clear_attachments();
     state.touch_chrome();
+}
+
+/// Closes or disconnects a session by full `SessionKey` (works for local and remote rows).
+pub fn close_session_key(state: &mut State, key: &crate::runtime::SessionKey) -> bool {
+    if state.active_session.as_ref() == Some(key) {
+        if state.streaming {
+            state.note_said("Not closed", "Esc the running turn first");
+            return false;
+        }
+        if state.dialog.is_some() || !state.pending_dialogs.is_empty() {
+            state.defer_cancel_quietly();
+        }
+        if let Some(mut sup) = state.supervisor.take() {
+            sup.shutdown();
+        }
+        let project = crate::runtime::project_of(state, key);
+        let target = if matches!(key, crate::runtime::SessionKey::Remote { .. }) {
+            state.session_target.clone()
+        } else {
+            crate::servers::SessionTarget::Local
+        };
+        new_session_with_target(state, Some(project), target);
+        return true;
+    }
+    if let Some(mut rt) = state.runtimes.remove(key)
+        && let Some(mut sup) = rt.state.supervisor.take() {
+            sup.shutdown();
+        }
+    state.last_sessions.retain(|_, k| k != key);
+    if let crate::runtime::SessionKey::File(p) = key { state.session_selection.remove(p); }
+    state.touch_chrome();
+    true
+}
+
+/// True when the active session (or its unstarted draft) runs on a `pi-rune-server` backend.
+pub(crate) fn catalog_scope_for_active(state: &State) -> String {
+    if state.supervisor.is_some() {
+        crate::servers::scope_key_for_origin(&state.session_origin)
+    } else {
+        let proj = crate::runtime::active_project(state).unwrap_or_default();
+        crate::servers::scope_key_for_target(&state.session_target, &proj)
+    }
+}
+
+/// Loads cached models for `scope_key` into the active `Pickers` catalog (or swaps in a clean
+/// empty catalog when switching to a different scope with no cache yet, so another machine's
+/// models never appear in this session's dropdown).
+pub(crate) fn apply_catalog_for_scope(state: &mut State, scope_key: &str) {
+    let cached = state.model_catalog_cache.get(scope_key).cloned();
+    match cached {
+        Some((models, order)) => {
+            let cat = &mut *state.pickers.catalog;
+            cat.set_models(models);
+            cat.set_provider_order(order);
+        }
+        None => {
+            let mut fresh_p = opencode_pickers::Pickers::default();
+            std::mem::swap(&mut state.pickers.catalog, &mut fresh_p.catalog);
+        }
+    }
+}
+
+pub(crate) fn remember_active_model(state: &mut State, m: &opencode_kit::model::ModelRef) {
+    if m.id.is_empty() {
+        return;
+    }
+    let scope = catalog_scope_for_active(state);
+    state.last_model_by_scope.insert(scope, m.clone());
+}
+
+/// Picks and installs a `current_model` + catalog for `scope_key` on a draft or cold session so
+/// the chip and the picker never start out empty when models are known for this backend.
+pub(crate) fn seed_model_and_catalog_for_scope(state: &mut State, scope_key: &str, fallback_same_scope: Option<opencode_kit::model::ModelRef>) {
+    apply_catalog_for_scope(state, scope_key);
+    let mut chosen: Option<opencode_kit::model::ModelRef> = state
+        .last_model_by_scope
+        .get(scope_key)
+        .filter(|m| !m.id.is_empty())
+        .cloned();
+    if chosen.is_none() {
+        let candidate = state.pickers.catalog.models.iter().find(|m| !m.hidden()).or_else(|| state.pickers.catalog.models.first());
+        if let Some(m) = candidate {
+            let variant = state.identity.thinking.clone().unwrap_or_default();
+            chosen = Some(opencode_kit::model::ModelRef { id: m.id().to_owned(), provider: m.provider().to_owned(), variant });
+        }
+    }
+    if chosen.is_none() {
+        chosen = fallback_same_scope.filter(|m| !m.id.is_empty());
+    }
+    if let Some(mref) = &chosen
+        && let Some(cat_m) = state.pickers.catalog.models.iter().find(|cm| cm.provider() == mref.provider && cm.id() == mref.id) {
+            state.identity.model = Some(cat_m.name.to_string());
+        }
+    state.current_model = chosen;
+}
+
+/// Writes queued draft model / thinking picks into the supervisor BEFORE any prompt is sent.
+pub(crate) fn flush_pending_picks_into(sup: &mut crate::remote_backend::AgentSupervisor, pm: Option<(String, String)>, pt: Option<String>) {
+    if let Some((provider, id)) = pm {
+        sup.send("set_model", &Command::set_model(&provider, &id));
+    }
+    if let Some(level) = pt {
+        sup.send("set_thinking_level", &Command::set_thinking_level(level));
+    }
+}
+
+pub fn active_is_remote_server(state: &State) -> bool {
+    if state.supervisor.is_none() {
+        return matches!(state.session_target, crate::servers::SessionTarget::Server { .. });
+    }
+    matches!(state.session_origin, crate::servers::SessionOrigin::Server { .. })
+}
+
+/// Resolves the configured `ServerProfile` for the active session/draft's server id.
+pub fn active_server_profile(state: &State) -> Option<crate::servers::ServerProfile> {
+    let sid = match &state.session_origin {
+        crate::servers::SessionOrigin::Server { server_id, .. } if state.supervisor.is_some() => server_id.clone(),
+        _ => match &state.session_target {
+            crate::servers::SessionTarget::Server { server_id, .. } => server_id.clone(),
+            _ => return None,
+        },
+    };
+    state.server_profiles.iter().find(|p| p.id == sid).cloned()
 }
 
 /// Starts the active session's lazy pi child when needed. Returns false after recording the
@@ -1366,12 +1770,22 @@ pub(crate) fn ensure_started(state: &mut State) -> bool {
         state.note_fault("cannot start pi: no frame waker", None);
         return false;
     };
-    let resume = state
-        .active_session
-        .as_ref()
-        .and_then(|key| key.path().map(std::path::Path::to_path_buf));
-    spawn_child(state, &project, waker, resume.as_deref());
-    true
+    match state.active_session.clone() {
+        Some(crate::runtime::SessionKey::File(path)) => {
+            spawn_child_target(state, &project, waker, crate::servers::SessionTarget::Local, Some(path), None);
+        }
+        Some(crate::runtime::SessionKey::Remote { server_id, remote_path, .. }) => {
+            let ws = crate::servers::remote_cwd_for_path(state, &server_id, &remote_path).unwrap_or_default();
+            let t = crate::servers::SessionTarget::Server { server_id, workspace: ws };
+            state.session_target = t.clone();
+            spawn_child_target(state, &project, waker, t, None, Some(remote_path));
+        }
+        _ => {
+            let t = state.session_target.clone();
+            spawn_child_target(state, &project, waker, t, None, None);
+        }
+    }
+    state.supervisor.is_some()
 }
 
 fn flush_pending_todos(state: &mut State) {
@@ -1385,6 +1799,10 @@ fn flush_pending_todos(state: &mut State) {
 /// user sent it, without clearing the composer draft or its attachments. Starts pi lazily when
 /// the draft has no child yet; while a turn streams it steers, matching the composer.
 pub fn send_prompt_text(state: &mut State, message: String) -> bool {
+    if is_compacting(state) {
+        reject_send_while_compacting(state);
+        return false;
+    }
     if !ensure_started(state) {
         return false;
     }
@@ -1466,6 +1884,14 @@ pub fn command_for(state: &State) -> Option<(&'static str, Command)> {
                 Command::Bash { command: command.to_owned(), exclude_from_context: None },
             )
         });
+    }
+    if raw == "/new local" {
+        return Some(("new_local", Command::GetState));
+    }
+    if let Some(rest) = raw.strip_prefix("/new remote")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return Some(("new_remote", Command::GetState));
     }
     if let Some(rest) = raw.strip_prefix("/remote")
         && (rest.is_empty() || rest.starts_with(char::is_whitespace))
@@ -1573,6 +1999,10 @@ pub(crate) fn follow_up_command(state: &State) -> Option<Command> {
 /// Queues the composer draft as a Pi `follow_up` while a turn runs; falls back to normal send
 /// when idle. Only clears the draft once the child accepted the command into its stdin queue.
 pub fn submit_follow_up(state: &mut State) {
+    if is_compacting(state) {
+        reject_send_while_compacting(state);
+        return;
+    }
     if !state.streaming {
         submit(state);
         return;
@@ -1866,14 +2296,19 @@ pub fn close_session(state: &mut State, path: &Path) -> bool {
         let old_model = state.current_model.clone();
         let old_commands = state.commands.clone();
         let old_levels = state.thinking_levels.clone();
+        let prev_origin = state.session_origin.clone();
         let fresh = crate::runtime::SessionState {
             session_id: "new".into(),
-            current_model: old_model,
+            current_model: None,
             commands: old_commands,
             thinking_levels: old_levels,
             ..crate::runtime::SessionState::default()
         };
         fresh.restore(state);
+        let proj_for_scope = project.clone().unwrap_or_default();
+        let sk = crate::servers::scope_key_for_target(&state.session_target, &proj_for_scope);
+        let fb = if crate::servers::scope_key_for_origin(&prev_origin) == sk { old_model } else { None };
+        seed_model_and_catalog_for_scope(state, &sk, fb);
         if let Some(project) = project {
             let id = state.next_draft_id;
             state.next_draft_id += 1;
@@ -2019,24 +2454,26 @@ pub fn set_sort(state: &mut State, key: Option<crate::sessions::SortKey>, ascend
     state.touch_chrome();
 }
 
-/// Scans one project's sessions minus hidden ones, sorted as chosen.
-fn scan_project_sessions(state: &State, cwd: &std::path::Path) -> Vec<crate::sessions::Session> {
-    let config = crate::projects::config_dir();
-    let hidden = crate::sessions::load_hidden(&config);
+/// Scans one project's sessions minus hidden ones, sorted as chosen (pure args: safe on worker threads).
+fn scan_project_sessions(
+    sort: crate::sessions::Sort,
+    cwd: &std::path::Path,
+    hidden: &std::collections::HashSet<PathBuf>,
+    order: &[PathBuf],
+) -> Vec<crate::sessions::Session> {
     let mut sessions: Vec<crate::sessions::Session> = crate::sessions::scan(cwd)
         .into_iter()
-        .filter(|session| !hidden.iter().any(|path| path == &session.path))
+        .filter(|session| !hidden.contains(&session.path))
         .collect();
-    if state.session_sort.key == crate::sessions::SortKey::Custom {
-        crate::sessions::apply_order(&mut sessions, &crate::sessions::load_order(&config));
+    if sort.key == crate::sessions::SortKey::Custom {
+        crate::sessions::apply_order(&mut sessions, order);
     } else {
-        crate::sessions::apply_sort(&mut sessions, state.session_sort);
+        crate::sessions::apply_sort(&mut sessions, sort);
     }
     sessions
 }
 
-/// Re-reads every project's sessions and refreshes the active project's mirror (`state.sessions`).
-pub fn refresh_all_sessions(state: &mut State) {
+fn project_list_for_scan(state: &State) -> Vec<PathBuf> {
     let mut projects: Vec<PathBuf> = state.projects.list.iter().map(|p| p.path.clone()).collect();
     if let Some(cwd) = &state.cwd {
         let path = PathBuf::from(cwd);
@@ -2044,11 +2481,30 @@ pub fn refresh_all_sessions(state: &mut State) {
             projects.push(path);
         }
     }
+    projects
+}
+
+fn compute_all_sessions(
+    projects: &[PathBuf],
+    sort: crate::sessions::Sort,
+    config: &std::path::Path,
+) -> std::collections::BTreeMap<PathBuf, Vec<crate::sessions::Session>> {
+    // Load hidden/order JSON once per refresh instead of re-reading and re-parsing per project.
+    let hidden: std::collections::HashSet<PathBuf> =
+        crate::sessions::load_hidden(config).into_iter().collect();
+    let order = if sort.key == crate::sessions::SortKey::Custom {
+        crate::sessions::load_order(config)
+    } else {
+        Vec::new()
+    };
     let mut map = std::collections::BTreeMap::new();
-    for project in &projects {
-        map.insert(project.clone(), scan_project_sessions(state, project));
+    for project in projects {
+        map.insert(project.clone(), scan_project_sessions(sort, project, &hidden, &order));
     }
-    state.project_sessions = map;
+    map
+}
+
+fn mirror_active_sessions(state: &mut State) {
     if let Some(active) = state.cwd.as_deref().map(PathBuf::from) {
         state.sessions = state
             .project_sessions
@@ -2063,7 +2519,112 @@ pub fn refresh_all_sessions(state: &mut State) {
     state
         .session_selection
         .retain(|path| existing.contains(path));
+}
+
+/// Re-reads every project's sessions synchronously. Used by explicit user mutations (hide/delete/
+/// switch) that expect the sidebar to reflect the change in the same frame; automatic `sessions_dirty`
+/// refreshes during agent runs go through `refresh_sessions_async` off the UI thread.
+pub fn refresh_all_sessions(state: &mut State) {
+    let projects = project_list_for_scan(state);
+    let config = crate::projects::config_dir();
+    state.project_sessions = compute_all_sessions(&projects, state.session_sort, &config);
+    mirror_active_sessions(state);
     state.touch_chrome();
+}
+
+struct SessionScanJob {
+    generation: u64,
+    projects: Vec<PathBuf>,
+    sort: crate::sessions::Sort,
+    config: PathBuf,
+    waker: Option<rune::Waker>,
+}
+
+struct SessionScanDone {
+    generation: u64,
+    map: std::collections::BTreeMap<PathBuf, Vec<crate::sessions::Session>>,
+}
+
+struct SessionScanBg {
+    tx: std::sync::mpsc::Sender<SessionScanJob>,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<SessionScanDone>>,
+}
+
+static SESSION_SCAN_BG: std::sync::OnceLock<Option<SessionScanBg>> = std::sync::OnceLock::new();
+static SESSION_NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SESSION_LAST_TRIGGER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SESSION_DONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn session_scan_bg() -> Option<&'static SessionScanBg> {
+    SESSION_SCAN_BG.get_or_init(|| {
+        let (tx_job, rx_job) = std::sync::mpsc::channel::<SessionScanJob>();
+        let (tx_done, rx_done) = std::sync::mpsc::channel::<SessionScanDone>();
+        let spawned = std::thread::Builder::new()
+            .name("pi-session-scan".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                while let Ok(mut job) = rx_job.recv() {
+                    while let Ok(next) = rx_job.try_recv() {
+                        job = next;
+                    }
+                    let map = compute_all_sessions(&job.projects, job.sort, &job.config);
+                    SESSION_DONE_GEN.fetch_max(job.generation, std::sync::atomic::Ordering::Release);
+                    if tx_done.send(SessionScanDone { generation: job.generation, map }).is_err() {
+                        break;
+                    }
+                    if let Some(waker) = &job.waker {
+                        waker();
+                    }
+                }
+            });
+        spawned.ok().map(|_handle| SessionScanBg { tx: tx_job, rx: std::sync::Mutex::new(rx_done) })
+    }).as_ref()
+}
+
+/// Background session rescan for `sessions_dirty` during streaming: immediately shows cached
+/// sessions, runs disk scan on one worker thread (coalescing overlapping requests), wakes UI on finish.
+pub fn refresh_sessions_async(state: &mut State) {
+    let projects = project_list_for_scan(state);
+    let generation = SESSION_NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SESSION_LAST_TRIGGER.store(generation, std::sync::atomic::Ordering::Release);
+    let job = SessionScanJob {
+        generation,
+        projects,
+        sort: state.session_sort,
+        config: crate::projects::config_dir(),
+        waker: state.pi_waker.clone(),
+    };
+    let sent = session_scan_bg().is_some_and(|bg| bg.tx.send(job).is_ok());
+    if !sent {
+        refresh_all_sessions(state);
+        return;
+    }
+    mirror_active_sessions(state);
+}
+
+fn has_pending_session_scan() -> bool {
+    SESSION_DONE_GEN.load(std::sync::atomic::Ordering::Acquire)
+        < SESSION_LAST_TRIGGER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn poll_session_scans(state: &mut State) -> bool {
+    let Some(bg) = session_scan_bg() else { return false };
+    let mut latest: Option<SessionScanDone> = None;
+    if let Ok(rx) = bg.rx.lock() {
+        while let Ok(done) = rx.try_recv() {
+            if done.generation >= state.session_scan_applied_gen
+                && latest.as_ref().is_none_or(|cur| done.generation > cur.generation)
+            {
+                latest = Some(done);
+            }
+        }
+    }
+    let Some(done) = latest else { return false };
+    state.session_scan_applied_gen = done.generation;
+    state.project_sessions = done.map;
+    mirror_active_sessions(state);
+    state.touch_chrome();
+    true
 }
 
 /// Re-reads the project's sessions, minus the ones the client hides.
@@ -2118,6 +2679,11 @@ pub fn reload_todos(state: &mut State) -> bool {
 
 /// Forgets everything about the session that was open, before reading the new one.
 pub fn reset_session(state: &mut State) {
+    state.compaction = None;
+    mark_compact_requested(state, false);
+    state.pi_is_compacting = false;
+    state.pending_model_pick = None;
+    state.pending_thinking_pick = None;
     state.transcript = opencode_kit::model::Transcript::default();
     state.open_reply = None;
     state.streaming = false;
@@ -2559,3 +3125,416 @@ mod session_refresh_tests {
         std::fs::remove_dir_all(dir).ok();
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod mixed_backend_tests {
+    use super::*;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use crate::runtime::SessionKey;
+    use std::time::Duration;
+    use rune::TextEdit;
+
+    struct MockSrv {
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        spawn_count: Arc<AtomicUsize>,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Drop for MockSrv {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn http_json(stream: &mut TcpStream, status: &str, body: &serde_json::Value) {
+        let txt = body.to_string();
+        let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", txt.len());
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(txt.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn start_mock(marker: &str, ws: &str) -> MockSrv {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let queues: Arc<Mutex<BTreeMap<String, VecDeque<String>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let rpc_seq = Arc::new(AtomicUsize::new(0));
+
+        let s_stop = stop.clone();
+        let s_spawn = spawn_count.clone();
+        let s_req = requests.clone();
+        let s_q = queues.clone();
+        let s_rpc = rpc_seq.clone();
+        let m_clone = marker.to_owned();
+        let ws_c = ws.to_owned();
+        std::thread::Builder::new().name("mock-srv".into()).spawn(move || {
+            while !s_stop.load(Ordering::Relaxed) {
+                let Ok((stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(3));
+                    continue;
+                };
+                let m_stop = s_stop.clone();
+                let m_spawn = s_spawn.clone();
+                let m_req = s_req.clone();
+                let m_q = s_q.clone();
+                let m_rpc = s_rpc.clone();
+                let mkr = m_clone.clone();
+                let ws_s = ws_c.clone();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    stream.set_nonblocking(false).ok();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut first = String::new();
+                    if reader.read_line(&mut first).is_err() { return; }
+                    let parts: Vec<&str> = first.split_whitespace().collect();
+                    let method = parts.first().copied().unwrap_or("").to_owned();
+                    let path = parts.get(1).copied().unwrap_or("").to_owned();
+                    m_req.lock().unwrap().push(format!("{method} {path}"));
+                    let mut clen = 0usize;
+                    loop {
+                        let mut l = String::new();
+                        if reader.read_line(&mut l).is_err() { return; }
+                        if l == "\r\n" || l == "\n" || l.is_empty() { break; }
+                        if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                            clen = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; clen];
+                    if clen > 0 && reader.read_exact(&mut body).is_err() { return; }
+                    let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                    if m_stop.load(Ordering::Relaxed) { return; }
+
+                    if method == "GET" && path.contains("/events") {
+                        let sid = path.trim_start_matches("/api/sessions/").split('/').next().unwrap_or("").to_owned();
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: keep-alive\r\n\r\n";
+                        if stream.write_all(head.as_bytes()).is_err() { return; }
+                        let _ = stream.flush();
+                        while !m_stop.load(Ordering::Relaxed) {
+                            let frames: Vec<String> = {
+                                let mut q = m_q.lock().unwrap();
+                                q.entry(sid.clone()).or_default().drain(..).collect()
+                            };
+                            for f in frames {
+                                if stream.write_all(f.as_bytes()).is_err() { return; }
+                            }
+                            if stream.flush().is_err() { return; }
+                            std::thread::sleep(Duration::from_millis(8));
+                        }
+                        return;
+                    }
+
+                    if method == "GET" && path.starts_with("/api/health") {
+                        http_json(&mut stream, "200 OK", &serde_json::json!({"ok":true,"policy":"guarded"}));
+                    } else if method == "GET" && path.starts_with("/api/overview") {
+                        http_json(&mut stream, "200 OK", &serde_json::json!({
+                            "defaultCwd": ws_s, "workspaces": [ws_s], "sessions": [], "recentFiles": []
+                        }));
+                    } else if method == "GET" && path.starts_with("/api/files") {
+                        http_json(&mut stream, "200 OK", &serde_json::json!({"files":[{"path":"src/remote_main.rs","name":"remote_main.rs","dir":"src","isImage":false}]}));
+                    } else if method == "GET" && path.starts_with("/api/file-content") {
+                        http_json(&mut stream, "200 OK", &serde_json::json!({
+                            "path": "/srv/ws/remote a.rs", "rel": "remote a.rs", "size": 18, "mtimeMs": 1,
+                            "truncated": false, "binary": false, "content": "fn remote_a() {}\n"
+                        }));
+                    } else if method == "POST" && path == "/api/sessions" {
+                        let n = m_spawn.fetch_add(1, Ordering::Relaxed) + 1;
+                        let sid = format!("sess-{n}");
+                        m_q.lock().unwrap().entry(sid.clone()).or_default();
+                        http_json(&mut stream, "200 OK", &serde_json::json!({"sessionId": sid, "reused": false, "cwd": ws_s}));
+                    } else if method == "POST" && path.ends_with("/command") {
+                        let sid = path.trim_start_matches("/api/sessions/").split('/').next().unwrap_or("").to_owned();
+                        let tag = val.get("tag").and_then(serde_json::Value::as_str).unwrap_or("web").to_owned();
+                        let srv_id = format!("{tag}-srv-{}", m_rpc.fetch_add(1, Ordering::Relaxed));
+                        let ctype = val.get("command").and_then(|c| c.get("type")).and_then(serde_json::Value::as_str).unwrap_or("");
+                        let push = |v: serde_json::Value| {
+                            m_q.lock().unwrap().entry(sid.clone()).or_default().push_back(format!("data: {v}\n\n"));
+                        };
+                        match ctype {
+                            "get_state" => {
+                                push(serde_json::json!({"type":"response","id":srv_id,"command":"get_state","success":true,"data":{"model":{"id":"m1","name":"M1","provider":"fake"},"isStreaming":false,"sessionFile":format!("/srv-state/{sid}.jsonl")}}));
+                            }
+                            "get_messages" => {
+                                push(serde_json::json!({"type":"response","id":srv_id,"command":"get_messages","success":true,"data":{"messages":[]}}));
+                            }
+                            "get_available_models" => {
+                                push(serde_json::json!({"type":"response","id":srv_id,"command":"get_available_models","success":true,"data":{"models":[]}}));
+                            }
+                            "get_commands" => {
+                                push(serde_json::json!({"type":"response","id":srv_id,"command":"get_commands","success":true,"data":{"commands":[]}}));
+                            }
+                            "get_available_thinking_levels" => {
+                                push(serde_json::json!({"type":"response","id":srv_id,"command":"get_available_thinking_levels","success":true,"data":{"levels":["off"]}}));
+                            }
+                            "prompt" => {
+                                let msg = val.get("command").and_then(|c| c.get("message")).and_then(serde_json::Value::as_str).unwrap_or("");
+                                push(serde_json::json!({"type":"extension_ui_request","id":format!("t-{}", m_rpc.fetch_add(1, Ordering::Relaxed)),"method":"setTitle","title":format!("{mkr}:{msg}")}));
+                                push(serde_json::json!({"type":"response","id":srv_id,"command":"prompt","success":true}));
+                            }
+                            _ => {
+                                push(serde_json::json!({"type":"response","id":srv_id,"command":ctype,"success":true,"data":{}}));
+                            }
+                        }
+                        http_json(&mut stream, "200 OK", &serde_json::json!({"id": srv_id}));
+                    } else {
+                        http_json(&mut stream, "200 OK", &serde_json::json!({"ok": true}));
+                    }
+                });
+            }
+        }).ok();
+
+        MockSrv { addr, stop, spawn_count, requests }
+    }
+
+    fn profile_for(id: &str, name: &str, mock: &MockSrv, ws: &str) -> crate::servers::ServerProfile {
+        crate::servers::ServerProfile {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            base_url: format!("http://{}", mock.addr),
+            token: "tok-test".into(),
+            default_workspace: ws.to_owned(),
+        }
+    }
+
+    #[test]
+    fn draft_target_switches_only_before_start_and_remote_sessions_do_not_consume_local_cap() {
+        let p1 = crate::servers::ServerProfile { id: "s1".into(), name: "R1".into(), base_url: "http://127.0.0.1:1".into(), token: "t".into(), default_workspace: String::new() };
+        let p2 = crate::servers::ServerProfile { id: "s2".into(), name: "R2".into(), base_url: "http://127.0.0.1:2".into(), token: "t".into(), default_workspace: String::new() };
+        let mut state = State::default();
+        state.server_profiles = vec![p1.clone(), p2.clone()];
+        state.server_profiles_loaded = true;
+
+        let t1 = crate::servers::SessionTarget::Server { server_id: "s1".into(), workspace: String::new() };
+        new_session_with_target(&mut state, Some(PathBuf::from("/tmp")), t1.clone());
+        assert_eq!(state.session_target, t1);
+        assert!(matches!(state.session_origin, crate::servers::SessionOrigin::Server { .. }));
+        assert!(state.supervisor.is_none(), "new target draft is lazy: no remote child spawned yet");
+
+        assert!(set_draft_target(&mut state, crate::servers::SessionTarget::Local));
+        assert_eq!(state.session_target, crate::servers::SessionTarget::Local);
+        assert!(set_draft_target(&mut state, t1.clone()));
+        assert_eq!(state.session_target, t1);
+
+        // Once messages exist target is locked.
+        state.transcript.messages.push(opencode_kit::model::Message::User { id: "u1".into(), text: opencode_kit::model::ProseText::settled("hi") });
+        assert!(!set_draft_target(&mut state, crate::servers::SessionTarget::Local));
+        assert_eq!(state.session_target, t1);
+
+        // 7 remote HTTP runtimes do NOT count toward local 6-child cap nor get evicted by local cap.
+        let waker: Waker = Arc::new(|| {});
+        let mut runtimes = std::collections::BTreeMap::new();
+        for i in 0..7usize {
+            let remote = crate::remote_backend::RemoteSupervisor::spawn(
+                crate::remote_backend::RemoteServerProfile { base_url: "http://127.0.0.1:1".into(), token: "t".into(), workspace: "/srv".into() },
+                crate::remote_backend::RemoteConnectTarget::default(),
+                waker.clone(),
+            ).unwrap();
+            let origin = crate::servers::SessionOrigin::Server { server_id: "s1".into(), server_name: "R1".into(), server_url: "http://127.0.0.1:1".into() };
+            let st = crate::runtime::SessionState {
+                origin,
+                supervisor: Some(crate::remote_backend::AgentSupervisor::Remote(remote)),
+                ..crate::runtime::SessionState::default()
+            };
+            let key = SessionKey::Remote { server_id: "s1".into(), remote_path: format!("/srv/r{i}.jsonl") };
+            runtimes.insert(key.clone(), crate::runtime::SessionRuntime::new(key, PathBuf::from("/tmp"), st));
+        }
+        state.runtimes = runtimes;
+        assert_eq!(crate::runtime::live_count(&state), 0);
+        assert_eq!(crate::runtime::live_remote_count(&state), 7);
+        enforce_live_cap(&mut state);
+        assert_eq!(state.runtimes.len(), 7, "local cap never evicts idle HTTP remote runtimes");
+        assert_eq!(crate::runtime::live_remote_count(&state), 7);
+        for rt in state.runtimes.values_mut() {
+            if let Some(mut s) = rt.state.supervisor.take() { s.shutdown(); }
+        }
+    }
+
+    #[test]
+    fn concurrent_local_and_two_remote_servers_stay_isolated_and_switching_reuses_runtime() {
+        let ws_dir = std::env::temp_dir().join(format!("pi-mix-ws-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ws_dir);
+        let ws = ws_dir.to_string_lossy().into_owned();
+        let mock_a = start_mock("SRV-A", &ws);
+        let mock_b = start_mock("SRV-B", &ws);
+        let prof_a = profile_for("srv-a", "A", &mock_a, &ws);
+        let prof_b = profile_for("srv-b", "B", &mock_b, &ws);
+
+        let mut state = State::default();
+        state.server_profiles = vec![prof_a, prof_b];
+        state.server_profiles_loaded = true;
+        state.project_targets_loaded = true;
+        state.pi_waker = Some(Arc::new(|| {}));
+        state.cwd = Some(ws.clone());
+        state.projects.active = Some(ws_dir.clone());
+        state.projects.list = vec![crate::projects::Project { path: ws_dir.clone(), name: "mix-ws".into(), opened: 0 }];
+
+        // 1. Remote session on server A.
+        new_session_with_target(&mut state, Some(ws_dir.clone()), crate::servers::SessionTarget::Server { server_id: "srv-a".into(), workspace: ws.clone() });
+        assert!(send_prompt_text(&mut state, "alpha".into()), "prompt A queued to server A");
+
+        // 2. Remote session on server B (parks A into runtimes).
+        new_session_with_target(&mut state, Some(ws_dir.clone()), crate::servers::SessionTarget::Server { server_id: "srv-b".into(), workspace: ws.clone() });
+        assert!(send_prompt_text(&mut state, "beta".into()), "prompt B queued to server B");
+
+        // 3. Local scripted `sh` child in foreground (parks B too) — local and remote live simultaneously.
+        new_session_with_target(&mut state, Some(ws_dir.clone()), crate::servers::SessionTarget::Local);
+        let local_sup = pi_supervisor::Supervisor::spawn(
+            pi_supervisor::Config {
+                program: PathBuf::from("sh"),
+                args: vec!["-c".into(), "printf '%s\\n' '{\"type\":\"extension_ui_request\",\"id\":\"loc1\",\"method\":\"setTitle\",\"title\":\"MARK-LOCAL\"}'; cat >/dev/null".into()],
+                cwd: Some(ws_dir.clone()),
+                env: Vec::new(),
+            },
+            || {},
+        );
+        state.supervisor = Some(crate::remote_backend::AgentSupervisor::Local(local_sup));
+        state.session_origin = crate::servers::SessionOrigin::Local;
+        state.session_target = crate::servers::SessionTarget::Local;
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            let _ = poll_agent(&mut state);
+            let _ = poll_background(&mut state);
+            let titles: Vec<&str> = state.runtimes.values().filter_map(|r| r.state.window_title.as_deref()).collect();
+            let has_a = titles.contains(&"SRV-A:alpha");
+            let has_b = titles.contains(&"SRV-B:beta");
+            if state.window_title.as_deref() == Some("MARK-LOCAL") && has_a && has_b {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let a_rt = state.runtimes.values().find(|r| r.state.window_title.as_deref() == Some("SRV-A:alpha")).expect("background runtime A got its own prompt title");
+        let b_rt = state.runtimes.values().find(|r| r.state.window_title.as_deref() == Some("SRV-B:beta")).expect("background runtime B got its own prompt title");
+        assert_ne!(a_rt.key, b_rt.key);
+        assert!(matches!(a_rt.key, SessionKey::Remote { .. }), "background remote draft migrated to Remote key, not local File");
+        assert_eq!(state.window_title.as_deref(), Some("MARK-LOCAL"), "active local session kept its own marker without remote cross-talk");
+        assert_eq!(crate::runtime::live_count(&state), 1, "one local child process counted");
+        assert_eq!(crate::runtime::live_remote_count(&state), 2, "two HTTP remote sessions counted separately");
+
+        // Switch back to parked A -> reuses parked runtime without POSTing a new session on server A.
+        let key_a = a_rt.key.clone();
+        assert_eq!(mock_a.spawn_count.load(Ordering::Relaxed), 1, "only one session created on A");
+        open_session_key(&mut state, key_a.clone());
+        for _ in 0..10 {
+            let _ = poll_agent(&mut state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(mock_a.spawn_count.load(Ordering::Relaxed), 1, "switching back to parked A must NOT create a new server session");
+        assert!(matches!(state.active_session, Some(SessionKey::Remote { .. })));
+        assert_eq!(crate::runtime::live_remote_count(&state), 2, "active A + parked B both still attached");
+
+        // Shutdown all children cleanly.
+        if let Some(mut s) = state.supervisor.take() { s.shutdown(); }
+        for rt in state.runtimes.values_mut() {
+            if let Some(mut s) = rt.state.supervisor.take() { s.shutdown(); }
+        }
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn sidebar_merges_local_and_remote_rows_with_badges_mapping_dedupe_and_filter() {
+        let proj = PathBuf::from("/local/repo");
+        let mut state = State::default();
+        state.projects.list = vec![crate::projects::Project { path: proj.clone(), name: "repo".into(), opened: 0 }];
+        state.project_sessions.insert(proj.clone(), vec![crate::sessions::Session {
+            path: proj.join("local.jsonl"), id: "loc1".into(), name: None, title: "Local One".into(),
+            created: std::time::UNIX_EPOCH, updated: std::time::UNIX_EPOCH + Duration::from_secs(100),
+        }]);
+        state.server_profiles = vec![crate::servers::ServerProfile {
+            id: "srv-a".into(), name: "Srv".into(), base_url: "http://127.0.0.1:1".into(), token: "t".into(), default_workspace: "/srv".into(),
+        }];
+        state.server_profiles_loaded = true;
+        state.server_overviews.insert("srv-a".into(), crate::remote_backend::RemoteOverview {
+            default_cwd: "/srv".into(),
+            workspaces: vec!["/srv/mapped".into()],
+            live: vec![crate::remote_backend::RemoteLiveSession {
+                session_id: "live1".into(), title: "Remote One".into(), cwd: "/srv/mapped".into(),
+                session_file: Some("/srv/mapped/remote1.jsonl".into()), busy: false,
+            }],
+            recent: vec![
+                crate::remote_backend::RemoteRecentSession { path: "/srv/mapped/remote1.jsonl".into(), cwd: "/srv/mapped".into(), title: "Remote One".into(), mtime_ms: 2_000 },
+                crate::remote_backend::RemoteRecentSession { path: "/srv/other/remote2.jsonl".into(), cwd: "/srv/other".into(), title: "Remote Two".into(), mtime_ms: 1_000 },
+            ],
+        });
+        state.project_remote_roots.insert(proj.to_string_lossy().into_owned(), BTreeMap::from([("srv-a".to_owned(), "/srv/mapped".to_owned())]));
+
+        let groups = crate::view::session_groups(&state);
+        let g = groups.iter().find(|g| g.path == proj).expect("local project group present");
+        assert_eq!(g.rows.iter().filter(|r| r.is_remote_server).count(), 1, "live+recent duplicate remote1 deduped to one row");
+        assert!(g.rows.iter().any(|r| !r.is_remote_server && r.local_path.is_some()));
+        assert!(g.rows.iter().any(|r| r.is_remote_server && r.title == "Remote One" && r.origin.badge_label() == "Remote"));
+
+        let unassigned = groups.iter().find(|g| g.is_remote_unassigned).expect("unassigned remote group");
+        assert_eq!(unassigned.rows.len(), 1);
+        assert_eq!(unassigned.rows[0].title, "Remote Two");
+
+        // Filters.
+        state.prefs.session_origin_filter = "local".into();
+        assert!(crate::view::session_groups(&state).iter().all(|g| g.rows.iter().all(|r| !r.is_remote_server)));
+        state.prefs.session_origin_filter = "remote".into();
+        assert!(crate::view::session_groups(&state).iter().all(|g| g.rows.iter().all(|r| r.local_path.is_none())));
+        state.prefs.session_origin_filter = "all".into();
+
+        // Remote hidden key hides only that server+path row.
+        state.remote_hidden.insert(crate::servers::remote_hidden_key("srv-a", "/srv/mapped/remote1.jsonl"));
+        let g2 = crate::view::session_groups(&state);
+        assert!(g2.iter().find(|g| g.path == proj).unwrap().rows.iter().all(|r| r.title != "Remote One"));
+    }
+
+    #[test]
+    fn remote_at_mentions_and_remote_file_links_use_server_apis() {
+        let mock = start_mock("SRV-A", "/srv/ws");
+        let mut state = State::default();
+        let prof = profile_for("srv-a", "A", &mock, "/srv/ws");
+        state.server_profiles = vec![prof];
+        state.server_profiles_loaded = true;
+        state.session_origin = crate::servers::SessionOrigin::Server { server_id: "srv-a".into(), server_name: "A".into(), server_url: prof_url(&mock) };
+        state.session_target = crate::servers::SessionTarget::Server { server_id: "srv-a".into(), workspace: "/srv/ws".into() };
+        state.remote_cwd = Some("/srv/ws".into());
+
+        // `@` completion sourced from remote `/api/files`.
+        state.composer = TextEdit::new("@remote");
+        state.composer.set_selection(7, 7);
+        assert_eq!(crate::menu::mention_query(&state).as_deref(), Some("remote"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.remote_files_cache.is_empty() && Instant::now() < deadline {
+            crate::menu::poll_remote_files(&mut state);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(state.remote_files_cache.iter().any(|p| p == "src/remote_main.rs"), "remote file suggestions cached");
+
+        // Remote file link opened via `/api/file-content` into a read-only viewer.
+        assert!(crate::file_viewer::open_remote_path(&mut state, "src/remote a.rs", Some(1)));
+        let dl = Instant::now() + Duration::from_secs(5);
+        while state.file_view.is_none() && Instant::now() < dl {
+            crate::file_viewer::poll_remote_file(&mut state);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let view = state.file_view.as_ref().expect("remote file opened in viewer");
+        assert!(view.remote_readonly);
+        assert!(view.edit.text.contains("fn remote_a()"));
+        let reqs = mock.requests.lock().unwrap().clone();
+        assert!(reqs.iter().any(|r| r.starts_with("GET /api/files?") && r.contains("cwd=/srv/ws")), "files query sent to server: {reqs:?}");
+        assert!(reqs.iter().any(|r| r.starts_with("GET /api/file-content?") && r.contains("path=src/remote%20a.rs")), "space URL-encoded: {reqs:?}");
+        // Ctrl+S / save must never write a local file for remote_readonly views.
+        crate::file_viewer::save(&mut state);
+        assert!(state.file_view.as_ref().is_some_and(|v| v.remote_readonly));
+    }
+
+    fn prof_url(m: &MockSrv) -> String {
+        format!("http://{}", m.addr)
+    }
+}
+

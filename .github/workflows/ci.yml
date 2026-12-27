@@ -66,9 +66,13 @@ jobs:
         # Step-level `timeout-minutes` is not part of the GitHub Actions step schema and is
         # ignored; coreutils `timeout` runs inside the VM and kills the process group reliably.
         run: timeout --kill-after=20s 10m cargo test --workspace --no-fail-fast
-      - name: Clippy
+      - name: Clippy (workspace, warnings denied)
         working-directory: ToolsProjects/pi-rune/pi-client
-        run: cargo clippy --all-targets
+        # `-D warnings` after `--` applies only to workspace members; external path deps keep cap-lints allow.
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Validate selfhost deploy templates
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: python scripts/check-selfhost-deploy.py --opencode-rev "$OPENCODE_REF"
 
   # Fast standalone self-hosted server gate (pure-Rust deps only; workspace resolution still
   # needs sparse opencode path dependencies present, but no X11/Rune system libs are compiled).

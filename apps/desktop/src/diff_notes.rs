@@ -137,7 +137,9 @@ pub fn submit_to_agent(state: &mut State) -> bool {
     }
     let prompt = build_review_prompt(&state.diff_notes, state.cwd.as_deref());
     if !crate::pi::send_prompt_text(state, prompt) {
-        state.note_fault("发送批注失败：会话未就绪", None);
+        if !crate::pi::is_compacting(state) {
+            state.note_fault("发送批注失败：会话未就绪", None);
+        }
         return false;
     }
     state.diff_notes.clear();

@@ -218,6 +218,9 @@ pub fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     // permission/question dock with the keyboard, and letting those keys fall through would walk
     // the timeline's focus instead.
     // Client-side overlays answer first: they sit above the session, and each owns the arrows.
+    if crate::server_ui::modal_keys(state, ev) {
+        return true;
+    }
     if let Some(handled) = crate::session_menu::rename_keys(state, ev, _tx) {
         return handled;
     }

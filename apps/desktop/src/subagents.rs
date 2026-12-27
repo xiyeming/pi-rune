@@ -624,7 +624,7 @@ fn state_label(state: &str) -> &'static str {
 }
 
 fn states_text(state: &str) -> String {
-    crate::i18n::t(state_label(state))
+    crate::i18n::t(state_label(state)).into_owned()
 }
 
 fn agent_name(agent: Option<&str>) -> String {

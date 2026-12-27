@@ -48,7 +48,7 @@ pub enum Tab {
     Docs,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
     pub status: char,
@@ -168,6 +168,8 @@ pub struct GitPanel {
     pub source_title: String,
     pub empty_source: CodeDocState,
     pub needs_refresh: bool,
+    /// Monotonic generation of the last applied background status result (drops stale results).
+    pub applied_gen: u64,
     pub last_poll: Option<std::time::Instant>,
     pub loaded_cwd: Option<String>,
     /// Fingerprint of `.git/HEAD` (branch ref + commit) from the last refresh, for live branch
@@ -210,6 +212,7 @@ impl Default for GitPanel {
             source_title: String::new(),
             empty_source: CodeDocState::new("", ""),
             needs_refresh: false,
+            applied_gen: 0,
             last_poll: None,
             loaded_cwd: None,
             head_stamp: None,
@@ -457,7 +460,7 @@ pub fn head_changed(state: &State) -> bool {
 /// Refreshes everything a branch switch can change: status/branch, file tree, open history and
 /// stale diffs. Called immediately after `git switch` and when live HEAD detection fires.
 pub fn after_branch_change(state: &mut State) {
-    refresh(state);
+    refresh_sync(state);
     rebuild_tree(state);
     state.git_panel.last_poll = Some(std::time::Instant::now());
     state.git_panel.needs_refresh = false;
@@ -491,20 +494,53 @@ pub fn switch_remote_branch(state: &mut State, remote_ref: &str) -> Result<(), S
     Ok(())
 }
 
-pub fn refresh(state: &mut State) {
-    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
-    let raw = git(&cwd, &["status", "--porcelain=v1", "-b", "--untracked-files=normal"]);
+/// Counts lines in 64 KiB chunks instead of reading a whole untracked file into a `String` on the
+/// UI thread. Matches `str::lines().count()` (a final newline adds no trailing empty line).
+/// Files over 16 MiB are skipped so untracked artifacts never stall the window.
+fn count_file_lines(path: &Path) -> Option<usize> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut lines = 0usize;
+    let mut ends_with_text = false;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        lines += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        ends_with_text = buf[n - 1] != b'\n';
+    }
+    Some(lines + usize::from(ends_with_text))
+}
+
+struct GitRefreshData {
+    branch: String,
+    ahead: u32,
+    behind: u32,
+    is_repo: bool,
+    changes: Vec<Change>,
+    head_stamp: Option<String>,
+}
+
+/// Pure git status/diff computation; runs on the background worker thread for `refresh`.
+fn compute_refresh(cwd: &Path) -> GitRefreshData {
+    let raw = git(cwd, &["status", "--porcelain=v1", "-b", "--untracked-files=normal"]);
     let (branch, ahead, behind, is_repo, mut changes) = match raw {
         Some(out) => parse_status(&out),
         None => (String::new(), 0, 0, false, Vec::new()),
     };
     if is_repo && !changes.is_empty() {
-        let unstaged = git(&cwd, &["diff", "--numstat"]).map(|s| parse_numstat(&s)).unwrap_or_default();
-        let staged = git(&cwd, &["diff", "--cached", "--numstat", "HEAD"]).map(|s| parse_numstat(&s)).unwrap_or_default();
+        let unstaged = git(cwd, &["diff", "--numstat"]).map(|s| parse_numstat(&s)).unwrap_or_default();
+        let staged = git(cwd, &["diff", "--cached", "--numstat", "HEAD"]).map(|s| parse_numstat(&s)).unwrap_or_default();
         for change in &mut changes {
             if change.status == '?' {
-                if let Ok(body) = std::fs::read_to_string(cwd.join(&change.path)) {
-                    change.added = body.lines().count();
+                if let Some(lines) = count_file_lines(&cwd.join(&change.path)) {
+                    change.added = lines;
                 }
             } else {
                 let table = if change.staged { &staged } else { &unstaged };
@@ -515,15 +551,130 @@ pub fn refresh(state: &mut State) {
             }
         }
     }
-    let panel = &mut state.git_panel;
-    panel.loaded_cwd = state.cwd.clone();
-    panel.branch = branch;
-    panel.ahead = ahead;
-    panel.behind = behind;
-    panel.is_repo = is_repo;
-    panel.changes = changes;
+    GitRefreshData { branch, ahead, behind, is_repo, changes, head_stamp: head_fingerprint(cwd) }
+}
+
+fn apply_refresh_data(panel: &mut GitPanel, cwd_str: &str, data: GitRefreshData, generation: u64) -> bool {
+    if generation < panel.applied_gen {
+        return false;
+    }
+    let changed = panel.loaded_cwd.as_deref() != Some(cwd_str)
+        || panel.branch != data.branch
+        || panel.ahead != data.ahead
+        || panel.behind != data.behind
+        || panel.is_repo != data.is_repo
+        || panel.changes != data.changes
+        || panel.head_stamp != data.head_stamp;
+    panel.loaded_cwd = Some(cwd_str.to_owned());
+    panel.branch = data.branch;
+    panel.ahead = data.ahead;
+    panel.behind = data.behind;
+    panel.is_repo = data.is_repo;
+    panel.changes = data.changes;
     panel.needs_refresh = false;
-    panel.head_stamp = head_fingerprint(&cwd);
+    panel.head_stamp = data.head_stamp;
+    panel.applied_gen = generation;
+    changed
+}
+
+struct GitJob {
+    generation: u64,
+    cwd: PathBuf,
+    waker: Option<rune::Waker>,
+}
+
+struct GitDone {
+    generation: u64,
+    cwd: PathBuf,
+    data: GitRefreshData,
+}
+
+struct GitBg {
+    tx: std::sync::mpsc::Sender<GitJob>,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<GitDone>>,
+}
+
+static GIT_BG: std::sync::OnceLock<Option<GitBg>> = std::sync::OnceLock::new();
+static GIT_NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static GIT_LAST_TRIGGER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GIT_DONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn git_bg() -> Option<&'static GitBg> {
+    GIT_BG.get_or_init(|| {
+        let (tx_job, rx_job) = std::sync::mpsc::channel::<GitJob>();
+        let (tx_done, rx_done) = std::sync::mpsc::channel::<GitDone>();
+        let spawned = std::thread::Builder::new()
+            .name("pi-git-status".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                while let Ok(mut job) = rx_job.recv() {
+                    // Coalesce triggers queued while a git status ran: only newest matters.
+                    while let Ok(next) = rx_job.try_recv() {
+                        job = next;
+                    }
+                    let data = compute_refresh(&job.cwd);
+                    GIT_DONE_GEN.fetch_max(job.generation, std::sync::atomic::Ordering::Release);
+                    if tx_done.send(GitDone { generation: job.generation, cwd: job.cwd, data }).is_err() {
+                        break;
+                    }
+                    if let Some(waker) = &job.waker {
+                        waker();
+                    }
+                }
+            });
+        spawned.ok().map(|_handle| GitBg { tx: tx_job, rx: std::sync::Mutex::new(rx_done) })
+    }).as_ref()
+}
+
+/// Non-blocking status refresh trigger: runs `git status`/`git diff` and untracked line counting on
+/// a single background worker thread, and wakes the UI frame when results are ready. `poll` below
+/// applies results only when they actually changed (so idle 2 s polls never dirty the view).
+pub fn refresh(state: &mut State) {
+    state.git_panel.needs_refresh = false;
+    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
+    let generation = GIT_NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    GIT_LAST_TRIGGER.store(generation, std::sync::atomic::Ordering::Release);
+    let sent = git_bg().is_some_and(|bg| {
+        bg.tx.send(GitJob { generation, cwd: cwd.clone(), waker: state.pi_waker.clone() }).is_ok()
+    });
+    if !sent {
+        GIT_DONE_GEN.fetch_max(generation, std::sync::atomic::Ordering::Release);
+        refresh_sync(state);
+    }
+}
+
+/// Synchronous refresh for explicit branch switches and tests that assert immediately.
+pub fn refresh_sync(state: &mut State) {
+    let Some(cwd) = state.cwd.as_deref().map(PathBuf::from) else { return };
+    let generation = GIT_NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let data = compute_refresh(&cwd);
+    apply_refresh_data(&mut state.git_panel, &cwd_str, data, generation);
+}
+
+/// Applies finished background status results; returns true only when visible state changed.
+pub fn poll(state: &mut State) -> bool {
+    let Some(cwd_str) = state.cwd.as_deref().map(str::to_owned) else { return false };
+    let Some(bg) = git_bg() else { return false };
+    let mut latest: Option<GitDone> = None;
+    if let Ok(rx) = bg.rx.lock() {
+        while let Ok(done) = rx.try_recv() {
+            if done.cwd.to_string_lossy() == cwd_str
+                && done.generation >= state.git_panel.applied_gen
+                && latest.as_ref().is_none_or(|cur| done.generation > cur.generation)
+            {
+                latest = Some(done);
+            }
+        }
+    }
+    match latest {
+        Some(done) => apply_refresh_data(&mut state.git_panel, &cwd_str, done.data, done.generation),
+        None => false,
+    }
+}
+
+pub fn has_pending() -> bool {
+    GIT_DONE_GEN.load(std::sync::atomic::Ordering::Acquire) < GIT_LAST_TRIGGER.load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub fn rebuild_tree(state: &mut State) {
@@ -716,7 +867,7 @@ fn commit_box(state: &State, p: &Pal) -> El {
     let label = if staged_n > 0 {
         format!("{} ({staged_n})", crate::i18n::t("Commit"))
     } else {
-        crate::i18n::t("Stage all & commit")
+        crate::i18n::t("Stage all & commit").into_owned()
     };
     let ready = !state.git_panel.commit_msg.text.trim().is_empty();
     let expanded = state.git_panel.commit_expanded;
@@ -870,7 +1021,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
     let (tab_gap, tab_px) = if compact { (1.0, 1.5) } else { (2.0, 6.0) };
     let mut tabs = row().key("git-tabs").gap(tab_gap).center_y();
     let todo_tab_label = if state.todos.items.is_empty() {
-        crate::i18n::t("Todo")
+        crate::i18n::t("Todo").into_owned()
     } else {
         format!(
             "{} {}/{}",
@@ -880,10 +1031,10 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         )
     };
     for (label, tab) in [
-        (crate::i18n::t("Changes"), Tab::Changes),
-        (crate::i18n::t("Files"), Tab::Files),
-        (crate::i18n::t("Search"), Tab::Search),
-        (crate::i18n::t("Run"), Tab::Run),
+        (crate::i18n::t("Changes").into_owned(), Tab::Changes),
+        (crate::i18n::t("Files").into_owned(), Tab::Files),
+        (crate::i18n::t("Search").into_owned(), Tab::Search),
+        (crate::i18n::t("Run").into_owned(), Tab::Run),
         (todo_tab_label, Tab::Todo),
         ("文档".to_owned(), Tab::Docs),
     ] {
@@ -986,7 +1137,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                 continue;
             }
             let title = match group {
-                1 => crate::i18n::t("Conflicts — resolve then git add"),
+                1 => crate::i18n::t("Conflicts — resolve then git add").into_owned(),
                 2 => format!("{} ({staged_n})", crate::i18n::t("Staged")),
                 _ => format!("{} ({unstaged_n})", crate::i18n::t("Unstaged")),
             };
@@ -1041,6 +1192,23 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                                 })
                                 .child(text(if change.staged { format!("{}s", change.status) } else { change.status.to_string() }).font(LABEL).color(if change.conflict { p.danger } else { status_color(p, change.status) }).w(16.0))
                                 .child(text(row_entry.name.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                                .children(change.conflict.then(|| {
+                                    let resolve_rel = row_entry.path.clone();
+                                    row()
+                                        .key(format!("git-resolve-{group}-{key_id}"))
+                                        .h(22.0)
+                                        .px(6.0)
+                                        .center_y()
+                                        .radius(4.0)
+                                        .fill(p.warning.alpha(0.2))
+                                        .hit()
+                                        .help("Open guided conflict resolution")
+                                        .on_press(move |s: &mut State| {
+                                            s.conflict_card_open = true;
+                                            let _ = crate::file_viewer::open(s, &resolve_rel);
+                                        })
+                                        .child(text(crate::i18n::t("Resolve")).font(LABEL).color(p.warning))
+                                }))
                                 .children((change.added > 0).then(|| text(format!("+{}", change.added)).font(LABEL).color(p.accent)))
                                 .children((change.deleted > 0).then(|| text(format!("−{}", change.deleted)).font(LABEL).color(p.danger))),
                         );
@@ -1069,6 +1237,23 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                             })
                             .child(text(if change.staged { format!("{}s", change.status) } else { change.status.to_string() }).font(LABEL).color(if change.conflict { p.danger } else { status_color(p, change.status) }).w(16.0))
                             .child(text(change.path.clone()).font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate_fade())
+                            .children(change.conflict.then(|| {
+                                let resolve_rel = change.path.clone();
+                                row()
+                                    .key(format!("git-resolve-flat-{at}"))
+                                    .h(22.0)
+                                    .px(6.0)
+                                    .center_y()
+                                    .radius(4.0)
+                                    .fill(p.warning.alpha(0.2))
+                                    .hit()
+                                    .help("Open guided conflict resolution")
+                                    .on_press(move |s: &mut State| {
+                                        s.conflict_card_open = true;
+                                        let _ = crate::file_viewer::open(s, &resolve_rel);
+                                    })
+                                    .child(text(crate::i18n::t("Resolve")).font(LABEL).color(p.warning))
+                            }))
                             .children((change.added > 0).then(|| text(format!("+{}", change.added)).font(LABEL).color(p.accent)))
                             .children((change.deleted > 0).then(|| text(format!("−{}", change.deleted)).font(LABEL).color(p.danger))),
                     );
@@ -1185,7 +1370,7 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
         if gp.ahead > 0 { format!(" ↑{}", gp.ahead) } else { String::new() },
         if gp.behind > 0 { format!(" ↓{}", gp.behind) } else { String::new() },
     );
-    let branch_label = if gp.branch.is_empty() { crate::i18n::t("Files") } else { format!("⎇ {}{sync}", gp.branch) };
+    let branch_label = if gp.branch.is_empty() { crate::i18n::t("Files") } else { format!("⎇ {}{sync}", gp.branch).into() };
 
     // Same card surface as the session list and the session column, including a solid session
     // colour, so the right rail reads as a third card of the shell, not a lighter box beside it.
@@ -1362,6 +1547,11 @@ pub fn panel(state: &State, p: &Pal, side_max: f32) -> El {
                         ).color(p.icon_muted))
                 }))
         }))
+        .children(matches!(state.session_origin, crate::servers::SessionOrigin::Server { .. }).then(|| {
+            row().key("remote-panel-banner").w_full().shrink_by(0.0).px(10.0).py(4.0).child(
+                text(crate::i18n::t("Active session runs on a remote server; Files/Git panels show the local workspace.")).font(UI_SMALL).color(p.warning).wrap(),
+            )
+        }))
         .children((!has_plugin && gp.tab == Tab::Files).then(|| {
             row().key("git-filter-bar").w_full().px(12.0).pb(6.0).child(
                 row()
@@ -1536,7 +1726,7 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         let w = w.clamp(420.0, (win[0] - 24.0).max(420.0));
         let h = h.clamp(280.0, (win[1] - 24.0).max(280.0));
         let title = if view.is_dirty() { format!("{} •", view.rel) } else { view.rel.clone() };
-        let mut actions = crate::file_viewer::header_actions(view, p);
+        let mut actions = crate::file_viewer::header_actions(view, state, p);
         actions.push(
             row()
                 .key("file-view-close")
@@ -1670,6 +1860,46 @@ pub fn diff_layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn async_refresh_runs_off_thread_and_poll_applies_results() {
+        let dir = std::env::temp_dir().join(format!("pi-git-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = |args: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success()
+        };
+        assert!(g(&["init", "-q", "-b", "main"]));
+        assert!(g(&["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-q", "-m", "init"]));
+        std::fs::write(dir.join("untracked.txt"), "a\nb\n").unwrap();
+        let mut state = crate::state::State::default();
+        state.cwd = Some(dir.to_string_lossy().into_owned());
+        super::refresh(&mut state);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !state.git_panel.changes.iter().any(|c| c.path == "untracked.txt" && c.added == 2)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            super::poll(&mut state);
+        }
+        assert_eq!(state.git_panel.branch, "main");
+        assert!(state.git_panel.changes.iter().any(|c| c.path == "untracked.txt" && c.added == 2));
+        assert!(!super::poll(&mut state), "no new result -> poll returns false without extra repaints");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_file_lines_matches_str_lines() {
+        let dir = std::env::temp_dir().join(format!("pi-rune-lines-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        for (i, content) in ["", "a", "a\n", "a\nb\n", "a\r\nb\r\n", "\n\n", "a\nb"].iter().enumerate() {
+            let path = dir.join(format!("case-{i}.txt"));
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(super::count_file_lines(&path), Some(content.lines().count()), "{content:?}");
+        }
+        assert_eq!(super::count_file_lines(&dir), None, "directories are not counted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn git_quoted_unicode_paths_are_decoded() {
         let raw = "## main\n M \"docs/dev/25-\\344\\272\\272\\345\\221\\230\\345\\256\\232\\344\\275\\215\\345\\256\\236\\346\\227\\266\\345\\220\\214\\346\\255\\245.md\"\n?? plain.md\n";

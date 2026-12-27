@@ -19,7 +19,6 @@
 use opencode_kit::model::{
     Assistant, Attachment, Message, ModelRef, OptTimestamp, Part, Parts, ProseText, Transcript,
 };
-use pi_supervisor::Supervisor;
 use rune::TextEdit;
 use opencode_pickers::Pickers;
 
@@ -128,6 +127,8 @@ pub enum ConfirmAction {
     /// Remove an installed plugin folder.
     PluginUninstall { id: String, dir: std::path::PathBuf },
     ScriptPluginUninstall { id: String, dir: std::path::PathBuf },
+    /// Remove a configured pi-rune-server profile from remote-servers.json.
+    RemoteServerDelete(String),
     /// Terminate the running task's child process.
     StopTask(u64),
     /// Terminate every running task and its children.
@@ -200,8 +201,55 @@ pub struct PromptDraftBackup {
     pub path_attachments: Vec<opencode_kit::prompt::PathAttachment>,
 }
 
+pub type ServerOverviewFetchRx = std::sync::mpsc::Receiver<Result<(String, crate::remote_backend::RemoteOverview, u64), String>>;
+pub type RemoteFilesFetchRx = std::sync::mpsc::Receiver<(String, Result<Vec<String>, String>)>;
+pub type RemoteFileContentRx = std::sync::mpsc::Receiver<(String, Option<u32>, Result<crate::file_viewer::RemoteFileData, String>)>;
+
 pub struct State {
-    pub supervisor: Option<Supervisor>,
+    pub supervisor: Option<crate::pi::AgentSupervisor>,
+    /// Backend actually serving the active session (Local / SSH / remote Server).
+    pub session_origin: crate::servers::SessionOrigin,
+    /// Desired backend for the active draft/session (carried across parking via SessionState).
+    pub session_target: crate::servers::SessionTarget,
+    /// Server-side cwd of the active remote session (for `@` file search scoping and tooltip).
+    pub remote_cwd: Option<String>,
+    /// One-shot session id to attach to directly on next `ensure_started` (live server session row).
+    pub pending_remote_attach_id: Option<String>,
+    /// Configured `pi-rune-server` profiles (persisted in `<config>/remote-servers.json` mode 0600).
+    pub server_profiles: Vec<crate::servers::ServerProfile>,
+    pub server_profiles_loaded: bool,
+    pub server_overviews: std::collections::BTreeMap<String, crate::remote_backend::RemoteOverview>,
+    pub server_policies: std::collections::BTreeMap<String, String>,
+    pub server_health: std::collections::BTreeMap<String, Result<u64, String>>,
+    pub server_overview_loading: std::collections::BTreeSet<String>,
+    pub server_last_fetch: std::collections::BTreeMap<String, std::time::Instant>,
+    pub server_overview_rx: std::collections::BTreeMap<String, ServerOverviewFetchRx>,
+    pub project_target_defaults: std::collections::BTreeMap<String, String>,
+    pub project_targets_loaded: bool,
+    pub project_remote_roots: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    pub remote_roots_loaded: bool,
+    pub remote_hidden: std::collections::BTreeSet<String>,
+    pub remote_hidden_loaded: bool,
+    pub server_modal: Option<crate::server_ui::ServerProfileModal>,
+    /// Server-side relative paths from `/api/files` for `@` completion of a remote session.
+    pub remote_files_cache: Vec<String>,
+    pub remote_files_query_key: String,
+    pub remote_files_rx: Option<RemoteFilesFetchRx>,
+    pub remote_files_last_at: Option<std::time::Instant>,
+    /// Pending `/api/file-content` fetch for opening a remote file link in a read-only viewer.
+    pub remote_file_rx: Option<RemoteFileContentRx>,
+    /// Plugin ids granted permission for PsychoScript `OnEvent` hooks (default deny).
+    pub script_plugin_hooks_allowed: std::collections::BTreeSet<String>,
+    pub script_plugin_hooks_loaded: bool,
+    pub plugin_trust: crate::plugins::signature::TrustStore,
+    pub plugin_trust_loaded: bool,
+    pub pending_plugin_install: Option<crate::script_plugins::PendingPluginInstall>,
+    /// Inline git blame for the active file viewer's cursor line (cached + background git).
+    pub blame_cache: crate::git_blame::BlameCache,
+    pub blame_ui: crate::file_viewer::BlameUiState,
+    /// Guided merge/rebase conflict card visibility above the file editor.
+    pub conflict_card_open: bool,
+    pub conflict_active_hunk: usize,
     pub identity: Identity,
     /// The one session this window shows. The reused timeline asks for it by name.
     pub session_id: String,
@@ -254,6 +302,13 @@ pub struct State {
     pub pickers: Pickers,
     /// The model pi reports running, as a picker would name it.
     pub current_model: Option<ModelRef>,
+    /// Model switch chosen on an unstarted draft or in flight (`provider`, `id`); sent before prompt.
+    pub pending_model_pick: Option<(String, String)>,
+    pub pending_thinking_pick: Option<String>,
+    /// Cross-session model catalog cache per backend scope (`local`, `server:<id>`, `ssh:<host>`).
+    /// Deliberately NOT in `SessionState` so parking one session never wipes another's catalog.
+    pub model_catalog_cache: std::collections::BTreeMap<String, (Vec<opencode_kit::model::Model>, Vec<String>)>,
+    pub last_model_by_scope: std::collections::BTreeMap<String, ModelRef>,
     /// Bumped on every transcript change; the timeline's version, and what makes it re-project.
     pub rows_version: u64,
     /// Bumped when chrome-only state changes, so the header repaints.
@@ -309,6 +364,8 @@ pub struct State {
     pub session_sort: crate::sessions::Sort,
     /// The sidebar's list needs a rescan: a session started, or a prompt gave it its title.
     pub sessions_dirty: bool,
+    /// Generation of the last applied background session scan (per-State so tests never collide).
+    pub session_scan_applied_gen: u64,
     /// The workspace pi runs in, for file links and the session list.
     pub cwd: Option<String>,
     /// Modal project-trust prompt shown when a project's trust decision is unresolved.
@@ -329,6 +386,12 @@ pub struct State {
     pub compaction: Option<String>,
     pub compact_requested: bool,
     pub compact_latched_session: Option<String>,
+    /// `get_state.is_compacting` fallback for compactions this client did not start (e.g. remote SSE attach mid-compact).
+    pub pi_is_compacting: bool,
+    /// When `compact_requested` was latched, so `is_compacting` can self-heal if a reply is ever dropped.
+    pub compact_since: Option<std::time::Instant>,
+    /// Throttles the "cannot send while compacting" toast when Enter is pressed repeatedly.
+    pub last_compact_send_warn: Option<std::time::Instant>,
     /// Last whole epoch second drawn, so the sidebar relative stamps refresh once a second.
     pub last_clock_secs: u64,
     /// GitHub release check for the update prompt.
@@ -483,6 +546,39 @@ impl Default for State {
     fn default() -> Self {
         Self {
             supervisor: None,
+            session_origin: crate::servers::SessionOrigin::default(),
+            session_target: crate::servers::SessionTarget::default(),
+            remote_cwd: None,
+            pending_remote_attach_id: None,
+            server_profiles: Vec::new(),
+            server_profiles_loaded: false,
+            server_overviews: std::collections::BTreeMap::new(),
+            server_policies: std::collections::BTreeMap::new(),
+            server_health: std::collections::BTreeMap::new(),
+            server_overview_loading: std::collections::BTreeSet::new(),
+            server_last_fetch: std::collections::BTreeMap::new(),
+            server_overview_rx: std::collections::BTreeMap::new(),
+            project_target_defaults: std::collections::BTreeMap::new(),
+            project_targets_loaded: false,
+            project_remote_roots: std::collections::BTreeMap::new(),
+            remote_roots_loaded: false,
+            remote_hidden: std::collections::BTreeSet::new(),
+            remote_hidden_loaded: false,
+            server_modal: None,
+            remote_files_cache: Vec::new(),
+            remote_files_query_key: String::new(),
+            remote_files_rx: None,
+            remote_files_last_at: None,
+            remote_file_rx: None,
+            script_plugin_hooks_allowed: std::collections::BTreeSet::new(),
+            script_plugin_hooks_loaded: false,
+            plugin_trust: crate::plugins::signature::TrustStore::default(),
+            plugin_trust_loaded: false,
+            pending_plugin_install: None,
+            blame_cache: crate::git_blame::BlameCache::default(),
+            blame_ui: crate::file_viewer::BlameUiState::default(),
+            conflict_card_open: true,
+            conflict_active_hunk: 0,
             identity: Identity::default(),
             session_id: "pi-session".into(),
             transcript: Transcript::default(),
@@ -518,6 +614,10 @@ impl Default for State {
             path_attachments: Vec::new(),
             pickers: Pickers::default(),
             current_model: None,
+            pending_model_pick: None,
+            pending_thinking_pick: None,
+            model_catalog_cache: std::collections::BTreeMap::new(),
+            last_model_by_scope: std::collections::BTreeMap::new(),
             rows_version: 1,
             chrome_version: 1,
             settled: false,
@@ -558,10 +658,14 @@ impl Default for State {
             settings_page: None,
             session_sort: crate::sessions::Sort::default(),
             sessions_dirty: false,
+            session_scan_applied_gen: 0,
             sessions: Vec::new(),
             compaction: None,
             compact_requested: false,
             compact_latched_session: None,
+            pi_is_compacting: false,
+            compact_since: None,
+            last_compact_send_warn: None,
             last_clock_secs: 0,
             update_status: crate::updates::UpdateStatus::Idle,
             update_rx: None,
@@ -908,7 +1012,7 @@ impl State {
         self.window_title
             .clone()
             .or_else(|| self.identity.session_name.clone())
-            .unwrap_or_else(|| crate::i18n::t("Session"))
+            .unwrap_or_else(|| crate::i18n::t("Session").into_owned())
     }
 
     pub fn note_fault(&mut self, message: impl Into<String>, retry_in: Option<f64>) {
@@ -1012,7 +1116,7 @@ impl State {
     pub fn note_hidden(&mut self, path: &std::path::Path) {
         let mut entry = opencode_ui::toast::Entry::new(
             crate::i18n::t("Removed from the list"),
-            Some(crate::i18n::t("the file is still there")),
+            Some(crate::i18n::t("the file is still there").into_owned()),
             false,
         );
         entry.buttons = vec![opencode_ui::toast::ToastButton::primary(
@@ -1219,7 +1323,7 @@ impl State {
         if !self.prefs.notices {
             return;
         }
-        let mut entry = opencode_ui::toast::Entry::new(crate::i18n::t(&title.into()), Some(crate::i18n::t(&description.into())), false);
+        let mut entry = opencode_ui::toast::Entry::new(crate::i18n::t(&title.into()).into_owned(), Some(crate::i18n::t(&description.into()).into_owned()), false);
         entry.action = None;
         opencode_ui::toast::show(self, entry, Some(self.prefs.notice_seconds));
         self.touch_chrome();
@@ -1251,21 +1355,6 @@ impl State {
         }
     }
 
-    /// The trailing text of the open reply, for a one-line "live" hint under the transcript.
-    pub fn live_hint(&self) -> Option<String> {
-        let message = self.transcript.messages.get(self.open_reply?)?;
-        let Message::Assistant(assistant) = message else {
-            return None;
-        };
-        for part in assistant.parts.iter().rev() {
-            match part {
-                Part::Text { text } => return Some(tail(&text.to_string(), 120)),
-                Part::Tool(tool) => return Some(format!("{} · {}", tool.name.as_ref(), tool.id)),
-                Part::Reasoning { .. } => continue,
-            }
-        }
-        None
-    }
 }
 
 /// `1240` → `1,240`; grouping only, because a token count is read at a glance next to a cost.
@@ -1279,12 +1368,6 @@ fn thousands(n: u64) -> String {
         out.push(ch);
     }
     out
-}
-
-fn tail(text: &str, max: usize) -> String {
-    let line = text.lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default();
-    let tail: String = line.chars().rev().take(max).collect::<Vec<_>>().into_iter().rev().collect();
-    tail.trim().to_owned()
 }
 
 /// The timeline's seam: everything `session-view` asks of its host.
