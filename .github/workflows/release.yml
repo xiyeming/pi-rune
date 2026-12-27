@@ -384,7 +384,7 @@ jobs:
         if: matrix.cross_cc
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       # Use the repository's pinned toolchain file (`rust-toolchain.toml`: 1.99.1); installing
       # "1.99" via dtolnay resolves to 1.99, while rustup later syncs to 1.99.1 without `targets`.
       - uses: dtolnay/rust-toolchain@stable
