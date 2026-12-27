@@ -39,6 +39,8 @@ pub mod mcp_bridge;
 mod model_empty_tests;
 #[cfg(test)]
 mod compact_guard_tests;
+#[cfg(test)]
+mod task_terminal_tests;
 pub mod menu;
 pub mod notify;
 pub mod palette;
@@ -1139,6 +1141,9 @@ fn tasks_running_scene(state: &mut State) {
             command_line: label.to_owned(),
             output: Arc::new(Mutex::new(vec![line.to_owned()])),
             child: Arc::new(Mutex::new(None)),
+            pty: None,
+            pty_pid: None,
+            pty_taken: Arc::new(AtomicBool::new(false)),
             done: Arc::new(AtomicBool::new(failed)),
             ok: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),

@@ -45,7 +45,7 @@ pub fn apply_response(state: &mut State, response: &Response) -> bool {
     match response.command.as_str() {
         "get_tree" => {
             let Some(data) = response.data.clone() else { return false };
-            let Ok(tree) = serde_json::from_value::<Tree>(data) else { return false };
+            let Some(tree) = Tree::from_data(&data) else { return false };
             state.session_tree.leaf_id = tree.leaf_id;
             state.session_tree.tree = tree.tree;
             if state.session_tree.selected.is_none()
@@ -171,18 +171,25 @@ pub fn apply_fork_messages(state: &mut State, response: &pi_protocol::Response) 
 }
 
 fn active_path(node: &TreeNode, leaf: Option<&str>, out: &mut std::collections::HashSet<String>) -> bool {
-    let here = node.entry.id == leaf.unwrap_or("");
-    let mut child_active = false;
-    for child in &node.children {
-        if active_path(child, leaf, out) {
-            child_active = true;
+    let leaf = leaf.unwrap_or("");
+    let mut post: Vec<(&TreeNode, bool)> = vec![(node, false)];
+    let mut memo: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    while let Some((n, expanded)) = post.pop() {
+        if expanded {
+            let active = n.entry.id == leaf
+                || n.children.iter().any(|c| memo.get(c.entry.id.as_str()).copied().unwrap_or(false));
+            memo.insert(n.entry.id.as_str(), active);
+            if active {
+                out.insert(n.entry.id.clone());
+            }
+        } else {
+            post.push((n, true));
+            for c in n.children.iter().rev() {
+                post.push((c, false));
+            }
         }
     }
-    if here || child_active {
-        out.insert(node.entry.id.clone());
-        return true;
-    }
-    false
+    memo.get(node.entry.id.as_str()).copied().unwrap_or(false)
 }
 
 fn node_preview(node: &TreeNode) -> (String, &str) {
@@ -249,7 +256,11 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
         p: &Pal,
         out: &mut El,
     ) {
-        for node in nodes {
+        let mut stack: Vec<(&TreeNode, usize)> = nodes.iter().rev().map(|n| (n, depth)).collect();
+        while let Some((node, depth)) = stack.pop() {
+            for child in node.children.iter().rev() {
+                stack.push((child, depth + 1));
+            }
             let id = node.entry.id.clone();
             let on_path = active.contains(&id);
             let is_leaf = leaf == Some(id.as_str());
@@ -288,7 +299,6 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
                 line = line.child(text(label.clone()).font(LABEL).color(p.muted));
             }
             *out = out.clone().child(line);
-            render_nodes(&node.children, depth + 1, active, leaf, selected, p, out);
         }
     }
     let mut tree_el = rows_col;
@@ -304,12 +314,13 @@ pub fn layer(state: &State, cx: &mut Cx<State>) -> Option<El> {
 
     let detail = if let Some(sel) = state.session_tree.selected.as_ref() {
         fn find<'a>(nodes: &'a [TreeNode], id: &str) -> Option<&'a TreeNode> {
-            for n in nodes {
+            let mut stack: Vec<&'a TreeNode> = nodes.iter().rev().collect();
+            while let Some(n) = stack.pop() {
                 if n.entry.id == id {
                     return Some(n);
                 }
-                if let Some(f) = find(&n.children, id) {
-                    return Some(f);
+                for c in n.children.iter().rev() {
+                    stack.push(c);
                 }
             }
             None

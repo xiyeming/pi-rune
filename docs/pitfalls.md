@@ -1892,3 +1892,24 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
   - `reset_session` 必须清 `compaction`/`compact_requested`/`pi_is_compacting`（原来不清，切会话会残留锁死新会话）。
   - 禁发拦截在 `pi::submit` / `submit_follow_up` / `send_prompt_text` 三个入口同时做（按钮点击、Enter、Ctrl+Enter 排队、插件/脚本/网页自动 prompt 全覆盖），**保留草稿和附件不清空**，只在 3s 节流的 `note_said` toast 提示一次；composer 层配合 `composer_placeholder` 与 `composer_before_editor` 常驻横幅提示。
 - **守卫测试**：`compact_guard_tests.rs` 5 项（三来源拦截并保留草稿、follow_up/send_prompt_text 拦截、缺卡片/缺 start 的 `compaction_end` 必清标记、生命周期+失败响应+`get_state`+`reset_session` 收敛、120s 看门狗自动解锁）。
+
+### 250. Run 面板「在终端打开」attach 正在运行任务本身（PTY 任务与查看端分离，已修）
+- **原状**：任务用 `std::process::Command` + `Stdio::piped()` 启动，**根本没有终端/PTY**，stdout/stderr 被两个后台线程收进内存。点「在终端打开」只能往当前激活终端里重新敲一遍命令（另起一个进程），还可能与后台原任务端口冲突或卡在忙碌 shell 的输入缓冲里。
+- **架构**：任务改为用 `Pty::spawn_command_with_env`（`portable-pty`：Unix PTY / Windows ConPTY）直接在伪终端里启动（带 `cwd` 与 `resolve_env` 合并环境变量，120×32 初始尺寸）；PTY 失败自动回退旧 pipe 路径（`spawn_task_piped`），此时「在终端打开」才退回旧命令重放。
+- **关键坑与正确姿势**：
+  1. **`Pty::take_output()` 是消费式队列**，多方调用会互相抢走字节导致花屏/丢日志。因此给 `Pty` 加了 `subscribe(replay_buffer) -> PtySubscription`（每个订阅者独立 `Arc<Mutex<Vec<u8>>>` 队列 + Drop 自动注销）：reader 线程推送时按**固定锁顺序 `buffer` → `subscribers`** 同时更新主缓冲和所有订阅队列；`subscribe(true)` 也在同样锁顺序下先克隆最近 `buffer`（最多 256 KB 原始字节回放）再注册订阅，保证新打开/重开的终端 tab **立即回放当前屏幕画面且无缝接上后续实时字节，不丢字不重字**。每个 attach 的 tab 有独立 `TerminalSession` 和自己的队列，互不抢字节；订阅队列设 2 MB 上限防爆内存。
+  2. **`Pty::drop` 会 `kill()` + `wait()` 子进程**，所以共享给 viewer tab 时必须包在 `Arc<Pty>` 里，并由任务侧的 `RunningTask.pty` 持有主要引用：关闭 viewer tab 只 drop 订阅与引用，**不触发 `Pty::drop`，后台任务继续运行**（detach 语义）。运行中的任务在 Run 面板只显示 Stop 不显示 Dismiss（Dismiss 会 `runs.retain` 移除任务），保证运行期 `RunningTask` 引用不丢。
+  3. **日志与退出监控独立线程**（`task-pty-monitor`）：消费自己的 `sub` 字节流喂 `TaskLogParser`（剥 CSI/OSC/ESC；`\r\n` 当单次换行；单独 `\r` 清当前行但**保留 `live_written`** 覆盖 `output` 同一末行，否则进度条会变成每帧追加一行！），用 `pty.try_exit_code()` 拿退出码收尾并置 `done/ok`（`stopped` 时不覆盖 ok=false）。不依赖 UI 帧 `tick`、不依赖终端是否打开。
+  4. **停止/重启/关窗统一 `take_kill_job`**：PTY 分支用 `pty_taken` 原子闩锁保证只杀一次，后台闭包执行 `kill_tree(pid)` + `pty.kill_child()`（杀进程树 + 杀并回收直接子进程），pipe 分支保持原 `child.kill/wait`。`open_in_terminal` 优先按 label 找 `runs` 中带 PTY 的运行实例调 `TerminalTabs::attach_task_pty`（同一 `run_id` 已 attach 则只 `switch` 切过去）。
+- **守卫测试**（`task_terminal_tests.rs`）：`log_parser_strips_ansi_handles_cr_progress_and_split_escapes`、`pty_subscription_broadcasts_independently_without_stealing_bytes`、`open_in_terminal_attaches_running_task_process_interactively_and_detaches_safely`（真实交互 shell 循环 `read`：attach 前后 PID 不变、向 attach 终端写字符串直达原进程 stdin 并收到回显、重复点不新开 tab、关闭 tab 后任务 `done` 仍 false、重开 tab 回放画面含历史输出且能再次交互、`stop` 正常终止）。
+
+### 251. `get_tree` 深链会话树嵌套超 512 层被拒导致报「nested JSON exceeds depth limit」（已修）
+- **现象**：会话一切正常（`pi status: Running`、stderr 空），打开会话树或 fork 后刷新时弹 `协议记录解析失败: nested JSON exceeds depth limit`，会话树面板空。
+- **根因**：pi 会话 `.jsonl` 按扁平 entry（`parentId`）逐行落盘，实测 1250 行会话单行最大 JSON 嵌套仅 11 层；但 RPC `get_tree` 返回 `sessionManager.getTree()` 把扁平 entry 组装成 `{entry, children: [...]}` **嵌套树**，每层 `children` 增加 2 层括号深度，长链会话（上千连续线性节点）嵌套深度达几千层，被 `record::decode` 为防 `pi-stdout` 栈溢出设的安全阀 `MAX_DEPTH=512` 整条拒收。
+- **为什么不能只调大阈值**：serde_json 的 `Value` 反序列化是递归的，几千层深嵌套 `Value` 交给 8MB 主线程或服务端 SSE/缓存做反序列化、`clone`、序列化、Drop 都可能栈溢出。
+- **修法（源头拍平隔离）**：
+  - `MAX_DEPTH` 提至 16384（覆盖约 8000 线性节点单链）；`pi-supervisor` reader 线程栈扩为 **64 MiB 按需分页虚拟栈**（物理 RSS 按需增长极小）。
+  - `compact_deep_tree_response` 在 `decode` 内（reader 大栈线程上）立即把 `get_tree` 的嵌套 `data.tree` **按所有权逐节点 move 拆解**（绝不 `clone` 子树以免 O(N²) 深拷贝和深递归 Drop），拍平成浅层 `data.flatTree`（每项 `{entry, label, labelTimestamp, parentIndex}`，DFS 先序父下标 < 子下标）并清空原 `tree`；输出给下游的 `Response.data` 序列化深度 < 40，主线程/服务端广播/缓存 clone/远端转发只接触浅层 `Value`。
+  - `Tree::from_data` 优先从 `flatTree` 用非递归后序 arena 算法还原 `TreeNode`（保序、保留 label/leafId，无 flatTree 回退浅层解析）；`TreeNode::walk`、`active_path`、`render_nodes`、`find` 全部改显式栈非递归遍历。
+  - 远端 SSE 线程栈 32 MiB 并用 `parse_deep_json_value`（带 `disable_recursion_limit` + 即时拍平），兼容未升级的旧 `pi-server` 转发的深 `get_tree`；深度超限时非 `{` 开头噪声行报 `NotObject` 不误报嵌套深度（保留 `"not json"` 原 `ProtocolError::Json` 契约）。
+- **守卫测试**：`record.rs` 的 `deep_get_tree_6000_node_chain_decodes_to_shallow_data_and_restores_exactly`（6000 节点链解析拍平、wire 深度 <40、还原链长/首尾 ID 精确）、`get_tree_compaction_preserves_sibling_order_and_labels`、`non_object_noise_lines_are_not_misreported_as_depth_overflow`。

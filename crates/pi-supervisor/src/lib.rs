@@ -47,9 +47,11 @@ pub const COMMAND_QUEUE: usize = 256;
 
 /// Worker threads do no deep recursion (a read loop, a write loop, a `try_wait` poll), so they do
 /// not need the 2 MiB default stack.
-// 8 MiB: the stdout reader recursively deserializes (and drops) nested JSON records;
-// 256 KiB overflowed the stack on deep records in debug builds.
-const THREAD_STACK: usize = 8 * 1024 * 1024;
+// 64 MiB reserved virtual stack (paged on demand, so idle RSS stays tiny): `record::decode` allows
+// nesting up to MAX_DEPTH (16384) for deep `get_tree` chains and parses `Value` recursively before
+// non-recursively compacting them. 256 KiB overflowed in debug at ~256 levels; 64 MiB covers
+// 16K-level debug deserialization comfortably while staying cheap in physical memory.
+const THREAD_STACK: usize = 64 * 1024 * 1024;
 
 /// How many lifecycle notes may wait for the UI thread.
 ///

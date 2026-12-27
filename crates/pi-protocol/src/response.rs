@@ -173,6 +173,64 @@ pub struct Tree {
     pub leaf_id: Option<String>,
 }
 
+impl Tree {
+    /// Builds a `Tree` from `get_tree` response data. Prefers the shallow `flatTree` payload that
+    /// `record::compact_deep_tree_response` produces (assembled non-recursively via an arena so
+    /// arbitrarily long linear chains never recurse on the main thread); falls back to standard
+    /// nested `tree` for shallow/other-server responses.
+    pub fn from_data(data: &Value) -> Option<Self> {
+        let leaf_id = data.get("leafId").and_then(Value::as_str).map(str::to_owned);
+        if let Some(flat) = data.get("flatTree").and_then(Value::as_array) {
+            let n = flat.len();
+            let mut arena: Vec<Option<TreeNode>> = Vec::with_capacity(n);
+            let mut parents: Vec<Option<usize>> = Vec::with_capacity(n);
+            for item in flat {
+                let entry: Entry = serde_json::from_value(item.get("entry")?.clone()).ok()?;
+                let label = item.get("label").and_then(Value::as_str).map(str::to_owned);
+                let label_timestamp = item.get("labelTimestamp").and_then(Value::as_str).map(str::to_owned);
+                let parent = item.get("parentIndex").and_then(Value::as_u64).map(|v| v as usize).filter(|p| *p < n);
+                parents.push(parent);
+                arena.push(Some(TreeNode { entry, children: Vec::new(), label, label_timestamp }));
+            }
+            let mut kids = vec![Vec::new(); n];
+            let mut root_indices = Vec::new();
+            for (i, parent) in parents.iter().enumerate() {
+                match parent {
+                    Some(p) => kids[*p].push(i),
+                    None => root_indices.push(i),
+                }
+            }
+            let mut built: Vec<Option<TreeNode>> = (0..n).map(|_| None).collect();
+            let mut roots = Vec::with_capacity(root_indices.len());
+            for &root in &root_indices {
+                let mut stack = vec![(root, false)];
+                while let Some((idx, expanded)) = stack.pop() {
+                    if expanded {
+                        let mut node = arena[idx].take().unwrap_or_default();
+                        node.children = kids[idx].iter().filter_map(|c| built[*c].take()).collect();
+                        if idx == root {
+                            roots.push(node);
+                        } else {
+                            built[idx] = Some(node);
+                        }
+                    } else {
+                        stack.push((idx, true));
+                        for &c in kids[idx].iter().rev() {
+                            stack.push((c, false));
+                        }
+                    }
+                }
+            }
+            // Any unreachable/orphan entries are still surfaced rather than silently dropped.
+            for leftover in arena.into_iter().flatten() {
+                roots.push(leftover);
+            }
+            return Some(Tree { tree: roots, leaf_id });
+        }
+        serde_json::from_value::<Tree>(data.clone()).ok()
+    }
+}
+
 /// A node of `get_tree`. An array of roots comes back because navigation APIs can create several.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -187,11 +245,14 @@ pub struct TreeNode {
 }
 
 impl TreeNode {
-    /// Depth-first walk. `depth` is the nesting for indentation.
+    /// Depth-first pre-order walk (iterative, safe on deep chains). `depth` is for indentation.
     pub fn walk(&self, depth: usize, f: &mut impl FnMut(&TreeNode, usize)) {
-        f(self, depth);
-        for child in &self.children {
-            child.walk(depth + 1, f);
+        let mut stack = vec![(self, depth)];
+        while let Some((node, d)) = stack.pop() {
+            f(node, d);
+            for child in node.children.iter().rev() {
+                stack.push((child, d + 1));
+            }
         }
     }
 }

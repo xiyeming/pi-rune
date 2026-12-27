@@ -80,15 +80,93 @@ impl Response {
     }
 }
 
+/// Parse an untrusted protocol JSON object without serde_json's 128-level cap and immediately
+/// compact any deep `get_tree` response into a shallow shape.
+///
+/// Callers MUST run this on a thread with at least a 32 MiB stack (both pi-rune's stdout reader and
+/// remote SSE reader threads use 64 MiB / 32 MiB stacks); `disable_recursion_limit` + Drop of a
+/// deep `Value` otherwise overflows small stacks.
+pub fn parse_deep_json_value(text: &str) -> Result<Value, String> {
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let mut value: Value = Value::deserialize(&mut de).map_err(|e| e.to_string())?;
+    compact_deep_tree_response(&mut value);
+    Ok(value)
+}
+
+/// Non-recursively flattens a nested `get_tree` response `data.tree` into `data.flatTree` (a flat
+/// array of `{entry, label, labelTimestamp, parentIndex}` nodes in DFS pre-order, where each node's
+/// `parentIndex` is smaller than its own index) and clears `data.tree` to `[]`. Returns whether it
+/// flattened anything. Idempotent on already-flattened payloads.
+pub fn compact_deep_tree_response(value: &mut Value) -> bool {
+    let is_get_tree = value.get("type").and_then(Value::as_str) == Some("response")
+        && value.get("command").and_then(Value::as_str) == Some("get_tree");
+    if !is_get_tree {
+        return false;
+    }
+    let Some(data) = value.get_mut("data").and_then(Value::as_object_mut) else { return false };
+    if data.get("flatTree").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        return false;
+    }
+    let roots: Vec<Value> = match data.remove("tree") {
+        Some(Value::Array(roots)) => roots,
+        other => {
+            if let Some(v) = other { data.insert("tree".to_owned(), v); }
+            return false;
+        }
+    };
+    if roots.is_empty() {
+        data.insert("tree".to_owned(), Value::Array(Vec::new()));
+        return false;
+    }
+    // Ownership-based move: peel `children` and `entry` off each node so no subtree is ever cloned
+    // or recursively dropped as a deep `Value` (all drops left are shallow string/label maps).
+    let mut flat: Vec<Value> = Vec::with_capacity(roots.len());
+    let mut stack: Vec<(Value, Option<usize>)> = Vec::new();
+    for root in roots.into_iter().rev() {
+        stack.push((root, None));
+    }
+    while let Some((node, parent_idx)) = stack.pop() {
+        let Value::Object(mut map) = node else { continue };
+        let my_idx = flat.len();
+        let entry = map.remove("entry").unwrap_or(Value::Null);
+        let label = map.remove("label").unwrap_or(Value::Null);
+        let label_ts = map.remove("labelTimestamp").unwrap_or(Value::Null);
+        let children = map.remove("children");
+        drop(map);
+        let mut obj = serde_json::Map::new();
+        obj.insert("entry".to_owned(), entry);
+        obj.insert("label".to_owned(), label);
+        obj.insert("labelTimestamp".to_owned(), label_ts);
+        obj.insert("parentIndex".to_owned(), match parent_idx {
+            Some(p) => Value::from(p),
+            None => Value::Null,
+        });
+        flat.push(Value::Object(obj));
+        if let Some(Value::Array(kids)) = children {
+            for child in kids.into_iter().rev() {
+                stack.push((child, Some(my_idx)));
+            }
+        }
+    }
+    data.insert("tree".to_owned(), Value::Array(Vec::new()));
+    data.insert("flatTree".to_owned(), Value::Array(flat));
+    true
+}
+
 /// Decode one record.
 ///
 /// [ProtocolError::Json] means the pipe carried something that is not JSON at all — a real fault,
 /// so it is reported rather than skipped. Everything that *is* JSON ends up in a variant.
+/// Maximum JSON bracket nesting accepted by [`decode`]. Sized for deep `get_tree` session chains
+/// (one linear chain of N entries nests `children` about 2*N deep), while still bounding stack use
+/// in `pi-supervisor`'s 64 MiB stdout reader stack.
+pub const MAX_DEPTH: usize = 16384;
+
 pub fn decode(line: &str) -> Result<Record, ProtocolError> {
-    // Tool results from MCP servers can exceed serde_json's default 128-level recursion limit,
-    // but unbounded recursion overflows the reader thread's stack. Bound nesting to a safe depth
-    // before lifting serde_json's limit.
-    const MAX_DEPTH: usize = 512;
+    // Non-object lines (stray stdout log lines, terminal OSC sequences without LF, etc.) are not
+    // protocol records; reject them as NotObject before the bracket pre-scan so brackets inside
+    // non-JSON text never misreport as "nested JSON exceeds depth limit".
     let mut depth = 0usize;
     let mut max_depth = 0usize;
     let mut in_str = false;
@@ -110,7 +188,10 @@ pub fn decode(line: &str) -> Result<Record, ProtocolError> {
                 depth += 1;
                 max_depth = max_depth.max(depth);
                 if max_depth > MAX_DEPTH {
-                    return Err(ProtocolError::Json("nested JSON exceeds depth limit".into()));
+                    if !line.trim_start().starts_with('{') {
+                        return Err(ProtocolError::NotObject);
+                    }
+                    return Err(ProtocolError::Json(format!("nested JSON exceeds depth limit ({MAX_DEPTH})")));
                 }
             }
             '}' | ']' => depth = depth.saturating_sub(1),
@@ -119,7 +200,11 @@ pub fn decode(line: &str) -> Result<Record, ProtocolError> {
     }
     let mut de = serde_json::Deserializer::from_str(line);
     de.disable_recursion_limit();
-    let value: Value = Value::deserialize(&mut de).map_err(|e| ProtocolError::Json(e.to_string()))?;
+    let mut value: Value = Value::deserialize(&mut de).map_err(|e| ProtocolError::Json(e.to_string()))?;
+    // `get_tree` on a long linear session nests `children` thousands of levels deep. Flatten it to
+    // a shallow index-linked array right here (on the caller's large reader stack) so downstream
+    // clone / serialize / main-thread use never recurses on a deep `Value` or `TreeNode`.
+    compact_deep_tree_response(&mut value);
     if !value.is_object() {
         return Err(ProtocolError::NotObject);
     }
@@ -203,12 +288,15 @@ mod tests {
 mod deep_nesting_tests {
     #[test]
     fn rejects_pathological_nesting_without_overflowing() {
-        let mut nested = serde_json::json!("leaf");
-        for _ in 0..600 {
-            nested = serde_json::json!({ "c": nested });
-        }
-        let line = serde_json::json!({ "type": "message_start", "message": nested }).to_string();
-        assert!(super::decode(&line).is_err());
+        let depth = super::MAX_DEPTH + 16;
+        // Build nested brackets as text (no deep Value allocation/drop on the 2 MiB test thread),
+        // and run decode on a production-sized stack.
+        let line = format!("{{\"type\":\"message_start\",\"message\":{}leaf{}}}", "[".repeat(depth), "]".repeat(depth));
+        let handle = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || super::decode(&line))
+            .unwrap();
+        assert!(handle.join().unwrap().is_err());
     }
 
     #[test]
@@ -219,5 +307,81 @@ mod deep_nesting_tests {
         }
         let line = serde_json::json!({ "type": "message_start", "message": { "role": "assistant", "content": nested } }).to_string();
         assert!(super::decode(&line).is_ok());
+    }
+
+    #[test]
+    fn non_object_noise_lines_are_not_misreported_as_depth_overflow() {
+        let noisy = format!("extension stdout log: {} end", "[".repeat(20_000));
+        assert!(matches!(super::decode(&noisy), Err(super::ProtocolError::NotObject)));
+    }
+
+    #[test]
+    fn deep_get_tree_6000_node_chain_decodes_to_shallow_data_and_restores_exactly() {
+        use std::fmt::Write as _;
+        const N: usize = 6000;
+        let mut body = String::with_capacity(N * 80);
+        for i in 0..N - 1 {
+            write!(body, "{{\"entry\":{{\"id\":\"n{i}\",\"type\":\"message\"}},\"children\":[").unwrap();
+        }
+        write!(body, "{{\"entry\":{{\"id\":\"n{}\",\"type\":\"message\"}},\"children\":[]}}", N - 1).unwrap();
+        for _ in 0..N - 1 {
+            body.push_str("]}");
+        }
+        let line = format!("{{\"type\":\"response\",\"id\":\"gt-1\",\"command\":\"get_tree\",\"success\":true,\"data\":{{\"leafId\":\"n{}\",\"tree\":[{body}]}}}}", N - 1);
+
+        // Run both decode and Tree assembly on a production-sized stack, then verify shallow data.
+        let handle = std::thread::Builder::new().name("deep-tree-test".into()).stack_size(64 * 1024 * 1024).spawn(move || {
+            let rec = super::decode(&line).expect("deep get_tree must decode instead of exceeding depth limit");
+            let super::Record::Response(resp) = rec else { panic!("expected response") };
+            assert_eq!(resp.command, "get_tree");
+            let data = resp.data.as_ref().expect("response data");
+            assert_eq!(data.get("tree").and_then(|t| t.as_array()).map(Vec::len), Some(0));
+            assert_eq!(data.get("flatTree").and_then(|t| t.as_array()).map(Vec::len), Some(N));
+
+            // Re-serialized wire form is now shallow (< 40 levels), so no downstream parser/stack ever recurses deep.
+            let wire = serde_json::to_string(data).unwrap();
+            let mut depth = 0usize;
+            let mut max_d = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            for ch in wire.chars() {
+                if in_str {
+                    if esc { esc = false; } else if ch == '\\' { esc = true; } else if ch == '"' { in_str = false; }
+                } else if ch == '"' { in_str = true; } else if ch == '{' || ch == '[' { depth += 1; max_d = max_d.max(depth); } else if ch == '}' || ch == ']' { depth = depth.saturating_sub(1); }
+            }
+            assert!(max_d < 40, "compacted get_tree payload must be shallow, got depth {max_d}");
+
+            let tree = crate::response::Tree::from_data(data).expect("tree rebuilds");
+            assert_eq!(tree.leaf_id.as_deref(), Some("n5999"));
+            assert_eq!(tree.tree.len(), 1);
+            let mut cur = &tree.tree[0];
+            let mut count = 1usize;
+            while let Some(next) = cur.children.first() {
+                assert!(cur.children.len() == 1);
+                cur = next;
+                count += 1;
+            }
+            assert_eq!(count, N);
+            assert_eq!(cur.entry.id, "n5999");
+        }).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn get_tree_compaction_preserves_sibling_order_and_labels() {
+        let line = r#"{"type":"response","id":"gt-2","command":"get_tree","success":true,"data":{"leafId":"g1","tree":[{"entry":{"id":"r1"},"label":"root-one","children":[{"entry":{"id":"c1"},"label":"kid-one","children":[{"entry":{"id":"g1"}}]},{"entry":{"id":"c2"}}]},{"entry":{"id":"r2"},"children":[]}]}}"#;
+        let rec = super::decode(line).unwrap();
+        let super::Record::Response(resp) = rec else { panic!("response") };
+        let tree = crate::response::Tree::from_data(resp.data.as_ref().unwrap()).unwrap();
+        assert_eq!(tree.leaf_id.as_deref(), Some("g1"));
+        assert_eq!(tree.tree.len(), 2);
+        assert_eq!(tree.tree[0].entry.id, "r1");
+        assert_eq!(tree.tree[1].entry.id, "r2");
+        assert_eq!(tree.tree[0].label.as_deref(), Some("root-one"));
+        assert_eq!(tree.tree[0].children.len(), 2);
+        assert_eq!(tree.tree[0].children[0].entry.id, "c1");
+        assert_eq!(tree.tree[0].children[0].label.as_deref(), Some("kid-one"));
+        assert_eq!(tree.tree[0].children[0].children[0].entry.id, "g1");
+        assert_eq!(tree.tree[0].children[1].entry.id, "c2");
     }
 }

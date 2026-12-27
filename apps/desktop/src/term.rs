@@ -12,8 +12,14 @@ use terminal::{RestoreState, StreamHandle, TerminalConfig, TerminalSession, Term
 use crate::pty::Pty;
 
 /// One running terminal: the shell, the VT engine, and the pipe between them.
+enum TermBackend {
+    Local(Pty),
+    AttachedTask { pty: Arc<Pty>, sub: crate::pty::PtySubscription },
+}
+
 pub struct Terminal {
-    pty: Pty,
+    pty: TermBackend,
+    pub task_run_id: Option<u64>,
     session: TerminalSession,
     handle: StreamHandle,
     size: std::sync::Mutex<(u16, u16)>,
@@ -34,7 +40,7 @@ impl Terminal {
         let pty = Pty::spawn(None, cwd, cols, rows, cell, waker.clone())?;
         let config = TerminalConfig { cols, rows, cell_w_px: cell.0, cell_h_px: cell.1, ..TerminalConfig::default() };
         let (session, handle) = TerminalSession::spawn_stream(config, Some(RestoreState::default()), waker)?;
-        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: None })
+        Ok(Terminal { pty: TermBackend::Local(pty), task_run_id: None, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: None })
     }
 
     /// Starts (or attaches to) a persistent tmux session; closing the client PTY detaches only.
@@ -51,7 +57,7 @@ impl Terminal {
         let pty = Pty::spawn_command("tmux", &args, cwd, cols, rows, cell, waker.clone())?;
         let config = TerminalConfig { cols, rows, cell_w_px: cell.0, cell_h_px: cell.1, ..TerminalConfig::default() };
         let (session, handle) = TerminalSession::spawn_stream(config, Some(RestoreState::default()), waker)?;
-        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: Some(session_name.to_owned()) })
+        Ok(Terminal { pty: TermBackend::Local(pty), task_run_id: None, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: Some(session_name.to_owned()) })
     }
 
     pub fn start_program(program: &str, args: &[String], cwd: Option<&std::path::Path>, cols: u16, rows: u16, waker: rune::Waker) -> Result<Self, String> {
@@ -59,7 +65,7 @@ impl Terminal {
         let pty = Pty::spawn_command(program, args, cwd, cols, rows, cell, waker.clone())?;
         let config = TerminalConfig { cols, rows, cell_w_px: cell.0, cell_h_px: cell.1, ..TerminalConfig::default() };
         let (session, handle) = TerminalSession::spawn_stream(config, Some(RestoreState::default()), waker)?;
-        Ok(Terminal { pty, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: None })
+        Ok(Terminal { pty: TermBackend::Local(pty), task_run_id: None, session, handle, size: std::sync::Mutex::new((cols, rows)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: None })
     }
 
     /// Pumps shell output into the VT engine. Returns whether the published VT snapshot advanced.
@@ -67,8 +73,28 @@ impl Terminal {
     /// Feeding bytes returns *before* the worker has parsed them: the frame that feeds must not
     /// claim the screen changed (it would draw the old snapshot), and the frame the worker's waker
     /// triggers afterwards must see `generation` advance so Rune actually repaints.
+    /// Attaches a viewer tab to an existing task PTY without spawning another process. Closing
+    /// this tab drops only its subscription/reference, never the task process.
+    pub fn start_attached_task(run_id: u64, pty: Arc<Pty>, waker: rune::Waker) -> Result<Self, String> {
+        let sub = pty.subscribe(true);
+        let cell = (8u32, 18u32);
+        let config = TerminalConfig { cols: 120, rows: 30, cell_w_px: cell.0, cell_h_px: cell.1, ..TerminalConfig::default() };
+        let (session, handle) = TerminalSession::spawn_stream(config, Some(RestoreState::default()), waker)?;
+        Ok(Terminal { pty: TermBackend::AttachedTask { pty, sub }, task_run_id: Some(run_id), session, handle, size: std::sync::Mutex::new((120, 30)), last_generation: std::sync::atomic::AtomicU64::new(0), theme_dark: std::sync::atomic::AtomicBool::new(true), tmux_session: None })
+    }
+
+    fn pty_write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        match &self.pty {
+            TermBackend::Local(pty) => pty.write(bytes),
+            TermBackend::AttachedTask { pty, .. } => pty.write(bytes),
+        }
+    }
+
     pub fn tick(&self) -> bool {
-        let bytes = self.pty.take_output();
+        let bytes = match &self.pty {
+            TermBackend::Local(pty) => pty.take_output(),
+            TermBackend::AttachedTask { sub, .. } => sub.take_output(),
+        };
         if !bytes.is_empty() {
             self.handle.feed(&bytes);
         }
@@ -84,11 +110,11 @@ impl Terminal {
         self.session.scroll(terminal::ScrollOp::Bottom);
         let bracketed = self.session.snapshot().bracketed_paste;
         if bracketed {
-            let _ = self.pty.write(b"\x1b[200~");
+            let _ = self.pty_write(b"\x1b[200~");
         }
-        let _ = self.pty.write(text.as_bytes());
+        let _ = self.pty_write(text.as_bytes());
         if bracketed {
-            let _ = self.pty.write(b"\x1b[201~");
+            let _ = self.pty_write(b"\x1b[201~");
         }
     }
 
@@ -132,7 +158,7 @@ impl Terminal {
 
     pub fn write(&self, text: &str) -> std::io::Result<()> {
         self.session.scroll(terminal::ScrollOp::Bottom);
-        self.pty.write(text.as_bytes())
+        self.pty_write(text.as_bytes())
     }
 
     /// Tells the shell the panel's new cell size, when it actually changed.
@@ -144,23 +170,32 @@ impl Terminal {
             return;
         }
         *guard = (cols, rows);
-        let _ = self.pty.resize(cols, rows, cell);
+        match &self.pty {
+            TermBackend::Local(pty) => { let _ = pty.resize(cols, rows, cell); }
+            TermBackend::AttachedTask { pty, .. } => { let _ = pty.resize(cols, rows, cell); }
+        }
         // The VT engine keeps its own grid size: tell it too, or the screen stays at the old cols.
         self.session.resize(cols, rows, cell.0, cell.1);
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.session.scroll(terminal::ScrollOp::Bottom);
-        self.pty.write(bytes)
+        self.pty_write(bytes)
     }
 
     pub fn alive(&self) -> bool {
-        self.pty.alive()
+        match &self.pty {
+            TermBackend::Local(pty) => pty.alive(),
+            TermBackend::AttachedTask { pty, .. } => pty.alive(),
+        }
     }
 
     /// Whether the shell produced output that has not been fed into the VT yet.
     pub fn has_pending_output(&self) -> bool {
-        self.pty.has_pending()
+        match &self.pty {
+            TermBackend::Local(pty) => pty.has_pending(),
+            TermBackend::AttachedTask { sub, .. } => sub.has_pending(),
+        }
     }
 }
 
@@ -370,6 +405,26 @@ impl TerminalTabs {
             self.new_tab_mode(cwd, waker, persistent && crate::tmux::available())?;
         }
         Ok(())
+    }
+
+    /// Opens (or switches to) a terminal tab attached to a running task's own PTY.
+    pub fn attach_task_pty(&mut self, run_id: u64, pty: Arc<Pty>, label: &str, waker: rune::Waker) -> Result<usize, String> {
+        if let Some(idx) = self.tabs.iter().position(|t| t.term.task_run_id == Some(run_id)) {
+            self.switch(idx);
+            return Ok(idx);
+        }
+        let term = Terminal::start_attached_task(run_id, pty, waker)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let base = format!("Task · {label}");
+        let title = if self.tabs.iter().all(|t| t.title != base) {
+            base
+        } else {
+            (2..).map(|n| format!("{base} {n}")).find(|c| self.tabs.iter().all(|t| &t.title != c)).unwrap_or_else(|| base.clone())
+        };
+        self.tabs.push(TerminalTab { id, title, unread: false, term });
+        self.active = self.tabs.len() - 1;
+        Ok(self.active)
     }
 
     pub fn close_tab(&mut self, index: usize) {

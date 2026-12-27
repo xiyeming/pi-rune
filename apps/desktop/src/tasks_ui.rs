@@ -137,6 +137,10 @@ pub struct RunningTask {
     pub command_line: String,
     pub output: Arc<Mutex<Vec<String>>>,
     pub child: Arc<Mutex<Option<std::process::Child>>>,
+    /// Present when the task runs in its own pseudo-terminal (enables attaching a real terminal tab).
+    pub pty: Option<Arc<crate::pty::Pty>>,
+    pub pty_pid: Option<u32>,
+    pub pty_taken: Arc<AtomicBool>,
     pub done: Arc<AtomicBool>,
     pub ok: Arc<AtomicBool>,
     /// Set when the user explicitly stopped this run (not a task failure).
@@ -437,7 +441,7 @@ pub fn run(state: &mut State, task: &Task) {
     spawn_task(state, task, true);
 }
 
-fn spawn_task(state: &mut State, task: &Task, announce: bool) {
+pub fn spawn_task(state: &mut State, task: &Task, announce: bool) {
     let Some(root) = state.cwd.as_deref().map(std::path::PathBuf::from) else { return };
     // Resolve the task environment first (including .env + project/task references) so
     // command, args and cwd can also reference those resolved variables.
@@ -450,7 +454,115 @@ fn spawn_task(state: &mut State, task: &Task, announce: bool) {
     }
     let command = tasks::expand_vars_with(&task.command, &root, &envs);
     let args: Vec<String> = task.args.iter().map(|a| tasks::expand_vars_with(a, &root, &envs)).collect();
+    let cmd_line = format!("{} {}", command, args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
 
+    // Preferred: run inside a real PTY so the task has a live terminal we can attach to, with
+    // colour/progress/TUI behaviour matching an interactive shell. Fall back to pipes if PTY fails.
+    let (prog, prog_args) = if cfg!(windows) {
+        ("cmd".to_owned(), vec!["/C".to_owned(), cmd_line.clone()])
+    } else {
+        ("sh".to_owned(), vec!["-c".to_owned(), cmd_line.clone()])
+    };
+    let waker = state.pi_waker.clone().unwrap_or_else(|| Arc::new(|| {}));
+    match crate::pty::Pty::spawn_command_with_env(&prog, &prog_args, Some(&workdir), &envs, 120, 32, (8, 18), waker) {
+        Ok(pty) => {
+            let pty = Arc::new(pty);
+            let pty_pid = pty.process_id();
+            let output = Arc::new(Mutex::new(vec![format!("$ {} {}", task.command, task.args.join(" "))]));
+            let done = Arc::new(AtomicBool::new(false));
+            let ok = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::new(AtomicBool::new(false));
+
+            // One dedicated background thread consumes this run's log subscription and watches
+            // the child exit status. Independent of UI ticks and of any attached terminal tab.
+            let log_pty = pty.clone();
+            let sub = pty.subscribe(false);
+            let (t_out, t_done, t_ok, t_stopped) = (output.clone(), done.clone(), ok.clone(), stopped.clone());
+            std::thread::Builder::new().name("task-pty-monitor".into()).spawn(move || {
+                let mut parser = TaskLogParser::default();
+                let mut eof_since: Option<std::time::Instant> = None;
+                loop {
+                    let bytes = sub.take_output();
+                    if !bytes.is_empty() {
+                        parser.feed(&bytes, &t_out);
+                        continue;
+                    }
+                    let exit_code = log_pty.try_exit_code();
+                    let timed_out_eof = if !log_pty.alive() {
+                        let since = eof_since.get_or_insert_with(std::time::Instant::now);
+                        since.elapsed() >= std::time::Duration::from_secs(3)
+                    } else {
+                        eof_since = None;
+                        false
+                    };
+                    if let Some(code) = exit_code.or_else(|| timed_out_eof.then_some(1)) {
+                        // Drain trailing bytes still on the way from the PTY reader thread.
+                        for _ in 0..20 {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            let tail = sub.take_output();
+                            if tail.is_empty() {
+                                break;
+                            }
+                            parser.feed(&tail, &t_out);
+                        }
+                        parser.finish(&t_out);
+                        if !t_stopped.load(Ordering::Relaxed) {
+                            t_ok.store(code == 0, Ordering::Relaxed);
+                        }
+                        t_done.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
+            }).ok();
+
+            state.tasks.history.insert(task.label.clone(), TaskHistory {
+                status: RunStatus::Running,
+                last_line: "Starting…".into(),
+                output: output.clone(),
+                command_line: cmd_line.clone(),
+            });
+            let run_id = state.tasks.next_run_id;
+            state.tasks.next_run_id += 1;
+            state.tasks.runs.push(RunningTask {
+                run_id,
+                id: task.id.clone(),
+                label: task.label.clone(),
+                command_line: cmd_line,
+                output,
+                child: Arc::new(Mutex::new(None)),
+                pty: Some(pty),
+                pty_pid,
+                pty_taken: Arc::new(AtomicBool::new(false)),
+                done,
+                ok,
+                stopped,
+            });
+            if announce {
+                state.note_said("Task started", task.label.clone());
+            }
+            state.touch_chrome();
+            return;
+        }
+        Err(err) => {
+            eprintln!("[tasks] PTY spawn failed ({err}); falling back to piped stdio for {}", task.label);
+        }
+    }
+
+    spawn_task_piped(state, task, &workdir, &envs, &command, &args, cmd_line, announce);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_task_piped(
+    state: &mut State,
+    task: &Task,
+    workdir: &std::path::Path,
+    envs: &std::collections::BTreeMap<String, String>,
+    command: &str,
+    args: &[String],
+    cmd_line: String,
+    announce: bool,
+) {
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
         c.arg("/C").arg(format!("{} {}", command, args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")));
@@ -460,7 +572,7 @@ fn spawn_task(state: &mut State, task: &Task, announce: bool) {
         c.arg("-c").arg(format!("{} {}", command, args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")));
         c
     };
-    cmd.current_dir(&workdir).envs(&envs).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.current_dir(workdir).envs(envs).stdout(Stdio::piped()).stderr(Stdio::piped());
 
     match cmd.spawn() {
         Ok(mut child) => {
@@ -518,7 +630,6 @@ fn spawn_task(state: &mut State, task: &Task, announce: bool) {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             });
-            let cmd_line = format!("{} {}", command, args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
             state.tasks.history.insert(task.label.clone(), TaskHistory {
                 status: RunStatus::Running,
                 last_line: "Starting…".into(),
@@ -534,6 +645,9 @@ fn spawn_task(state: &mut State, task: &Task, announce: bool) {
                 label: task.label.clone(),
                 output,
                 child: handle,
+                pty: None,
+                pty_pid: None,
+                pty_taken: Arc::new(AtomicBool::new(false)),
                 done,
                 ok,
                 stopped: Arc::new(AtomicBool::new(false)),
@@ -545,6 +659,90 @@ fn spawn_task(state: &mut State, task: &Task, announce: bool) {
         Err(err) => state.note_fault(format!("spawn: {err}"), None),
     }
     state.touch_chrome();
+}
+
+/// Incremental ANSI-stripping line assembler for PTY task output: strips CSI/OSC/escape sequences,
+/// treats `\r\n` as a single line break, and lets standalone `\r` overwrite the live last line so
+/// progress bars update in place instead of flooding history.
+#[derive(Default)]
+pub(crate) struct TaskLogParser {
+    cur: Vec<u8>,
+    esc: u8, // 0 normal, 1 after ESC, 2 CSI, 3 OSC, 4 intermediate escape, 5 OSC after ESC
+    cr_pending: bool,
+    live_written: bool,
+}
+
+impl TaskLogParser {
+    fn push_line_text(output: &Arc<Mutex<Vec<String>>>, live_written: bool, text: String) {
+        let mut guard = output.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 500 {
+            guard.drain(..100);
+        }
+        if live_written
+            && let Some(last) = guard.last_mut()
+        {
+            *last = text;
+            return;
+        }
+        guard.push(text);
+    }
+
+    pub(crate) fn feed(&mut self, bytes: &[u8], output: &Arc<Mutex<Vec<String>>>) {
+        for &b in bytes {
+            if self.esc != 0 {
+                self.esc = match self.esc {
+                    1 => match b {
+                        b'[' => 2,
+                        b']' => 3,
+                        b'(' | b')' | b'#' | b'%' | b'*' | b'+' => 4,
+                        _ => 0,
+                    },
+                    2 => if (0x40..=0x7e).contains(&b) { 0 } else { 2 },
+                    3 => if b == 0x07 { 0 } else if b == 0x1b { 5 } else { 3 },
+                    4 => 0,
+                    5 => if b == b'\\' || b == 0x07 { 0 } else { 3 },
+                    _ => 0,
+                };
+                continue;
+            }
+            match b {
+                0x1b => {
+                    self.esc = 1;
+                    self.cr_pending = false;
+                }
+                b'\r' => {
+                    self.cr_pending = true;
+                }
+                b'\n' => {
+                    self.cr_pending = false;
+                    let text = String::from_utf8_lossy(&self.cur).trim_end_matches('\r').to_owned();
+                    Self::push_line_text(output, self.live_written, text);
+                    self.cur.clear();
+                    self.live_written = false;
+                }
+                _ => {
+                    if self.cr_pending {
+                        // Standalone CR: overwrite the SAME live last line in `output` with the new text.
+                        self.cur.clear();
+                        self.cr_pending = false;
+                    }
+                    self.cur.push(b);
+                    let text = String::from_utf8_lossy(&self.cur).to_string();
+                    Self::push_line_text(output, self.live_written, text);
+                    self.live_written = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self, output: &Arc<Mutex<Vec<String>>>) {
+        if !self.cur.is_empty() {
+            let text = String::from_utf8_lossy(&self.cur).trim_end_matches('\r').to_owned();
+            Self::push_line_text(output, self.live_written, text);
+        }
+        self.cur.clear();
+        self.live_written = false;
+    }
 }
 
 pub fn request_stop(state: &mut State, run_id: u64) {
@@ -612,24 +810,45 @@ fn descendants_of(pid: u32) -> Vec<u32> {
     out
 }
 
+/// Takes ownership of terminating a run's process tree (works for both pipe and PTY tasks).
+/// Returns a job closure to execute off the UI thread, or `None` if nothing remains to kill.
+fn take_kill_job(run: &RunningTask) -> Option<Box<dyn FnOnce() + Send>> {
+    if let Some(pty) = &run.pty {
+        if run.pty_taken.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let pty = pty.clone();
+        let pid = run.pty_pid;
+        return Some(Box::new(move || {
+            if let Some(pid) = pid {
+                kill_tree(pid);
+            }
+            pty.kill_child();
+        }));
+    }
+    let child = run.child.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let pid = child.id();
+    Some(Box::new(move || {
+        kill_tree(pid);
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+    }))
+}
+
 pub fn stop(state: &mut State, run_id: u64) {
     let handle = state
         .tasks
         .runs
         .iter()
         .find(|r| r.run_id == run_id)
-        .map(|r| (r.child.clone(), r.ok.clone(), r.done.clone(), r.stopped.clone(), r.label.clone()));
-    if let Some((cell, ok, done, stopped, label)) = handle {
+        .map(|r| (r, r.ok.clone(), r.done.clone(), r.stopped.clone(), r.label.clone()))
+        .map(|(r, ok, done, stopped, label)| (take_kill_job(r), ok, done, stopped, label));
+    if let Some((job, ok, done, stopped, label)) = handle {
         stopped.store(true, Ordering::Relaxed);
-        let child = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut child) = child {
-            let pid = child.id();
-            // Do the kill + wait off the UI thread so a slow wrapper/pipe can never freeze the
-            // window; the waiter above sees `None` and leaves done/ok to this thread.
+        if let Some(job) = job {
             std::thread::spawn(move || {
-                kill_tree(pid);
-                let _ = child.kill();
-                let _ = child.wait();
+                job();
                 ok.store(false, Ordering::Relaxed);
                 done.store(true, Ordering::Relaxed);
             });
@@ -663,14 +882,9 @@ pub fn restart(state: &mut State, run_id: u64) {
         return;
     };
     if let Some(run) = state.tasks.runs.iter().find(|r| r.run_id == run_id)
-        && let Some(mut child) = run.child.lock().unwrap_or_else(|e| e.into_inner()).take()
+        && let Some(job) = take_kill_job(run)
     {
-        let pid = child.id();
-        std::thread::spawn(move || {
-            kill_tree(pid);
-            let _ = child.kill();
-            let _ = child.wait();
-        });
+        std::thread::spawn(job);
     }
     state.tasks.runs.retain(|r| r.run_id != run_id);
     spawn_task(state, &task, false);
@@ -686,14 +900,8 @@ pub fn shutdown(state: &mut State) {
         if run.done.load(Ordering::Relaxed) {
             continue;
         }
-        let child = run.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut child) = child {
-            let pid = child.id();
-            workers.push(std::thread::spawn(move || {
-                kill_tree(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-            }));
+        if let Some(job) = take_kill_job(run) {
+            workers.push(std::thread::spawn(job));
         }
         run.stopped.store(true, Ordering::Relaxed);
         run.ok.store(false, Ordering::Relaxed);
@@ -728,14 +936,10 @@ pub fn stop_all(state: &mut State) {
             continue;
         }
         run.stopped.store(true, Ordering::Relaxed);
-        let child = run.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut child) = child {
-            let pid = child.id();
+        if let Some(job) = take_kill_job(run) {
             let (ok, done) = (run.ok.clone(), run.done.clone());
             std::thread::spawn(move || {
-                kill_tree(pid);
-                let _ = child.kill();
-                let _ = child.wait();
+                job();
                 ok.store(false, Ordering::Relaxed);
                 done.store(true, Ordering::Relaxed);
             });
@@ -793,13 +997,8 @@ pub fn restart_all(state: &mut State) {
         if run.done.load(Ordering::Relaxed) {
             continue;
         }
-        if let Some(mut child) = run.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let pid = child.id();
-            std::thread::spawn(move || {
-                kill_tree(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-            });
+        if let Some(job) = take_kill_job(run) {
+            std::thread::spawn(job);
         }
     }
     let active_ids: std::collections::HashSet<u64> = state
@@ -996,7 +1195,36 @@ pub fn sync_history(state: &mut State) {
     }
 }
 
-fn open_in_terminal(state: &mut State, label: &str) {
+pub(crate) fn open_in_terminal(state: &mut State, label: &str) {
+    // Attach to the task's own PTY when this run has one: same process, same screen, interactive.
+    // Never re-run a live task's command. Closing the viewer tab detaches without killing it.
+    let pty_run = state
+        .tasks
+        .runs
+        .iter()
+        .rev()
+        .find(|r| r.label == label && !r.done.load(Ordering::Relaxed) && r.pty.is_some())
+        .or_else(|| state.tasks.runs.iter().rev().find(|r| r.label == label && r.pty.is_some()));
+    if let Some(run) = pty_run
+        && let Some(pty) = run.pty.clone()
+    {
+        let run_id = run.run_id;
+        if !state.terminal_open {
+            state.terminal_open = true;
+        }
+        let waker = state.pi_waker.clone().unwrap_or_else(|| Arc::new(|| {}));
+        match state.terminals.attach_task_pty(run_id, pty, label, waker) {
+            Ok(_) => {
+                state.terminal_focused = true;
+                state.note_said("Opened in terminal", label.to_owned());
+                state.touch_chrome();
+                return;
+            }
+            Err(err) => state.note_fault(format!("terminal attach: {err}"), None),
+        }
+    }
+
+    // Fallback for pipe-fallback runs / history entries without a PTY: legacy command replay.
     let task = state.tasks.all.iter().find(|t| t.label == label).cloned();
     let root = state.cwd.as_deref().map(std::path::PathBuf::from);
     let resolved_env = root
@@ -2668,6 +2896,9 @@ mod tests {
                 command_line: "cmd".into(),
                 output: Arc::new(Mutex::new(Vec::new())),
                 child: Arc::new(Mutex::new(None)),
+                pty: None,
+                pty_pid: None,
+                pty_taken: Arc::new(AtomicBool::new(false)),
                 done: Arc::new(AtomicBool::new(true)),
                 ok: Arc::new(AtomicBool::new(ok)),
                 stopped: Arc::new(AtomicBool::new(stopped)),
@@ -2714,6 +2945,9 @@ mod tests {
             command_line: "cmd".into(),
             output: Arc::new(Mutex::new(Vec::new())),
             child: Arc::new(Mutex::new(None)),
+            pty: None,
+            pty_pid: None,
+            pty_taken: Arc::new(AtomicBool::new(false)),
             done: Arc::new(AtomicBool::new(true)),
             ok: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -2725,6 +2959,9 @@ mod tests {
             command_line: "cmd".into(),
             output: Arc::new(Mutex::new(Vec::new())),
             child: Arc::new(Mutex::new(None)),
+            pty: None,
+            pty_pid: None,
+            pty_taken: Arc::new(AtomicBool::new(false)),
             done: Arc::new(AtomicBool::new(false)),
             ok: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),

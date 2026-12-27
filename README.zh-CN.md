@@ -182,6 +182,8 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框、�
 - **插件 M3 与签名审查**：`AddToolRender`/`AddCustomEntry`/默认关闭且带审计的 `OnEvent` 事件钩子，minisign 信任库与审查后原子安装更新。
 - **Git 追溯与冲突解决**：后台行内 blame 条与 Ours/Theirs/Both/AI 引导式冲突解决（带标记残留保护的原子保存与 `git add`）。
 - **本地/远程混合会话与多服务器 UI**：`SessionKey::Remote`、随泊车保留的 `SessionOrigin`/`SessionTarget`、三态徽标与来源筛选、`+▾` 分体下拉与草稿 chip 选择、`remote-servers.json`（`0600`）多服务器共享弹窗（快捷菜单与设置双入口）、远端 `/api/files` `@` 补全与 `/api/file-content` 只读预览。
+- **深会话树解析修复**：长链会话的 `get_tree` 响应（数千层 `children` 嵌套）在大栈 stdout 读取线程内非递归拍平为浅层索引结构、客户端迭代还原，彻底消除 `nested JSON exceeds depth limit` 拒收与栈溢出风险（远端 SSE 同样生效）。
+- **任务原进程终端附加**：Run 面板任务默认改在真实 PTY 中运行（跨平台 `portable-pty`，保留 pipe 回退），日志自动剥离 ANSI 并原地刷新进度行；「在终端打开」/ `Terminal` 直接附加到正在运行的任务进程本身（同 PID、可交互输入、重开回放画面），关闭该终端标签仅分离查看不会杀掉后台任务。
 - **自动压缩体验优化**：触发阈值滑块右侧新增实时百分比数值（`Slider::value_text` 仅无障碍可见）；压缩启动或进行中（含远端 `get_state` 感知到的压缩）拦截所有消息发送入口并在输入框上方显示提示横幅，草稿保留不丢，缺失结束事件或残留标记可自动恢复。
 - **模型 chip 与选择器修复**：新项目/新会话懒草稿按后端作用域复用缓存模型目录与上次模型，不再把 picker 目录清成 0 或显示「选择模型」；子进程启动前选的模型/思考等级排队并在 `get_state`/`prompt` 之前严格按序写入 pi stdin，且防止过期 `get_state` 把选择冲掉。
 - **UI 线程与渲染性能**：`git_panel` status/diff 扫描和周期性多项目会话扫描移到合并式后台工作线程（只在内容真实变化时重绘）；`i18n::t` 改为借用 `Cow` 返回（中英文零分配）；侧栏借用行 `SessionGroup`；CLI 缺值/非法端口严格报错退出（退出码 2，不再静默开窗口）；CI 全工作区 clippy `-D warnings` 与自建部署模板守卫脚本。

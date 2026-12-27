@@ -658,7 +658,7 @@ impl RemoteSupervisor {
         let sse_token = profile.token.clone();
         let sse_spawned = std::thread::Builder::new()
             .name("pi-remote-sse".into())
-            .stack_size(512 * 1024)
+            .stack_size(32 * 1024 * 1024)
             .spawn(move || {
                 let mut current_sid: Option<String> = None;
                 let mut first_attach = true;
@@ -725,7 +725,10 @@ impl RemoteSupervisor {
                                 let trimmed = line.trim_end_matches(['\r', '\n']);
                                 if trimmed.is_empty() {
                                     if !data_buf.is_empty() {
-                                        if let Ok(value) = serde_json::from_str::<Value>(&data_buf) {
+                                        // Deep-parse with compaction so even an older pi-server that forwards a
+                                        // nested get_tree (thousands of levels) never overflows this reader stack or
+                                        // drops the record to the default 128-level limit.
+                                        if let Ok(value) = pi_protocol::record::parse_deep_json_value(&data_buf) {
                                             sse_shared.handle_wire_json(&value);
                                         }
                                         data_buf.clear();

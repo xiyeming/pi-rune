@@ -22,6 +22,39 @@ pub struct Pty {
     /// `yes` must not grow the window's memory without limit.
     buffer: Arc<Mutex<Vec<u8>>>,
     alive: Arc<AtomicBool>,
+    /// Per-subscriber output queues (task log parser, attached task terminal tabs).
+    subscribers: Subscribers,
+}
+
+type Subscribers = Arc<Mutex<std::collections::BTreeMap<u64, Arc<Mutex<Vec<u8>>>>>>;
+
+/// Upper bound on a single unread subscriber queue so a stalled tab cannot grow memory unbounded.
+const SUB_QUEUE_CAP: usize = 2 * 1024 * 1024;
+
+static NEXT_SUB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// An independent stream of bytes written to a PTY after subscribing (optionally replaying the
+/// current screen buffer). Dropping it unsubscribes cleanly.
+pub struct PtySubscription {
+    id: u64,
+    queue: Arc<Mutex<Vec<u8>>>,
+    registry: Subscribers,
+}
+
+impl PtySubscription {
+    pub fn take_output(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+}
+
+impl Drop for PtySubscription {
+    fn drop(&mut self) {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
 }
 
 impl Pty {
@@ -55,6 +88,21 @@ impl Pty {
         cell: (u32, u32),
         waker: rune::Waker,
     ) -> Result<Self, String> {
+        Self::spawn_command_with_env(program, args, cwd, &std::collections::BTreeMap::new(), cols, rows, cell, waker)
+    }
+
+    /// Like [`Self::spawn_command`], also injecting explicit environment variables (for tasks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_command_with_env(
+        program: &str,
+        args: &[String],
+        cwd: Option<&std::path::Path>,
+        envs: &std::collections::BTreeMap<String, String>,
+        cols: u16,
+        rows: u16,
+        cell: (u32, u32),
+        waker: rune::Waker,
+    ) -> Result<Self, String> {
         let pair = portable_pty::native_pty_system()
             .openpty(portable_pty::PtySize {
                 rows: rows.max(2),
@@ -70,6 +118,9 @@ impl Pty {
         command.env_remove("TMUX");
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        for (k, v) in envs {
+            command.env(k.as_str(), v.as_str());
+        }
         if let Some(cwd) = cwd {
             command.cwd(cwd);
         }
@@ -83,8 +134,10 @@ impl Pty {
         let writer = pair.master.take_writer().map_err(|error| error.to_string())?;
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let subscribers: Subscribers = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         {
             let buffer = buffer.clone();
+            let subscribers = subscribers.clone();
             let alive = alive.clone();
             let waker = waker.clone();
             std::thread::Builder::new()
@@ -96,13 +149,24 @@ impl Pty {
                         match reader.read(&mut chunk) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                let mut guard = buffer.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.extend_from_slice(&chunk[..n]);
-                                if guard.len() > Pty::BUFFER_CAP {
-                                    let drop_to = guard.len() - Pty::BUFFER_CAP;
-                                    guard.drain(..drop_to);
+                                {
+                                    // Lock order buffer -> subscribers is shared with subscribe(): atomic snapshot + register.
+                                    let mut guard = buffer.lock().unwrap_or_else(|e| e.into_inner());
+                                    let subs = subscribers.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.extend_from_slice(&chunk[..n]);
+                                    if guard.len() > Pty::BUFFER_CAP {
+                                        let drop_to = guard.len() - Pty::BUFFER_CAP;
+                                        guard.drain(..drop_to);
+                                    }
+                                    for q in subs.values() {
+                                        let mut qg = q.lock().unwrap_or_else(|e| e.into_inner());
+                                        qg.extend_from_slice(&chunk[..n]);
+                                        if qg.len() > SUB_QUEUE_CAP {
+                                            let drop_to = qg.len() - SUB_QUEUE_CAP;
+                                            qg.drain(..drop_to);
+                                        }
+                                    }
                                 }
-                                drop(guard);
                                 waker();
                             }
                         }
@@ -118,7 +182,40 @@ impl Pty {
             child: Mutex::new(child),
             buffer,
             alive,
+            subscribers,
         })
+    }
+
+    /// Subscribes to raw PTY output independently of `take_output`. When `replay_buffer` is true
+    /// the new queue is pre-filled with the recent output buffer so an attaching terminal renders
+    /// the current screen immediately, then receives every byte that follows without gaps or dups.
+    pub fn subscribe(&self, replay_buffer: bool) -> PtySubscription {
+        let id = NEXT_SUB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let b = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let init = if replay_buffer { b.clone() } else { Vec::new() };
+        let q = Arc::new(Mutex::new(init));
+        subs.insert(id, q.clone());
+        drop(subs);
+        drop(b);
+        PtySubscription { id, queue: q, registry: self.subscribers.clone() }
+    }
+
+    /// Non-blocking exit code of the direct child process, if it has terminated.
+    pub fn try_exit_code(&self) -> Option<u32> {
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        child.try_wait().ok().flatten().map(|s| s.exit_code())
+    }
+
+    pub fn process_id(&self) -> Option<u32> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner()).process_id()
+    }
+
+    /// Kills and reaps the direct child process. Intended for background threads.
+    pub fn kill_child(&self) {
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// Whether output has arrived since the last [`Self::take_output`] (used for unread dots on
