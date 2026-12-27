@@ -266,3 +266,79 @@ sudo -u pirune HOME=/var/lib/pi-rune-server pi --list-models | head
 2. **管理 API 在线重载令牌**：支持 `SIGHUP` 或受保护的本地 Unix Socket 控制通道重载令牌与追加 workspace，避免重启打断活动会话。
 3. **async 运行时（tokio + axum）**：若需支撑数百并发在线 SSE 连接而不占用等量线程，再切到 async；自用/小团队当前 128 连接上限的多线程模型更简单可靠。
 4. **指标监控**：本地回环只读的 `/metrics`（会话数、子进程 RSS、活跃连接数、限流命中数）接入 Prometheus/Grafana。
+
+
+---
+
+## 11. GitHub Actions 自动打包与 Release 资产（已接入流水线）
+
+### CI 检查（每次 PR / main 推送）
+`.github/workflows/ci.yml` 新增了独立的 **`server`（`pi-rune-server`）门禁任务**：不依赖桌面 X11/Wayland 图形库，只运行 `cargo test --locked -p pi-rune-server` 和 `cargo clippy --locked -p pi-rune-server --all-targets -- -D warnings`（禁止任何 clippy 告警），大约 1~2 分钟跑完。服务端代码改坏了测试或 lint 会直接挡住合并。
+
+### Release 自动打包（打 `v*` tag 或手动 `workflow_dispatch` 触发）
+`.github/workflows/release.yml` 新增了独立的 **`build-server` 矩阵任务**，一次产出 **5 个平台的预编译服务端压缩包 + 对应的 `.sha256` 校验文件**（与桌面包一起上传到同一个 GitHub Release）：
+
+| 目标平台标识 `<name>` | 压缩包文件名示例 | 构建环境 / 兼容基线 |
+|---|---|---|
+| `linux-x64` | `pi-rune-server-<版本>-linux-x64.tar.gz` | `ubuntu-22.04` 原生编译（glibc 2.35，兼容 Debian 11/12+、Ubuntu 22.04/24.04+ 等主流 Linux） |
+| `linux-arm64` | `pi-rune-server-<版本>-linux-arm64.tar.gz` | `ubuntu-22.04` + `aarch64-linux-gnu-gcc` 交叉链接（纯 Rust 依赖无 C 库障碍），同样 glibc 2.35 基线（ARM VPS / ARM NAS / 树莓派 64 位） |
+| `macos-arm64` | `pi-rune-server-<版本>-macos-arm64.tar.gz` | `macos-15` Apple Silicon |
+| `macos-x64` | `pi-rune-server-<版本>-macos-x64.tar.gz` | `macos-15-intel` Intel Mac |
+| `windows-x64` | `pi-rune-server-<版本>-windows-x64.zip` | `windows-latest` MSVC（`.zip` 内含 `pi-rune-server.exe`） |
+
+- **每个压缩包内含**：可执行二进制、`README-server.txt`（快速启动与 API 连接说明），Linux/macOS 包还附带 `deploy/pi-rune-server.service`（加固 systemd 单元）和 `deploy/Caddyfile.example`（反代模板），下载解压就有现成服务模板。
+- **校验文件**：每个压缩包旁边生成 `.sha256`（格式兼容标准 `sha256sum -c`）。下载后可在同目录执行：
+  ```bash
+  sha256sum -c pi-rune-server-<版本>-linux-x64.tar.gz.sha256   # 输出“成功 / OK”
+  ```
+- **发布原子性保障**：最终发布任务 `publish` 已改为 `needs: [build, build-server]`——桌面安装包和 server 包**任何一边失败都不会去创建/更新 Release**，避免发布出缺包的半成品 Release。产物命名统一 `pi-rune-server-...`（与服务端制品上传前缀 `pi-rune-server-pkg-*` 配合被 publish 的 `pi-rune-*` 模式自动收集），不会和桌面包同名覆盖。
+- **必须同时安装 Pi CLI 本体（重要）**：`pi-rune-server` 只是用 Rust 写的宿主/调度器（管理会话、HTTP/SSE、安全、权限代理），它内部通过 `pi-supervisor` 拉起**外部的 `pi` 可执行文件**（`pi --mode rpc`）作为模型引擎。因此目标服务器上**即使下载了预编译 server 二进制，也仍然需要安装官方 Pi CLI 和登录模型 API Key**（`npm install -g --ignore-scripts @earendil-works/pi-coding-agent`）。可以用 `--pi-bin /完整路径/pi` 指定非 PATH 路径。
+
+---
+
+## 12. 客户端如何连接 `pi-rune-server`？
+
+分三种「客户端」理解，边界如下：
+
+### 1）浏览器客户端（主推：手机、平板、笔记本浏览器零安装）
+`pi-rune-server` 内嵌了与桌面远程完全相同的手机/响应式 Web 页面（自带模型切换、长会话分页、多会话切换、权限审批卡、图片上传等）。部署并配好 HTTPS 反代后：
+1. 在服务器日志里找到启动时打印的配对链接（或查看令牌文件拼接），形如：
+   - 公网 HTTPS：`https://pi.example.com/#token=<访问令牌>`
+   - 局域网私网：`http://<服务器内网IP>:4179/#token=<访问令牌>`
+   - Tailscale 私网：`https://<设备>.<tailnet>.ts.net/#token=<访问令牌>` 或 `http://100.x.x.x:4179/#token=<访问令牌>`
+2. 手机/电脑浏览器直接打开这个完整链接——页面自动把令牌换取 `HttpOnly` Cookie 并立即抹掉地址栏中的 `#token=`。之后直接访问纯域名 `https://pi.example.com/` 即可（Cookie 7 天有效，换令牌立即失效）。
+
+### 2）脚本 / 第三方工具 / API 客户端（标准 HTTP + Bearer + SSE）
+服务端原生支持 `Authorization: Bearer <令牌>` 鉴权（常量时间比较，和 Cookie 二选一即可，脚本不需要先调 `/api/login`）：
+```bash
+TOKEN=$(sudo cat /var/lib/pi-rune-server/server-token)
+BASE="https://pi.example.com"
+
+# 1. 无需鉴权的健康检查
+curl -s "$BASE/api/health"
+
+# 2. 用 Bearer 令牌拉概览与模型列表（纯 JSON 响应）
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/overview?recent=5"
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions/<sessionId>/models"
+
+# 3. 新建会话（cwd 必须在服务端 --workspace 白名单内）
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"cwd":"/srv/pi-workspaces"}' "$BASE/api/sessions"
+
+# 4. 向会话下发 prompt（仅允许白名单 RPC；裸 Bash/ExportHtml 会返回 403）
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"command":{"type":"prompt","message":"你好"}}' "$BASE/api/sessions/<sessionId>/command"
+
+# 5. 订阅实时 SSE 流（消息增量、权限弹窗 extension_ui_request 都从这里推；也可直接定时 HTTP GET /messages?rpc=1 拉取）
+curl -N -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions/<sessionId>/events"
+```
+权限弹窗回复接口：`POST /api/sessions/<sessionId>/reply`，body 如 `{"id":"<requestId>","confirmed":true}` 或 `{"id":"...","value":"允许一次"}`（字符串选项）。
+
+### 3）桌面 GUI 客户端（`pi-client` 窗口本身）——边界如实说明
+- **目前桌面 GUI 窗口本身不支持「填一个 `pi-rune-server` 的 HTTP 地址，把窗口后端直接换成那台远程服务器」。** 桌面窗口当前的会话后端是它本机拉起的 `pi` 进程（或 M6 通过 SSH 在远端机器拉起的 `pi`），桌面内置的 `remote_web` 模块是**服务端**角色，不是远端 HTTP 客户端角色。
+- 如果你想在桌面窗口里直接操作**那台自建服务器/VPS 上的代码**，现在就有两条现成路径：
+  - **M6 SSH 远端模式（推荐用于桌面原生体验）**：在桌面 pi-rune 里给项目绑定 SSH 到 VPS，桌面会直接在 VPS 上通过 SSH 拉起 `pi --mode rpc` 并在桌面窗口里实时渲染对话、diff、终端——不经过 `pi-rune-server` 的 HTTP 端口，同样端到端加密。此时 VPS 上无需额外开 HTTP 端口。
+  - **并排使用**：桌面 Chrome/系统浏览器开一个标签页访问 `pi-rune-server` 的 HTTPS 链接（或用 pi-rune 右键地球菜单里的「打开预览」），和桌面窗口一起用。
+- 如果未来希望「桌面原生 GUI 直接以 HTTP/SSE 连接自建 `pi-rune-server`」（像聊天客户端连远程后端那样），需要给桌面 `State` 增加一个「远端会话后端适配器」把 `pi::poll` 的来源从本地 `Supervisor` 抽象成 `HTTP /command + HTTP 拉取 + SSE`——协议基础（`/command`、`/messages`、`/models`、`/events`）本服务端已经全部具备，但属于一个独立的后续特性，本次未混入实现。
+
+> 提醒：以上 GitHub Actions workflow 修改是在本地完成的并通过 YAML 解析与打包脚本实测；**只有推送到 GitHub（推 main 或打 tag）后才会真正在 GitHub 云端跑 Actions 并上传 Release 资产**。

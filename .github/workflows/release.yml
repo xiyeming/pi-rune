@@ -12,6 +12,7 @@ on:
       - "Cargo.toml"
       - "apps/desktop/Cargo.toml"
       - "crates/**/Cargo.toml"
+      - "crates/pi-server/**"
       - "rust-toolchain.toml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
@@ -131,6 +132,9 @@ jobs:
       - name: Warm release build
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo build --release -p pi-client-desktop
+      - name: Warm server release build
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: cargo build --locked --release -p pi-rune-server
 
   build:
     name: ${{ matrix.name }}
@@ -330,10 +334,156 @@ jobs:
           path: ToolsProjects/pi-rune/pi-client/dist/*
           if-no-files-found: error
 
+  # Standalone headless Rust server (`pi-rune-server`) for self-hosting on VPS/NAS.
+  # Packages per-platform archives + .sha256 files as `pi-rune-server-pkg-*` artifacts so the
+  # `publish` job's existing `pattern: pi-rune-*` picks them up alongside desktop installers.
+  build-server:
+    name: server-${{ matrix.name }}
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Built on ubuntu-22.04 so Linux binaries target glibc 2.35 (Debian 11/12+, Ubuntu 22.04/24.04+).
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+          - name: linux-arm64
+            os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            cross_cc: aarch64-linux-gnu-gcc
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            ext: tar.gz
+          - name: macos-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            ext: tar.gz
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: ToolsProjects/pi-rune/pi-client
+      # Cargo loads workspace member manifests on any cargo command, and apps/desktop has path
+      # dependencies into ../opencode/packages/desktop — sparse checkout keeps workspace resolution valid.
+      - uses: actions/checkout@v5
+        with:
+          repository: anomalyco/opencode
+          ref: ${{ env.OPENCODE_REF }}
+          path: ToolsProjects/pi-rune/opencode
+          sparse-checkout: packages/desktop
+      - name: Install aarch64 cross linker (pure-Rust crate, linker only)
+        if: matrix.cross_cc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99"
+          targets: ${{ matrix.target }}
+      # Deliberately no rust-cache shared-key collision with the carefully budgeted desktop warm cache:
+      # server has no GUI deps and compiles from scratch in ~1-2 minutes.
+      - name: Build pi-rune-server (locked)
+        working-directory: ToolsProjects/pi-rune/pi-client
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.cross_cc }}
+        run: cargo build --locked --release -p pi-rune-server --target "${{ matrix.target }}"
+      - name: Package archive + SHA-256 checksum
+        working-directory: ToolsProjects/pi-rune/pi-client
+        shell: bash
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_EXT: ${{ matrix.ext }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+        run: |
+          python - <<'PY'
+          import hashlib, os, shutil, tarfile, zipfile
+          from pathlib import Path
+
+          root = Path.cwd()
+          version = None
+          for line in (root / "Cargo.toml").read_text().splitlines():
+              if line.startswith("version = "):
+                  version = line.split('"')[1]
+                  break
+          assert version, "could not parse workspace version"
+          name = os.environ["MATRIX_NAME"]
+          ext = os.environ["MATRIX_EXT"]
+          target = os.environ["MATRIX_TARGET"]
+          is_win = os.environ["RUNNER_OS_NAME"] == "Windows"
+
+          bin_src = root / "target" / target / "release" / ("pi-rune-server.exe" if is_win else "pi-rune-server")
+          assert bin_src.is_file(), f"missing built binary {bin_src}"
+
+          stage = root / "target" / f"pkg-stage-{name}"
+          if stage.exists():
+              shutil.rmtree(stage)
+          stage.mkdir(parents=True)
+          out_bin = stage / ("pi-rune-server.exe" if is_win else "pi-rune-server")
+          out_bin.write_bytes(bin_src.read_bytes())
+          out_bin.chmod(0o755)
+
+          deploy_dir = stage / "deploy"
+          deploy_dir.mkdir()
+          shutil.copy2(root / "deploy/selfhost/pi-rune-server.service", deploy_dir / "pi-rune-server.service")
+          shutil.copy2(root / "deploy/selfhost/Caddyfile.example", deploy_dir / "Caddyfile.example")
+
+          quick = f"""pi-rune-server {version} ({name}) — standalone Rust server for self-hosted Pi remote access.
+
+          Quick start (Linux example):
+            1. Install Pi CLI on the host (this binary drives external `pi --mode rpc` children):
+                 npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+            2. Login model provider credentials for the runtime user (see full guide docs/self-hosted-server.zh-CN.md).
+            3. Run on loopback (recommended behind Caddy HTTPS reverse proxy):
+                 ./pi-rune-server --bind 127.0.0.1 --port 4179 --workspace /srv/pi-workspaces --token-file ./server-token --policy guarded
+               Startup output prints the pairing URL http://127.0.0.1:4179/#token=<token>.
+            4. Browser client (phone or PC): open https://<your-domain>/#token=<token> (or private LAN/Tailscale URL).
+               Or connect via HTTP API with `Authorization: Bearer <token>`.
+
+          Security defaults: workspace path allowlist, token >=24 chars required on non-loopback bind,
+          0600 token file, RPC Bash/ExportHtml allowlist block, login rate limit, strict HTTP framing.
+          Full deployment & threat-model guide: https://github.com/xiyeming/pi-rune/blob/main/docs/self-hosted-server.zh-CN.md
+          """
+          (stage / "README-server.txt").write_text(quick)
+
+          dist = root / "dist-server"
+          dist.mkdir(exist_ok=True)
+          fname = f"pi-rune-server-{version}-{name}.{ext}"
+          archive = dist / fname
+          if ext == "zip":
+              with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  for f in sorted(stage.rglob("*")):
+                      if f.is_file():
+                          zf.write(f, f.relative_to(stage).as_posix())
+          else:
+              with tarfile.open(archive, "w:gz") as tf:
+                  for f in sorted(stage.rglob("*")):
+                      tf.add(f, arcname=f.relative_to(stage).as_posix())
+
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          (dist / f"{fname}.sha256").write_text(f"{digest}  {fname}\n")
+          print(f"packaged {archive} ({archive.stat().st_size} bytes) sha256={digest}")
+          PY
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pi-rune-server-pkg-${{ matrix.name }}
+          path: ToolsProjects/pi-rune/pi-client/dist-server/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    needs: build
+    needs: [build, build-server]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5

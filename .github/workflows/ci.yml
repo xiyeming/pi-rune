@@ -70,6 +70,33 @@ jobs:
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo clippy --all-targets
 
+  # Fast standalone self-hosted server gate (pure-Rust deps only; workspace resolution still
+  # needs sparse opencode path dependencies present, but no X11/Rune system libs are compiled).
+  server:
+    name: server (pi-rune-server)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: ToolsProjects/pi-rune/pi-client
+      - uses: actions/checkout@v5
+        with:
+          repository: anomalyco/opencode
+          ref: ${{ env.OPENCODE_REF }}
+          path: ToolsProjects/pi-rune/opencode
+          sparse-checkout: packages/desktop
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99"
+          components: clippy
+      - name: Test pi-rune-server
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: cargo test --locked -p pi-rune-server
+      - name: Clippy pi-rune-server (deny warnings)
+        working-directory: ToolsProjects/pi-rune/pi-client
+        run: cargo clippy --locked -p pi-rune-server --all-targets -- -D warnings
+
   # The repo has a 10 GB Actions cache budget shared by CI and Release. Release caches are only
   # usable from the default branch (tags cannot restore each other), so the release workflow
   # warms them on main and tag runs restore them read-only. Keep one newest cache per key family
