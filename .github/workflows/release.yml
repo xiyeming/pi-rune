@@ -385,10 +385,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+      # Use the repository's pinned toolchain file (`rust-toolchain.toml`: 1.99.1); installing
+      # "1.99" via dtolnay resolves to 1.99, while rustup later syncs to 1.99.1 without `targets`.
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99"
+          toolchain: "1.99.1"
           targets: ${{ matrix.target }}
+      - name: Verify std target is installed
+        run: |
+          rustup target add ${{ matrix.target }} --toolchain 1.99.1
+          rustc --print target-list | grep -q "^${{ matrix.target }}$"
+          test -d "$(rustc --print sysroot)/lib/rustlib/${{ matrix.target }}/lib"
       # Deliberately no rust-cache shared-key collision with the carefully budgeted desktop warm cache:
       # server has no GUI deps and compiles from scratch in ~1-2 minutes.
       - name: Build pi-rune-server (locked)
