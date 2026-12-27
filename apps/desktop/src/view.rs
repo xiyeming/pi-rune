@@ -213,8 +213,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                                 }
                             },
                         )
-                        .child(session_target_chip_row(state, p))
-                        .child(context_meter(state, p)),
+                        .child(session_target_chip_row(state, p)),
                 ),
         )
         .children(widget_block(state, p, pi_protocol::ui::WidgetPlacement::BelowEditor));
@@ -1178,16 +1177,24 @@ fn session_target_chip_row(state: &State, p: &Pal) -> El {
         }
     }
 
-    row()
+    // Run target and the context meter share ONE compact strip below the composer: target on the
+    // left (chip click edits draft target), context tokens / cache hit / cost on the right (meter
+    // click opens usage details). Info text yields space on narrow panes so the meter never wraps.
+    let mut strip = row()
         .key("session-target-strip")
         .w_full()
-        .h(24.0)
+        .h(26.0)
         .px(2.0)
-        .gap(6.0)
+        .gap(8.0)
         .center_y()
         .child(text(crate::i18n::t("Run target")).font(opencode_ui::style::UI_SMALL).color(p.faint))
-        .child(chip)
-        .child(text(info).font(opencode_ui::style::UI_SMALL).color(p.faint).truncate_fade().grow(1.0).shrink().min_w(0.0))
+        .child(chip);
+    if info.is_empty() {
+        strip = strip.child(el().grow(1.0));
+    } else {
+        strip = strip.child(text(info).font(opencode_ui::style::UI_SMALL).color(p.faint).truncate_fade().grow(1.0).shrink().min_w(0.0));
+    }
+    strip.child(context_meter(state, p))
 }
 
 /// The active session status glyph: animated three-dot spinner for Working, pulsing amber dot for

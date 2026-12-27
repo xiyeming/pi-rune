@@ -5029,3 +5029,30 @@ fn project_row_option1_toggle_only_collapses_and_name_switches_project() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn run_target_and_context_meter_share_one_row_below_composer() {
+    let mut state = state_with(Vec::new());
+    state.session_stats = Some(pi_protocol::response::SessionStats {
+        cost: 0.42,
+        context_usage: Some(pi_protocol::response::ContextUsage {
+            tokens: Some(299_300),
+            context_window: Some(1_000_000),
+            percent: Some(29.93),
+        }),
+        ..Default::default()
+    });
+    let mut rt = runtime_at(state, (1200.0, 820.0));
+    rt.frame(0.05);
+    let (srect, _) = rt.presented("session-target-strip").expect("target strip rendered");
+    let (mrect, _) = rt.presented("context-meter").expect("context meter rendered");
+    assert!(
+        mrect[1] >= srect[1] - 1.0 && mrect[1] + mrect[3] <= srect[1] + srect[3] + 1.0,
+        "target strip and context meter must be on the same row, not stacked vertically: strip={srect:?} meter={mrect:?}"
+    );
+    assert!(mrect[0] > srect[0] + 60.0 && mrect[0] + mrect[2] <= srect[0] + srect[2] + 1.0, "context meter sits right-aligned inside the same strip: strip={srect:?} meter={mrect:?}");
+    let shown = texts(&rt);
+    assert!(shown.contains("Run target") || shown.contains("运行位置"), "target label present: {shown}");
+    assert!(shown.contains("299.3K/1M"), "context tokens present in the same strip: {shown}");
+    assert!(shown.contains("$0.42"), "cost present in the same strip: {shown}");
+}
