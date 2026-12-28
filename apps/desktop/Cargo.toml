@@ -30,12 +30,12 @@ session-view = { path = "../../../opencode/packages/desktop/crates/session-view"
 opencode-kit = { path = "../../../opencode/packages/desktop/crates/opencode-kit" }
 opencode-pickers = { path = "../../../opencode/packages/desktop/crates/opencode-pickers" }
 opencode-plugin-spec = { path = "../../../opencode/packages/desktop/crates/opencode-plugin-spec" }
-rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec", features = ["watch", "serde"] }
-rune-toml = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec" }
+rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", features = ["watch", "serde"] }
+rune-toml = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
 # `panel`: knobs read their *set* value instead of their default. The timeline's composer fade is
 # a knob (`COMPOSER_FADE`), and a glass panel cannot blend into it (a translucent panel has no one
 # colour to fade into), so this client sets it to zero while the panels are translucent.
-rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec", features = ["panel"] }
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", features = ["panel"] }
 # Feature shim, see the workspace manifest.
 fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 rustls = { workspace = true }
