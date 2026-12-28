@@ -2010,3 +2010,12 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
   - `read_head` 改为**定界 64 KiB 块读取**（头部拿 `id`/首条非空 user `title`；尾部从 EOF 按 64 KiB 窗口逆序回扫找最后一个非空 `session_info`，4 KiB 窗口重叠防跨界断行，空 `name` 跳过逻辑与旧实现一致），并加 `(path, mtime, len)` 为 key 的有界缓存（2048 条）；纯字节切片解析无逐行 String 分配。
   - **删除/隐藏/从列表移除改纯内存更新**：`delete_sessions_in` 与 `hide_sessions_in` 直接在 `project_sessions` 中按路径 `retain` 剔除后 `mirror_active_sessions`，不再全扫盘；外层去掉重复的 `refresh_all_sessions`。`switch_project` 只对**尚未缓存的新项目**单目录扫描（`scan_one_project_into`），已缓存项目直接用缓存。`ensure_workspace` 保留工作区缓存的 `files` 列表并后台 `files::start_refresh` 异步刷新。
   - **侧栏 key 位置无关**：新增公开 `view::project_sidebar_tag(path)`（路径 FNV 哈希，`unassigned` 特例），项目行、`project-toggle-*`、`project-name-*`、`project-new-*` 全部改用稳定哈希 tag；会话首字母块 `lead` key 去掉易变的 `title`。更新 `tests/session.rs` 中硬编码 `project-0` 的测试改按项目路径 tag 定位（注意 grep 搜测试 key 时小心被无关同名前缀输出 `head` 截断漏看）。
+
+### 265. 删除当前打开的新项目后卡在「打开项目」空态，点击其它会话也不加载
+- **症状链**：主视图只在 `state.projects.active.is_some()` 时渲染会话区（`view.rs` 判 `projects.active.is_none()` 显示 `no_project_session_view`）。打开新项目 A（无文件 Draft，`supervisor = None`）后未切换直接删除 A：`delete_project_completely` 先 `projects.forget` 并把 `projects.active = None`，随后把 `state.cwd` 和 `state.active_session` 改成了剩余项目 B，**却漏改 `projects.active`**。结果 `projects.active` 永远停在 `None`。
+- **为什么点其它会话救不回来**：点击会话行调 `open_session_key` → `ensure_workspace(state, &project)`。由于 `state.cwd` 已被提前改成 B，`ensure_workspace` 第一行 `if current == project { return }` **早退**跳过了里面设置 `projects.active = Some(project)` 的语句，而 `open_session_key` 自身也不给 `projects.active` 赋值，于是主视图永远卡在「打开项目」页。
+- **修法**：
+  1. `open_session_key` 在 `ensure_workspace` 之后显式补 `state.projects.active = Some(project)`，任何路径打开会话都保证激活项目标记存在；
+  2. `delete_project_completely` 改为「先判 `deleting_current` → 空闲时先卸载当前会话（清 `active_session`/`identity.session_file` 并停 supervisor，避免 `is_active_path` 保护旧文件删不掉）→ 删文件 → `projects.forget` → 统一一致回落（有剩余项目走 `new_session_in_project(rem)` 标准路径完整设置 `projects.active`/`cwd`/干净 Draft，无剩余则 `reset_for_project` 并清 `cwd`/`projects.active`/`active_session` 到一致的 `None`）」；删除非当前项目绝不动当前视图状态。正在 streaming 的当前会话不强杀保护。
+  3. `forget_project`（仅从列表移除）若移除的是当前项目，保留 `projects.active` 继续显示当前正在看的会话，不再把视图强行切到「打开项目」空态盖住会话。
+- **测试坑**：给不带 `mod tests` 包裹的顶层测试文件追加测试时，禁止用 `s[:-1]` 切掉最后一个 `}` 再拼（会删掉上一个函数的闭合括号导致新测试变成函数内部 item，报 `unnameable_test_items`）。按行定位上一个函数末尾 `drop(guard);` 后补齐 `}` 再追加顶层函数。

@@ -325,6 +325,9 @@ pub fn open_session_key(state: &mut State, key: crate::runtime::SessionKey) {
     let project = crate::runtime::project_of(state, &key);
     park_active_session(state);
     ensure_workspace(state, &project);
+    // ensure_workspace early-returns when `cwd` already equals `project`; opening a session must
+    // always activate its project too, otherwise the main pane stays on the "Open project" card.
+    state.projects.active = Some(project.clone());
     let prev_model = state.current_model.clone();
     let prev_origin = state.session_origin.clone();
     let existing = state.runtimes.remove(&key);
@@ -741,9 +744,11 @@ pub fn forget_project(state: &mut State, path: &std::path::Path) {
     state.project_sessions.remove(path);
     state.last_sessions.remove(path);
     if was_active {
-        // Only drop the list/active marker; leave the running session alone so closing a list
-        // row never interrupts a live turn. Directory and session files stay on disk.
-        state.projects.active = None;
+        // Forget only removes the sidebar list entry: leave the currently viewed/running session
+        // on screen (`projects.active` stays set) so the main pane does not jump to the "Open
+        // project" placeholder while a session is still open. Opening any other session switches
+        // `projects.active` normally via `open_session_key`.
+        state.projects.active = Some(path.to_path_buf());
     }
     mirror_active_sessions(state);
     let dir = crate::projects::config_dir();
@@ -762,6 +767,22 @@ pub fn delete_project_completely(state: &mut State, project: &Path) {
     let dir = crate::sessions::dir_for(project);
     let all_paths = session_files_in_dir(&dir);
 
+    let active_belongs = state
+        .identity
+        .session_file
+        .as_deref()
+        .is_some_and(|f| Path::new(f).starts_with(&dir))
+        || state.active_session.as_ref().and_then(|k| k.path()).is_some_and(|p| p.starts_with(&dir));
+    let deleting_current = active_belongs
+        || state.projects.active.as_deref() == Some(project)
+        || state.cwd.as_deref().map(Path::new) == Some(project)
+        || state.active_session.as_ref().is_some_and(|k| {
+            matches!(k, crate::runtime::SessionKey::Draft { project: dp, .. } if dp == project)
+        });
+    // Only detach the current view/process when idle; a streaming session is left running and its
+    // open files are skipped by `delete_sessions_in` below.
+    let detach_current = deleting_current && !state.streaming;
+
     // 1) Close parked runtimes belonging to this project's session directory (skip busy ones).
     let parked_keys: Vec<crate::runtime::SessionKey> = state
         .runtimes
@@ -775,45 +796,46 @@ pub fn delete_project_completely(state: &mut State, project: &Path) {
         }
     }
 
-    // 2) If this project's session is currently open in the window and idle, unload it to a draft
-    // (`close_session` does not touch `projects.list`, so the project will not be re-added).
-    let active_belongs = state
-        .identity
-        .session_file
-        .as_deref()
-        .is_some_and(|f| Path::new(f).starts_with(&dir))
-        || state.active_session.as_ref().and_then(|k| k.path()).is_some_and(|p| p.starts_with(&dir));
-    if active_belongs && !state.streaming {
-        if let Some(active_file) = state.identity.session_file.clone().map(PathBuf::from) {
-            close_session(state, &active_file);
-        } else {
-            if let Some(mut sup) = state.supervisor.take() {
-                sup.shutdown();
-            }
-            state.active_session = None;
+    // 2) Unload the current session first so `is_active_path` no longer shields its files from
+    // deletion, and stop its child process (supervisor shutdown only drops stdin, non-blocking).
+    if detach_current {
+        if state.dialog.is_some() || !state.pending_dialogs.is_empty() {
+            state.defer_cancel_quietly();
+            state.dialog = None;
+        }
+        state.active_session = None;
+        state.identity.session_file = None;
+        if let Some(mut sup) = state.supervisor.take() {
+            sup.shutdown();
         }
     }
 
-    // 3) Delete session history files via shared helper (skips any still-active/busy files).
+    // 3) Delete session history files via shared helper (updates `project_sessions` in memory,
+    // skipping only still-busy/open files).
     delete_sessions_in(state, &all_paths, &config);
 
     // 4) Remove the project entry from list + caches and persist projects.json.
     state.projects.forget(project);
     state.project_sessions.remove(project);
     state.last_sessions.remove(project);
-    if state.projects.active.as_deref() == Some(project) {
-        state.projects.active = None;
-    }
-    if state.cwd.as_deref().map(Path::new) == Some(project) && state.supervisor.is_none() {
-        state.cwd = state.projects.list.first().map(|p| p.path.to_string_lossy().into_owned());
+
+    // 5) Land on a consistent post-delete state — never leave `cwd`/`active_session` pointing at
+    // a remaining project while `projects.active` is None (which locked the main pane onto the
+    // "Open project" empty state and blocked opening other sessions).
+    if detach_current {
         if let Some(rem) = state.projects.list.first().map(|p| p.path.clone()) {
-            let id = state.next_draft_id;
-            state.next_draft_id += 1;
-            state.active_session = Some(crate::runtime::SessionKey::Draft { project: rem, id });
+            // Full standard path sets projects.active, cwd, clean Draft key and resets identity.
+            new_session_in_project(state, &rem);
         } else {
+            reset_for_project(state);
+            state.cwd = None;
+            state.projects.active = None;
             state.active_session = None;
         }
+    } else if state.projects.active.as_deref() == Some(project) && !deleting_current {
+        state.projects.active = None;
     }
+
     if let Err(error) = crate::projects::save(&config, &state.projects) {
         state.note_fault(format!("could not save projects: {error}"), None);
     }
