@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/pi-protocol", "crates/pi-supervisor", "crates/pi-adapter", "crates/pi-sandbox-win", "apps/desktop", "crates/pi-server"]
 
 [workspace.package]
-version = "0.0.26"
+version = "0.0.27"
 edition = "2024"
 license = "MIT"
 rust-version = "1.101"
@@ -30,11 +30,11 @@ rustls = { version = "=0.23.46", default-features = false, features = ["std", "r
 # `python3 scripts/check-pins.py` (also enforced in CI).
 # `native-file-dialog` is *not* in Rune's default features: without it `Tx::open_files` answers
 # `Err` and the `+` button looks dead (docs/pitfalls.md #28).
-rune = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec", default-features = true, features = ["native-file-dialog"] }
-rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = true, features = ["native-file-dialog"] }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
 # Rune's own icon set — the sidebar toggle is the reference's `LAYOUT_LEFT` / `LAYOUT_LEFT_FULL`
 # pair, from the same pinned revision, already in the lockfile through `opencode-ui`.
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
 
 # Rune no longer uses winit/wgpu-hal/parley/sctk forks, so this workspace needs no crates-io
 # patches. `packages/desktop` patches only libmimalloc-sys for RSS, which pi-client does not use.

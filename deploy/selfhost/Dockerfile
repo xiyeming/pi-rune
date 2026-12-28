@@ -3,7 +3,7 @@
 
 FROM rust:1-bookworm AS builder
 # Keep in sync with OPENCODE_REF in .github/workflows/ci.yml and release.yml.
-ARG OPENCODE_REF=e654298e91eaaa9c7f85722807dbd5a3b9f2ac2d
+ARG OPENCODE_REF=a8fe768419b218adf18861efc1f11dd5c4de6dad
 
 # Cargo resolves every workspace member manifest even for `-p pi-rune-server`, and apps/desktop
 # declares path deps at ../../../opencode/packages/desktop/... — from /src/apps/desktop that

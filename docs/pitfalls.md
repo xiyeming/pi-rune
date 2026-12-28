@@ -1982,3 +1982,9 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **捕获阶段（`keys::on_capture`）先于 `on_key`**：终端聚焦时 `on_capture` 里的终端键盘处理排在共享确认卡片 `project_ui::confirm_keys`（原本在 `on_key` 中）之前，会把弹窗上的 Enter 直接发给 PTY shell 执行命令、把 Escape 变成取消终端焦点。修复：在 `on_capture` 顶部（仅次于原生窗口关闭确认 `close_prompt`）就让 `state.confirm` 优先回答 Enter/Escape。
 - **关闭非 tmux PTY 只 `child.kill()` 会留下孤儿进程**：交互式 shell（job control）下前台命令在独立进程组，强杀 bash（`SIGKILL`）不会替子进程触发退出清理。`Pty::terminate_tree` 必须在 `Pty` drop 之前做 `ps` 子孙 PID 快照（父进程一死子进程被 reparent 到 PID 1 就按 `ppid` 查不到了），先发 `SIGTERM`、后台线程 150ms 后补 `SIGKILL`（UI 线程零 sleep），直接子进程 shell 由既有 `Drop` 幂等回收。
 - **关闭目标按稳定 `tab.id` 而非 index 解析**：确认卡片打开期间若其它 tab 被移除导致 index 偏移，在确认执行那一刻把 `id` 集合映射回当前 `index` 集合，保证关的是用户点选的那个终端。
+
+### 261. Rune + opencode 必须配对升级：锁定位置与配对验证组合
+- **耦合机制**：pi-client 以源码 path 依赖 `../opencode/packages/desktop/crates`，其 `packages/desktop/Cargo.toml` 的 Rune `rev` 就是 client 必须使用的 Rune rev（`scripts/check-pins.py` 强制 6 处 client Rune git 依赖与上游一致）。**不能只升 client 的 Rune rev 而不升 opencode**：两个不同 git rev 的 `rune` 会编译成两份 crate，`El`/`Kit` 类型互不兼容直接编译失败；反过来升 `opencode` 也必须同步切本地 `../opencode` checkout。
+- **升级必改清单（全仓搜索旧 SHA 一把替换）**：6 处 `Cargo.toml` 的 `rune*` `rev`（根 3 处 + `apps/desktop` 3 处）、`.github/workflows/ci.yml` 和 `.github/workflows/release.yml` 的 `OPENCODE_REF`、`deploy/selfhost/Dockerfile` 的 `ARG OPENCODE_REF`、中英文 README 中的 pin 说明，以及本地 `../opencode` checkout。改完跑 `python3 scripts/check-pins.py`、`python3 scripts/check-selfhost-deploy.py` 验证。
+- **验证通过的配对组合（2026-12-28）**：`opencode` `e654298e` → `a8fe768419b218adf18861efc1f11dd5c4de6dad`，Rune `591bc516` → `1b03928e806150bd57155a6361e612a6f43629d9`（上游 opencode `a8fe7684` 的官方 pin）。Rune 裸 HEAD 当时已到 `298ede16`（+1001 commits，opencode 尚未跟进），选裸 HEAD 会导致 opencode-ui API 不匹配，故务必选 opencode 当前 pin 对应的 Rune rev。
+- **Feature 检查**：client 用 `rune` `default-features = true`，确认 `crates/rune/Cargo.toml` 的 `default` 包含 `virtual-list`（`Markdown::windowed(true)` 在 release 下依赖它）。

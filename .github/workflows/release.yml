@@ -38,7 +38,7 @@ env:
   CARGO_PROFILE_RELEASE_STRIP: symbols
   # Pinned so a release does not silently pull a new upstream revision and rebuild the world
   # (or fail against changed APIs). Bump together with the local ../opencode sibling checkout.
-  OPENCODE_REF: e654298e91eaaa9c7f85722807dbd5a3b9f2ac2d
+  OPENCODE_REF: a8fe768419b218adf18861efc1f11dd5c4de6dad
 
 jobs:
   # Git tags cannot restore each other's caches. Warm the release target caches on main so tag

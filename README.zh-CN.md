@@ -78,7 +78,7 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 
 - **Rust 1.101.0**（`rust-toolchain.toml` 已钉住；更老的工具链会把 `image` 解析到 `rune-image` 编译不过的版本）
 - `PATH` 上有 **pi**（`pi --mode rpc` 说的就是这个客户端消费的协议）
-- 在 `../opencode` 有一份 [anomalyco/opencode](https://github.com/anomalyco/opencode) 的同级 checkout —— 其 Rust 桌面工作区在 `packages/desktop/`，桌面 crate 以 path 依赖它的 `packages/desktop/crates`。CI 与 Release 用 `sparse-checkout: packages/desktop` 固定 `OPENCODE_REF`（`e654298e91eaaa9c7f85722807dbd5a3b9f2ac2d`）。Rune rev 必须与 `packages/desktop/Cargo.toml` 一致（`python3 scripts/check-pins.py` 强制检查）；升级时拉取 `../opencode`、同步所有 `rune*` rev 后跑该脚本和 `cargo test`。
+- 在 `../opencode` 有一份 [anomalyco/opencode](https://github.com/anomalyco/opencode) 的同级 checkout —— 其 Rust 桌面工作区在 `packages/desktop/`，桌面 crate 以 path 依赖它的 `packages/desktop/crates`。CI 与 Release 用 `sparse-checkout: packages/desktop` 固定 `OPENCODE_REF`（`a8fe768419b218adf18861efc1f11dd5c4de6dad`）。Rune rev 必须与 `packages/desktop/Cargo.toml` 一致（`python3 scripts/check-pins.py` 强制检查）；升级时拉取 `../opencode`、同步所有 `rune*` rev 后跑该脚本和 `cargo test`。
 - 在 Linux（Wayland/X11）测过；macOS/Windows 跟随 Rune 本身
 
 ## 下载
@@ -182,6 +182,7 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框、�
 - **插件 M3 与签名审查**：`AddToolRender`/`AddCustomEntry`/默认关闭且带审计的 `OnEvent` 事件钩子，minisign 信任库与审查后原子安装更新。
 - **Git 追溯与冲突解决**：后台行内 blame 条与 Ours/Theirs/Both/AI 引导式冲突解决（带标记残留保护的原子保存与 `git add`）。
 - **本地/远程混合会话与多服务器 UI**：`SessionKey::Remote`、随泊车保留的 `SessionOrigin`/`SessionTarget`、三态徽标与来源筛选、`+▾` 分体下拉与草稿 chip 选择、`remote-servers.json`（`0600`）多服务器共享弹窗（快捷菜单与设置双入口）、远端 `/api/files` `@` 补全与 `/api/file-content` 只读预览。
+- **Rune + opencode 配对升级**：`OPENCODE_REF` 升级至 `a8fe7684`、Rune 同步升至其官方配对的 `1b03928e`（Cargo.toml rev、CI/release/Dockerfile `OPENCODE_REF` 同步更新），带来流式文本排版与布局缓存性能优化、Markdown 代码块换行对齐与焦点/图像修复。
 - **终端关闭确认与进程结束**：关闭指定终端标签页（`×` 按钮或右键菜单，含批量关闭）先弹出确认卡片，确认后再关闭标签页并结束终端内进程（本地 PTY 整个子孙进程树、tmux 会话或关联运行任务），按稳定 tab id 定位防错位；右键菜单提供显式「仅断开连接 / 仅断开查看」入口保留后台进程。同步修复确认弹窗在终端聚焦时被捕获阶段吞键的优先级问题。
 - **M4-A 脚本插件 Agent 能力增强**：进程内 PsychoScript 插件新增权限门控宿主 Promise API（KV `storage`、限定路径 `fs`、域名白名单 `net.fetch`（禁自动重定向）、白名单快照 `host.getState`、原生模态 `ui.confirm/select/input`），同时支持 `ctx.*` 与普通模块顶层 `require("@pi-rune/m4")` 双入口；`AddTool` 通过私有 Loopback 桥（内置 `pi-rune-bridge.js` 扩展、随机端口与随机 Bearer Token）给本机 `pi` 注册带插件命名空间的模型工具，支持 async Promise 执行与禁用自动注销；`OnToolCall` 新增独立开关的工具否决/终止拦截（支持 `failClosed` 策略与审计日志）。声明与 Settings 授权双重默认关闭，授权持久化 `0600`。
 - **性能内存优化、焦点边框与选择弹窗美化、Rust 1.101 升级**：工具链/MSRV/CI 升至 Rust `1.101.0`（clippy 全过）；`code_links` 稳态经主线程 `Rc` memo 零分配返回、索引锁内查询不深拷贝、缓存设硬上限、滚动重试智能早停不强制全树重建；代码查看器用完整四边内嵌外框包住行号与代码（关闭编辑器被滚动视口裁切的外扩 outline，聚焦 accent 高亮、行号分隔线清晰）；多候选文件/定义改弹精美卡片弹窗（首行文件名+弱化目录+行号胶囊、次行等宽代码预览，支持鼠标点选与 ↑↓/Enter/Esc 键盘操作）。

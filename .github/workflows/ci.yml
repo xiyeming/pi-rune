@@ -16,7 +16,7 @@ concurrency:
 env:
   # anomalyco/opencode commit whose `packages/desktop/Cargo.toml` Rune pin matches our Cargo.toml.
   # Keep in sync with the local ../opencode checkout and release.yml; scripts/check-pins.py guards it.
-  OPENCODE_REF: e654298e91eaaa9c7f85722807dbd5a3b9f2ac2d
+  OPENCODE_REF: a8fe768419b218adf18861efc1f11dd5c4de6dad
 
 jobs:
   test:
