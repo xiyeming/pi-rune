@@ -771,6 +771,45 @@ fn reset_for_project(state: &mut State) {
     state.touch_chrome();
 }
 
+/// Wall-clock backstop for opencode toast timers. Upstream pauses all timers (`ToastTimer::Paused`)
+/// whenever the toast stack is Expanded (pointer over / pressed) or its `ToastPage` is Hidden.
+/// Pausing sets `next_due()` to None, which disarms toast's scheduled wake; if the matching
+/// PointerLeft / visibility-shown event is never delivered, no later poll ever runs and every
+/// notice stays on screen forever until manually closed. This pass leaves `ToastTimer::Forever`
+/// (deliberately persistent error notices) alone and gives normal timers their own duration first,
+/// only dismissing non-Forever toasts whose wall-clock age exceeds a generous backstop.
+pub(crate) fn reap_overdue_toasts(state: &mut State) -> bool {
+    let entries = state.toasts.stack.entries();
+    if entries.is_empty() {
+        state.toast_seen_at.clear();
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let limit = state.prefs.notice_seconds.max(20.0);
+    let mut live = std::collections::HashSet::with_capacity(entries.len());
+    let mut overdue = Vec::new();
+    for entry in entries {
+        live.insert(entry.id);
+        if matches!(entry.timer, rune_kit::ToastTimer::Forever) {
+            continue;
+        }
+        let first_seen = state.toast_seen_at.entry(entry.id).or_insert(now);
+        if now.duration_since(*first_seen).as_secs_f64() >= limit {
+            overdue.push(entry.id);
+        }
+    }
+    state.toast_seen_at.retain(|id, _| live.contains(id));
+    if overdue.is_empty() {
+        return false;
+    }
+    for id in overdue {
+        opencode_ui::toast::dismiss_id(state, id);
+        state.toast_seen_at.remove(&id);
+    }
+    state.touch_chrome();
+    true
+}
+
 /// Per-frame pump. Returns whether anything visible changed.
 pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     // The reused timeline keeps its own per-frame work: the streamed line reveal's drip, Working's
@@ -782,6 +821,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     // value must reach Rune's frame driver or a toast that timed out stays painted until some
     // unrelated state change rebuilds the view.
     let toast_changed = opencode_ui::toast::poll(state, seconds, tx);
+    let toast_reaped = reap_overdue_toasts(state);
     // A dismissed composer menu reopens as soon as the draft changes, which happens between
     // frames: settle it here, before the view reads it.
     crate::menu::settle_dismissal(state);
@@ -827,7 +867,7 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if state.file_view.is_some() || !state.open_files.is_empty() {
         tx.wake_after(std::time::Duration::from_millis(250));
     }
-    let mut changed = toast_changed | remote_prep | remote_link_commit;
+    let mut changed = (toast_changed || toast_reaped) | remote_prep | remote_link_commit;
     changed |= crate::trust::maybe_prompt_on_startup(state);
     changed |= crate::tray::poll(state, tx);
     changed |= crate::files::poll(state);

@@ -1,13 +1,16 @@
 //! A background image, animated image or video behind the panels.
 //!
 //! Rune decodes images off the UI thread into an `Image`, and `rune::Player` + `El::video` play
-//! a video. Still wallpapers are then converted once into pi-client-owned CPU `Pixels`
-//! (`Pixels::from_rgba`): Rune at our pinned rev (`591bc51`) drops budgeted shown heads / atlas
-//! slots on tooltip/overlay `end_frame()` and evicts them on idle `rest()`, which left this
-//! full-screen wallpaper blank behind the translucent panels until a full view rebuild
-//! (upstream #11536, fixed later in `b5ec088cc` after our pin). App-owned `Pixels` bypass that
-//! GPU budget residency pool and keep their RGBA bytes for on-demand shelf uploads. Animated
-//! images and videos keep Rune's own playback handles.
+//! a video. Still wallpapers are converted once into a client-owned `rune::NativeSurface` holding a
+//! single CPU BGRA frame (`push_bytes`) and drawn via `El::native_surface`: Rune's external-surface
+//! texture path, **not** the `ImageAtlas` shelf pool. On our pinned Rune rev (`591bc51`), atlas slots
+//! get reclaimed by tooltip/overlay `end_frame()` / idle `rest()` while `paint_keep` may reuse
+//! stale page/uv coordinates (upstream #11536 family), causing an occasional black flash or lost
+//! wallpaper. Even earlier `Pixels::from_rgba` still went through `ImageAtlas` shelf slots and could
+//! not fully escape it. Drawing the still through a dedicated `NativeSurface` bypasses `ImageAtlas`
+//! completely, and while the first decode is still running `element` draws no pixels node at all
+//! (just transparent over the theme gradient ground) instead of an unready/black image node.
+//! Animated images and videos keep Rune's own playback handles.
 //!
 //! The client only decides *which* file and *where* it sits: the window's ground. The panels keep
 //! their own alpha and blur, so a background shows through them as glass rather than as a picture
@@ -27,8 +30,8 @@ const DECODE_PT: f32 = 1600.0;
 /// What the ground is made of.
 pub enum Media {
     /// `image` handles async decode (and frame playback when animated); `still` caches the
-    /// converted app-owned `Pixels` for non-animated wallpapers so they leave the GPU budget pool.
-    Image { path: String, image: rune::Image, still: RefCell<Option<rune::Pixels>> },
+    /// app-owned `NativeSurface` for non-animated wallpapers (independent of ImageAtlas).
+    Image { path: String, image: rune::Image, still: RefCell<Option<rune::NativeSurface>> },
     Video { path: String, player: rune::Player },
 }
 
@@ -106,18 +109,40 @@ pub fn clear(state: &mut State) {
     }
 }
 
+/// Convert straight-alpha sRGB RGBA8 bytes to BGRA8 for `NativeSurface` `Format::Bgra`.
+pub(crate) fn rgba_to_bgra(mut rgba: Vec<u8>) -> Vec<u8> {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    rgba
+}
+
 /// The ground itself: a full-window layer under the shell.
-fn take_converted_still(image: &rune::Image, still: &RefCell<Option<rune::Pixels>>) -> Option<rune::Pixels> {
+fn take_converted_still(image: &rune::Image, still: &RefCell<Option<rune::NativeSurface>>) -> Option<rune::NativeSurface> {
     if image.is_animated() {
         return None;
     }
-    if let Some(px) = still.borrow().clone() {
-        return Some(px);
+    if let Some(surface) = still.borrow().clone() {
+        return Some(surface);
     }
     if let Some((w, h, rgba)) = image.pixels().to_rgba() {
-        let px = rune::Pixels::from_rgba(w, h, rgba);
-        *still.borrow_mut() = Some(px.clone());
-        return Some(px);
+        if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+            return None;
+        }
+        let bgra = rgba_to_bgra(rgba);
+        let surface = rune::NativeSurface::new();
+        let frame = rune::native_surface::ByteFrame {
+            width: w,
+            height: h,
+            format: rune::native_surface::Format::Bgra,
+            color: rune::native_surface::ColorInfo::default(),
+            planes: [bgra, Vec::new()],
+        };
+        if surface.push_bytes(frame, 1).is_err() {
+            return None;
+        }
+        *still.borrow_mut() = Some(surface.clone());
+        return Some(surface);
     }
     None
 }
@@ -139,11 +164,15 @@ pub fn element(state: &State) -> Option<El> {
     let layer = rune::el().key("background-media").absolute(0.0, 0.0).w_full().h_full();
     Some(match media {
         Media::Image { image, still, .. } => {
-            if let Some(px) = take_converted_still(image, still) {
-                layer.pixels_fit(&px, SurfaceFit::Fill)
-            } else {
-                // Animated images (and the brief decode window) draw Rune's own image pixels.
+            if let Some(surface) = take_converted_still(image, still) {
+                // Static wallpaper: dedicated external surface texture, outside ImageAtlas.
+                layer.native_surface(&surface, SurfaceFit::Fill)
+            } else if image.is_animated() {
                 layer.pixels_fit(image.pixels(), SurfaceFit::Fill)
+            } else {
+                // Still decoding: draw nothing (transparent over the gradient ground), never a
+                // blank/black pixels node that would flash black before decode lands.
+                layer
             }
         }
         Media::Video { player, .. } => layer.video(player, SurfaceFit::Fill),
@@ -165,7 +194,13 @@ mod tests {
     }
 
     #[test]
-    fn still_wallpaper_converts_to_app_owned_cpu_pixels() {
+    fn rgba_to_bgra_swaps_red_blue_only() {
+        let bgra = rgba_to_bgra(vec![200, 120, 80, 255, 10, 20, 30, 128]);
+        assert_eq!(bgra, vec![80, 120, 200, 255, 30, 20, 10, 128]);
+    }
+
+    #[test]
+    fn still_wallpaper_converts_to_independent_native_surface() {
         let rgba = [200u8, 120, 80, 255].repeat(8 * 4);
         let px = rune::Pixels::from_rgba(8, 4, rgba.clone());
         let png = px.to_png().unwrap();
@@ -178,7 +213,8 @@ mod tests {
         assert!(load(&mut state, &file));
         assert_eq!(state.background_media.as_ref().map(Media::path), Some(file.to_string_lossy().as_ref()));
 
-        // Worker decode is async: run conversion via poll until it lands (max 3s).
+        // Before decode finishes, element draws a bare transparent layer (no pixels attached).
+        // Once decoded, it converts to a NativeSurface and caches it.
         let mut converted = false;
         for _ in 0..300 {
             if poll_still(&state) {
@@ -187,16 +223,14 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(converted, "decoded still wallpaper converted to app-owned Pixels");
-        let _ = element(&state);
-        // Once converted, subsequent polls do not re-convert.
+        assert!(converted, "decoded still wallpaper converted to NativeSurface");
+        assert!(element(&state).is_some());
         assert!(!poll_still(&state), "conversion cached after first success");
-        let out = match state.background_media.as_ref().unwrap() {
-            Media::Image { still, .. } => still.borrow().as_ref().unwrap().to_rgba().unwrap(),
+        let cached = match state.background_media.as_ref().unwrap() {
+            Media::Image { still, .. } => still.borrow().is_some(),
             _ => unreachable!(),
         };
-        assert_eq!((out.0, out.1), (8, 4));
-        assert_eq!(out.2, rgba, "straight RGBA round-trips into app-owned Pixels");
+        assert!(cached, "NativeSurface handle retained by Media::Image");
         std::fs::remove_dir_all(dir).ok();
     }
 }

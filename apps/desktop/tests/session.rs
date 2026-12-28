@@ -3002,6 +3002,11 @@ fn plugins_scene_renders_a_right_panel_and_palette_entry() {
 fn extensions_page_offers_search_filters_and_mcp_editor() {
     let mut state = project_state();
     state.settings_page = Some(pi_client_desktop::settings::Page::Extensions);
+    // Pre-collapse the unrelated extensions card list above Skills: ext_ui::view loads global
+    // ~/.pi/agent/mcp.json directly, whose row count varies on a developer machine and would
+    // otherwise push the Skills header outside the clipped viewport. MCP section stays open so
+    // `ext-mcp-add` below remains clickable.
+    state.ext.collapsed.insert("extensions".to_owned());
     state.commands = vec![
         pi_protocol::response::CommandInfo {
             name: "skill:demo".into(),

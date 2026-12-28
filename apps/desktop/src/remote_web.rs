@@ -721,12 +721,14 @@ fn toast_remote_started(state: &mut State, title: &str, primary_url: &str, lan_u
     }
     let token = state.prefs.remote_token.clone();
     let link = if primary_url.is_empty() { format!("{lan_url}/#token={token}") } else { primary_url.to_owned() };
-    let mut entry = opencode_ui::toast::Entry::new(title.to_owned(), Some(format!("地址：{lan_url}\n访问令牌：{token}")), false);
+    let title = crate::i18n::t(title).into_owned();
+    let desc = format!("{}：{lan_url}\n{}：{token}", crate::i18n::t("Address"), crate::i18n::t("Access token"));
+    let mut entry = opencode_ui::toast::Entry::new(title, Some(desc), false);
     entry.action = None;
     entry.buttons = vec![
-        opencode_ui::toast::ToastButton::primary("复制配对链接", crate::state::Notice::CopyLink(link))
+        opencode_ui::toast::ToastButton::primary(crate::i18n::t("Copy pairing link").into_owned(), crate::state::Notice::CopyLink(link))
             .with_key("toast-copy-link"),
-        opencode_ui::toast::ToastButton::secondary("复制令牌", crate::state::Notice::CopyToken(token))
+        opencode_ui::toast::ToastButton::secondary(crate::i18n::t("Copy token").into_owned(), crate::state::Notice::CopyToken(token))
             .with_key("toast-copy-token"),
     ];
     opencode_ui::toast::show(state, entry, Some(30.0));
@@ -907,7 +909,7 @@ fn apply_gui_enabled(state: &mut crate::state::State, enabled: bool, notify: boo
                 if notify {
                     let lan = info.urls.iter().find(|u| !u.contains("127.0.0.1")).cloned().unwrap_or_else(|| info.urls.first().cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", info.port)));
                     let link = format!("{lan}/#token={}", info.token);
-                    toast_remote_started(state, "远程访问已开启", &link, &lan);
+                    toast_remote_started(state, "Remote connection enabled", &link, &lan);
                 }
             }
             Err(e) => {
@@ -921,7 +923,9 @@ fn apply_gui_enabled(state: &mut crate::state::State, enabled: bool, notify: boo
         }
     } else {
         stop_server();
-        state.note_said("远程访问已关闭", "Web 服务与远程会话已停止");
+        if notify {
+            state.note_said("Remote connection disabled", "Web service and remote sessions stopped");
+        }
     }
     state.touch_chrome();
 }
@@ -984,14 +988,9 @@ pub fn auto_boot_once(state: &mut crate::state::State) {
 
 pub fn toggle_from_palette(state: &mut crate::state::State) {
     let next = !state.prefs.remote_enabled;
+    // set_gui_enabled already shows the single start card with copy buttons on enable, and the
+    // single close notice on disable; do not stack a second toast for the same action.
     set_gui_enabled(state, next);
-    if next {
-        let st = status();
-        if st.running {
-            let url = st.urls.iter().find(|u| !u.contains("127.0.0.1")).cloned().or_else(|| st.urls.first().cloned()).unwrap_or_default();
-            state.note_said("远程 Web 服务运行中", format!("{url} · 设置 › 安全里查看令牌"));
-        }
-    }
 }
 
 
@@ -1001,8 +1000,8 @@ pub fn toggle_chat_connection(state: &mut State) {
     let currently_on = status().running || state.prefs.remote_enabled;
     if currently_on {
         crate::cf_tunnel::stop_tunnel();
-        set_gui_enabled(state, false);
-        state.note_said("已关闭远程连接", "手机局域网/公网访问与隧道均已停止");
+        apply_gui_enabled(state, false, false);
+        state.note_said("Remote connection disabled", "LAN / public access and tunnels stopped");
     } else {
         // Explicit user click from conversation: make it reachable from phone on LAN.
         if is_loopback_bind(&state.prefs.remote_bind) {
@@ -1013,7 +1012,7 @@ pub fn toggle_chat_connection(state: &mut State) {
         if st.running {
             let lan = st.urls.iter().find(|u| !u.contains("127.0.0.1")).cloned().unwrap_or_else(|| st.urls.first().cloned().unwrap_or_default());
             let link = format!("{lan}/#token={}", state.prefs.remote_token);
-            toast_remote_started(state, "远程连接已开启", &link, &lan);
+            toast_remote_started(state, "Remote connection enabled", &link, &lan);
         }
     }
     state.touch_chrome();
@@ -1052,7 +1051,6 @@ pub fn apply_chat_subcommand(state: &mut State, sub: &str) {
         "off" => {
             crate::cf_tunnel::stop_tunnel();
             set_gui_enabled(state, false);
-            state.note_said("已关闭远程连接", "局域网与公网入口已停止");
         }
         "public" | "tunnel" => {
             match start_quick_public_tunnel(state) {

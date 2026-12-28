@@ -37,6 +37,7 @@ pub mod event;
 pub mod frame;
 pub mod record;
 pub mod response;
+pub mod symbol_defs;
 pub mod ui;
 
 pub use command::Command;

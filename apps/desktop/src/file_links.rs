@@ -189,6 +189,13 @@ pub fn open_rel_in_viewer(state: &mut State, rel: &str, line: Option<u32>, tx: &
 
 /// Entry point for `TimelineHost::open_link` / `open_external`.
 pub fn open_link(state: &mut State, raw: &str, tx: &mut Tx) {
+    // Inline-code links emitted by `TimelineHost::code_links` arrive with the internal
+    // `opencode-code-path:` prefix. Re-resolve the code text with our own resolver (never treat
+    // the prefix as a filesystem path or external URL).
+    if let Some(code) = raw.strip_prefix(opencode_ui::style::CODE_LINK) {
+        crate::code_ref_links::open_code_target(state, code, tx);
+        return;
+    }
     if crate::pi::active_is_remote_server(state) {
         let trimmed = raw.trim();
         if !(trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("mailto:")) {

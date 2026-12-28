@@ -247,6 +247,23 @@ pub fn fetch_remote_files(
 }
 
 /// Reads a file on the remote server via `/api/file-content` (up to 512 KiB).
+/// Batch symbol definition lookup on a remote `pi-rune-server` (`GET /api/symbol-defs?names=…&cwd=…`).
+pub fn fetch_symbol_defs_batch(
+    profile: &RemoteServerProfile,
+    names: &[String],
+    cwd: &str,
+    timeout: Duration,
+) -> Result<std::collections::BTreeMap<String, Vec<pi_protocol::symbol_defs::SymbolDef>>, String> {
+    let base = clean_base(&profile.base_url)?;
+    let agent = build_agent(&base, Some(timeout));
+    let joined = names.join(",");
+    let qp = format!("/api/symbol-defs?names={}&cwd={}", url_encode(&joined), url_encode(cwd));
+    let v = get_json(&agent, &base, &profile.token, &qp)?;
+    let empty = serde_json::json!({});
+    let raw = v.get("symbols").unwrap_or(&empty);
+    serde_json::from_value(raw.clone()).map_err(|e| e.to_string())
+}
+
 pub fn fetch_file_content(
     profile: &RemoteServerProfile,
     path: &str,
@@ -1202,5 +1219,43 @@ mod tests {
         sup.shutdown();
         assert_eq!(sup.status(), &Status::Stopped);
     }
-}
 
+    #[test]
+    fn fetch_symbol_defs_batch_encodes_query_and_parses_symbols() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut auth = String::new();
+            let mut clen = 0usize;
+            loop {
+                let mut l = String::new();
+                reader.read_line(&mut l).unwrap();
+                if l == "\r\n" || l.is_empty() { break; }
+                let low = l.to_ascii_lowercase();
+                if low.starts_with("authorization:") { auth = l.trim().to_owned(); }
+                if let Some(v) = low.strip_prefix("content-length:") { clen = v.trim().parse().unwrap_or(0); }
+            }
+            let mut body = vec![0u8; clen];
+            if clen > 0 { reader.read_exact(&mut body).unwrap(); }
+            assert!(first.starts_with("GET /api/symbol-defs?names="), "path: {first}");
+            assert!(auth.contains("tok-sym"), "bearer header sent: {auth}");
+            let payload = r#"{"symbols":{"foo_bar":[{"path":"app/x.py","line":3,"column":4,"text":"def foo_bar():"}],"empty_sym":[]}}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let profile = RemoteServerProfile { base_url: format!("http://{addr}"), token: "tok-sym".into(), workspace: "/srv".into() };
+        let names = vec!["foo_bar".to_owned(), "empty_sym".to_owned()];
+        let map = fetch_symbol_defs_batch(&profile, &names, "/srv/sub", Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(map.get("foo_bar").map(Vec::len), Some(1));
+        assert_eq!(map["foo_bar"][0].path, "app/x.py");
+        assert_eq!(map["foo_bar"][0].line, 3);
+        assert_eq!(map.get("empty_sym").map(Vec::len), Some(0));
+    }
+}

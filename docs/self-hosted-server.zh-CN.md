@@ -250,7 +250,7 @@ sudo -u pirune HOME=/var/lib/pi-rune-server pi --list-models | head
 |---|---|---|
 | `admin` | 一切接口，含 `/api/admin/*` 令牌管理与重载（次级 `admin` 若带非空 `workspaces`，会话操作仍受工作区限制；**主令牌不受工作区限制**） | — |
 | `full` | 允许工作区内的会话创建、`/command`（`prompt` 等白名单 RPC）、`/reply`、关闭、`/models`、`/set-model`、`/messages`、`/events` SSE、`/overview`、`/files` | 所有 `/api/admin/*` |
-| `readonly`（输入别名 `read_only` 在签发和加载时都接受） | **仅限**：`GET /api/overview`、`GET /api/sessions/<id>/messages`（含 `?rpc=1`）、`GET /api/sessions/<id>/models`、`GET /api/sessions/<id>/events`、`GET /api/file-content`（另允许 `POST /api/logout` 清 Cookie） | `POST /api/sessions` 新建、一切 `/command`（含 `prompt`/bash/model）、`/reply`、`/set-model`、`/close`、`/api/files` 以及所有 `/api/admin/*` |
+| `readonly`（输入别名 `read_only` 在签发和加载时都接受） | **仅限**：`GET /api/overview`、`GET /api/sessions/<id>/messages`（含 `?rpc=1`）、`GET /api/sessions/<id>/models`、`GET /api/sessions/<id>/events`、`GET /api/file-content`、`GET /api/symbol-defs`（另允许 `POST /api/logout` 清 Cookie） | `POST /api/sessions` 新建、一切 `/command`（含 `prompt`/bash/model）、`/reply`、`/set-model`、`/close`、`/api/files` 以及所有 `/api/admin/*` |
 
 次级令牌通过 `Authorization: Bearer <token>` 鉴权（也支持 `pw_token` Cookie 或 `POST /api/login` 提交 `{"token":"..."}` 换 Cookie）。常量时间比较用于主令牌及次级令牌的 SHA-256 哈希比对。
 
@@ -491,6 +491,7 @@ curl -N -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions/<sessionId>/events
 工作区文件检索与读取接口：
 - `GET /api/files?cwd=<目录>&q=<关键词>`：在指定工作区根内检索文件名（仅 `admin`/`full` scope 可用，`readonly` 返回 `403`）。
 - `GET /api/file-content?path=<绝对或相对路径>&cwd=<可选工作区根>`：读取单个文本文件内容，供远端桌面端点开文件链接预览。允许 **`admin`**、**`full`**、**`readonly`** 三种 scope 令牌及主令牌调用（未带或无效凭证返回 `401`），并同时受令牌自身 `workspaces` 白名单与服务端有效工作区根限制。`path` 为相对路径时相对于 `cwd`（若给定且允许）或调用方第一个允许的工作区根解析。`path` 与 `cwd` canonicalize 后都必须落在服务端有效工作区根及令牌允许根内：越界路径、`..` 逃逸以及指向工作区外的符号链接均返回 `403`。
+  - `GET /api/symbol-defs?names=<逗号分隔符号名>&cwd=<可选工作区根>`：定位回复中反引号代码符号的定义行，供远端桌面端点击符号直接跳到定义位置。允许 **`admin`**、**`full`**、**`readonly`** 三种 scope 令牌调用；`cwd` canonicalize 后必须落在有效工作区与令牌白名单内（越界返回 `403`）；`names` 最多接受 16 个合法标识符（缺失或过滤后为空返回 `400`）。服务端执行有界的词法定义扫描（跳过 `.git`/`node_modules`/`target`/`venv` 等目录、单文件 ≤512 KiB、软时间预算 2.5 秒），返回 `{ "symbols": { "<名称>": [{ "path": "<相对 cwd 路径>", "line": <1-based 行号>, "column": <字节列>, "text": "<行预览>" }] } }`。
   - 普通文件成功响应 `200`：`{"path": "<canonical 路径>", "rel": "<相对匹配工作区根的路径>", "size": <总字节数>, "mtimeMs": <修改时间 Unix 毫秒>, "truncated": bool, "binary": false, "content": "<文本>"}`。超过 **512 KiB** 的文本只返回前 512 KiB 并置 `truncated: true`（在合法 UTF-8 字符边界截断）。前 8 KiB 内出现 NUL 字节则判定为二进制，返回 `{"path": "...", "binary": true, "size": <字节数>, "content": null, "truncated": false}`。
   - 错误码：文件不存在返回 `404`；目录或非普通文件返回 `400`；缺少 `path` 参数返回 `400`。
 

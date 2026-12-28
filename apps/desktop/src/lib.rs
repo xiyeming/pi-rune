@@ -13,6 +13,7 @@
 pub mod apply;
 pub mod attach;
 pub mod background;
+pub mod code_ref_links;
 pub mod diagnostics;
 pub mod ext_ui;
 pub mod plugins;
@@ -41,6 +42,8 @@ mod model_empty_tests;
 mod compact_guard_tests;
 #[cfg(test)]
 mod task_terminal_tests;
+#[cfg(test)]
+mod toast_reap_tests;
 pub mod menu;
 pub mod notify;
 pub mod palette;
@@ -682,8 +685,12 @@ pub fn run(dir: Option<PathBuf>) {
         .on_close_request(crate::tray::on_close_request)
         .on_close(pi::shutdown)
         .on_quit(pi::shutdown)
-        .on_focus(|state, focused, _tx| {
+        .on_focus(|state, focused, tx| {
             state.window_focused = focused;
+            if focused {
+                // Reconcile toast page visibility on focus in case an earlier visibility event was missed.
+                opencode_ui::toast::visibility(state, true, tx);
+            }
             state.touch_chrome();
         })
         .on_visibility(|state, shown, tx| {

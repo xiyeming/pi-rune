@@ -425,30 +425,40 @@ fn sbtn(p: &Pal, key: &str, label: &str, f: impl Fn(&mut State, &mut Tx) + 'stat
 pub fn settings_section(state: &State, p: &Pal) -> El {
     let mut rows: Vec<El> = Vec::new();
 
-    // Global new-session default target: Local / Last picked.
+    // Global new-session default target: Local / Last used.
     let default_mode = state.prefs.new_session_target.as_str();
     let local_active = default_mode == "local";
     let last_active = default_mode == "last";
-    let chips = row().gap(6.0)
+    let chip_row = |key: &'static str, label: String, active: bool, help: String| {
+        row()
+            .key(key)
+            .h(26.0)
+            .px(11.0)
+            .radius(6.0)
+            .gap(6.0)
+            .center_y()
+            .fill(if active { p.accent.alpha(0.22) } else { p.layer2 })
+            .border(1.0, if active { p.accent.alpha(0.6) } else { p.border })
+            .help(help)
+            .hit()
+            .child(text(label).font(UI_SMALL).color(if active { p.accent } else { p.text }))
+    };
+    let chips = row().gap(8.0)
         .child(
-            row().key("default-target-local").h(26.0).px(10.0).radius(6.0).hit()
-                .fill(if local_active { p.accent.alpha(0.2) } else { p.layer2 })
+            chip_row("default-target-local", crate::i18n::t("Local").into_owned(), local_active, t("New sessions run on this computer by default"))
                 .on_press(|s: &mut State| {
                     s.prefs.new_session_target = "local".into();
                     crate::settings::save_prefs(s);
                     s.touch_chrome();
-                })
-                .child(text(crate::i18n::t("Local")).font(UI_SMALL).color(p.text)),
+                }),
         )
         .child(
-            row().key("default-target-last").h(26.0).px(10.0).radius(6.0).hit()
-                .fill(if last_active { p.accent.alpha(0.2) } else { p.layer2 })
+            chip_row("default-target-last", t("Last used"), last_active, t("New sessions use the last chosen run target (local or remote)"))
                 .on_press(|s: &mut State| {
                     s.prefs.new_session_target = "last".into();
                     crate::settings::save_prefs(s);
                     s.touch_chrome();
-                })
-                .child(text(t("Last chosen target")).font(UI_SMALL).color(p.text)),
+                }),
         )
         .children((!local_active && !last_active).then(|| {
             text(crate::i18n::t("Specific server default")).font(UI_SMALL).color(p.accent)

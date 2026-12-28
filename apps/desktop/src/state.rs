@@ -523,6 +523,9 @@ pub struct State {
     /// The reference's own notice stack (bottom-right Sonner cards), so a line the client has to
     /// say looks like one of Desktop's rather than a strip of its own.
     pub toasts: opencode_ui::toast::StatusToast<Notice>,
+    /// Wall-clock time each visible toast id was first observed by pi::poll, used to reap toasts
+    /// stuck in a paused timer (Expanded stack / Hidden page whose exit event never arrived).
+    pub toast_seen_at: std::collections::HashMap<u64, std::time::Instant>,
     /// A session the user asked to export while it was closed: pi exports the loaded one, so the
     /// export runs once the switch lands on this path, and writes to the chosen file.
     pub pending_export: Option<PendingExport>,
@@ -737,6 +740,8 @@ impl Default for State {
             sidebar_collapsed: false,
             sidebar_open: false,
             toasts: opencode_ui::toast::StatusToast::new(),
+
+            toast_seen_at: std::collections::HashMap::new(),
             rename: None,
             pending_export: None,
             level_menu_open: false,
@@ -1468,6 +1473,21 @@ impl session_view::TimelineHost for State {
     /// Links inside replies/tool rows: default is a no-op, so route them to web or our viewer.
     fn open_link(&mut self, url: &str, tx: &mut rune::Tx) {
         crate::file_links::open_link(self, url, tx);
+    }
+
+    /// Maps inline code in a finished reply (file paths, filenames, function/type names) to
+    /// clickable links resolved against the workspace / remote server's file & symbol indexes.
+    fn code_links(
+        &self,
+        _session: &str,
+        body: &str,
+        live: bool,
+    ) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+        crate::code_ref_links::code_links(self, body, live)
+    }
+
+    fn code_links_version(&self, _session: &str) -> u64 {
+        crate::code_ref_links::version(self)
     }
 
     /// File/image open presses: prefer the internal file viewer over launching an external app.

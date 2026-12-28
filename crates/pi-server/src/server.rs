@@ -707,6 +707,13 @@ fn handle_request(stream: &mut TcpStream, peer_ip: IpAddr, req: &HttpRequest, ke
         return false;
     }
 
+    // Symbol definition lookup for clickable code references: readonly-friendly and workspace-jailed,
+    // handled ahead of the generic route gate just like `/api/file-content`.
+    if req.path == "/api/symbol-defs" && req.method == "GET" {
+        handle_symbol_defs(stream, req, keep, state, &principal);
+        return false;
+    }
+
     if !principal.allows_route(&req.method, &req.path) {
         write_json(stream, 403, keep, json!({ "error": "token scope does not allow this operation" }));
         return false;
@@ -1113,6 +1120,61 @@ fn recent_cached(state: &Arc<AppState>, limit: usize) -> Vec<Value> {
         *g = Some((Instant::now(), fresh.clone()));
     }
     fresh.into_iter().take(limit).collect()
+}
+
+fn handle_symbol_defs(stream: &mut TcpStream, req: &HttpRequest, keep: bool, state: &AppState, principal: &Principal) {
+    let Some(names_raw) = query_param(&req.query, "names").filter(|s| !s.is_empty()) else {
+        write_json(stream, 400, keep, json!({ "error": "missing names query parameter" }));
+        return;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut names: Vec<String> = Vec::new();
+    for part in names_raw.split(',') {
+        let s = part.trim();
+        if s.len() >= 2 && s.len() <= 80 && pi_protocol::symbol_defs::is_ident(s) && seen.insert(s.to_owned()) {
+            names.push(s.to_owned());
+            if names.len() >= 16 {
+                break;
+            }
+        }
+    }
+    if names.is_empty() {
+        write_json(stream, 400, keep, json!({ "error": "no valid symbol names" }));
+        return;
+    }
+
+    let effective: Vec<PathBuf> = state.effective_workspaces().into_iter()
+        .map(|r| fs::canonicalize(&r).unwrap_or(r))
+        .collect();
+    let canon_root = if let Some(cwd_raw) = query_param(&req.query, "cwd").filter(|s| !s.is_empty()) {
+        let Ok(c) = fs::canonicalize(PathBuf::from(&cwd_raw)) else {
+            write_json(stream, 403, keep, json!({ "error": "cwd outside allowed workspaces" }));
+            return;
+        };
+        if !c.is_dir() || !effective.iter().any(|r| c.starts_with(r)) || !principal.allows_cwd(&c) {
+            write_json(stream, 403, keep, json!({ "error": "cwd outside allowed workspaces" }));
+            return;
+        }
+        c
+    } else {
+        let mut roots = principal.workspaces.clone();
+        if roots.is_empty() {
+            roots = effective.clone();
+        }
+        let found = roots.into_iter().find_map(|r| {
+            let c = fs::canonicalize(&r).ok()?;
+            (c.is_dir() && effective.iter().any(|er| c.starts_with(er)) && principal.allows_cwd(&c)).then_some(c)
+        });
+        let Some(r) = found else {
+            write_json(stream, 403, keep, json!({ "error": "no allowed workspace" }));
+            return;
+        };
+        r
+    };
+
+    // Bounded lexical definition scan: returns relative `path` to canon_root (same convention as `/api/files`).
+    let defs = pi_protocol::symbol_defs::scan_workspace(&names, &canon_root, 15, std::time::Duration::from_millis(2500));
+    write_json(stream, 200, keep, json!({ "symbols": defs }));
 }
 
 fn search_workspace_files(state: &Arc<AppState>, root: &Path, query: &str, limit: usize) -> Vec<Value> {
@@ -1834,6 +1896,54 @@ done
         let (code, body, _) = http_one(addr, "GET", &format!("/api/file-content?{query}"), hdr, "");
         let v = serde_json::from_str(&body).unwrap_or(Value::Null);
         (code, v)
+    }
+
+    #[test]
+    fn symbol_defs_endpoint_finds_definitions_and_enforces_jail_and_scopes() {
+        let root = std::env::temp_dir().join(format!("pi-srv-sym-{}", random_hex(6)));
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        fs::create_dir_all(ws.join("app")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(ws.join("app").join("svc.py"), "# def comment_fake(x):\ndef force_offline_appr_service(x):\n    return x\nforce_offline_appr_service(2)\n").unwrap();
+        fs::write(outside.join("secret.py"), "def force_offline_appr_service():\n    pass\n").unwrap();
+
+        let dummy = root.join("fake");
+        fs::write(&dummy, "#!/bin/sh\nexit 0\n").unwrap();
+        let cfg = make_cfg(&root, &ws, &dummy, &[]);
+        let master = cfg.token.clone();
+        let h = start(cfg).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], h.port()));
+        let (_, minted) = mint_token(addr, &master, r#"{"name":"ro-sym","scope":"readonly"}"#);
+        let ro_tok = minted["token"].as_str().expect("minted token string").to_owned();
+        let rh = bearer(&ro_tok);
+        let ws_q = query_encode(&fs::canonicalize(&ws).unwrap().to_string_lossy());
+
+        let (code, body, _) = http_one(addr, "GET", &format!("/api/symbol-defs?names=force_offline_appr_service&cwd={ws_q}"), &rh, "");
+        assert_eq!(code, 200, "readonly token allowed on symbol-defs: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let hits = v["symbols"]["force_offline_appr_service"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "definition matched, call and comment excluded: {v}");
+        assert_eq!(hits[0]["path"], "app/svc.py");
+        assert_eq!(hits[0]["line"], 2);
+
+        // cwd outside allowed workspaces rejected.
+        let out_q = query_encode(&outside.to_string_lossy());
+        let (c_out, _, _) = http_one(addr, "GET", &format!("/api/symbol-defs?names=force_offline_appr_service&cwd={out_q}"), &rh, "");
+        assert_eq!(c_out, 403, "outside cwd must be refused");
+
+        // Missing names -> 400; invalid names filtered.
+        let (c_bad, _, _) = http_one(addr, "GET", "/api/symbol-defs", &rh, "");
+        assert_eq!(c_bad, 400);
+        let (c_bad2, _, _) = http_one(addr, "GET", "/api/symbol-defs?names=a%3B%20rm", &rh, "");
+        assert_eq!(c_bad2, 400, "invalid symbol characters filtered out");
+
+        // Unauthenticated -> 401.
+        let (c_unauth, _, _) = http_one(addr, "GET", &format!("/api/symbol-defs?names=force_offline_appr_service&cwd={ws_q}"), "", "");
+        assert_eq!(c_unauth, 401);
+
+        drop(h);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

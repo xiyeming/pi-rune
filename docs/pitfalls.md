@@ -1913,3 +1913,30 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
   - `Tree::from_data` 优先从 `flatTree` 用非递归后序 arena 算法还原 `TreeNode`（保序、保留 label/leafId，无 flatTree 回退浅层解析）；`TreeNode::walk`、`active_path`、`render_nodes`、`find` 全部改显式栈非递归遍历。
   - 远端 SSE 线程栈 32 MiB 并用 `parse_deep_json_value`（带 `disable_recursion_limit` + 即时拍平），兼容未升级的旧 `pi-server` 转发的深 `get_tree`；深度超限时非 `{` 开头噪声行报 `NotObject` 不误报嵌套深度（保留 `"not json"` 原 `ProtocolError::Json` 契约）。
 - **守卫测试**：`record.rs` 的 `deep_get_tree_6000_node_chain_decodes_to_shallow_data_and_restores_exactly`（6000 节点链解析拍平、wire 深度 <40、还原链长/首尾 ID 精确）、`get_tree_compaction_preserves_sibling_order_and_labels`、`non_object_noise_lines_are_not_misreported_as_depth_overflow`。
+
+### 252. 自定义图片壁纸偶发闪黑/短暂丢失（ImageAtlas 槽位回收 + paint keep 旧坐标，已修）
+- **现象**：设置自定义背景图片后，使用过程中偶尔会背景变黑一下、看起来像壁纸丢了，过一会或重绘后又恢复。
+- **根因**：pinned Rune rev (`591bc51`) 的 `ImageAtlas` shelf 槽位会在 tooltip/overlay `end_frame()`、idle `rest()`、`enforce_bounds`（40 MiB / slots 上限）时回收未标记 touched 的槽位（`slots.retain` + `free_rect` + `page.empty()`），而 paint 的 `paint_keep` 机制在某些帧会复用上一帧的 `Instance`（含旧 `image.page` 与 `uv` 坐标）。槽位被释放/复用后，实例采样到空槽或已分配给其他图的槽位，表现为全屏壁纸区域闪黑或丢失。此前用 `Pixels::from_rgba`（`El::pixels_fit`）试图绕过所谓「budgeted heads」是无效的——**所有 `Pixels`（无论 `Image.pixels()` 还是 `Pixels::from_rgba`）在 `shape.rs` paint 里都统一走 `ImageAtlas::place_at_filtered_held` 进入同一套 `slots/pages`**。另外静态图解码未完成的几帧若挂空 `pixels_fit` 节点也可能画出异常底色块。
+- **修法（物理绕开 ImageAtlas）**：
+  - 静态图片壁纸在异步解码完成后，转换为 **客户端自持的 `rune::NativeSurface`**：把 RGBA 字节互换 R/B 成 BGRA（`rgba_to_bgra`），通过 `NativeSurface::push_bytes`（`Format::Bgra` + `ColorInfo::default()` sRGB，`frame_id=1`）推入单帧，缓存在 `Media::Image.still`（`RefCell<Option<rune::NativeSurface>>`）。
+  - 绘制改用 `layer.native_surface(&surface, SurfaceFit::Fill)`（与视频壁纸 `El::video` 同一通道），走 Rune 独立的 `SurfaceDraw` / `SurfaceImporter` 外部纹理通道，**完全不经过 `ImageAtlas`**。`NativeSurface` 内部一直保存 `Source::Bytes` 原始字节缓冲，GPU 纹理重建/丢失时可随时重新上传。
+  - 解码尚未完成时 `element` 返回**不挂任何 `pixels` 的空透明 layer**（露出底层主题渐变 ground，不画黑块）；`poll_still` 转换成功一次后缓存并触发 chrome 重绘。动画 GIF/WebP 与视频仍保持原播放句柄不变。
+- **守卫测试**：`rgba_to_bgra_swaps_red_blue_only`（BGRA 字节序精确）、`still_wallpaper_converts_to_independent_native_surface`（解码→推帧→缓存 NativeSurface→幂等转换）。
+
+### 253. 通知 Toast 永不自动消失与一次开关弹重复通知（已修）
+- **现象**：右上角多条通知一直挂着不自动消失，只能手动点 `×`；点一次「关闭远程连接」同时出现「远程访问已关闭」「已关闭远程连接」两条几乎一样的关闭通知，再叠上之前的开启通知共 3 条常驻。
+- **根因**：
+  1. `opencode-ui` 的 toast 在 `ToastStackState::Expanded`（鼠标悬停/按下）或 `ToastPage::Hidden`（窗口隐藏）时会把所有 timer 置为 `ToastTimer::Paused`，而 `next_due()` 返回 `None` 会让 `sync_wake` **取消 toast 的定时唤醒（`cancel_wake`）**。若对应的 `PointerLeft` 或 `on_visibility(true)` 事件因窗口切后台/点击按钮焦点切换等原因没送达，`page`/`stack` 卡在暂停态，之后不再有任何帧唤醒 `pi::poll` 去跑 `toast::poll`，toast 便永久滞留（探针实测状态机本身在非暂停时 3s/30s 到期正常清除）。
+  2. 远程开关各入口重复弹 toast：`set_gui_enabled` 关闭时无条件弹一条（不看 `notify`），外层 `toggle_chat_connection` 和 `/remote off` 又各自再弹一条不同的关闭文案；命令面板 `toggle_from_palette` 开启时 `set_gui_enabled` 弹了带复制按钮的卡片后又多弹一条纯文本。
+- **修法**：
+  - 宿主侧墙钟兜底收割 `pi::reap_overdue_toasts`（在 `pi::poll` 的 `toast::poll` 后每次运行，与 `toast_changed` 用非短路的 `||` 合并）：跳过 `ToastTimer::Forever`（刻意常驻的错误通知），普通非 Forever toast 墙钟存在超过 `max(notice_seconds, 20.0)` 秒仍未消失时主动 `dismiss_id` 并触发重绘；`State.toast_seen_at` 同步清理已消失 id。正常未暂停的 timer 仍按原秒数准时消失，只有卡死的才被兜底收割。
+  - 窗口重新获得焦点（`lib.rs` `.on_focus(focused=true)`）时补调 `toast::visibility(state, true, tx)` 对齐 `ToastPage::Shown`。
+  - 远程通知去重：`apply_gui_enabled` 关闭分支尊重 `notify`；`toggle_chat_connection` 关闭改调 `apply_gui_enabled(state, false, false)` 后只弹一条整合关闭提示；`toggle_from_palette` 删掉重复的纯文本开启通知；`/remote off` 删掉外层重复关闭通知。开启卡片统一走 i18n 英文 key（`Remote connection enabled`）+「复制配对链接」「复制令牌」按钮（30s 自动关闭），`note_said` 走 `note_said` 的 i18n 翻译。
+- **设置按钮文字优化**：`server_ui.rs` 默认目标第二颗 chip 由「上次选择的目标」精简为「上次使用」（`Last used`），两颗 chip 统一加清晰细边框与选中强调色，并补悬停说明 tooltip。
+- **守卫测试**：`toast_reap_tests.rs`（Paused 卡死超阈值收割且 map 清空、Forever 常驻永不收割、正常 Running 在原 timer 到期先消失）。
+
+### 254. 回复内反引号文件/方法点击跳转（`code_links` 契约与异步符号搜索，含新端点）
+- **`code_links` 契约（易误解）**：`TimelineHost::code_links(session, body, live)` 返回 `HashMap<code原文, Option<tooltip>>`；上游把 key 命中的反引号渲染成链接时，链接 URL 写成 `opencode_ui::style::CODE_LINK`（`"opencode-code-path:"`）+ **code 原文**，而不是 map value！点击时上游经 `unverified_code_link` 校验 key 在 map 里后把该伪 URL 原样传给 `open_link`。因此必须在 `file_links::open_link` 开头拦截 `strip_prefix(CODE_LINK)` 并用**同一个纯解析函数无状态重算目标**（不依赖缓存里存的 url），同时在 `open_code_target` 内只走内部解析（绝不把伪前缀 URL 当本地路径/网页处理）。上游仅在 `!streaming` 且含反引号时调用，我们仍显式拒绝 `live=true`。
+- **行号范围格式**：AI 常写 `file.py:558-600`，旧 `split_line_suffix` 只认纯数字 `:558` 会把 `558-600` 当文件路径一部分导致找不到文件；新增 `pi_protocol::symbol_defs::split_path_lines` 支持 `:start-end`（返回 start=558, end=600），打开查看器时选中整个行范围；方法定义则选中目标行内的符号词区间。
+- **主线程零 I/O 与后台合并 worker**：`code_links` 在渲染线程调用，绝不调 `fs::is_file` 或扫盘——本地裸文件名/路径查内存 `state.files` 索引（过滤目录项 `x/` 尾斜杠）；符号定义搜索和远端文件/符号查询统一进静态 `Mutex` 队列由单个后台 worker 合并批处理（本地一趟 `scan_workspace` 匹配多符号、远端每 16 个符号一次 `GET /api/symbol-defs?names=...` 批量请求），结果写缓存并 `epoch += 1` + `pi_waker` 唤醒 UI，`code_links_version` 驱动该行重 build「点亮」链接。缓存 key 的 scope 构造必须本地与 worker 写回完全同构（远端统一 `base_url + cwd`，曾因一边用 profile.id 一边用 base_url 导致写回后读不到）。负缓存（0 命中空 Vec）也缓存防反复搜；HTTP 失败写 60s 冷却而非空结果。
+- **环境敏感测试隔离教训**：`ext_ui::view` 每次渲染直接 `mcp::load` 读真实 `~/.pi/agent/mcp.json`，因此 `extensions_page_offers_search_filters_and_mcp_editor` 会因开发机全局 MCP 配置当天新增服务器而多出卡片行，把 Skills 折叠按钮挤出裁剪区导致测试稳定失败（与业务改动无关）。不改用户配置、不设全局 HOME 环境变量（并发测试不安全），在测试夹具预折叠上方无关 `extensions` 卡片区块即可稳定通过（MCP section 保持展开使后续 `ext-mcp-add` 可点）。
