@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "pi-adapter"
-version = "0.0.27"
+version = "0.0.28"
 dependencies = [
  "base64 0.22.1",
  "opencode-kit",
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "pi-client-desktop"
-version = "0.0.27"
+version = "0.0.28"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "pi-protocol"
-version = "0.0.27"
+version = "0.0.28"
 dependencies = [
  "serde",
  "serde_json",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rune-server"
-version = "0.0.27"
+version = "0.0.28"
 dependencies = [
  "getrandom 0.2.17",
  "ignore",
@@ -1448,14 +1448,14 @@ dependencies = [
 
 [[package]]
 name = "pi-sandbox-win"
-version = "0.0.27"
+version = "0.0.28"
 dependencies = [
  "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "pi-supervisor"
-version = "0.0.27"
+version = "0.0.28"
 dependencies = [
  "pi-protocol",
  "serde_json",
