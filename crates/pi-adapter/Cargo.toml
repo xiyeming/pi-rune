@@ -14,7 +14,7 @@ thiserror = { workspace = true }
 # Sibling checkout of anomalyco/opencode at the commit CI pins; the Rune desktop crates live in
 # `packages/desktop/crates` (see docs/reuse.md). Path dependencies outside our workspace resolve
 # `workspace = true` against `packages/desktop/Cargo.toml`, so no vendoring is needed.
-opencode-kit = { path = "../../../opencode/packages/desktop/crates/opencode-kit" }
+opencode-kit = { path = "../../vendor/opencode/crates/opencode-kit" }
 # Feature shim (see the workspace manifest): `net-trust`, reached through `opencode-kit`, wants
 # `rustls/ring`, which upstream's own lockfile unified. Naming it here does that.
 rustls = { workspace = true }

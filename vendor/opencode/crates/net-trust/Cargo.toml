@@ -1,0 +1,35 @@
+[package]
+name = "net-trust"
+version = "0.0.1"
+description = "The roots every HTTPS request and WebSocket of the app trusts: the compiled-in list and the operating system's store"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune-deflate = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-native-certs = "0.8"
+ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+webpki-roots = "1"
+
+# A page's requests are the browser's own, with its own certificate check.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ureq-web = { path = "../ureq-web" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unsafe_code = "warn"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+disallowed_types = "deny"
+expect_used = "warn"
+todo = "warn"
+unwrap_used = "warn"
+let_underscore_must_use = "warn"
+disallowed_methods = "warn"
+undocumented_unsafe_blocks = "warn"

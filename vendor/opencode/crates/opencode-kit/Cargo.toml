@@ -1,0 +1,58 @@
+[package]
+name = "opencode-kit"
+version = "0.0.1"
+description = "OpenCode HTTP/SSE/WS client and session model for Rune apps"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+base64 = { version = "0.23" }
+getrandom = "0.4"
+memchr = "2"
+net-trust = { path = "../net-trust" }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false }
+rune-text = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false, features = ["text-full"] }
+rustc-hash = { version = "2" }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_64"] }
+serde = { version = "1", features = ["derive", "rc"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+polling = { version = "3.11" }
+rune-deflate = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false, features = ["std"] }
+socket2 = "0.6"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake", "__rustls-tls"] }
+ureq = { version = "3.4", default-features = false }
+zstd = { version = "0.13", default-features = false }
+
+# Windows: how long a connect keeps sending its SYN (`TCP_MAXRTMS`, `client::reach`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+# In a browser the connection is the page's own: same-origin-credentials fetch for requests
+# (ureq-web) and a streamed fetch for the event stream.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rune-deflate = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+ureq-web = { path = "../ureq-web" }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["AbortController", "AbortSignal", "Blob", "BlobPropertyBag", "Document", "Element", "EventTarget", "Headers", "HtmlAnchorElement", "MessageEvent", "Navigator", "PageTransitionEvent", "ReadableStream", "ReadableStreamDefaultReader", "Request", "RequestCache", "RequestCredentials", "RequestInit", "RequestRedirect", "Response", "ResponseType", "Url", "WebSocket", "Window"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unsafe_code = "warn"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+disallowed_types = "deny"
+expect_used = "warn"
+todo = "warn"
+unwrap_used = "warn"
+let_underscore_must_use = "warn"
+disallowed_methods = "warn"
+undocumented_unsafe_blocks = "warn"

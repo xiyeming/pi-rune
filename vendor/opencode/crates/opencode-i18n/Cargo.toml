@@ -1,0 +1,35 @@
+[package]
+name = "opencode-i18n"
+version = "0.0.1"
+description = "OpenCode Desktop's message catalogs and the app's own strings, with compile-time keys"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+
+# A page fetches the locale it shows (`web.rs`).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["console"] }
+
+[build-dependencies]
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false, features = ["codegen"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unsafe_code = "warn"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+disallowed_types = "deny"
+expect_used = "warn"
+todo = "warn"
+unwrap_used = "warn"
+let_underscore_must_use = "warn"
+disallowed_methods = "warn"
+undocumented_unsafe_blocks = "warn"

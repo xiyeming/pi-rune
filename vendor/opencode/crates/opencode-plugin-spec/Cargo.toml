@@ -1,0 +1,33 @@
+[package]
+name = "opencode-plugin-spec"
+version = "1.0.0"
+description = "The engine-agnostic OpenCode plugin contract: contract.json, its codegen, and the host's Rust decoders"
+edition = "2024"
+license = "MIT"
+
+# `cargo run -p opencode-plugin-spec -- --write` regenerates every artifact from contract.json;
+# `-- --check` fails when one has drifted.
+[[bin]]
+name = "opencode-plugin-spec"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unsafe_code = "warn"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+disallowed_types = "deny"
+expect_used = "warn"
+todo = "warn"
+unwrap_used = "warn"
+let_underscore_must_use = "warn"
+disallowed_methods = "warn"
+undocumented_unsafe_blocks = "warn"

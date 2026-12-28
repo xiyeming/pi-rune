@@ -1,0 +1,33 @@
+[package]
+name = "ureq-web"
+version = "0.0.1"
+description = "The part of ureq's API the app uses, in a browser: an async same-origin-credentials fetch (with omit opt-out) driven via wasm-bindgen-futures"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+http = "1"
+js-sys = "0.3"
+# Monotonic `Instant` for prefetch expiry.
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["AbortController", "AbortSignal", "Headers", "Request", "RequestCache", "RequestCredentials", "RequestInit", "RequestRedirect", "Response", "ResponseType", "Window"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unsafe_code = "warn"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+disallowed_types = "deny"
+expect_used = "warn"
+todo = "warn"
+unwrap_used = "warn"
+let_underscore_must_use = "warn"
+disallowed_methods = "warn"
+undocumented_unsafe_blocks = "warn"

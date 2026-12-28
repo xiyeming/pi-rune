@@ -36,9 +36,6 @@ env:
   # stripped symbols shrink the uploaded installers (the dev profile is unaffected).
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
   CARGO_PROFILE_RELEASE_STRIP: symbols
-  # Pinned so a release does not silently pull a new upstream revision and rebuild the world
-  # (or fail against changed APIs). Bump together with the local ../opencode sibling checkout.
-  OPENCODE_REF: a8fe768419b218adf18861efc1f11dd5c4de6dad
 
 jobs:
   # Git tags cannot restore each other's caches. Warm the release target caches on main so tag
@@ -69,12 +66,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           path: ToolsProjects/pi-rune/pi-client
-      - uses: actions/checkout@v5
-        with:
-          repository: anomalyco/opencode
-          ref: ${{ env.OPENCODE_REF }}
-          path: ToolsProjects/pi-rune/opencode
-          sparse-checkout: packages/desktop
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -96,7 +87,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.cache/seer/ghostty-vt
-          key: ghostty-vt-${{ matrix.name }}-${{ hashFiles('ToolsProjects/pi-rune/opencode/packages/desktop/crates/terminal/build.rs') }}
+          key: ghostty-vt-${{ matrix.name }}-${{ hashFiles('ToolsProjects/pi-rune/pi-client/vendor/opencode/crates/terminal/build.rs') }}
       - name: Cache cargo-packager tools
         uses: actions/cache@v5
         with:
@@ -128,7 +119,7 @@ jobs:
       - name: Verify Rune pins
         shell: bash
         working-directory: ToolsProjects/pi-rune/pi-client
-        run: python scripts/check-pins.py --opencode-rev "$OPENCODE_REF"
+        run: python scripts/check-pins.py
       - name: Warm release build
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo build --release -p pi-client-desktop
@@ -167,12 +158,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           path: ToolsProjects/pi-rune/pi-client
-      - uses: actions/checkout@v5
-        with:
-          repository: anomalyco/opencode
-          ref: ${{ env.OPENCODE_REF }}
-          path: ToolsProjects/pi-rune/opencode
-          sparse-checkout: packages/desktop
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -212,7 +197,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.cache/seer/ghostty-vt
-          key: ghostty-vt-${{ matrix.name }}-${{ hashFiles('ToolsProjects/pi-rune/opencode/packages/desktop/crates/terminal/build.rs') }}
+          key: ghostty-vt-${{ matrix.name }}-${{ hashFiles('ToolsProjects/pi-rune/pi-client/vendor/opencode/crates/terminal/build.rs') }}
       - name: Cache cargo-packager tools
         uses: actions/cache@v5
         with:
@@ -234,7 +219,7 @@ jobs:
       - name: Verify Rune pins
         shell: bash
         working-directory: ToolsProjects/pi-rune/pi-client
-        run: python scripts/check-pins.py --opencode-rev "$OPENCODE_REF"
+        run: python scripts/check-pins.py
       - name: Build release binary
         working-directory: ToolsProjects/pi-rune/pi-client
         run: cargo build --release -p pi-client-desktop
@@ -372,14 +357,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           path: ToolsProjects/pi-rune/pi-client
-      # Cargo loads workspace member manifests on any cargo command, and apps/desktop has path
-      # dependencies into ../opencode/packages/desktop — sparse checkout keeps workspace resolution valid.
-      - uses: actions/checkout@v5
-        with:
-          repository: anomalyco/opencode
-          ref: ${{ env.OPENCODE_REF }}
-          path: ToolsProjects/pi-rune/opencode
-          sparse-checkout: packages/desktop
       - name: Install aarch64 cross linker (pure-Rust crate, linker only)
         if: matrix.cross_cc
         run: |

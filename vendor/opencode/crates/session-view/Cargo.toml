@@ -1,0 +1,61 @@
+[package]
+name = "session-view"
+version = "0.0.1"
+description = "Embeddable OpenCode session timeline view for Rune apps"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+browser-policy = { path = "../browser-policy" }
+harness-log = { path = "../harness-log" }
+memchr = "2"
+opencode-i18n = { path = "../opencode-i18n" }
+opencode-kit = { path = "../opencode-kit" }
+opencode-runtime = { path = "../opencode-runtime" }
+opencode-ui = { path = "../opencode-ui" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false, features = ["animated", "cpu-boot", "desktop-shell", "devtools", "hunspell", "json", "layer-effects", "media", "partial-damage", "retained-paint", "text-edit", "text-full", "uber-shaders", "virtual-list"] }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", features = ["markdown", "mermaid", "math"] }
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+rune-parts = { path = "../rune-parts", features = ["view"] }
+rune-sha = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde = { version = "1", features = ["derive"] }
+rustc-hash = "2"
+unicode-segmentation = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false, features = ["animated", "cpu-boot", "desktop-shell", "devtools", "hunspell", "json", "layer-effects", "media", "partial-damage", "retained-paint", "text-edit", "text-full", "uber-shaders", "virtual-list", "bmp", "gif", "icc", "ico", "jpeg", "png", "svg", "webp"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false, features = ["animated", "cpu-boot", "desktop-shell", "devtools", "hunspell", "json", "layer-effects", "media", "partial-damage", "retained-paint", "text-edit", "text-full", "uber-shaders", "virtual-list", "accessibility", "dbus", "dx12-backend", "metal-backend", "svg", "x11"] }
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", features = ["panel"] }
+
+[features]
+open-bench = ["rune/frame-profile"]
+
+[[example]]
+name = "open_bench"
+required-features = ["open-bench"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unsafe_code = "warn"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+disallowed_types = "deny"
+expect_used = "warn"
+todo = "warn"
+unwrap_used = "warn"
+let_underscore_must_use = "warn"
+disallowed_methods = "warn"
+undocumented_unsafe_blocks = "warn"

@@ -21,15 +21,15 @@ rune-kit = { workspace = true, features = ["code-editor", "syntax", "extra-widge
 rune-theme-opencode = { workspace = true }
 # OpenCode's Rune design system and dialog code (MIT, sibling checkout of anomalyco/opencode,
 # `packages/desktop/crates`): reused rather than re-implemented with pi's content.
-opencode-ui = { path = "../../../opencode/packages/desktop/crates/opencode-ui" }
-opencode-i18n = { path = "../../../opencode/packages/desktop/crates/opencode-i18n" }
-terminal = { path = "../../../opencode/packages/desktop/crates/terminal" }
-opencode-code-view = { path = "../../../opencode/packages/desktop/crates/opencode-code-view" }
+opencode-ui = { path = "../../vendor/opencode/crates/opencode-ui" }
+opencode-i18n = { path = "../../vendor/opencode/crates/opencode-i18n" }
+terminal = { path = "../../vendor/opencode/crates/terminal" }
+opencode-code-view = { path = "../../vendor/opencode/crates/opencode-code-view" }
 # The timeline itself, unpatched: `TimelineHost` is the whole seam (docs/reuse.md).
-session-view = { path = "../../../opencode/packages/desktop/crates/session-view" }
-opencode-kit = { path = "../../../opencode/packages/desktop/crates/opencode-kit" }
-opencode-pickers = { path = "../../../opencode/packages/desktop/crates/opencode-pickers" }
-opencode-plugin-spec = { path = "../../../opencode/packages/desktop/crates/opencode-plugin-spec" }
+session-view = { path = "../../vendor/opencode/crates/session-view" }
+opencode-kit = { path = "../../vendor/opencode/crates/opencode-kit" }
+opencode-pickers = { path = "../../vendor/opencode/crates/opencode-pickers" }
+opencode-plugin-spec = { path = "../../vendor/opencode/crates/opencode-plugin-spec" }
 rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", features = ["watch", "serde"] }
 rune-toml = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
 # `panel`: knobs read their *set* value instead of their default. The timeline's composer fade is
@@ -50,7 +50,7 @@ ignore = { workspace = true }
 portable-pty = "0.9.0"
 # GitHub release check: shared rustls/net-trust agent stack with OpenCode (Rune).
 ureq = { version = "3", default-features = false }
-net-trust = { path = "../../../opencode/packages/desktop/crates/net-trust" }
+net-trust = { path = "../../vendor/opencode/crates/net-trust" }
 minisign-verify = "0.3.0"
 
 [dev-dependencies]

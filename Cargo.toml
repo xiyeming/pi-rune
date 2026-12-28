@@ -1,6 +1,30 @@
 [workspace]
 resolver = "3"
-members = ["crates/pi-protocol", "crates/pi-supervisor", "crates/pi-adapter", "crates/pi-sandbox-win", "apps/desktop", "crates/pi-server"]
+members = [
+    "crates/pi-protocol",
+    "crates/pi-supervisor",
+    "crates/pi-adapter",
+    "crates/pi-sandbox-win",
+    "apps/desktop",
+    "crates/pi-server",
+]
+exclude = [
+    "vendor/opencode/crates/browser-policy",
+    "vendor/opencode/crates/harness-log",
+    "vendor/opencode/crates/net-trust",
+    "vendor/opencode/crates/opencode-code-view",
+    "vendor/opencode/crates/opencode-i18n",
+    "vendor/opencode/crates/opencode-kit",
+    "vendor/opencode/crates/opencode-pickers",
+    "vendor/opencode/crates/opencode-plugin-spec",
+    "vendor/opencode/crates/opencode-runtime",
+    "vendor/opencode/crates/opencode-search",
+    "vendor/opencode/crates/opencode-ui",
+    "vendor/opencode/crates/rune-parts",
+    "vendor/opencode/crates/session-view",
+    "vendor/opencode/crates/terminal",
+    "vendor/opencode/crates/ureq-web",
+]
 
 [workspace.package]
 version = "0.0.27"
@@ -24,10 +48,8 @@ ignore = "0.4"
 # `ring::default_provider()`, which net-trust still calls.
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
 
-# Rune, pinned to the exact rev that `../opencode/packages/desktop` pins. OpenCode's Rust desktop
-# now lives in the main `anomalyco/opencode` monorepo; `session-view` and friends resolve their
-# `rune.workspace` against `packages/desktop/Cargo.toml`. Bump both together and run
-# `python3 scripts/check-pins.py` (also enforced in CI).
+# Rune revision shared by this workspace (enforced across every Rune git dep in the repo,
+# including vendored crates, by `python3 scripts/check-pins.py`).
 # `native-file-dialog` is *not* in Rune's default features: without it `Tx::open_files` answers
 # `Err` and the `+` button looks dead (docs/pitfalls.md #28).
 rune = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = true, features = ["native-file-dialog"] }

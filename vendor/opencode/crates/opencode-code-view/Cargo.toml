@@ -1,0 +1,34 @@
+[package]
+name = "opencode-code-view"
+version = "0.0.1"
+description = "Shared virtualized code and diff rendering primitives and data models for OpenCode (Rune)"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+opencode-i18n = { path = "../opencode-i18n" }
+opencode-kit = { path = "../opencode-kit" }
+opencode-search = { path = "../opencode-search" }
+opencode-ui = { path = "../opencode-ui" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false, features = ["animated", "cpu-boot", "desktop-shell", "devtools", "hunspell", "json", "layer-effects", "media", "partial-damage", "retained-paint", "text-edit", "text-full", "uber-shaders", "virtual-list"] }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unsafe_code = "warn"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+disallowed_types = "deny"
+expect_used = "warn"
+todo = "warn"
+unwrap_used = "warn"
+let_underscore_must_use = "warn"
+disallowed_methods = "warn"
+undocumented_unsafe_blocks = "warn"

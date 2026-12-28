@@ -139,8 +139,10 @@ fn tmux_persistent_terminal_confirmation_kills_session_and_ends_its_processes() 
     let mut tx = rune::Tx::default();
     crate::project_ui::confirm_with_tx(&mut s, &mut tx);
     assert!(s.terminals.tabs.is_empty(), "tmux tab closed after confirm");
-    let alive = std::process::Command::new("tmux").args(["has-session", "-t", &name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
-    assert!(!alive, "tmux session terminated (not merely detached)");
+    let session_gone = wait_until(|| {
+        !std::process::Command::new("tmux").args(["has-session", "-t", &name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    }, 1500);
+    assert!(session_gone, "tmux session terminated (not merely detached)");
     crate::tmux::kill_session(&name);
     drop(guard);
 }

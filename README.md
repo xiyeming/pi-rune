@@ -6,7 +6,7 @@ A native desktop client for [pi](https://pi.dev), the coding agent — written i
 
 pi runs as a child process over its documented RPC protocol (`pi --mode rpc`, JSONL on stdio); the window is a Rune GPU surface. That keeps UI frame time independent of the agent, and keeps a crashing extension or tool from taking the window down with it.
 
-The UI reuses OpenCode's official Rune desktop crates (now maintained in the `anomalyco/opencode` monorepo under `packages/desktop`): `session-view` (transcript timeline and composer), `opencode-pickers` (model and thinking pickers), `opencode-ui` (palette, dialogs, popups, toasts, widgets), `opencode-kit` (model types) and `rune-theme-opencode` (icons), consumed **by path** rather than re-implemented.
+The UI reuses OpenCode's official Rune desktop crates (`session-view` for the transcript timeline and composer, `opencode-pickers` for model and thinking pickers, `opencode-ui` for palette/dialogs/popups/toasts/widgets, `opencode-kit` for model types, and `rune-theme-opencode` for icons). Their 15-crate dependency closure is **vendored inside this repository** under `vendor/opencode/` (pinned from `anomalyco/opencode` commit `a8fe7684`, Rune `1b03928e`) and consumed by local `path` — no external `anomalyco/opencode` checkout is needed for development, CI, releases, or Docker builds.
 
 ![pi-rune main window](docs/screenshots/main.png)
 
@@ -78,7 +78,6 @@ The UI reuses OpenCode's official Rune desktop crates (now maintained in the `an
 
 - **Rust 1.101.0** (`rust-toolchain.toml` pins it; older toolchains resolve `image` to a version `rune-image` cannot build)
 - **pi** on `PATH` (`pi --mode rpc` speaks the protocol this client consumes)
-- A sibling checkout of [anomalyco/opencode](https://github.com/anomalyco/opencode) at `../opencode` — its Rust desktop workspace lives in `packages/desktop/`, and pi-client takes its UI crates from `packages/desktop/crates` by path. CI and Release pin `OPENCODE_REF` (`a8fe768419b218adf18861efc1f11dd5c4de6dad`) with a sparse checkout of `packages/desktop`. Rune's rev must match `packages/desktop/Cargo.toml` (`python3 scripts/check-pins.py` enforces this). To bump: pull `../opencode`, sync every `rune*` rev to `packages/desktop/Cargo.toml`, and run `python3 scripts/check-pins.py` plus `cargo test`.
 - Linux (Wayland/X11) tested; macOS/Windows follow Rune itself
 
 ## Download
@@ -100,7 +99,7 @@ cargo build -p pi-client-desktop
 ./target/debug/pi-client --selftest         # check the install + protocol, no window
 ./target/debug/pi-client --help             # print CLI flags and exit
 
-# Standalone headless server (needs the same ../opencode sparse checkout for Cargo manifest resolution):
+# Standalone headless server (self-contained; builds directly from this repo):
 cargo build --release -p pi-rune-server
 ./target/release/pi-rune-server --help
 ```
@@ -142,7 +141,7 @@ deploy/selfhost       systemd unit, Caddyfile, Dockerfile + docker-compose.yml f
 apps/desktop/pi-extensions  5 bundled pi extensions (pi-rune-guard, pi-rune-todos, pi-rune-reload, pi-rune-term, pi-rune-history, loaded with -e)
 apps/desktop/pi-skills      bundled Agent Skills (pi-rune-tasks, pi-rune-plugins, loaded with --skill)
 examples/plugins      example JSONL client plugin (Todo demo)
-scripts/              screenshot, Arch pacman (.pkg.tar.zst) and RPM helpers, `check-pins.py` Rune/opencode pin check and `check-selfhost-deploy.py` deploy template guard
+scripts/              screenshot, Arch pacman (.pkg.tar.zst) and RPM helpers, `check-pins.py` single-repo Rune rev consistency check and `check-selfhost-deploy.py` deploy template guard
 test/fixtures         an optional pi extension used to exercise the UI paths
 docs/                 pitfalls (100+ entries), reuse, dialog, memory, plugins, script-plugins, remote-access, self-hosted server, screenshots
 ```
@@ -180,7 +179,7 @@ Landed since:
 - **Background & reader polish**: custom **Fluid noise / Waves / Cyber grid** colour pairs and shader ground override; selectable Markdown preview with restored code highlighting; accurate code-editor caret hit-testing after scrolling.
 - **System tray & close behavior**: localised tray restore/quit menu, Minimize/Close close dialog with remember choice, Linux no-tray taskbar fallback, and background mention-index refresh for `@`.
 - **Session lifecycle & i18n**: parked idle sessions close automatically before deletion, explicit **Close session** menu action, localised session notices/buttons, and the todo `Open` / session `Open` translation conflict fixed.
-- **CI & releases**: pinned `anomalyco/opencode` (`packages/desktop`) sparse checkout, default-branch warm release caches shared by tags, deflaked attachment-chip test, and automatic release-workflow concurrency groups.
+- **CI & releases**: self-contained builds without external `anomalyco/opencode` checkout (OpenCode UI crates vendored in `vendor/opencode/`), default-branch warm release caches shared by tags, deflaked attachment-chip test, and automatic release-workflow concurrency groups.
 - **Standalone `pi-rune-server`**: self-hosted headless server binary for 5 release targets with systemd / Caddy / Docker deployment templates, plus `pi-client --help` CLI usage.
 - **Native remote-server backend & server Phase 2**: desktop GUI drives `pi-rune-server` over HTTP/SSE (`AgentSupervisor` + lossless `?live=1&full=1` SSE); multi-token scopes/hashed storage, `control.sock`/`/api/admin/reload` hot reload and `/metrics` on server.
 - **Plugin M3 & signing**: `AddToolRender` / `AddCustomEntry` / permission-gated audited `OnEvent` hooks, minisign trust store and reviewed atomic plugin install/update.

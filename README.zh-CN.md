@@ -6,7 +6,7 @@
 
 pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，stdio 上的 JSONL）；窗口是一块 Rune 的 GPU 表面。这样 UI 帧时间与代理解耦，扩展或工具崩溃也不会把窗口带下去。
 
-界面复用 OpenCode 官方 Rune 桌面组件（现已合入 `anomalyco/opencode` 主仓的 `packages/desktop`）：`session-view`（会话时间线与输入框）、`opencode-pickers`（模型与思考档选择器）、`opencode-ui`（调色板、对话框、弹层、通知、控件）、`opencode-kit`（模型类型）与 `rune-theme-opencode`（图标）都以 **path 依赖**复用，而不是重写一份。
+界面复用 OpenCode 官方 Rune 桌面组件：`session-view`（会话时间线与输入框）、`opencode-pickers`（模型与思考档选择器）、`opencode-ui`（调色板、对话框、弹层、通知、控件）、`opencode-kit`（模型类型）与 `rune-theme-opencode`（图标）。这 15 个传递闭包 crate 已 **vendor 内置在本仓 `vendor/opencode/` 目录**（来自 `anomalyco/opencode` 提交 `a8fe7684`，对应 Rune `1b03928e`），通过本地 **path 依赖**复用——日常开发、CI、Release 和 Docker 构建都不再需要拉取外部 `anomalyco/opencode` 仓库。
 
 ![pi-rune 主界面](docs/screenshots/main.png)
 
@@ -78,7 +78,6 @@ pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，std
 
 - **Rust 1.101.0**（`rust-toolchain.toml` 已钉住；更老的工具链会把 `image` 解析到 `rune-image` 编译不过的版本）
 - `PATH` 上有 **pi**（`pi --mode rpc` 说的就是这个客户端消费的协议）
-- 在 `../opencode` 有一份 [anomalyco/opencode](https://github.com/anomalyco/opencode) 的同级 checkout —— 其 Rust 桌面工作区在 `packages/desktop/`，桌面 crate 以 path 依赖它的 `packages/desktop/crates`。CI 与 Release 用 `sparse-checkout: packages/desktop` 固定 `OPENCODE_REF`（`a8fe768419b218adf18861efc1f11dd5c4de6dad`）。Rune rev 必须与 `packages/desktop/Cargo.toml` 一致（`python3 scripts/check-pins.py` 强制检查）；升级时拉取 `../opencode`、同步所有 `rune*` rev 后跑该脚本和 `cargo test`。
 - 在 Linux（Wayland/X11）测过；macOS/Windows 跟随 Rune 本身
 
 ## 下载
@@ -100,7 +99,7 @@ cargo build -p pi-client-desktop
 ./target/debug/pi-client --selftest         # 检查安装与协议，不开窗口
 ./target/debug/pi-client --help             # 打印 CLI 参数说明并退出
 
-# 独立无界面服务端（Cargo 解析工作区清单仍需 ../opencode 稀疏检出）：
+# 独立无界面服务端（源码全部内置本仓，可独立直接构建）：
 cargo build --release -p pi-rune-server
 ./target/release/pi-rune-server --help
 ```
@@ -176,7 +175,7 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框、�
 - **背景与阅读器打磨**：流体噪声 / 波浪 / 赛博网格主色/辅色自定义与着色器底色；Markdown 阅读模式可选中复制并保留代码高亮；修复代码编辑器滚动后点击偏移。
 - **系统托盘与关闭行为**：托盘恢复/退出、最小化/关闭确认与记住选择、Linux 无托盘回退、`@` 菜单后台实时刷新文件索引。
 - **会话生命周期与多语言**：切换走的空闲后台会话自动关闭后再删除，右键增加「关闭会话」；补齐会话提示/按钮翻译，修复 `Open` 在待办与会话菜单间的翻译冲突。
-- **CI 与发布**：固定 `anomalyco/opencode`（`packages/desktop`）稀疏检出提交、main 预热 release 缓存供 tag 复用、修复偶发附件测试、发布工作流并发分组。
+- **CI 与发布**：UI 源码 vendored 在本仓 `vendor/opencode/`（CI 与 Docker 构建均无需拉外部仓库）、main 预热 release 缓存供 tag 复用、修复偶发附件测试、发布工作流并发分组。
 - **独立自建服务端 `pi-rune-server`**：覆盖 5 个发布目标的预编译包与 systemd / Caddy / Docker 部署模板；`pi-client --help` 命令行帮助。
 - **桌面原生远端后端与服务端 Phase 2**：GUI 通过 HTTP/SSE 直接驱动 `pi-rune-server`（`AgentSupervisor` + 无损 `?live=1&full=1` SSE）；服务端多令牌权限与哈希存储、`control.sock`/`/api/admin/reload` 热重载与 `/metrics`。
 - **插件 M3 与签名审查**：`AddToolRender`/`AddCustomEntry`/默认关闭且带审计的 `OnEvent` 事件钩子，minisign 信任库与审查后原子安装更新。
