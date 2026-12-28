@@ -304,8 +304,10 @@ fn ensure_workspace(state: &mut State, project: &std::path::Path) {
     }
     state.cwd = Some(project.to_string_lossy().into_owned());
     state.prompts.ensure(state.cwd.as_deref());
-    state.files = crate::files::index(project);
+    // Keep the workspace-cached file list visible immediately and refresh it on a background
+    // thread instead of synchronously walking up to 8,000 directory entries on the UI thread.
     crate::files::invalidate(state);
+    crate::files::start_refresh(state, project.to_path_buf());
     state.sessions = state.project_sessions.get(project).cloned().unwrap_or_default();
     state.projects.active = Some(project.to_path_buf());
 }
@@ -385,7 +387,9 @@ pub fn switch_project(state: &mut State, dir: &std::path::Path) {
     };
     let name = crate::projects::display_name(&canonical, &state.projects.list);
     state.projects.touch(&canonical, name.clone());
-    refresh_all_sessions(state);
+    if !state.project_sessions.contains_key(&canonical) {
+        scan_one_project_into(state, &canonical);
+    }
     let key = state
         .last_sessions
         .get(&canonical)
@@ -668,15 +672,16 @@ pub fn delete_project_sessions(state: &mut State, project: &Path) {
     let dir = crate::sessions::dir_for(project);
     let paths = session_files_in_dir(&dir);
     if paths.is_empty() {
-        refresh_all_sessions(state);
+        state.project_sessions.insert(project.to_path_buf(), Vec::new());
+        mirror_active_sessions(state);
         state.touch_chrome();
         return;
     }
     if crate::runtime::active_project(state).as_deref() == Some(project) {
         new_session_in_project(state, project);
     }
+    // `delete_sessions` already removes deleted files from `project_sessions` in memory.
     delete_sessions(state, &paths);
-    refresh_all_sessions(state);
     state.touch_chrome();
 }
 
@@ -740,6 +745,7 @@ pub fn forget_project(state: &mut State, path: &std::path::Path) {
         // row never interrupts a live turn. Directory and session files stay on disk.
         state.projects.active = None;
     }
+    mirror_active_sessions(state);
     let dir = crate::projects::config_dir();
     if let Err(error) = crate::projects::save(&dir, &state.projects) {
         state.note_fault(format!("could not save projects: {error}"), None);
@@ -811,7 +817,7 @@ pub fn delete_project_completely(state: &mut State, project: &Path) {
     if let Err(error) = crate::projects::save(&config, &state.projects) {
         state.note_fault(format!("could not save projects: {error}"), None);
     }
-    refresh_all_sessions(state);
+    mirror_active_sessions(state);
     state.touch_rows();
     state.touch_chrome();
     state.note_said("Removed from list", format!("{} · sessions deleted, source folder kept", crate::i18n::t("Project")));
@@ -2348,7 +2354,12 @@ pub fn hide_sessions_in(state: &mut State, paths: &[std::path::PathBuf], config:
         state.note_fault(format!("could not hide sessions: {error}"), None);
         return;
     }
-    refresh_sessions(state);
+    let set: std::collections::BTreeSet<&std::path::Path> = paths.iter().map(PathBuf::as_path).collect();
+    for list in state.project_sessions.values_mut() {
+        list.retain(|session| !set.contains(session.path.as_path()));
+    }
+    mirror_active_sessions(state);
+    state.touch_chrome();
     state.session_selecting = false;
     state.session_selection.clear();
     let count = paths.len();
@@ -2474,6 +2485,7 @@ pub fn delete_sessions(state: &mut State, paths: &[std::path::PathBuf]) {
 pub fn delete_sessions_in(state: &mut State, paths: &[std::path::PathBuf], config: &std::path::Path) {
     let mut hidden = crate::sessions::load_hidden(config);
     let mut deleted = 0usize;
+    let mut deleted_paths: Vec<PathBuf> = Vec::new();
     let mut skipped_open = 0usize;
     let mut skipped_busy = 0usize;
     let mut errors = 0usize;
@@ -2493,6 +2505,7 @@ pub fn delete_sessions_in(state: &mut State, paths: &[std::path::PathBuf], confi
         match crate::sessions::delete_file(path) {
             Ok(()) => {
                 deleted += 1;
+                deleted_paths.push(path.clone());
                 hidden.retain(|item| item != path);
                 forget_deleted_path(state, path);
             }
@@ -2505,7 +2518,14 @@ pub fn delete_sessions_in(state: &mut State, paths: &[std::path::PathBuf], confi
     if hidden_changed && let Err(error) = crate::sessions::save_hidden(config, &hidden) {
         state.note_fault(format!("could not update hidden sessions: {error}"), None);
     }
-    refresh_sessions(state);
+    if !deleted_paths.is_empty() {
+        let set: std::collections::BTreeSet<&std::path::Path> = deleted_paths.iter().map(PathBuf::as_path).collect();
+        for list in state.project_sessions.values_mut() {
+            list.retain(|session| !set.contains(session.path.as_path()));
+        }
+    }
+    mirror_active_sessions(state);
+    state.touch_chrome();
     state.session_selecting = false;
     state.session_selection.clear();
     if deleted > 0 {
@@ -2577,6 +2597,21 @@ pub fn set_sort(state: &mut State, key: Option<crate::sessions::SortKey>, ascend
     }
     state.sessions_dirty = true;
     state.touch_chrome();
+}
+
+/// Scans a single project's directory into `project_sessions` (used when a newly added project
+/// is first opened, so switching never rescans every other project's directory).
+fn scan_one_project_into(state: &mut State, project: &std::path::Path) {
+    let config = crate::projects::config_dir();
+    let hidden: std::collections::HashSet<PathBuf> =
+        crate::sessions::load_hidden(&config).into_iter().collect();
+    let order = if state.session_sort.key == crate::sessions::SortKey::Custom {
+        crate::sessions::load_order(&config)
+    } else {
+        Vec::new()
+    };
+    let list = scan_project_sessions(state.session_sort, project, &hidden, &order);
+    state.project_sessions.insert(project.to_path_buf(), list);
 }
 
 /// Scans one project's sessions minus hidden ones, sorted as chosen (pure args: safe on worker threads).

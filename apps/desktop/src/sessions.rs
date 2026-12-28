@@ -228,7 +228,7 @@ pub fn scan_in(root: &Path, cwd: &Path) -> Vec<Session> {
     };
     // Sort and truncate by mtime *before* opening session files: previously every `.jsonl` in
     // the directory was read to EOF even though only `LIMIT` newest entries are ever shown.
-    let mut candidates: Vec<(std::fs::DirEntry, SystemTime)> = entries
+    let mut candidates: Vec<(std::fs::DirEntry, SystemTime, u64)> = entries
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
@@ -236,15 +236,15 @@ pub fn scan_in(root: &Path, cwd: &Path) -> Vec<Session> {
                 return None;
             }
             let meta = entry.metadata().ok()?;
-            Some((entry, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
+            Some((entry, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len()))
         })
         .collect();
-    candidates.sort_by_key(|(_, updated)| std::cmp::Reverse(*updated));
+    candidates.sort_by_key(|(_, updated, _)| std::cmp::Reverse(*updated));
     candidates.truncate(LIMIT);
     let mut out = Vec::with_capacity(candidates.len());
-    for (entry, updated) in candidates {
+    for (entry, updated, len) in candidates {
         let path = entry.path();
-        let (id, stamp, name, title) = read_head(&path);
+        let (id, stamp, name, title) = read_head_cached(&path, updated, len);
         // Created: the header's timestamp, else the `2026-01-01T00-00-00-000Z` file-name stamp,
         // else the mtime — a session always has *some* creation time.
         let created = parse_stamp(&stamp)
@@ -262,63 +262,195 @@ pub fn scan_in(root: &Path, cwd: &Path) -> Vec<Session> {
 /// The name wins when it exists: pi's own picker shows it "instead of the first message when set"
 /// (`docs/session-format.md`), and a client that showed the prompt anyway would disagree with the
 /// session it names.
-fn read_head(path: &Path) -> (String, String, Option<String>, String) {
-    use std::io::{BufRead, BufReader};
-    let Ok(file) = std::fs::File::open(path) else {
-        return (String::new(), String::new(), None, String::new());
-    };
-    let mut id = String::new();
-    let mut stamp = String::new();
-    let mut name = None;
-    let mut title = String::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        // Skip DOM parsing for lines whose `type` cannot be read here (assistant/tool/custom
-        // entries, or `message` once the title is known). A false positive merely parses one
-        // extra line; the parsed `type` match below remains authoritative.
-        let interesting = line.contains("\"session\"")
-            || line.contains("\"session_info\"")
-            || (title.is_empty() && line.contains("\"message\""));
-        if !interesting {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
+const READ_CHUNK: usize = 64 * 1024;
+/// Maximum forward/backward span searched for a title or the latest rename (16× faster than
+/// scanning multi-megabyte tool transcripts on every sidebar refresh, while covering any
+/// realistic placement of the first prompt or `session_info`).
+const MAX_SCAN_SPAN: u64 = 4 * 1024 * 1024;
+
+fn contains_sub(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.len() <= haystack.len() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn parse_json_slice(line: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(line).ok()?.trim();
+    if text.is_empty() { return None }
+    serde_json::from_str::<Value>(text).ok()
+}
+
+/// Extracts header `id`/`stamp`, first non-empty user prompt `title`, and latest non-empty
+/// `session_info` rename in `buf` (accumulating into the provided fields).
+fn scan_head_lines(buf: &[u8], id: &mut String, stamp: &mut String, title: &mut String, name: &mut Option<String>) {
+    for line in buf.split(|&b| b == b'\n') {
+        if line.is_empty() { continue }
+        let interesting = contains_sub(line, b"\"session\"")
+            || contains_sub(line, b"\"session_info\"")
+            || (title.is_empty() && contains_sub(line, b"\"message\""));
+        if !interesting { continue }
+        let Some(entry) = parse_json_slice(line) else { continue };
         match entry.get("type").and_then(Value::as_str) {
             Some("session") => {
-                id = entry.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
-                stamp = entry
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+                if id.is_empty() {
+                    *id = entry.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                }
+                if stamp.is_empty() {
+                    *stamp = entry.get("timestamp").and_then(Value::as_str).unwrap_or_default().to_owned();
+                }
             }
-            // The last one wins: renaming appends, so the newest entry is the name.
             Some("session_info") => {
                 if let Some(set) = entry.get("name").and_then(Value::as_str)
                     && !set.trim().is_empty()
                 {
-                    name = Some(set.trim().to_owned());
+                    *name = Some(set.trim().to_owned());
                 }
             }
             Some("message") if title.is_empty() => {
                 let message = &entry["message"];
-                if message.get("role").and_then(Value::as_str) != Some("user") {
-                    continue;
+                if message.get("role").and_then(Value::as_str) == Some("user") {
+                    *title = preview(message);
                 }
-                title = preview(message);
             }
             _ => {}
         }
     }
+}
+
+/// Finds the **last** non-empty `session_info` rename by scanning 64 KiB windows backwards from EOF.
+/// Only lines containing `"session_info"` are parsed; window overlap guarantees boundary lines
+/// are read whole.
+fn read_last_rename(file: &mut std::fs::File, file_len: u64, head_name: Option<String>) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file_len <= READ_CHUNK as u64 {
+        return head_name;
+    }
+    let min_pos = file_len.saturating_sub(MAX_SCAN_SPAN);
+    let mut end = file_len;
+    let mut buf = vec![0u8; READ_CHUNK];
+    while end > min_pos {
+        let start = end.saturating_sub(READ_CHUNK as u64).max(min_pos);
+        let want = (end - start) as usize;
+        if file.seek(SeekFrom::Start(start)).is_err() { break }
+        let mut read = 0usize;
+        while read < want {
+            match file.read(&mut buf[read..want]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => read += n,
+            }
+        }
+        let slice = &buf[..read];
+        // Collect line slices in this window and walk them last-to-first.
+        let lines: Vec<&[u8]> = slice.split(|&b| b == b'\n').collect();
+        // Skip the leading slice when start > 0 (it may start mid-line); the next overlapping
+        // window reads it whole.
+        let body: &[&[u8]] = if start > 0 && lines.len() > 1 { &lines[1..] } else { &lines[..] };
+        for &line in body.iter().rev() {
+            if line.is_empty() || !contains_sub(line, b"\"session_info\"") { continue }
+            if let Some(entry) = parse_json_slice(line)
+                && entry.get("type").and_then(Value::as_str) == Some("session_info")
+                && let Some(set) = entry.get("name").and_then(Value::as_str)
+                && !set.trim().is_empty()
+            {
+                return Some(set.trim().to_owned());
+            }
+        }
+        if start == min_pos { break }
+        // Move 60 KiB towards the file start (4 KiB overlap with the previous window) so a
+        // rename record straddling a window edge is read whole on the next pass.
+        end = (start + 4 * 1024).max(min_pos);
+    }
+    head_name
+}
+
+/// Bounded header + tail rename read. Never streams a whole multi-megabyte `.jsonl` to EOF on
+/// the UI thread just to display its title.
+fn read_head_uncached(path: &Path) -> (String, String, Option<String>, String) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (String::new(), String::new(), None, String::new());
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let first_want = (file_len.min(READ_CHUNK as u64)) as usize;
+    let mut first_buf = vec![0u8; first_want];
+    let mut got = 0usize;
+    while got < first_want {
+        match file.read(&mut first_buf[got..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+    }
+    first_buf.truncate(got);
+
+    let (mut id, mut stamp, mut title, mut head_name) = (String::new(), String::new(), String::new(), None);
+    // Process complete lines (all of first_buf when it ends at EOF or newline, minus trailing partial).
+    let (complete, _tail) = match first_buf.iter().rposition(|&b| b == b'\n') {
+        Some(last_nl) if last_nl + 1 < first_buf.len() && file_len > first_buf.len() as u64 => (&first_buf[..last_nl + 1], &first_buf[last_nl + 1..]),
+        _ => (&first_buf[..], &[][..]),
+    };
+    scan_head_lines(complete, &mut id, &mut stamp, &mut title, &mut head_name);
+
+    // If the first 64 KiB did not yet contain a non-empty user prompt (e.g. long preamble), read
+    // further forward in 64 KiB chunks carrying over the partial line, capped at MAX_SCAN_SPAN.
+    if title.is_empty() && file_len > first_buf.len() as u64 {
+        let mut pos = got as u64;
+        // Include the partial tail bytes from the first buffer for continuity.
+        let mut pending = match first_buf.iter().rposition(|&b| b == b'\n') {
+            Some(last_nl) if last_nl + 1 < first_buf.len() => first_buf[last_nl + 1..].to_vec(),
+            _ => Vec::new(),
+        };
+        let limit = MAX_SCAN_SPAN.min(file_len);
+        let mut chunk = vec![0u8; READ_CHUNK];
+        while pos < limit && title.is_empty() {
+            let want = ((limit - pos) as usize).min(READ_CHUNK);
+            if file.seek(SeekFrom::Start(pos)).is_err() { break }
+            let n = file.read(&mut chunk[..want]).unwrap_or(0);
+            if n == 0 { break }
+            pos += n as u64;
+            let mut merged = pending.clone();
+            merged.extend_from_slice(&chunk[..n]);
+            if let Some(nl) = merged.iter().rposition(|&b| b == b'\n') {
+                scan_head_lines(&merged[..nl + 1], &mut id, &mut stamp, &mut title, &mut head_name);
+                pending = merged[nl + 1..].to_vec();
+            } else {
+                pending = merged;
+            }
+        }
+    }
+
+    let name = read_last_rename(&mut file, file_len, head_name);
     let shown = match name.as_deref() {
         Some(name) => name.to_owned(),
         None => {
-            // A file with no user turn yet still needs a name in the list.
-            if title.is_empty() { "New session".to_owned() } else { title }
+            if title.is_empty() { "New session".to_owned() } else { title.clone() }
         }
     };
     (id, stamp, name, shown)
+}
+
+type HeadCacheKey = (PathBuf, SystemTime, u64);
+type HeadCacheVal = (String, String, Option<String>, String);
+static HEAD_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<HeadCacheKey, HeadCacheVal>>> = std::sync::OnceLock::new();
+const HEAD_CACHE_CAP: usize = 2048;
+
+/// Memoises `read_head_uncached` by `(path, mtime, file_len)`: unchanged session files cost zero IO
+/// on subsequent sidebar refreshes.
+fn read_head_cached(path: &Path, updated: SystemTime, len: u64) -> HeadCacheVal {
+    let key = (path.to_path_buf(), updated, len);
+    let cache = HEAD_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(g) = cache.lock() && let Some(hit) = g.get(&key) {
+        return hit.clone();
+    }
+    let val = read_head_uncached(path);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= HEAD_CACHE_CAP {
+            g.clear();
+        }
+        g.insert(key, val.clone());
+    }
+    val
+}
+
+fn read_head(path: &Path) -> HeadCacheVal {
+    read_head_uncached(path)
 }
 
 /// `2026-01-01T10:00:00.000Z` or `2026-01-01T10-00-00-000Z` → a `SystemTime`.

@@ -48,6 +48,8 @@ mod task_terminal_tests;
 #[cfg(test)]
 mod term_close_tests;
 #[cfg(test)]
+mod sidebar_perf_tests;
+#[cfg(test)]
 mod toast_reap_tests;
 #[cfg(test)]
 mod project_delete_tests;

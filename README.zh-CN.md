@@ -181,6 +181,7 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框、�
 - **插件 M3 与签名审查**：`AddToolRender`/`AddCustomEntry`/默认关闭且带审计的 `OnEvent` 事件钩子，minisign 信任库与审查后原子安装更新。
 - **Git 追溯与冲突解决**：后台行内 blame 条与 Ours/Theirs/Both/AI 引导式冲突解决（带标记残留保护的原子保存与 `git add`）。
 - **本地/远程混合会话与多服务器 UI**：`SessionKey::Remote`、随泊车保留的 `SessionOrigin`/`SessionTarget`、三态徽标与来源筛选、`+▾` 分体下拉与草稿 chip 选择、`remote-servers.json`（`0600`）多服务器共享弹窗（快捷菜单与设置双入口）、远端 `/api/files` `@` 补全与 `/api/file-content` 只读预览。
+- **添加/删除项目会话列表流畅度修复**：`read_head` 改为 64 KiB 头部 + 尾部窗口定界读取（不再把几十 MB 会话文件读到末尾）并加 `(path, mtime, size)` 缓存；删除/隐藏/移除会话或项目改为内存直接剔除更新、零重复全量扫盘，切换只扫描未缓存的新增项目，工作区文件索引转后台线程刷新，侧栏项目行改用稳定路径哈希 key（不再用下标 key 触发后半截列表整片重建）。
 - **Rune 升级至最新 `ad92e9e2`**：将本仓 39 处 Rune git `rev` 一次性统一升级至上游最新提交 `ad92e9e2`（内化后无需改任何 Rust 代码即可兼容），带来 Linux 按字符缓存 fontconfig 字体回退、PNG/DEFLATE 解码加速、纯图层不透明快速合成、动画位移文字子像素清晰度、显存淘汰图片无空白帧重传等优化。
 - **Rune + opencode 配对升级**：`OPENCODE_REF` 升级至 `a8fe7684`、Rune 同步升至其官方配对的 `1b03928e`（Cargo.toml rev、CI/release/Dockerfile `OPENCODE_REF` 同步更新），带来流式文本排版与布局缓存性能优化、Markdown 代码块换行对齐与焦点/图像修复。
 - **终端关闭确认与进程结束**：关闭指定终端标签页（`×` 按钮或右键菜单，含批量关闭）先弹出确认卡片，确认后再关闭标签页并结束终端内进程（本地 PTY 整个子孙进程树、tmux 会话或关联运行任务），按稳定 tab id 定位防错位；右键菜单提供显式「仅断开连接 / 仅断开查看」入口保留后台进程。同步修复确认弹窗在终端聚焦时被捕获阶段吞键的优先级问题。

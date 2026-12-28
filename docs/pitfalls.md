@@ -2000,3 +2000,13 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **前提**：15 个 opencode crate 已 vendor 进本仓 `vendor/opencode/` 且 manifest 的 `workspace = true` 全部展开成字面值，因此不存在外部仓库把 Rune rev 锁在别处的问题。
 - **做法**：全仓所有 `Cargo.toml`（含 `Cargo.lock` 由 cargo 自动更新）里把旧 Rune rev 字符串全局替换为目标 rev，跑 `python3 scripts/check-pins.py` 确认全仓 39 处 `git = "https://github.com/anomalyco/rune"` 的 rev 唯一即可。
 - **实测记录**：`1b03928e` → `ad92e9e2bace0ca360e2dbce0d112f35efc8668a`（差 50 个提交）仅改 14 个 `Cargo.toml` 中的 39 处 rev，`cargo check`、clippy `--all-targets -D warnings`、718 全量测试和 `--selftest` 零 Rust 源码改动一次全绿。若未来遇到跨大版本 API 断裂，vendored crate 源码也在本仓内可直接适配。
+
+### 264. 添加/删除项目会话列表卡顿 1~2 秒且不连贯：EOF 全读 + 重复全扫 + 下标 key
+- **三个叠加根因**：
+  1. `sessions::read_head` 用 `BufReader::lines()` 无 break 读到文件末尾只为找最后的 `session_info` 改名——本机 53 个会话文件一次全扫就要读 **377.5 MB**（Python 模拟 577ms）；且 `switch_project` 每次同步 `refresh_all_sessions` 扫所有项目，而 `delete_sessions_in` 内部扫一次、`delete_project_sessions`/`delete_project_completely` 外层又各扫一次（一次删除主线程读 ~750 MB、卡约 1 秒）。
+  2. `switch_project` → `ensure_workspace` 在主线程同步执行 `files::index`（BFS 最多 4,000 目录 + 4,000 文件并逐目录排序）。
+  3. 侧栏项目行 key 用 `project-{project_index}` 数组下标——中间插入/删除一个项目导致后面所有项目行及其展开的全部会话行的完整 key 路径改变，Rune 销毁重建后半截整棵列表子树（丢失排版缓存、hover 与过渡状态），表现为闪烁跳变。
+- **修复原则**：
+  - `read_head` 改为**定界 64 KiB 块读取**（头部拿 `id`/首条非空 user `title`；尾部从 EOF 按 64 KiB 窗口逆序回扫找最后一个非空 `session_info`，4 KiB 窗口重叠防跨界断行，空 `name` 跳过逻辑与旧实现一致），并加 `(path, mtime, len)` 为 key 的有界缓存（2048 条）；纯字节切片解析无逐行 String 分配。
+  - **删除/隐藏/从列表移除改纯内存更新**：`delete_sessions_in` 与 `hide_sessions_in` 直接在 `project_sessions` 中按路径 `retain` 剔除后 `mirror_active_sessions`，不再全扫盘；外层去掉重复的 `refresh_all_sessions`。`switch_project` 只对**尚未缓存的新项目**单目录扫描（`scan_one_project_into`），已缓存项目直接用缓存。`ensure_workspace` 保留工作区缓存的 `files` 列表并后台 `files::start_refresh` 异步刷新。
+  - **侧栏 key 位置无关**：新增公开 `view::project_sidebar_tag(path)`（路径 FNV 哈希，`unassigned` 特例），项目行、`project-toggle-*`、`project-name-*`、`project-new-*` 全部改用稳定哈希 tag；会话首字母块 `lead` key 去掉易变的 `title`。更新 `tests/session.rs` 中硬编码 `project-0` 的测试改按项目路径 tag 定位（注意 grep 搜测试 key 时小心被无关同名前缀输出 `head` 截断漏看）。

@@ -849,6 +849,16 @@ pub struct SessionGroup<'a> {
 
 pub const UNASSIGNED_GROUP_SENTINEL: &str = "__pi_remote_unassigned__";
 
+/// Stable sidebar project identity tag (hash of canonical path), independent of list position
+/// so adding/removing one project never remounts the rows of unrelated projects below it.
+pub fn project_sidebar_tag(path: &std::path::Path) -> String {
+    if path.as_os_str() == UNASSIGNED_GROUP_SENTINEL {
+        "unassigned".to_owned()
+    } else {
+        format!("{:016x}", fnv_hex(&path.to_string_lossy()))
+    }
+}
+
 fn fnv_hex(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() { h ^= u64::from(*b); h = h.wrapping_mul(0x100000001b3); }
@@ -1272,8 +1282,9 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
         );
     }
     let selecting = state.session_selecting;
-    for (project_index, group) in groups.iter().enumerate() {
-        let project_key = format!("project-{project_index}");
+    for group in groups.iter() {
+        let project_tag = project_sidebar_tag(&group.path);
+        let project_key = format!("project-{project_tag}");
         let status = crate::runtime::project_status(state, &group.path);
         let working = crate::runtime::working_count(state, &group.path);
         let mut project_row = row()
@@ -1299,7 +1310,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
         // Left chevron + folder icon: expand/collapse only (option 1).
         project_row = project_row.child(
             row()
-                .key(format!("project-toggle-{project_index}"))
+                .key(format!("project-toggle-{project_tag}"))
                 .h(30.0)
                 .gap(4.0)
                 .center_y()
@@ -1336,7 +1347,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
         // Project name: switch to this project; `+` button: new draft in this project.
         project_row = project_row.child(
             text(group.name.clone())
-                .key(format!("project-name-{project_index}"))
+                .key(format!("project-name-{project_tag}"))
                 .font(opencode_ui::style::UI_MED)
                 .color(p.text)
                 .truncate_fade()
@@ -1361,7 +1372,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
         if let Some(status) = status {
             project_row = project_row.child(
                 row().key("project-status").gap(4.0).center_y()
-                    .children(session_status_icon(p, status, state.clock, &format!("project-{project_index}")))
+                    .children(session_status_icon(p, status, state.clock, &format!("project-{project_tag}")))
                     .children((working > 1).then(|| {
                         text(format!("{working}")).font(LABEL).color(p.accent)
                     })),
@@ -1370,7 +1381,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
         if !group.is_remote_unassigned {
             project_row = project_row.child(
                 row()
-                    .key(format!("project-new-{project_index}"))
+                    .key(format!("project-new-{project_tag}"))
                     .size(22.0, 22.0)
                     .radius(5.0)
                     .center()
@@ -1385,7 +1396,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
             )
             .child(
                 row()
-                    .key(format!("project-new-target-{project_index}"))
+                    .key(format!("project-new-target-{project_tag}"))
                     .w(16.0)
                     .h(22.0)
                     .radius(4.0)
@@ -1395,7 +1406,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                     .help(crate::i18n::t("New session target: Local / remote servers…"))
                     .on_press({
                         let path = group.path.clone();
-                        let anchor = format!("project-new-target-{project_index}");
+                        let anchor = format!("project-new-target-{project_tag}");
                         move |s: &mut State, tx: &mut Tx| crate::server_ui::open_new_session_target_menu(s, &path, &anchor, tx)
                     })
                     .child(text("▾").font(opencode_ui::style::UI_SMALL).color(p.muted)),
@@ -1460,7 +1471,6 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
             let row_key_press = row_view.key.clone();
             let local_path_opt = row_view.local_path.clone();
             let local_id = row_view.local_id.clone();
-            let draft_id = row_view.draft_id;
             let is_draft = row_view.is_draft;
             let status = row_view.status;
             let origin_for_badge = row_view.origin.clone();
@@ -1498,7 +1508,7 @@ fn sidebar(state: &State, p: &Pal, max_w: Option<f32>) -> El {
                         .children(selected.then(|| rune::icon(&rune_theme_opencode::icons::CHECK, 12.0).color(p.bg_base))),
                 );
             } else {
-                let lead_key = format!("lead-{draft_id}-{title}");
+                let lead_key = "lead";
                 let lead: El = if is_draft {
                     row().key(lead_key).size(18.0, 18.0).center().child(text("+").font(opencode_ui::style::UI_MED).color(p.accent))
                 } else {

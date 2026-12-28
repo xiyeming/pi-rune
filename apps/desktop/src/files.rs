@@ -155,7 +155,7 @@ pub fn poll(state: &mut State) -> bool {
     changed
 }
 
-fn start_refresh(state: &mut State, cwd: PathBuf) {
+pub(crate) fn start_refresh(state: &mut State, cwd: PathBuf) {
     let root = cwd.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     let waker = state.pi_waker.clone();

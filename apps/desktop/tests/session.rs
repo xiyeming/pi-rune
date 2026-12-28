@@ -3687,16 +3687,20 @@ fn project_tree_nests_sessions_and_clicking_a_project_toggles_collapse() {
         api.clone(),
         vec![mk("/s/api.jsonl", "api", "API session")],
     );
+    let tag_active = pi_client_desktop::view::project_sidebar_tag(&active);
+    let tag_api = pi_client_desktop::view::project_sidebar_tag(&api);
+    let key_active = format!("project-{tag_active}");
+    let key_api = format!("project-{tag_api}");
     let mut rt = runtime(state);
-    assert!(rt.presented("project-0").is_some(), "active project row");
-    assert!(rt.presented("project-1").is_some(), "second project row");
+    assert!(rt.presented(&key_active).is_some(), "active project row");
+    assert!(rt.presented(&key_api).is_some(), "second project row");
     assert!(rt.presented("session-active").is_some());
     assert!(rt.presented("session-api").is_some(), "sessions of non-active projects are listed too");
-    let (project, _) = rt.presented("project-0").unwrap();
+    let (project, _) = rt.presented(&key_active).unwrap();
     let (session, _) = rt.presented("session-active").unwrap();
     assert!(session[1] > project[1], "session rows sit below their project row");
     assert!((session[0] - project[0]).abs() < 0.5, "row cards share the sidebar margins");
-    rt.click("project-toggle-0");
+    rt.click(&format!("project-toggle-{tag_active}"));
     rt.frame(0.0);
     rt.update(|s, _| {
         assert!(s.prefs.collapsed_projects.contains("/home/u/src/pi-rune"));
@@ -5008,25 +5012,24 @@ fn project_row_option1_toggle_only_collapses_and_name_switches_project() {
     let name_key = rt.elements().iter().filter_map(|e| e.key.as_deref()).find(|k| k.starts_with("project-name-")).map(str::to_owned);
     assert!(name_key.is_some(), "project name clickable keys present");
 
-    // Click toggle on project-0: collapse flips, active project unchanged.
+    // Click toggle on project A: collapse flips, active project unchanged.
+    let tag_a = pi_client_desktop::view::project_sidebar_tag(&dir_a);
+    let tag_b = pi_client_desktop::view::project_sidebar_tag(&dir_b);
+    let toggle_key_a = format!("project-toggle-{tag_a}");
     let active_before = rt.state.projects.active.clone();
     let collapsed_before = rt.state.prefs.collapsed_projects.len();
-    let toggle_rect = rt.presented("project-toggle-0").expect("project-toggle-0 presented").0;
+    let toggle_rect = rt.presented(&toggle_key_a).expect("project A toggle presented").0;
     assert!(toggle_rect[2] > 10.0, "toggle target has clickable width: {toggle_rect:?}");
-    rt.click("project-toggle-0");
+    rt.click(&toggle_key_a);
     rt.frame(0.05);
     assert_ne!(rt.state.prefs.collapsed_projects.len(), collapsed_before, "toggle area changes collapsed set");
     assert_eq!(rt.state.projects.active, active_before, "toggling collapse does not switch active project");
 
-    // Right-side rows structure verified: project-new-* buttons present for each project.
-    for i in 0..6 {
-        let nk = format!("project-name-{i}");
-        if rt.presented(&nk).is_some() {
-            rt.click(&nk);
-            rt.frame(0.05);
-            if rt.state.projects.active != active_before { break; }
-        }
-    }
+    // Clicking project B's name switches to B via its stable key.
+    let nk_b = format!("project-name-{tag_b}");
+    assert!(rt.presented(&nk_b).is_some(), "project B name key presented");
+    rt.click(&nk_b);
+    rt.frame(0.05);
     assert_ne!(rt.state.projects.active, active_before, "clicking project name switches active project");
 
     let plus_count = rt.elements().iter().filter_map(|e| e.key.as_deref()).filter(|k| k.starts_with("project-new-")).count();
