@@ -523,6 +523,7 @@ pub fn confirm_with_tx(state: &mut State, tx: &mut Tx) {
             }
             state.touch_chrome();
         }
+        crate::state::ConfirmAction::CloseTerminals(ids) => crate::term::close_terminals_confirmed(state, &ids, tx),
         crate::state::ConfirmAction::StopTask(run_id) => crate::tasks_ui::stop(state, run_id),
         crate::state::ConfirmAction::StopAllTasks => crate::tasks_ui::stop_all(state),
         crate::state::ConfirmAction::RestartAllTasks => crate::tasks_ui::restart_all(state),

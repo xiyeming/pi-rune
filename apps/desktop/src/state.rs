@@ -131,6 +131,8 @@ pub enum ConfirmAction {
     ScriptPluginUninstall { id: String, dir: std::path::PathBuf },
     /// Remove a configured pi-rune-server profile from remote-servers.json.
     RemoteServerDelete(String),
+    /// Close the specified terminal tabs (by stable tab id) and end their processes.
+    CloseTerminals(Vec<u64>),
     /// Terminate the running task's child process.
     StopTask(u64),
     /// Terminate every running task and its children.

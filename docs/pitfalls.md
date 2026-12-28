@@ -1977,3 +1977,8 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **根因**：`rune-kit-core` 的 `Markdown` 默认 `windowed = false`，且 `render` 只构建惰性描述树（0.17 ms 返回），真正的解析、代码块高亮与块构建发生在**首帧 layout**。用 headless `rune::Runtime` 实测 375 KB `pitfalls.md`：`windowed=false` 首帧耗时 **863 ms、挂载 6109 个元素**；开启 `.windowed(true)` 后首帧 **36.6 ms、只挂载 77 个元素**。
 - **修复**：文件 Markdown 预览 `markdown_body` 放在垂直 `scroller("file-md-scroll")` 内，显式加 `.windowed(true)`（>32 块时通过 `El::virtual_rows_erased` 只挂载视口内块 + overscan，且保留跨未挂载块的全文选择/复制与表头固定）。
 - **注意缓存条件**：`Markdown` 的外层 `rune::memo` 要求 `base_can_cache`（自定义 `.images(...)` 闭包、`selectable` 与 `copy_html` 组合等会关闭外层 memo）；即便有缓存未命中，`windowed(true)` 也能把单次冷打开的布局量控制在可见窗口内。
+
+### 260. 终端关闭确认弹窗的进程树清理与捕获阶段键盘优先级
+- **捕获阶段（`keys::on_capture`）先于 `on_key`**：终端聚焦时 `on_capture` 里的终端键盘处理排在共享确认卡片 `project_ui::confirm_keys`（原本在 `on_key` 中）之前，会把弹窗上的 Enter 直接发给 PTY shell 执行命令、把 Escape 变成取消终端焦点。修复：在 `on_capture` 顶部（仅次于原生窗口关闭确认 `close_prompt`）就让 `state.confirm` 优先回答 Enter/Escape。
+- **关闭非 tmux PTY 只 `child.kill()` 会留下孤儿进程**：交互式 shell（job control）下前台命令在独立进程组，强杀 bash（`SIGKILL`）不会替子进程触发退出清理。`Pty::terminate_tree` 必须在 `Pty` drop 之前做 `ps` 子孙 PID 快照（父进程一死子进程被 reparent 到 PID 1 就按 `ppid` 查不到了），先发 `SIGTERM`、后台线程 150ms 后补 `SIGKILL`（UI 线程零 sleep），直接子进程 shell 由既有 `Drop` 幂等回收。
+- **关闭目标按稳定 `tab.id` 而非 index 解析**：确认卡片打开期间若其它 tab 被移除导致 index 偏移，在确认执行那一刻把 `id` 集合映射回当前 `index` 集合，保证关的是用户点选的那个终端。

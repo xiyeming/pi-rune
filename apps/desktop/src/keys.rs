@@ -37,6 +37,14 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if state.close_prompt.is_some() {
         return crate::tray::close_prompt_keys(state, ev, tx);
     }
+    // The shared confirmation card is modal and sits above the terminal: without answering in
+    // capture phase, a focused terminal's capture handler would send Enter straight to the shell
+    // and swallow Escape as "unfocus terminal" instead of cancelling the card.
+    if state.confirm.is_some()
+        && let Some(handled) = crate::project_ui::confirm_keys(state, ev, tx)
+    {
+        return handled;
+    }
     // File / definition picker card is modal while open: Esc / ↑ / ↓ / Enter handled here.
     if crate::script_plugin_m4::plugin_dialog_active() {
         return crate::script_plugin_m4::on_plugin_dialog_key(state, ev.key.clone(), tx);

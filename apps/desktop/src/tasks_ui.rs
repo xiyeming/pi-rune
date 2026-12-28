@@ -785,7 +785,7 @@ fn kill_tree(pid: u32) {
 }
 
 #[cfg(not(windows))]
-fn descendants_of(pid: u32) -> Vec<u32> {
+pub(crate) fn descendants_of(pid: u32) -> Vec<u32> {
     let Ok(output) = Command::new("ps").args(["-eo", "pid=,ppid="]).output() else {
         return Vec::new();
     };

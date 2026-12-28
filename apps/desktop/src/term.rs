@@ -148,6 +148,13 @@ impl Terminal {
         self.session.scroll(op);
     }
 
+    pub fn shell_pid(&self) -> Option<u32> {
+        match &self.pty {
+            TermBackend::Local(pty) => pty.process_id(),
+            TermBackend::AttachedTask { pty, .. } => pty.process_id(),
+        }
+    }
+
     pub fn generation(&self) -> u64 {
         self.session.generation()
     }
@@ -830,12 +837,7 @@ fn tab_strip(state: &crate::state::State, p: &opencode_ui::palette::Pal) -> rune
             .hover(p.hover)
             .hit()
             .on_press(move |s: &mut crate::state::State, _tx: &mut rune::Tx| {
-                s.terminals.close_tab(i);
-                if s.terminals.tabs.is_empty() {
-                    s.terminal_open = false;
-                    s.terminal_focused = false;
-                }
-                s.touch_chrome();
+                request_close_tabs(s, vec![tab_id]);
             })
             .child(rune::text("×").font(opencode_ui::style::UI_SMALL).color(p.faint));
         // Close is always shown on the active tab and revealed on hover for the rest.
@@ -967,17 +969,20 @@ fn open_tab_list(state: &mut crate::state::State, tx: &mut rune::Tx) {
     );
 }
 
-/// Right-click menu for a terminal tab: rename, close current/others/left/right/all.
+/// Right-click menu for a terminal tab: rename, detach (keep running), or close with confirmation.
 fn open_tab_menu(state: &mut crate::state::State, index: usize, at: [f32; 2], tx: &mut rune::Tx) {
     use opencode_ui::popup::{Item, Menu, PopupAnchor};
     let len = state.terminals.tabs.len();
     let is_persistent = state.terminals.tabs.get(index).and_then(|t| t.term.tmux_session.as_ref()).is_some();
+    let is_task_view = state.terminals.tabs.get(index).and_then(|t| t.term.task_run_id).is_some();
     let mut menu = Menu::new(crate::i18n::t("Tab actions"));
     menu = menu.item(Item::new("rename", crate::i18n::t("Rename…")));
     menu = menu.separator();
     if is_persistent {
-        menu = menu.item(Item::new("detach-current", "Detach tab (keep running in background)"));
-        menu = menu.item(Item::new("kill-current", "Terminate persistent session (kill shell)").danger(true));
+        menu = menu.item(Item::new("detach-current", crate::i18n::t("Detach only (keep running in background)")));
+        menu = menu.separator();
+    } else if is_task_view {
+        menu = menu.item(Item::new("detach-task-current", crate::i18n::t("Detach viewer (keep task running)")));
         menu = menu.separator();
     }
     if crate::tmux::available() {
@@ -987,7 +992,7 @@ fn open_tab_menu(state: &mut crate::state::State, index: usize, at: [f32; 2], tx
             menu = menu.separator();
         }
     }
-    menu = menu.item(Item::new("close-current", crate::i18n::t("Close current")));
+    menu = menu.item(Item::new("close-current", crate::i18n::t("Close terminal…")));
     menu = menu.item(Item::new("close-others", crate::i18n::t("Close others")).enabled(len > 1));
     menu = menu.item(Item::new("close-left", crate::i18n::t("Close to the left")).enabled(index > 0));
     menu = menu.item(Item::new("close-right", crate::i18n::t("Close to the right")).enabled(index + 1 < len));
@@ -1003,11 +1008,11 @@ fn open_tab_menu(state: &mut crate::state::State, index: usize, at: [f32; 2], tx
                     s.touch_chrome();
                 }
             }
-            Some("detach-current") | Some("close-current") => close_tabs_where(s, |i, _| i == index),
-            Some("kill-current") => {
-                s.terminals.kill_persistent_at(index);
-                s.touch_chrome();
+            // Explicit detach actions keep background processes alive and do not prompt.
+            Some("detach-current") | Some("detach-task-current") => {
+                close_tabs_where(s, |i, _| i == index);
             }
+            Some("close-current") => request_close_ids_matching(s, |i, _| i == index),
             Some("new-persistent") => {
                 let cwd = s.cwd.clone().map(std::path::PathBuf::from);
                 let waker = s.pi_waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
@@ -1017,13 +1022,126 @@ fn open_tab_menu(state: &mut crate::state::State, index: usize, at: [f32; 2], tx
                 s.touch_chrome();
             }
             Some("attach-sessions") => open_persistent_sessions_menu(s, tx),
-            Some("close-others") => close_tabs_where(s, |i, _| i != index),
-            Some("close-left") => close_tabs_where(s, |i, _| i < index),
-            Some("close-right") => close_tabs_where(s, |i, _| i > index),
-            Some("close-all") => close_tabs_where(s, |_, _| true),
+            Some("close-others") => request_close_ids_matching(s, |i, _| i != index),
+            Some("close-left") => request_close_ids_matching(s, |i, _| i < index),
+            Some("close-right") => request_close_ids_matching(s, |i, _| i > index),
+            Some("close-all") => request_close_ids_matching(s, |_, _| true),
             _ => {}
         }
     });
+}
+
+fn request_close_ids_matching(state: &mut crate::state::State, pred: impl Fn(usize, usize) -> bool) {
+    let len = state.terminals.tabs.len();
+    let ids: Vec<u64> = state.terminals.tabs.iter().enumerate().filter(|(i, _)| pred(*i, len)).map(|(_, t)| t.id).collect();
+    request_close_tabs(state, ids);
+}
+
+/// Opens the confirmation card for closing the specified terminal tab ids without touching any
+/// process yet. Nothing is terminated until the user confirms the card.
+pub fn request_close_tabs(state: &mut crate::state::State, ids: Vec<u64>) {
+    let targets: Vec<&TerminalTab> = state.terminals.tabs.iter().filter(|t| ids.contains(&t.id)).collect();
+    if targets.is_empty() {
+        return;
+    }
+    let (title, subject, detail, note) = if targets.len() == 1 {
+        let t = targets[0];
+        if let Some(name) = &t.term.tmux_session {
+            (
+                "Close terminal?".to_owned(),
+                t.title.clone(),
+                format!("tmux · {name}"),
+                "Closing will terminate this persistent tmux session and end its shell and all processes running inside it (not just detach). To keep it running in the background, cancel and choose Detach from the right-click menu.".to_owned(),
+            )
+        } else if let Some(run_id) = t.term.task_run_id {
+            (
+                "Close terminal?".to_owned(),
+                t.title.clone(),
+                format!("Run task #{run_id}"),
+                "Closing will stop this running task and end its process tree, then close the window. To only close the viewer while the task keeps running, cancel and choose Detach viewer from the right-click menu.".to_owned(),
+            )
+        } else {
+            (
+                "Close terminal?".to_owned(),
+                t.title.clone(),
+                String::new(),
+                "Closing this terminal tab will end its shell and every child process running inside it. Running programs in this terminal will be stopped.".to_owned(),
+            )
+        }
+    } else {
+        let mut names: Vec<String> = targets.iter().take(4).map(|t| t.title.clone()).collect();
+        if targets.len() > 4 {
+            names.push(format!("… +{}", targets.len() - 4));
+        }
+        (
+            "Close multiple terminals?".to_owned(),
+            names.join("、"),
+            crate::i18n::t("Close terminal").into_owned() + &format!(" × {}", targets.len()),
+            "Closing these terminal tabs will end the shells, persistent sessions, and child processes inside them (and stop attached running tasks).".to_owned(),
+        )
+    };
+    state.confirm_remember = false;
+    state.confirm = Some(crate::state::Confirm {
+        title,
+        subject,
+        detail,
+        note,
+        ok: "Close & terminate".to_owned(),
+        danger: true,
+        action: crate::state::ConfirmAction::CloseTerminals(targets.iter().map(|t| t.id).collect()),
+    });
+    state.touch_chrome();
+}
+
+/// Runs after the user confirms the card: terminates the processes inside each targeted terminal
+/// (local PTY process trees, tmux sessions, or attached running tasks) and removes the tabs.
+pub fn close_terminals_confirmed(state: &mut crate::state::State, ids: &[u64], tx: &mut rune::Tx) {
+    if ids.is_empty() {
+        return;
+    }
+    // Resolve indices from stable ids at execution time so intervening tab changes cannot mis-target.
+    let target_set: std::collections::HashSet<u64> = ids.iter().copied().collect();
+    let idx_set: std::collections::HashSet<usize> = state.terminals.tabs.iter()
+        .enumerate()
+        .filter(|(_, t)| target_set.contains(&t.id))
+        .map(|(i, _)| i)
+        .collect();
+    if idx_set.is_empty() {
+        return;
+    }
+
+    // Collect kill actions before dropping tabs (pty descendants must be snapshotted while the
+    // shell is still alive to parent them).
+    let mut local_trees: Vec<&Pty> = Vec::new();
+    let mut tmux_names: Vec<String> = Vec::new();
+    let mut task_runs: Vec<u64> = Vec::new();
+    for (i, tab) in state.terminals.tabs.iter().enumerate() {
+        if !idx_set.contains(&i) { continue }
+        if let Some(name) = &tab.term.tmux_session {
+            tmux_names.push(name.clone());
+        } else if let Some(run_id) = tab.term.task_run_id {
+            task_runs.push(run_id);
+        } else if let TermBackend::Local(pty) = &tab.term.pty {
+            local_trees.push(pty);
+        }
+    }
+    for name in tmux_names {
+        crate::tmux::kill_session(&name);
+    }
+    for pty in local_trees {
+        pty.terminate_tree();
+    }
+    for run_id in task_runs {
+        crate::tasks_ui::stop(state, run_id);
+    }
+
+    state.terminals.close_where(|i, _| idx_set.contains(&i));
+    if state.terminals.tabs.is_empty() {
+        state.terminal_open = false;
+        state.terminal_focused = false;
+    }
+    tx.instant();
+    state.touch_chrome();
 }
 
 fn open_persistent_sessions_menu(state: &mut crate::state::State, tx: &mut rune::Tx) {

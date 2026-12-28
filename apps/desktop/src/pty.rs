@@ -249,6 +249,42 @@ impl Pty {
         .map_err(|error| error.to_string())
     }
 
+    /// Terminates the whole process tree running inside this PTY (shell children and
+    /// grandchildren), not just the direct shell process.
+    ///
+    /// Must be called **before** the `Pty` is dropped: once the shell is reaped, its orphaned
+    /// children get reparented to PID 1 and can no longer be found by walking `ppid` links.
+    /// Snapshots descendants synchronously (one fast `ps` call, milliseconds), sends `SIGTERM`
+    /// right away, and escalates to `SIGKILL` 150 ms later on a background thread so the UI never
+    /// sleeps. Dropping `Pty` afterwards kills and reaps the direct shell idempotently.
+    pub fn terminate_tree(&self) {
+        #[cfg(windows)]
+        if let Some(pid) = self.process_id() {
+            std::thread::spawn(move || {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+        }
+        #[cfg(not(windows))]
+        if let Some(pid) = self.process_id() {
+            let descendants = crate::tasks_ui::descendants_of(pid);
+            signal_pids(&descendants, "-TERM");
+            if !descendants.is_empty() {
+                std::thread::Builder::new()
+                    .name("pty-tree-sigkill".into())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        signal_pids(&descendants, "-KILL");
+                    })
+                    .ok();
+            }
+        }
+    }
+
     /// Whether the shell is still running.
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
@@ -263,6 +299,15 @@ impl Drop for Pty {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+#[cfg(not(windows))]
+fn signal_pids(pids: &[u32], sig: &str) {
+    if pids.is_empty() { return }
+    let mut cmd = std::process::Command::new("kill");
+    cmd.arg(sig);
+    for p in pids { cmd.arg(p.to_string()); }
+    let _ = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
 
 #[cfg(test)]
