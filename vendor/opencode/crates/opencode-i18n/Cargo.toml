@@ -6,7 +6,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "ad92e9e2bace0ca360e2dbce0d112f35efc8668a" }
 
 # A page fetches the locale it shows (`web.rs`).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -15,7 +15,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["console"] }
 
 [build-dependencies]
-rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false, features = ["codegen"] }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "ad92e9e2bace0ca360e2dbce0d112f35efc8668a", default-features = false, features = ["codegen"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

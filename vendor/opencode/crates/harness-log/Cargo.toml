@@ -7,7 +7,7 @@ license = "MIT"
 
 [dependencies]
 browser-policy = { path = "../browser-policy" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false, features = ["animated", "cpu-boot", "desktop-shell", "devtools", "hunspell", "json", "layer-effects", "media", "partial-damage", "retained-paint", "text-edit", "text-full", "uber-shaders", "virtual-list"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "ad92e9e2bace0ca360e2dbce0d112f35efc8668a", default-features = false, features = ["animated", "cpu-boot", "desktop-shell", "devtools", "hunspell", "json", "layer-effects", "media", "partial-damage", "retained-paint", "text-edit", "text-full", "uber-shaders", "virtual-list"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 
 [lints.rust]

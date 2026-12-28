@@ -52,11 +52,11 @@ rustls = { version = "=0.23.46", default-features = false, features = ["std", "r
 # including vendored crates, by `python3 scripts/check-pins.py`).
 # `native-file-dialog` is *not* in Rune's default features: without it `Tx::open_files` answers
 # `Err` and the `+` button looks dead (docs/pitfalls.md #28).
-rune = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = true, features = ["native-file-dialog"] }
-rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "ad92e9e2bace0ca360e2dbce0d112f35efc8668a", default-features = true, features = ["native-file-dialog"] }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "ad92e9e2bace0ca360e2dbce0d112f35efc8668a" }
 # Rune's own icon set — the sidebar toggle is the reference's `LAYOUT_LEFT` / `LAYOUT_LEFT_FULL`
 # pair, from the same pinned revision, already in the lockfile through `opencode-ui`.
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "ad92e9e2bace0ca360e2dbce0d112f35efc8668a" }
 
 # Rune no longer uses winit/wgpu-hal/parley/sctk forks, so this workspace needs no crates-io
 # patches. `packages/desktop` patches only libmimalloc-sys for RSS, which pi-client does not use.

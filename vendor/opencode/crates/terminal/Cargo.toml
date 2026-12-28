@@ -9,7 +9,7 @@ build = "build_support/entry.rs"
 [dependencies]
 memchr = "2"
 opencode-kit = { path = "../opencode-kit" }
-rune-core = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "ad92e9e2bace0ca360e2dbce0d112f35efc8668a", default-features = false }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 
 # wss:// natively; a browser build uses the page's WebSocket (`persistent_pty_web.rs`) with no tungstenite or TLS.
@@ -28,7 +28,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["AbortController", "AbortSignal", "BinaryType", "CloseEvent", "Document", "Element", "Event", "Headers", "MessageEvent", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "Response", "Url", "WebSocket", "Window"] }
 
 [build-dependencies]
-rune-sha = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+rune-sha = { git = "https://github.com/anomalyco/rune", rev = "ad92e9e2bace0ca360e2dbce0d112f35efc8668a" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

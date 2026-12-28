@@ -181,6 +181,7 @@ docs/                 踩坑记录（100+ 条）、复用说明、对话框、�
 - **插件 M3 与签名审查**：`AddToolRender`/`AddCustomEntry`/默认关闭且带审计的 `OnEvent` 事件钩子，minisign 信任库与审查后原子安装更新。
 - **Git 追溯与冲突解决**：后台行内 blame 条与 Ours/Theirs/Both/AI 引导式冲突解决（带标记残留保护的原子保存与 `git add`）。
 - **本地/远程混合会话与多服务器 UI**：`SessionKey::Remote`、随泊车保留的 `SessionOrigin`/`SessionTarget`、三态徽标与来源筛选、`+▾` 分体下拉与草稿 chip 选择、`remote-servers.json`（`0600`）多服务器共享弹窗（快捷菜单与设置双入口）、远端 `/api/files` `@` 补全与 `/api/file-content` 只读预览。
+- **Rune 升级至最新 `ad92e9e2`**：将本仓 39 处 Rune git `rev` 一次性统一升级至上游最新提交 `ad92e9e2`（内化后无需改任何 Rust 代码即可兼容），带来 Linux 按字符缓存 fontconfig 字体回退、PNG/DEFLATE 解码加速、纯图层不透明快速合成、动画位移文字子像素清晰度、显存淘汰图片无空白帧重传等优化。
 - **Rune + opencode 配对升级**：`OPENCODE_REF` 升级至 `a8fe7684`、Rune 同步升至其官方配对的 `1b03928e`（Cargo.toml rev、CI/release/Dockerfile `OPENCODE_REF` 同步更新），带来流式文本排版与布局缓存性能优化、Markdown 代码块换行对齐与焦点/图像修复。
 - **终端关闭确认与进程结束**：关闭指定终端标签页（`×` 按钮或右键菜单，含批量关闭）先弹出确认卡片，确认后再关闭标签页并结束终端内进程（本地 PTY 整个子孙进程树、tmux 会话或关联运行任务），按稳定 tab id 定位防错位；右键菜单提供显式「仅断开连接 / 仅断开查看」入口保留后台进程。同步修复确认弹窗在终端聚焦时被捕获阶段吞键的优先级问题。
 - **M4-A 脚本插件 Agent 能力增强**：进程内 PsychoScript 插件新增权限门控宿主 Promise API（KV `storage`、限定路径 `fs`、域名白名单 `net.fetch`（禁自动重定向）、白名单快照 `host.getState`、原生模态 `ui.confirm/select/input`），同时支持 `ctx.*` 与普通模块顶层 `require("@pi-rune/m4")` 双入口；`AddTool` 通过私有 Loopback 桥（内置 `pi-rune-bridge.js` 扩展、随机端口与随机 Bearer Token）给本机 `pi` 注册带插件命名空间的模型工具，支持 async Promise 执行与禁用自动注销；`OnToolCall` 新增独立开关的工具否决/终止拦截（支持 `failClosed` 策略与审计日志）。声明与 Settings 授权双重默认关闭，授权持久化 `0600`。

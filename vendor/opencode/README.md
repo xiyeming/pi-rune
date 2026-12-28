@@ -2,7 +2,7 @@
 
 Source: https://github.com/anomalyco/opencode (`packages/desktop/`)
 Upstream commit: `a8fe768419b218adf18861efc1f11dd5c4de6dad`
-Matching Rune revision: `1b03928e806150bd57155a6361e612a6f43629d9` (from upstream `packages/desktop/Cargo.toml` at that commit)
+Vendored baseline Rune pin: `1b03928e806150bd57155a6361e612a6f43629d9` (upstream's original pin at `a8fe7684`); the repo's current Rune `rev` is managed centrally by all `Cargo.toml` files together via `scripts/check-pins.py`.
 License: MIT (`LICENSE`, upstream copyright preserved).
 
 ## Contents

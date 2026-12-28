@@ -10,7 +10,7 @@ publish = false
 http = "1"
 js-sys = "0.3"
 # Monotonic `Instant` for prefetch expiry.
-rune-core = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", default-features = false }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "ad92e9e2bace0ca360e2dbce0d112f35efc8668a", default-features = false }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["AbortController", "AbortSignal", "Headers", "Request", "RequestCache", "RequestCredentials", "RequestInit", "RequestRedirect", "Response", "ResponseType", "Window"] }

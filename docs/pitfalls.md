@@ -1995,3 +1995,8 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **Cargo workspace 继承展开**：上游 crate 里 `{ workspace = true }`、`foo.workspace = true` 和 `[lints] workspace = true` 用 `tomllib` 解析合并后**就地展开成字面量**（保留上游版本如 `base64 = "0.23"`，features 取并集；`[lints]` 内联上游配置而非继承本仓 `unsafe_code = "forbid"`/`todo = "deny"`）。
 - **用 `workspace.exclude` 而不是 `members` 保持依赖语义**：把 15 个 crate 放进 `exclude`（manifest 已无任何 `workspace = true`），Cargo 将它们视作外部 path 依赖——编译时自动 cap lints，`cargo clippy --workspace -D warnings` 只严格检查自研代码，`cargo test --workspace` 仍跑自研的 718 个测试（与内化前 16 套件完全一致）。若放进 `members`，上游 `warn` 级 lint（如 `unwrap_used`）会被命令行 `-D warnings` 放大成 error。
 - **Rune rev 单仓单点管理**：全仓（根、`apps/desktop`、`vendor/opencode/crates/*`）所有 `git = "https://github.com/anomalyco/rune"` 的 `rev` 保持一致，`scripts/check-pins.py` 改为扫描全仓验证单一 rev 即可——以后升 Rune 只需全仓替换这一处 rev 字符串，不再需要同步 opencode 仓库、CI `OPENCODE_REF` 或 Dockerfile checkout。
+
+### 263. 内化后独立升级 Rune 最新版的方法与实测（`1b03928e` → `ad92e9e2`）
+- **前提**：15 个 opencode crate 已 vendor 进本仓 `vendor/opencode/` 且 manifest 的 `workspace = true` 全部展开成字面值，因此不存在外部仓库把 Rune rev 锁在别处的问题。
+- **做法**：全仓所有 `Cargo.toml`（含 `Cargo.lock` 由 cargo 自动更新）里把旧 Rune rev 字符串全局替换为目标 rev，跑 `python3 scripts/check-pins.py` 确认全仓 39 处 `git = "https://github.com/anomalyco/rune"` 的 rev 唯一即可。
+- **实测记录**：`1b03928e` → `ad92e9e2bace0ca360e2dbce0d112f35efc8668a`（差 50 个提交）仅改 14 个 `Cargo.toml` 中的 39 处 rev，`cargo check`、clippy `--all-targets -D warnings`、718 全量测试和 `--selftest` 零 Rust 源码改动一次全绿。若未来遇到跨大版本 API 断裂，vendored crate 源码也在本仓内可直接适配。
