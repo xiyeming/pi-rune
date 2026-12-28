@@ -196,10 +196,7 @@ impl SubagentsState {
             }
             return true;
         }
-        if key == INSPECT_WIDGET_KEY || lines.is_some_and(|ls| ls.iter().any(|l| l.starts_with(INSPECT_WIDGET_PREFIX))) {
-            return true;
-        }
-        false
+        key == INSPECT_WIDGET_KEY || lines.is_some_and(|ls| ls.iter().any(|l| l.starts_with(INSPECT_WIDGET_PREFIX)))
     }
 
     pub fn clear(&mut self) {

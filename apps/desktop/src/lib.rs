@@ -44,6 +44,8 @@ mod compact_guard_tests;
 mod task_terminal_tests;
 #[cfg(test)]
 mod toast_reap_tests;
+#[cfg(test)]
+mod project_delete_tests;
 pub mod menu;
 pub mod notify;
 pub mod palette;

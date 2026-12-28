@@ -159,6 +159,18 @@ pub fn line_byte_offset(text: &str, line: u32) -> usize {
 
 /// Opens a workspace-relative path in an existing or new viewer and optionally selects `line`.
 /// Mirrors `project_search::open_match`'s tab/modal reuse so dirty buffers stay untouched.
+/// Vertical scroll offset that places `line` comfortably in view (a few lines of context above).
+pub fn reveal_scroll_y_for_line(line: u32) -> f32 {
+    let line_h = crate::file_viewer::mono_line_h();
+    ((line.saturating_sub(1)) as f32 * line_h - line_h * 4.0).max(0.0)
+}
+
+/// Scrolls the outer viewer container (`file-code-scroll`) so `line` is visible. `TextEdit`
+/// uses `internal_scroll(false)` here, so setting a selection alone never moves the viewport.
+pub fn scroll_to_line_in_viewer(tx: &mut Tx, line: u32) {
+    tx.scroll_to_instant("file-code-scroll", 0.0, reveal_scroll_y_for_line(line));
+}
+
 pub fn open_rel_in_viewer(state: &mut State, rel: &str, line: Option<u32>, tx: &mut Tx) -> Result<(), String> {
     if crate::pi::active_is_remote_server(state) && crate::file_viewer::open_remote_path(state, rel, line) {
         tx.instant();
@@ -179,9 +191,17 @@ pub fn open_rel_in_viewer(state: &mut State, rel: &str, line: Option<u32>, tx: &
         state.file_view.as_mut()
     };
     if let (Some(view), Some(line)) = (view, line) {
+        // Markdown/CSV preview renders a non-source layout whose line indices differ from source
+        // lines (and uses a separate scroll container). Switch to source view so `line` is exact,
+        // matching `file_find`'s jump behavior.
+        if matches!(view.kind, crate::file_viewer::Kind::Markdown | crate::file_viewer::Kind::Csv) {
+            view.preview = false;
+        }
         let offset = line_byte_offset(&view.edit.text, line);
         view.edit.set_selection(offset, offset);
         tx.focus("input", true);
+        scroll_to_line_in_viewer(tx, line);
+        state.viewer_scroll_retry = Some((line, 4));
     }
     state.touch_chrome();
     Ok(())

@@ -121,7 +121,7 @@ crates/pi-server/
 ### 方案 A：裸机二进制 + systemd 加固沙箱 + Caddy（最推荐的 VPS 生产部署）
 
 #### 第 1 步：准备代码与编译二进制（可在有 Rust 的机器上编译好后拷贝过去）
-要求 Rust ≥ 1.99（与仓库 `Cargo.toml` 一致）：
+要求 Rust ≥ 1.101（与仓库 `Cargo.toml` 一致）：
 ```bash
 cargo build --locked --release -p pi-rune-server
 # 产物在 target/release/pi-rune-server（实测约 3.6 MB）

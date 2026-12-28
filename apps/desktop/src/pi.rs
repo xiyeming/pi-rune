@@ -724,25 +724,97 @@ pub fn add_project(state: &mut State, dir: &std::path::Path) {
 
 /// Drops `project` from the list. The directory is untouched; only the entry goes.
 pub fn forget_project(state: &mut State, path: &std::path::Path) {
-    let was_active = state.projects.active.as_deref() == Some(path);
-    state.projects.forget(path);
-    if was_active {
-        // The open project's entry is gone, but its child keeps running: clearing `active` would
-        // lie about where pi is, so the list simply re-learns it on the next launch.
-        state.projects.active = None;
-    }
-    let dir = crate::projects::config_dir();
-    if let Err(error) = crate::projects::save(&dir, &state.projects) {
-        state.note_fault(format!("could not save projects: {error}"), None);
-    }
     let name = state
         .projects
         .list
         .iter()
         .find(|project| project.path == path)
         .map(|project| project.name.clone())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        .unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned()));
+    let was_active = state.projects.active.as_deref() == Some(path);
+    state.projects.forget(path);
+    state.project_sessions.remove(path);
+    state.last_sessions.remove(path);
+    if was_active {
+        // Only drop the list/active marker; leave the running session alone so closing a list
+        // row never interrupts a live turn. Directory and session files stay on disk.
+        state.projects.active = None;
+    }
+    let dir = crate::projects::config_dir();
+    if let Err(error) = crate::projects::save(&dir, &state.projects) {
+        state.note_fault(format!("could not save projects: {error}"), None);
+    }
+    state.touch_chrome();
     state.note_said("Removed from list", format!("{name} · the directory is untouched"));
+}
+
+/// Menu "Delete project…": removes the project from the sidebar list AND deletes its session
+/// history `.jsonl` files, while NEVER touching the source code directory on disk. Busy/open
+/// sessions that cannot be closed yet have their files skipped and reported.
+pub fn delete_project_completely(state: &mut State, project: &Path) {
+    let config = crate::projects::config_dir();
+    let dir = crate::sessions::dir_for(project);
+    let all_paths = session_files_in_dir(&dir);
+
+    // 1) Close parked runtimes belonging to this project's session directory (skip busy ones).
+    let parked_keys: Vec<crate::runtime::SessionKey> = state
+        .runtimes
+        .keys()
+        .filter(|k| k.path().is_some_and(|p| p.starts_with(&dir)))
+        .cloned()
+        .collect();
+    for key in parked_keys {
+        if !state.runtimes.get(&key).is_some_and(runtime_is_busy) {
+            close_runtime(state, &key);
+        }
+    }
+
+    // 2) If this project's session is currently open in the window and idle, unload it to a draft
+    // (`close_session` does not touch `projects.list`, so the project will not be re-added).
+    let active_belongs = state
+        .identity
+        .session_file
+        .as_deref()
+        .is_some_and(|f| Path::new(f).starts_with(&dir))
+        || state.active_session.as_ref().and_then(|k| k.path()).is_some_and(|p| p.starts_with(&dir));
+    if active_belongs && !state.streaming {
+        if let Some(active_file) = state.identity.session_file.clone().map(PathBuf::from) {
+            close_session(state, &active_file);
+        } else {
+            if let Some(mut sup) = state.supervisor.take() {
+                sup.shutdown();
+            }
+            state.active_session = None;
+        }
+    }
+
+    // 3) Delete session history files via shared helper (skips any still-active/busy files).
+    delete_sessions_in(state, &all_paths, &config);
+
+    // 4) Remove the project entry from list + caches and persist projects.json.
+    state.projects.forget(project);
+    state.project_sessions.remove(project);
+    state.last_sessions.remove(project);
+    if state.projects.active.as_deref() == Some(project) {
+        state.projects.active = None;
+    }
+    if state.cwd.as_deref().map(Path::new) == Some(project) && state.supervisor.is_none() {
+        state.cwd = state.projects.list.first().map(|p| p.path.to_string_lossy().into_owned());
+        if let Some(rem) = state.projects.list.first().map(|p| p.path.clone()) {
+            let id = state.next_draft_id;
+            state.next_draft_id += 1;
+            state.active_session = Some(crate::runtime::SessionKey::Draft { project: rem, id });
+        } else {
+            state.active_session = None;
+        }
+    }
+    if let Err(error) = crate::projects::save(&config, &state.projects) {
+        state.note_fault(format!("could not save projects: {error}"), None);
+    }
+    refresh_all_sessions(state);
+    state.touch_rows();
+    state.touch_chrome();
+    state.note_said("Removed from list", format!("{} · sessions deleted, source folder kept", crate::i18n::t("Project")));
 }
 
 /// Forgets everything that belonged to the previous project's child process.
@@ -880,6 +952,19 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::server_ui::poll_modal(state);
     changed |= crate::menu::poll_remote_files(state);
     changed |= crate::file_viewer::poll_remote_file(state);
+    if let Some((line, left)) = state.viewer_scroll_retry {
+        let target_y = crate::file_links::reveal_scroll_y_for_line(line);
+        let cur_y = crate::file_find::active_view(state).map(|v| v.scroll_y.get()).unwrap_or(0.0);
+        if left == 0 || line <= 1 || (cur_y - target_y).abs() < 12.0 {
+            state.viewer_scroll_retry = None;
+        } else {
+            crate::file_links::scroll_to_line_in_viewer(tx, line);
+            state.viewer_scroll_retry = Some((line, left - 1));
+            // Schedule the next poll tick without forcing a whole-tree view rebuild (`changed` untouched):
+            // `scroll_to_instant` drives the scroll offset & present on its own.
+            tx.wake_after(std::time::Duration::from_millis(24));
+        }
+    }
     changed |= crate::file_viewer::poll_blame(state);
     if state.blame_ui.pending { tx.wake_after(std::time::Duration::from_millis(100)); }
     if state.pick_project_for_prompt {

@@ -106,8 +106,17 @@ pub fn project_action_rows(state: &State, path: &Path) -> Vec<Row> {
         danger: false,
         after_gap: true,
     });
+    // Explicit label so users no longer confuse "clear session history" with removing the project.
     out.push(Row {
         id: "delete_sessions".into(),
+        label: "Delete session history…".into(),
+        note: String::new(),
+        checked: false,
+        danger: true,
+        after_gap: false,
+    });
+    out.push(Row {
+        id: "delete_project".into(),
         label: "Delete project…".into(),
         note: String::new(),
         checked: false,
@@ -185,6 +194,20 @@ pub fn open_project_menu(state: &mut State, path: &Path, at: [f32; 2], tx: &mut 
                     ok: crate::i18n::t("Remove").into_owned(),
                     danger: false,
                     action: crate::state::ConfirmAction::ForgetProject(target),
+                });
+                s.touch_chrome();
+            }
+            "delete_project" => {
+                let name = s.projects.list.iter().find(|p| p.path == target).map(|p| p.name.clone())
+                    .unwrap_or_else(|| target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                s.confirm = Some(crate::state::Confirm {
+                    title: crate::i18n::t("Delete project?").into_owned(),
+                    subject: name,
+                    detail: target.display().to_string(),
+                    note: crate::i18n::t("Removes the project from the sidebar and deletes its session history files (.jsonl); the source code directory is NOT deleted.").into_owned(),
+                    ok: crate::i18n::t("Delete").into_owned(),
+                    danger: true,
+                    action: crate::state::ConfirmAction::DeleteProject(target),
                 });
                 s.touch_chrome();
             }
@@ -482,6 +505,7 @@ pub fn confirm_with_tx(state: &mut State, tx: &mut Tx) {
     match confirm.action {
         crate::state::ConfirmAction::ForgetProject(path) => crate::pi::forget_project(state, &path),
         crate::state::ConfirmAction::DeleteProjectSessions(path) => crate::pi::delete_project_sessions(state, &path),
+        crate::state::ConfirmAction::DeleteProject(path) => crate::pi::delete_project_completely(state, &path),
         crate::state::ConfirmAction::HideSession(path) => crate::pi::hide_session(state, &path),
         crate::state::ConfirmAction::HideSessions(paths) => crate::pi::hide_sessions(state, &paths),
         crate::state::ConfirmAction::DeleteSession(path) => crate::pi::delete_session(state, &path),
@@ -594,12 +618,15 @@ mod tests {
         let active = std::path::Path::new("/home/u/src/acme-api");
         let rows = project_action_rows(&state, active);
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, vec!["new_session", "import_session", "reveal", "ssh_config", "forget", "delete_sessions"]);
+        assert_eq!(ids, vec!["new_session", "import_session", "reveal", "ssh_config", "forget", "delete_sessions", "delete_project"]);
 
         let other = project_action_rows(&state, std::path::Path::new("/other/proj"));
         assert_eq!(other[0].id, "switch");
         let delete = rows.iter().find(|r| r.id == "delete_sessions").unwrap();
         assert!(delete.danger, "delete project sessions is destructive red");
+        let delete_proj = rows.iter().find(|r| r.id == "delete_project").unwrap();
+        assert!(delete_proj.danger, "delete project removes project and sessions");
+        assert_eq!(delete_proj.label, "Delete project…", "label 删除项目 maps to actual project removal");
         let forget = rows.iter().find(|r| r.id == "forget").unwrap();
         assert!(!forget.danger, "remove from list keeps files on disk, not red");
         let _ = menu_for_project(&state, active);

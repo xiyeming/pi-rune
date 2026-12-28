@@ -2517,7 +2517,7 @@ fn project_right_click_menu_rows_cover_switch_new_import_reveal_forget_delete() 
     let active_path = state.projects.active.clone().unwrap();
     let active_rows = pi_client_desktop::project_ui::project_action_rows(&state, &active_path);
     let ids: Vec<&str> = active_rows.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, vec!["new_session", "import_session", "reveal", "ssh_config", "forget", "delete_sessions"]);
+    assert_eq!(ids, vec!["new_session", "import_session", "reveal", "ssh_config", "forget", "delete_sessions", "delete_project"]);
 
     state.projects.active = None;
     let other_rows = pi_client_desktop::project_ui::project_action_rows(&state, &active_path);
@@ -5060,4 +5060,80 @@ fn run_target_and_context_meter_share_one_row_below_composer() {
     assert!(shown.contains("Run target") || shown.contains("运行位置"), "target label present: {shown}");
     assert!(shown.contains("299.3K/1M"), "context tokens present in the same strip: {shown}");
     assert!(shown.contains("$0.42"), "cost present in the same strip: {shown}");
+}
+
+#[test]
+fn opening_file_at_line_scrolls_outer_viewer_container_not_stays_at_top() {
+    let dir = std::env::temp_dir().join(format!("pi-scroll-line-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let body: String = (1..=300).map(|i| format!("line {i} content here\n")).collect();
+    std::fs::write(dir.join("long.md"), &body).unwrap();
+
+    let mut state = project_state();
+    state.cwd = Some(dir.to_string_lossy().into_owned());
+    state.files = vec!["long.md".to_owned()];
+    state.prefs.file_open_mode = pi_client_desktop::settings::FileOpenMode::Tab;
+
+    // Simulate an assistant reply with `#254` style suffix inside backticks and click it via open_link.
+    let mut rt = runtime_at(state, (1200.0, 820.0));
+    rt.frame(0.05);
+    rt.update(|s, tx| pi_client_desktop::file_links::open_link(s, "opencode-code-path:long.md #150", tx));
+    for _ in 0..15 {
+        rt.frame(0.05);
+    }
+    let view = rt.state.open_files.get(rt.state.active_file.unwrap()).expect("file opened");
+    assert_eq!(view.edit.anchor, body.find("line 150 content here").unwrap(), "caret placed at start of line 150");
+    assert!(view.scroll_y.get() > 500.0, "outer viewer scroll container actually scrolled past top (got {})", view.scroll_y.get());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn code_choice_modal_renders_styled_card_with_paths_code_and_line_pills() {
+    let dir = std::env::temp_dir().join(format!("code-choice-visual-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("list.rs"), "fn scroll_to_offsets() {}\n").unwrap();
+
+    let mut state = project_state();
+    state.cwd = Some(dir.to_string_lossy().into_owned());
+    state.files = vec!["list.rs".to_owned()];
+    state.code_choice_modal = Some(pi_client_desktop::code_ref_links::ChoiceModal {
+        title: "选择定义位置".into(),
+        selected: 0,
+        rows: vec![
+            pi_client_desktop::code_ref_links::ChoiceRow {
+                rel: "opencode/packages/desktop/src/list.rs".into(),
+                line: Some(512),
+                end_line: None,
+                token: Some("scroll_to_offsets".into()),
+                code_preview: "let scroll_y = (top_f - r[1]).max(0.0);".into(),
+            },
+            pi_client_desktop::code_ref_links::ChoiceRow {
+                rel: "pi-client/apps/desktop/src/file_viewer.rs".into(),
+                line: Some(987),
+                end_line: None,
+                token: Some("scroll_y".into()),
+                code_preview: "let scroll_y = view.scroll_y.clone();".into(),
+            },
+        ],
+    });
+    let mut rt = runtime_at(state, (1280.0, 860.0));
+    rt.frame(0.05);
+    rt.frame(0.05);
+    assert!(rt.presented("code-choice-card").is_some(), "styled modal card rendered");
+    assert!(rt.presented("code-choice-row-0").is_some() && rt.presented("code-choice-row-1").is_some(), "choice item cards rendered");
+    assert!(rt.presented("code-choice-code-0").is_some(), "code preview line rendered");
+    assert!(rt.presented("code-choice-line-0").is_some(), "line badge pill rendered");
+    let shown = texts(&rt);
+    assert!(shown.contains("let scroll_y = (top_f - r[1]).max(0.0);"), "code text drawn: {shown}");
+    assert!(shown.contains("list.rs"), "file name drawn: {shown}");
+
+    // Close modal and open a file to verify the full non-clipped code frame exists.
+    rt.update(|s, _| { s.code_choice_modal = None; });
+    rt.update(|s, tx| pi_client_desktop::file_links::open_link(s, "opencode-code-path:list.rs:1", tx));
+    for _ in 0..3 { rt.frame(0.05); }
+    assert!(rt.presented("file-code-frame").is_some(), "full outer code frame rendered");
+    assert!(rt.presented("file-code-scroll").is_some(), "inner scroll container preserved");
+    let _ = std::fs::remove_dir_all(&dir);
 }

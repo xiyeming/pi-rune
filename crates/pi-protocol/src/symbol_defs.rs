@@ -48,12 +48,24 @@ pub fn split_path_lines(raw: &str) -> (String, Option<u32>, Option<u32>) {
     {
         return (base.to_owned(), Some(n), None);
     }
+    // Bare or space-separated hash line suffix: `foo.md#254` or `docs/pitfalls.md #254` (`# 254`).
+    if let Some(hash) = s.rfind('#') {
+        let frag = s[hash + 1..].trim().strip_prefix('L').unwrap_or(s[hash + 1..].trim()).trim();
+        let head = s[..hash].trim_end();
+        if let Ok(n) = frag.parse::<u32>()
+            && n > 0
+            && !head.is_empty()
+            && !head.ends_with('#')
+        {
+            return (head.to_owned(), Some(n), None);
+        }
+    }
     if let Some(colon) = s.rfind(':') {
-        let tail = &s[colon + 1..];
+        let tail = s[colon + 1..].trim();
         let head = &s[..colon];
         // `:start-end` line range.
         if let Some((a, b)) = tail.split_once('-')
-            && let (Ok(start), Ok(end)) = (a.parse::<u32>(), b.parse::<u32>())
+            && let (Ok(start), Ok(end)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
             && start > 0
             && end >= start
             && !head.is_empty()
@@ -315,17 +327,24 @@ pub fn scan_workspace(symbols: &[String], root: &Path, max_per: usize, budget: D
         let Ok(bytes) = fs::read(file) else { continue };
         let text = String::from_utf8_lossy(&bytes);
         let rel = file.strip_prefix(root).unwrap_or(file).to_string_lossy().replace('\\', "/");
+        let mut candidates: Vec<&String> = Vec::with_capacity(unique.len());
         for (line_idx, line) in text.lines().enumerate() {
-            // Quick pre-filter: skip lines that contain none of the still-open symbols.
-            let candidates: Vec<&String> = unique.iter().filter(|s| {
-                out.get(*s).is_some_and(|v| v.len() < max_per) && line.contains(s.as_str())
-            }).collect();
+            // Skip minified / giant single lines; reuse `candidates` Vec to avoid per-line heap alloc.
+            if line.len() > 16 * 1024 {
+                continue;
+            }
+            candidates.clear();
+            for sym in &unique {
+                if out.get(sym).is_some_and(|v| v.len() < max_per) && line.contains(sym.as_str()) {
+                    candidates.push(sym);
+                }
+            }
             if candidates.is_empty() {
                 continue;
             }
             let line_no = (line_idx + 1) as u32;
             let preview: String = line.trim().chars().take(120).collect();
-            for sym in candidates {
+            for sym in &candidates {
                 if let Some(col) = find_definition_column(line, sym)
                     && let Some(entry) = out.get_mut(sym.as_str())
                     && entry.len() < max_per
@@ -349,6 +368,9 @@ mod tests {
         assert_eq!(split_path_lines("src/a.rs:12:5"), ("src/a.rs".into(), Some(12), None));
         assert_eq!(split_path_lines("src/a.rs#L20"), ("src/a.rs".into(), Some(20), None));
         assert_eq!(split_path_lines("force_offline.py"), ("force_offline.py".into(), None, None));
+        assert_eq!(split_path_lines("docs/pitfalls.md #254"), ("docs/pitfalls.md".into(), Some(254), None));
+        assert_eq!(split_path_lines("docs/pitfalls.md#254"), ("docs/pitfalls.md".into(), Some(254), None));
+        assert_eq!(split_path_lines("docs/pitfalls.md: 254"), ("docs/pitfalls.md".into(), Some(254), None));
     }
 
     #[test]

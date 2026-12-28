@@ -364,7 +364,10 @@ pub fn poll_remote_file(state: &mut crate::state::State) -> bool {
             view.rel = format!("remote/{}", view.rel);
             if let Some(l) = line {
                 let off = crate::file_links::line_byte_offset(&view.edit.text, l);
-                view.edit.set_selection(off, off);
+                let end = crate::file_links::line_byte_offset(&view.edit.text, l + 1).min(view.edit.text.len());
+                view.edit.set_selection(off, end.max(off));
+                // Signal pi::poll to scroll the outer viewer container to this line on the next frame.
+                state.viewer_scroll_retry = Some((l, 4));
             }
             if state.file_view.as_ref().is_none_or(|v| !v.is_dirty()) {
                 state.file_view = Some(view);
@@ -785,6 +788,14 @@ fn code_base(state: &State, p: &Pal) -> rune::Color {
     }
 }
 
+static MONO_LINE_H_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(20.0f32.to_bits());
+
+/// Current viewer code line height in points (measured from `kit.ty.mono.line_px()` on render).
+pub fn mono_line_h() -> f32 {
+    f32::from_bits(MONO_LINE_H_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 fn code_surface(view: &FileView, state: &State, content: El) -> El {
     let mut surface = col()
         .key("file-code-surface")
@@ -900,6 +911,8 @@ pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) 
         c.page = base;
         c.layer_01 = base;
         c.layer_02 = base;
+        // Give the gutter divider normal border ink so the line-number column boundary is visible.
+        c.border_muted = p.border;
     }
     if let Some(starts) = view.large_lines.as_deref() {
         return code_surface(view, state, large_file_body(view, state, p, &kit, starts));
@@ -985,6 +998,7 @@ pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) 
         _ => {
             let highlights = crate::file_find::highlights(view, p);
             let scroll_y = view.scroll_y.clone();
+            MONO_LINE_H_BITS.store(kit.ty.mono.line_px().to_bits(), std::sync::atomic::Ordering::Relaxed);
             let content = code_surface(view, state,
                 col()
                 .key("file-code-editor")
@@ -1017,6 +1031,8 @@ pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) 
                 .child(
                     {
                         let mut editor = rune_kit::code_editor::CodeEditor::new(&view.edit)
+                            // Outer container draws a full non-clipped border instead of field outline.
+                            .plain()
                             // The editor's own internal viewport hides its scroll offset from
                             // the client. An app-owned viewport exposes it through
                             // `on_scroll_offset`, which the press handler needs: Rune's press-time
@@ -1108,17 +1124,31 @@ pub fn body(view: &FileView, p: &Pal, state: &State, _cx: &mut rune::Cx<State>) 
                         } else if let Some(lang) = rune_kit::syntax::lang_for_path(&view.rel) {
                             editor = editor.language(lang);
                         }
+                        // Non-scrolling outer frame owns the full 4-sided border: drawing inside
+                        // `.scroll` clipped the editor's external focus outline on 3 sides (left/top/bottom),
+                        // which also left the gutter's outer edge looking borderless.
                         col()
-                            .key("file-code-scroll")
+                            .key("file-code-frame")
                             .w_full()
                             .grow(1.0)
                             .shrink()
                             .min_h(0.0)
-                            .scroll(rune::ScrollSpec { stick_bottom: false })
-                            .on_scroll_offset(move |pos: rune::ScrollPos| {
-                                scroll_y.set(pos.offset[1]);
-                            })
-                            .child(editor.build(&kit))
+                            .radius(6.0)
+                            .border(1.0, if view.edit.focused { kit.c.border_focus } else { p.border })
+                            .border_layout()
+                            .child(
+                                col()
+                                    .key("file-code-scroll")
+                                    .w_full()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_h(0.0)
+                                    .scroll(rune::ScrollSpec { stick_bottom: false })
+                                    .on_scroll_offset(move |pos: rune::ScrollPos| {
+                                        scroll_y.set(pos.offset[1]);
+                                    })
+                                    .child(editor.build(&kit)),
+                            )
                     },
                 ),
             );

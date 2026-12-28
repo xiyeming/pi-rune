@@ -489,7 +489,7 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             };
             state.session_stats = Some(parsed.clone());
             state.identity.context_percent = parsed.context_usage.as_ref().and_then(|c| {
-                c.percent.or_else(|| match (c.tokens, c.context_window) {
+                c.percent.or(match (c.tokens, c.context_window) {
                     (Some(tokens), Some(window)) if window > 0 => Some(tokens as f64 * 100.0 / window as f64),
                     _ => None,
                 })

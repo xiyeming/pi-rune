@@ -1940,3 +1940,28 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **行号范围格式**：AI 常写 `file.py:558-600`，旧 `split_line_suffix` 只认纯数字 `:558` 会把 `558-600` 当文件路径一部分导致找不到文件；新增 `pi_protocol::symbol_defs::split_path_lines` 支持 `:start-end`（返回 start=558, end=600），打开查看器时选中整个行范围；方法定义则选中目标行内的符号词区间。
 - **主线程零 I/O 与后台合并 worker**：`code_links` 在渲染线程调用，绝不调 `fs::is_file` 或扫盘——本地裸文件名/路径查内存 `state.files` 索引（过滤目录项 `x/` 尾斜杠）；符号定义搜索和远端文件/符号查询统一进静态 `Mutex` 队列由单个后台 worker 合并批处理（本地一趟 `scan_workspace` 匹配多符号、远端每 16 个符号一次 `GET /api/symbol-defs?names=...` 批量请求），结果写缓存并 `epoch += 1` + `pi_waker` 唤醒 UI，`code_links_version` 驱动该行重 build「点亮」链接。缓存 key 的 scope 构造必须本地与 worker 写回完全同构（远端统一 `base_url + cwd`，曾因一边用 profile.id 一边用 base_url 导致写回后读不到）。负缓存（0 命中空 Vec）也缓存防反复搜；HTTP 失败写 60s 冷却而非空结果。
 - **环境敏感测试隔离教训**：`ext_ui::view` 每次渲染直接 `mcp::load` 读真实 `~/.pi/agent/mcp.json`，因此 `extensions_page_offers_search_filters_and_mcp_editor` 会因开发机全局 MCP 配置当天新增服务器而多出卡片行，把 Skills 折叠按钮挤出裁剪区导致测试稳定失败（与业务改动无关）。不改用户配置、不设全局 HOME 环境变量（并发测试不安全），在测试夹具预折叠上方无关 `extensions` 卡片区块即可稳定通过（MCP section 保持展开使后续 `ext-mcp-add` 可点）。
+
+### 255. 跳行链接「打开了文件但停在首行」与 `path #254` 行号独立在外（已修）
+- **现象**：点击回复里的 `` `docs/pitfalls.md` #254 ``（或反引号内 `` `docs/pitfalls.md #254` ``）打开了 `docs/pitfalls.md`，但画面停在首行，`#254` 看着独立在链接外，没跳到第 254 行。
+- **根因（两个叠加）**：
+  1. **行号后缀没解析出来**：`split_path_lines` 只认 `:254` / `:L254`（`#L254`），不认 ` #254`（空格+井号）或 `#254`，也没认 `: 254`；此外行号写在反引号外面（`` `foo.md` #254 ``）时，反引号链接的 key 只是 `foo.md`，自然丢了外部行号。
+  2. **即便行号传进去了，查看器也不会滚**：
+     - 代码查看器 `CodeEditor` 配置了 `.internal_scroll(false)`，外层是独立 `.scroll` 容器（key `file-code-scroll`），`TextEdit::set_selection` 只改字节选区**不移动外层滚动位置**（`reveal_caret_on_focus` 只在焦点发生 `moved` 时触发一次）；
+     - **Markdown 文件默认 `preview = true`**，走 `Kind::Markdown if view.preview` 分支，其滚动容器是 `file-md-scroll` 且内容是渲染后段落布局，源码行号根本对不上（所以若滚动代码容器 key 也对不上 `file-md-scroll`，留在首行）。
+- **修法**：
+  - `split_path_lines` 补支持 `#254`、` #254`（含 `# 254`）、`: 254`（冒号后空格），同时 `trailing_line_hints` 扫描反引号外紧贴的 `#254` / `:254`（**直接按 `&[u8]` 字节窗口扫描 ASCII 数字，绝不按 `j+12` 字节切 `&str`，否则遇到中文字符内部直接 panic**）存入 `line_hints`，`resolve` 在自身无行号时取该 hint。
+  - 带行号打开文件时参照 `file_find` 把 Markdown/CSV 的 `view.preview` 置 `false` 切回源码视图，行号精确对应源码行；同时显式 `tx.scroll_to_instant("file-code-scroll", 0.0, reveal_scroll_y_for_line(l))` 滚外层容器，并设 `state.viewer_scroll_retry = Some((l, 8))` 由 `pi::poll` 连续补发 8 帧（带 `wake_after(20ms)` 保证自驱动）防首帧容器未 mount 或初始 scroll 归零覆盖。远端 `poll_remote_file` 跳行同样设 `viewer_scroll_retry` 复用该重试并在 `pi::poll` 里滚动 `file-code-scroll`。
+- **守卫测试**：`opening_file_at_line_scrolls_outer_viewer_container_not_stays_at_top`（真实 Runtime 打开 300 行文件跳 `long.md #150`，断言选区在第 150 行起点 **且 `view.scroll_y.get() > 500` 真实滚离首行**）；`split_path_lines` 与 `trailing_line_hints` 新增后缀用例（含中文紧邻字节安全）。
+
+### 256. 代码引用跳转性能/内存治理、编辑器焦点框被滚动视口裁剪与选择弹窗美化、Rust 1.101 升级
+- **工具链 1.99 → 1.101.0**：`rust-toolchain.toml`（1.101.0）、`Cargo.toml` `rust-version = "1.101"`、`ci.yml`/`release.yml` 工具链（含交叉编译 `--toolchain 1.101.0`）同步升级。1.101 clippy 新增 `unnecessary_lazy_evaluations` / `needless_bool` 等既有代码告警（`apply.rs`/`keys.rs`/`subagents.rs`/`usage.rs`/`project_search.rs`/`view.rs` 共 7 处）已等价改写通过 `-D warnings`。注意本机 mise 接管 PATH 后 `cargo` 默认走 1.101.0，与 pin 一致。
+- **焦点高亮边框不完整 + 行号边框缺失的根因**：`CodeEditor` 非 `plain` 时经 `field_shell` 画 `outline`（CSS 外扩描边，画在 border box 外侧），而它放在外层滚动容器 `file-code-scroll`（`.scroll(...)`）**里面**，外扩的左/上/下 outline 被滚动视口裁掉，只剩右侧一条竖线露在滚动条间隙里；行号 gutter 的分隔线用 `border_muted` 极淡，行号区左外框也无完整包围。修法：给 `CodeEditor` 加 `.plain()` 关闭其外部 outline，在 `file-code-scroll` **外面**（不滚动层）套 `file-code-frame` 容器画完整四边内嵌 border（`.border(1, color).border_layout().radius(6)`，编辑器 `edit.focused` 时用 `kit.c.border_focus` 高亮色、平时 `p.border`），完整包住行号 gutter 与代码区；同时把 `kit.c.border_muted` 调整为 `p.border` 使行号分隔线清晰可见。
+- **性能与内存优化**（针对 `code_ref_links`）：
+  - 消除每次调用深拷贝整个 `FileIndex`（原 `clone_index` 每次复制全部文件 Vec/HashSet/HashMap）：改在锁内直接查询只返回匹配的几条路径字符串；远端列表匹配改纯 slice 函数 `match_small_list`（不建临时 HashMap/HashSet）。
+  - 主线程专属 `thread_local! RefCell<MemoMap>` 缓存 `code_links` 结果（`Rc<HashMap>` 不能放跨线程 static Mutex 里，且主线程读 memo 免锁）：key 含 `(scope, FNV-1a(body) 零分配哈希, files_stamp, worker_epoch)`，稳态命中 O(1) 克隆 `Rc` 指针，零 HashMap/零字符串分配；容量 64 条满则 clear（key 含 epoch 旧键本就不会再命中，无脏读）。
+  - `extract_inline_codes` 去掉整篇回复 `String` 拷贝，按行扫描行 slice（inline code 本就不跨行，跳过 fenced 块）。
+  - 缓存硬上限防长跑增长：`syms` >2000 清、`remote_lookup` >128 清、`line_hints` >256 清、`memo` >64 清、失败冷却表定期清理过期项；多候选列表改存 `State.code_choice_modal`，关闭弹窗即 `take()` 释放，不再残留静态候选数组。
+  - `scan_workspace` 每行匹配候选 `Vec` 移到循环外复用 `clear()`，不再每行 malloc；跳过 >16KB 的压缩/minified 超长行。
+  - 跳行滚动重试智能早停（当前 `scroll_y` 距目标 <12pt 或 line≤1 立即清 retry，最多 4 帧），且 retry 不再强制 `changed=true` 触发全树 view 重建（`scroll_to_instant` 自身驱动滚动 present，`wake_after(24ms)` 只调度下一次检查）。
+- **选择弹窗重做**：从纯文本 `opencode_ui::popup` 菜单改为状态驱动卡片弹窗（`State.code_choice_modal` + `modal_layer` 挂入 `view.rs`）：半透明遮罩点击关闭，卡片含标题+数量胶囊+快捷键提示+关闭按钮，列表限高可滚；每条候选两行布局——首行文件名（亮色 `UI_MED` 不压缩）+ 目录路径（弱色可收缩截断）+ 右侧 `L行号` accent 胶囊，次行等宽 `CODE` 代码预览单行截断；选中项 accent 浅底与边框高亮；支持鼠标点行、Esc、↑/↓ 循环选择、Enter 打开（键盘在 `keys::on_capture` 拦截，关闭后释放）。
+- **守卫测试**：`code_choice_modal_keyboard_navigation_opens_selected_definition`（↓+Enter 打开第二候选并选中符号 token）、`code_choice_modal_renders_styled_card_with_paths_code_and_line_pills`（Runtime 断言弹窗卡片/行/代码行/行号胶囊渲染及 `file-code-frame` 外框存在）、`Rc::ptr_eq` memo 复用断言，1.101.0 clippy `-D warnings` 与全工作区 703 测试全过。

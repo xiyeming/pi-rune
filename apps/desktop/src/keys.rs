@@ -37,6 +37,10 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if state.close_prompt.is_some() {
         return crate::tray::close_prompt_keys(state, ev, tx);
     }
+    // File / definition picker card is modal while open: Esc / ↑ / ↓ / Enter handled here.
+    if state.code_choice_modal.is_some() {
+        return crate::code_ref_links::on_modal_key(state, ev, tx);
+    }
     // Recording a shortcut in Settings swallows every key: Esc cancels, a usable chord is saved.
     if state.shortcut_recording.is_some() {
         if ev.key == Key::Escape {
@@ -194,10 +198,7 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if crate::plugins::shortcut_pressed(state, ev) {
-        return true;
-    }
-    false
+    crate::plugins::shortcut_pressed(state, ev)
 }
 
 /// Returns whether the key was consumed.

@@ -93,6 +93,8 @@ pub enum ConfirmAction {
     /// Forget a project: the directory and its sessions stay.
     ForgetProject(std::path::PathBuf),
     DeleteProjectSessions(std::path::PathBuf),
+    /// Remove project from sidebar AND delete its session history files (source dir kept).
+    DeleteProject(std::path::PathBuf),
     /// Hide a session from the list: the file stays.
     HideSession(std::path::PathBuf),
     /// Hide several sessions from the list: the files stay.
@@ -237,6 +239,10 @@ pub struct State {
     pub remote_files_rx: Option<RemoteFilesFetchRx>,
     pub remote_files_last_at: Option<std::time::Instant>,
     /// Pending `/api/file-content` fetch for opening a remote file link in a read-only viewer.
+    /// Frames-left countdown for scrolling the viewer's outer container to the target line (local & remote).
+    pub viewer_scroll_retry: Option<(u32, u8)>,
+    /// Modal card for picking among multiple matching files or symbol definitions.
+    pub code_choice_modal: Option<crate::code_ref_links::ChoiceModal>,
     pub remote_file_rx: Option<RemoteFileContentRx>,
     /// Plugin ids granted permission for PsychoScript `OnEvent` hooks (default deny).
     pub script_plugin_hooks_allowed: std::collections::BTreeSet<String>,
@@ -573,6 +579,9 @@ impl Default for State {
             remote_files_rx: None,
             remote_files_last_at: None,
             remote_file_rx: None,
+
+            viewer_scroll_retry: None,
+            code_choice_modal: None,
             script_plugin_hooks_allowed: std::collections::BTreeSet::new(),
             script_plugin_hooks_loaded: false,
             plugin_trust: crate::plugins::signature::TrustStore::default(),

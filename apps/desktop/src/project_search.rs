@@ -574,12 +574,8 @@ pub fn poll(state: &mut State, now: f64) -> bool {
 }
 
 fn open_dirty(state: &State, rel: &str) -> bool {
-    if state.file_view.as_ref().is_some_and(|v| v.rel == rel && v.is_dirty())
+    state.file_view.as_ref().is_some_and(|v| v.rel == rel && v.is_dirty())
         || state.open_files.iter().any(|v| v.rel == rel && v.is_dirty())
-    {
-        return true;
-    }
-    false
 }
 
 fn sync_open_file(state: &mut State, rel: &str, text: &str) {

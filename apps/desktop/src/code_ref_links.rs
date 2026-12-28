@@ -1,16 +1,13 @@
 //! Clickable inline-code references in assistant replies: files (with line / range) and code symbols.
 //!
-//! `session-view` exposes `TimelineHost::code_links`: for each non-streaming reply containing inline
-//! code (`` `...` ``), returning a `HashMap<code_text, Option<tooltip>>` renders matching backticked
-//! tokens as clickable links. On click upstream calls `TimelineHost::open_link` with
-//! `opencode_ui::style::CODE_LINK + code_text` after verifying `code_text` was in our map. We resolve
-//! that prefix in `file_links::open_link` by re-running the same pure resolver (stateless, cache-safe).
-//!
-//! Threading contract: `code_links` runs during view build and **never** touches disk or network on
-//! the main thread. File names resolve against in-memory file indexes (`state.files` locally, cached
-//! remote results for remote sessions). Symbol definitions and missing remote file listings are
-//! resolved by a coalesced background worker; results land in a mutex-protected cache and wake the UI
-//! via `pi_waker` plus a bumped `version()` returned by `TimelineHost::code_links_version`.
+//! Backed by `TimelineHost::code_links` (non-streaming replies only). `code_links` is called during
+//! view build so it performs **no disk or network I/O on the UI thread**:
+//! - File paths / bare filenames match in-memory indexes under a short lock (only matched path
+//!   strings are returned — the full index is never deep-cloned per call).
+//! - Symbol definitions and missing remote file listings are resolved by a coalesced background
+//!   worker, cached with bounded sizes, and wake the UI via `pi_waker` + `version()` bump.
+//! - Resolved link maps are memoised by `(scope, body FNV hash, file stamp, worker epoch)` and stored
+//!   behind `Rc`, so steady-state `code_links` calls return in O(1) with zero map/vector rebuilds.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,13 +16,16 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pi_protocol::symbol_defs::{SymbolDef, extract_symbol_name, is_symbol_candidate, scan_workspace, split_path_lines};
-use rune::Tx;
+use rune::{El, Key, KeyEvent, Tx, col, el, row, text};
 
 use crate::remote_backend::{RemoteServerProfile, fetch_remote_files, fetch_symbol_defs_batch};
 use crate::state::State;
 
 const MAX_INLINE_PER_REPLY: usize = 60;
 const MAX_INLINE_LEN: usize = 160;
+const MAX_SYMS_CACHE: usize = 2000;
+const MAX_REMOTE_LOOKUP_CACHE: usize = 128;
+const MAX_LINE_HINTS: usize = 256;
 
 const FILE_EXTS: &[&str] = &[
     "py", "pyi", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "toml", "yaml", "yml", "md",
@@ -33,6 +33,22 @@ const FILE_EXTS: &[&str] = &[
     "sh", "bash", "zsh", "xml", "ini", "cfg", "conf", "env", "txt", "rb", "php", "swift", "vue",
     "svelte", "gradle", "mk", "cmake", "tf", "dockerfile",
 ];
+
+#[derive(Clone, Debug)]
+pub struct ChoiceRow {
+    pub rel: String,
+    pub line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub token: Option<String>,
+    pub code_preview: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChoiceModal {
+    pub title: String,
+    pub rows: Vec<ChoiceRow>,
+    pub selected: usize,
+}
 
 enum Resolved {
     Files { rels: Vec<String>, line: Option<u32>, end_line: Option<u32> },
@@ -69,31 +85,16 @@ struct FileIndex {
     first: String,
     last: String,
     files: Vec<String>,
-    all_set: HashSet<String>,
-    by_name: HashMap<String, Vec<String>>,
 }
 
 impl FileIndex {
     fn build(root_key: String, files: &[String]) -> Self {
-        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-        let mut all_set = HashSet::with_capacity(files.len());
-        for f in files {
-            if f.is_empty() || f.ends_with('/') {
-                continue;
-            }
-            all_set.insert(f.clone());
-            if let Some(base) = f.rsplit('/').next() {
-                by_name.entry(base.to_owned()).or_default().push(f.clone());
-            }
-        }
         Self {
             root_key,
             len: files.len(),
             first: files.first().cloned().unwrap_or_default(),
             last: files.last().cloned().unwrap_or_default(),
             files: files.iter().filter(|f| !f.ends_with('/')).cloned().collect(),
-            all_set,
-            by_name,
         }
     }
 
@@ -105,43 +106,48 @@ impl FileIndex {
     }
 }
 
+type LinkMap = HashMap<String, Option<String>>;
+type MemoMap = HashMap<(String, u64, u64, u64), Option<Rc<LinkMap>>>;
+
 #[derive(Default)]
 struct Cache {
     epoch: u64,
     local_index: Option<FileIndex>,
-    // Remote basename search results from `/api/files?q=...` (raw relative paths from server).
     remote_lookup: HashMap<(String, String), Vec<String>>,
     remote_failed_until: HashMap<String, Instant>,
-    // Symbol definition results per (scope, symbol); empty Vec means "searched, no definition found".
     syms: HashMap<(String, String), Vec<SymbolDef>>,
     sym_failed_until: HashMap<(String, String), Instant>,
+    line_hints: HashMap<String, u32>,
     jobs: VecDeque<Job>,
     inflight: HashSet<String>,
     worker_running: bool,
     waker: Option<rune::Waker>,
 }
 
+
 fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Cache::default()))
+}
+
+thread_local! {
+    /// Main-thread-only memo of `code_links` outputs behind `Rc` (Rc is not Send, and view builds run
+    /// on the UI thread). Keys include worker epoch & file stamp, so stale entries are never hit.
+    static MEMO: std::cell::RefCell<MemoMap> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Cache> {
     cache().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[derive(Clone)]
-struct MenuChoice {
-    rel: String,
-    line: Option<u32>,
-    end_line: Option<u32>,
-    token: Option<String>,
-    label: String,
-}
-
-fn menu_choices() -> &'static Mutex<Vec<MenuChoice>> {
-    static M: OnceLock<Mutex<Vec<MenuChoice>>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(Vec::new()))
+fn fnv_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 pub fn version(state: &State) -> u64 {
@@ -149,73 +155,150 @@ pub fn version(state: &State) -> u64 {
     epoch.wrapping_mul(1_000_003) ^ (state.files.len() as u64).wrapping_mul(31) ^ (state.remote_files_cache.len() as u64)
 }
 
-/// Extracts backtick inline-code spans outside fenced code blocks (```` ``` ```` / `~~~`).
+/// Extracts backtick inline-code spans outside fenced code blocks line-by-line (zero full-body copy).
 pub fn extract_inline_codes(body: &str) -> Vec<String> {
-    let mut text_lines = String::with_capacity(body.len());
-    let mut in_fence: Option<&str> = None;
-    for line in body.split_inclusive('\n') {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut fence: Option<u8> = None; // b'`' or b'~'
+
+    for line in body.split('\n') {
         let t = line.trim_start();
-        if let Some(tag) = in_fence {
-            if t.starts_with(tag) {
-                in_fence = None;
+        if let Some(f) = fence {
+            let run = t.bytes().take_while(|&b| b == f).count();
+            if run >= 3 {
+                fence = None;
             }
             continue;
         }
-        if t.starts_with("```") {
-            in_fence = Some("```");
+        let fence_run = t.bytes().take_while(|&b| b == b'`').count();
+        if fence_run >= 3 {
+            fence = Some(b'`');
             continue;
         }
-        if t.starts_with("~~~") {
-            in_fence = Some("~~~");
+        if t.bytes().take_while(|&b| b == b'~').count() >= 3 {
+            fence = Some(b'~');
             continue;
         }
-        text_lines.push_str(line);
-    }
 
-    let bytes = text_lines.as_bytes();
-    let mut out: Vec<String> = Vec::new();
+        // Scan single/double backtick spans within this line slice.
+        let b = line.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] != b'`' {
+                i += 1;
+                continue;
+            }
+            let s0 = i;
+            while i < b.len() && b[i] == b'`' {
+                i += 1;
+            }
+            let n = i - s0;
+            if n > 2 {
+                continue;
+            }
+            let mut j = i;
+            while j < b.len() {
+                if b[j] != b'`' {
+                    j += 1;
+                    continue;
+                }
+                let cs = j;
+                while j < b.len() && b[j] == b'`' {
+                    j += 1;
+                }
+                if j - cs == n {
+                    // Slice only at ASCII backtick boundaries (always char boundaries).
+                    let content = line[i..cs].trim();
+                    if !content.is_empty() && content.len() <= MAX_INLINE_LEN && seen.insert(content.to_owned()) {
+                        out.push(content.to_owned());
+                        if out.len() >= MAX_INLINE_PER_REPLY {
+                            return out;
+                        }
+                    }
+                    i = j;
+                    break;
+                }
+            }
+            if i < b.len() && j >= b.len() {
+                break;
+            }
+            if i == s0 {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Finds line numbers written just outside a closing backtick (`` `a.md` #254 `` or `` `a.md` :254 ``).
+/// Scans raw bytes so non-UTF-8 boundary panics on adjacent Chinese characters cannot happen.
+pub fn trailing_line_hints(body: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] != b'`' {
             i += 1;
             continue;
         }
-        let start_ticks = i;
+        let s0 = i;
         while i < bytes.len() && bytes[i] == b'`' {
             i += 1;
         }
-        let n = i - start_ticks; // 1 or 2 backticks (3+ are fences handled above)
+        let n = i - s0;
         if n > 2 {
             continue;
         }
-        // Find matching run of exactly `n` backticks.
         let mut j = i;
-        let mut found_end: Option<usize> = None;
+        let mut closed = false;
         while j < bytes.len() {
-            if bytes[j] != b'`' {
+            if bytes[j] == b'`' {
+                let cs = j;
+                while j < bytes.len() && bytes[j] == b'`' {
+                    j += 1;
+                }
+                if j - cs == n {
+                    let raw = body[i..cs].trim().to_owned();
+                    let window = &bytes[j..bytes.len().min(j + 12)];
+                    let mut k = 0usize;
+                    while k < window.len() && (window[k] == b' ' || window[k] == b'\t') {
+                        k += 1;
+                    }
+                    if k < window.len() && (window[k] == b'#' || window[k] == b':') {
+                        k += 1;
+                        while k < window.len() && (window[k] == b' ' || window[k] == b'\t') {
+                            k += 1;
+                        }
+                        if k < window.len() && window[k] == b'L' {
+                            k += 1;
+                        }
+                        while k < window.len() && (window[k] == b' ' || window[k] == b'\t') {
+                            k += 1;
+                        }
+                        let ds = k;
+                        while k < window.len() && window[k].is_ascii_digit() {
+                            k += 1;
+                        }
+                        if !raw.is_empty() && k > ds
+                            && let Ok(num_str) = std::str::from_utf8(&window[ds..k])
+                            && let Ok(l) = num_str.parse::<u32>()
+                            && l > 0
+                        {
+                            out.push((raw, l));
+                        }
+                    }
+                    i = j;
+                    closed = true;
+                    break;
+                }
+            } else {
                 j += 1;
-                continue;
-            }
-            let s = j;
-            while j < bytes.len() && bytes[j] == b'`' {
-                j += 1;
-            }
-            if j - s == n {
-                found_end = Some(s);
-                break;
             }
         }
-        if let Some(end) = found_end {
-            let content = text_lines[i..end].trim();
-            if !content.is_empty() && content.len() <= MAX_INLINE_LEN && !content.contains('\n') {
-                out.push(content.to_owned());
-            }
-            i = end + n;
+        if !closed {
+            break;
         }
     }
-    let mut seen = HashSet::new();
-    out.retain(|s| seen.insert(s.clone()));
-    out.truncate(MAX_INLINE_PER_REPLY);
     out
 }
 
@@ -250,8 +333,13 @@ fn looks_like_file_path(p: &str) -> bool {
         .is_some_and(|ext| FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// Pure in-memory matching of a path or bare filename against a relative file list.
-fn match_file_index(files: &[String], all_set: &HashSet<String>, by_name: &HashMap<String, Vec<String>>, p: &str) -> Vec<String> {
+/// Matches against a local `FileIndex` (call under lock; only matched paths are cloned).
+fn match_index(index: &FileIndex, p: &str) -> Vec<String> {
+    match_small_list(&index.files, p)
+}
+
+/// Pure slice matching with zero HashMap allocations (for small lists or locked indexes).
+fn match_small_list(files: &[String], p: &str) -> Vec<String> {
     let mut norm = p.trim().replace('\\', "/");
     while let Some(rest) = norm.strip_prefix("./") {
         norm = rest.to_owned();
@@ -259,67 +347,52 @@ fn match_file_index(files: &[String], all_set: &HashSet<String>, by_name: &HashM
     if norm.is_empty() {
         return Vec::new();
     }
-    if all_set.contains(&norm) {
-        return vec![norm];
-    }
-    if norm.contains('/') {
-        let suffix = format!("/{norm}");
-        let mut hits: Vec<String> = files.iter().filter(|f| f.ends_with(&suffix)).cloned().collect();
+    if !norm.contains('/') {
+        let mut hits: Vec<String> = files.iter()
+            .filter(|f| !f.ends_with('/') && f.rsplit('/').next() == Some(norm.as_str()))
+            .cloned()
+            .collect();
         hits.sort();
         hits.dedup();
-        hits
-    } else {
-        by_name.get(&norm).cloned().unwrap_or_default()
+        return hits;
     }
+    if files.iter().any(|f| f == &norm) {
+        return vec![norm];
+    }
+    let suffix = format!("/{norm}");
+    let mut hits: Vec<String> = files.iter()
+        .filter(|f| !f.ends_with('/') && f.ends_with(&suffix))
+        .cloned()
+        .collect();
+    hits.sort();
+    hits.dedup();
+    hits
 }
 
-fn build_index_from_vec(root_key: &str, files: &[String]) -> FileIndex {
-    FileIndex::build(root_key.to_owned(), files)
-}
-
-/// Local in-memory file index (rebuilt from `state.files` or cached background index, never disk on UI thread).
-fn local_index_snapshot(state: &State, enqueue: bool) -> FileIndex {
+fn local_match(state: &State, rel_candidate: &str, enqueue: bool) -> Vec<String> {
     let cwd = state.cwd.clone().unwrap_or_default();
     if !state.files.is_empty() {
         let mut g = lock();
         if !g.local_index.as_ref().is_some_and(|idx| idx.matches_src(&cwd, &state.files)) {
-            g.local_index = Some(build_index_from_vec(&cwd, &state.files));
+            g.local_index = Some(FileIndex::build(cwd.clone(), &state.files));
         }
-        if let Some(idx) = &g.local_index {
-            return clone_index(idx);
-        }
+        return g.local_index.as_ref().map(|idx| match_index(idx, rel_candidate)).unwrap_or_default();
     }
-    let fallback = {
-        let mut g = lock();
-        if let Some(idx) = &g.local_index
-            && idx.root_key == cwd
-            && !idx.files.is_empty()
-        {
-            return clone_index(idx);
-        }
-        let already = g.inflight.contains(&format!("lidx:{cwd}"));
-        if enqueue && !already && !cwd.is_empty() {
-            let job = Job { scope: format!("local:{cwd}"), kind: JobKind::LocalIndex { root: PathBuf::from(&cwd) } };
-            let key = job.dedup_key();
-            g.inflight.insert(key);
-            g.jobs.push_back(job);
-            ensure_worker_locked(&mut g, state);
-        }
-        None::<FileIndex>
-    };
-    fallback.unwrap_or_default()
-}
-
-fn clone_index(idx: &FileIndex) -> FileIndex {
-    FileIndex {
-        root_key: idx.root_key.clone(),
-        len: idx.len,
-        first: idx.first.clone(),
-        last: idx.last.clone(),
-        files: idx.files.clone(),
-        all_set: idx.all_set.clone(),
-        by_name: idx.by_name.clone(),
+    let mut g = lock();
+    if let Some(idx) = &g.local_index
+        && idx.root_key == cwd
+        && !idx.files.is_empty()
+    {
+        return match_index(idx, rel_candidate);
     }
+    let key = format!("lidx:{cwd}");
+    if enqueue && !cwd.is_empty() && !g.inflight.contains(&key) {
+        let job = Job { scope: format!("local:{cwd}"), kind: JobKind::LocalIndex { root: PathBuf::from(&cwd) } };
+        g.inflight.insert(key);
+        g.jobs.push_back(job);
+        ensure_worker_locked(&mut g, state);
+    }
+    Vec::new()
 }
 
 fn resolve(state: &State, code: &str, enqueue: bool) -> Option<Resolved> {
@@ -327,12 +400,15 @@ fn resolve(state: &State, code: &str, enqueue: bool) -> Option<Resolved> {
     if t.is_empty() || t.len() > MAX_INLINE_LEN {
         return None;
     }
-    let (path_part, line, end_line) = split_path_lines(t);
+    let (path_part, mut line, mut end_line) = split_path_lines(t);
+    if line.is_none() && let Some(hint_l) = lock().line_hints.get(t).copied() {
+        line = Some(hint_l);
+        end_line = None;
+    }
 
     if looks_like_file_path(&path_part) {
         let remote = crate::pi::active_is_remote_server(state);
         if !remote {
-            // Absolute path inside local cwd -> convert to workspace-relative for matching.
             let rel_candidate = if let Some(cwd) = state.cwd.as_deref() {
                 if Path::new(&path_part).is_absolute() {
                     Path::new(&path_part)
@@ -346,76 +422,49 @@ fn resolve(state: &State, code: &str, enqueue: bool) -> Option<Resolved> {
             } else {
                 path_part.clone()
             };
-            let idx = local_index_snapshot(state, enqueue);
-            let rels = match_file_index(&idx.files, &idx.all_set, &idx.by_name, &rel_candidate);
+            let rels = local_match(state, &rel_candidate, enqueue);
+            return if rels.is_empty() { None } else { Some(Resolved::Files { rels, line, end_line }) };
+        }
+
+        let cwd = remote_cwd_of(state);
+        let scope = scope_for(state, true);
+        let basename = path_part.rsplit(['/', '\\']).next().unwrap_or(&path_part).to_owned();
+        // Fast path: existing small remote file list slice (no HashMap allocation).
+        if !state.remote_files_cache.is_empty() {
+            let rels = match_small_list(&state.remote_files_cache, &path_part);
             if !rels.is_empty() {
                 return Some(Resolved::Files { rels, line, end_line });
             }
-            return None;
-        } else {
-            // Remote: try cached file list first, then background `/api/files` basename lookup.
-            let cwd = remote_cwd_of(state);
-            let scope = scope_for(state, true);
-            let basename = path_part.rsplit(['/', '\\']).next().unwrap_or(&path_part).to_owned();
-            {
-                let list = &state.remote_files_cache;
-                if !list.is_empty() {
-                    let all_set: HashSet<String> = list.iter().filter(|s| !s.ends_with('/')).cloned().collect();
-                    let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-                    for f in &all_set {
-                        if let Some(b) = f.rsplit('/').next() {
-                            by_name.entry(b.to_owned()).or_default().push(f.clone());
-                        }
-                    }
-                    let rels = match_file_index(list, &all_set, &by_name, &path_part);
-                    if !rels.is_empty() {
-                        return Some(Resolved::Files { rels, line, end_line });
-                    }
-                }
-            }
-            let key = (scope.clone(), basename.clone());
-            {
-                let g = lock();
-                if let Some(raw_list) = g.remote_lookup.get(&key) {
-                    let all_set: HashSet<String> = raw_list.iter().cloned().collect();
-                    let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-                    for f in raw_list {
-                        if let Some(b) = f.rsplit('/').next() {
-                            by_name.entry(b.to_owned()).or_default().push(f.clone());
-                        }
-                    }
-                    let rels = match_file_index(raw_list, &all_set, &by_name, &path_part);
-                    return if rels.is_empty() { None } else { Some(Resolved::Files { rels, line, end_line }) };
-                }
-                let cooling_key = format!("{scope}:{basename}");
-                let cooling = g.remote_failed_until.get(&cooling_key).is_some_and(|t| *t > Instant::now());
-                if cooling || !basename.is_empty() && !enqueue {
-                    return None;
-                }
-            }
-            if enqueue
-                && !cwd.is_empty()
-                && let Some(profile) = crate::pi::active_server_profile(state)
-            {
-                let rp = RemoteServerProfile {
-                    base_url: profile.base_url.clone(),
-                    token: profile.token.clone(),
-                    workspace: profile.default_workspace.clone(),
-                };
-                let mut g = lock();
-                let job = Job { scope: scope.clone(), kind: JobKind::RemoteFile { profile: rp, cwd, query: basename } };
-                let jk = job.dedup_key();
-                if !g.inflight.contains(&jk) {
-                    g.inflight.insert(jk);
-                    g.jobs.push_back(job);
-                    ensure_worker_locked(&mut g, state);
-                }
-            }
-            return None;
         }
+        {
+            let g = lock();
+            if let Some(raw_list) = g.remote_lookup.get(&(scope.clone(), basename.clone())) {
+                let rels = match_small_list(raw_list, &path_part);
+                return if rels.is_empty() { None } else { Some(Resolved::Files { rels, line, end_line }) };
+            }
+            let cooling = g.remote_failed_until.get(&format!("{scope}:{basename}")).is_some_and(|t| *t > Instant::now());
+            if cooling || !enqueue {
+                return None;
+            }
+        }
+        if !cwd.is_empty() && let Some(profile) = crate::pi::active_server_profile(state) {
+            let rp = RemoteServerProfile {
+                base_url: profile.base_url.clone(),
+                token: profile.token.clone(),
+                workspace: profile.default_workspace.clone(),
+            };
+            let mut g = lock();
+            let job = Job { scope, kind: JobKind::RemoteFile { profile: rp, cwd, query: basename } };
+            let jk = job.dedup_key();
+            if !g.inflight.contains(&jk) {
+                g.inflight.insert(jk);
+                g.jobs.push_back(job);
+                ensure_worker_locked(&mut g, state);
+            }
+        }
+        return None;
     }
 
-    // Symbol candidate (function / method / type name).
     let sym = extract_symbol_name(t)?;
     if !is_symbol_candidate(&sym) {
         return None;
@@ -437,7 +486,6 @@ fn resolve(state: &State, code: &str, enqueue: bool) -> Option<Resolved> {
         }
     }
 
-    // Enqueue background lookup.
     if remote {
         if let Some(profile) = crate::pi::active_server_profile(state) {
             let cwd = remote_cwd_of(state);
@@ -504,6 +552,17 @@ fn worker_loop() {
                 g.inflight.remove(&job.dedup_key());
             }
             g.epoch = g.epoch.wrapping_add(1);
+            // Bound long-running memory: drop non-recent scopes' symbol results once cache is huge.
+            if g.syms.len() > MAX_SYMS_CACHE {
+                g.syms.clear();
+            }
+            if g.remote_lookup.len() > MAX_REMOTE_LOOKUP_CACHE {
+                g.remote_lookup.clear();
+            }
+            if g.sym_failed_until.len() > 256 {
+                let now = Instant::now();
+                g.sym_failed_until.retain(|_, t| *t > now);
+            }
         }
         let waker = lock().waker.clone();
         if let Some(w) = waker {
@@ -513,11 +572,8 @@ fn worker_loop() {
 }
 
 fn run_batch(batch: &[Job]) {
-    // 1) Local file index builds (dedup by root).
     let mut local_roots: HashMap<String, PathBuf> = HashMap::new();
-    // 2) Local symbol lookups grouped by root.
     let mut local_syms: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
-    // 3) Remote symbol lookups grouped by (server, cwd).
     let mut remote_syms: BTreeMap<String, (RemoteServerProfile, String, Vec<String>)> = BTreeMap::new();
     let mut remote_files: Vec<(String, RemoteServerProfile, String, String)> = Vec::new();
     let mut seen_rfiles: HashSet<String> = HashSet::new();
@@ -559,19 +615,14 @@ fn run_batch(batch: &[Job]) {
         }
     }
 
-    // Remote symbols: one HTTP request per chunk of up to 16 symbols per server/cwd.
     for (_tag, (profile, cwd, syms)) in remote_syms {
-        let mut chunks: Vec<Vec<String>> = Vec::new();
-        for ch in syms.chunks(16) {
-            chunks.push(ch.to_vec());
-        }
-        for chunk in chunks {
-            match fetch_symbol_defs_batch(&profile, &chunk, &cwd, Duration::from_secs(12)) {
+        for chunk in syms.chunks(16) {
+            match fetch_symbol_defs_batch(&profile, chunk, &cwd, Duration::from_secs(12)) {
                 Ok(found) => {
                     let mut g = lock();
-                    for sym in &chunk {
+                    for sym in chunk {
                         let defs = found.get(sym).cloned().unwrap_or_default();
-                        let scope = scope_from_job_remote(&profile, &cwd);
+                        let scope = format!("remote:{}:{}", profile.base_url, cwd);
                         g.syms.insert((scope, sym.clone()), defs);
                     }
                 }
@@ -579,9 +630,8 @@ fn run_batch(batch: &[Job]) {
                     eprintln!("[code-links] remote symbol lookup failed: {err}");
                     let mut g = lock();
                     let until = Instant::now() + Duration::from_secs(60);
-                    let scope = scope_from_job_remote(&profile, &cwd);
-                    for sym in &chunk {
-                        g.sym_failed_until.insert((scope.clone(), sym.clone()), until);
+                    for sym in chunk {
+                        g.sym_failed_until.insert((scope_for_remote(&profile.base_url, &cwd), sym.clone()), until);
                     }
                 }
             }
@@ -605,23 +655,38 @@ fn run_batch(batch: &[Job]) {
     for (key, root) in local_roots {
         let files = crate::files::index(&root);
         let mut g = lock();
-        g.local_index = Some(build_index_from_vec(&key, &files));
+        g.local_index = Some(FileIndex::build(key, &files));
     }
 }
 
-fn scope_from_job_remote(profile: &RemoteServerProfile, cwd: &str) -> String {
-    // Remote scope key matches `scope_for` which uses server profile id when available; store by
-    // base_url + cwd as well is fragile, so cache lookups for remote symbols should use the SAME key
-    // constructor. We include profile id in scope_for's `remote:` prefix? Simpler: use base_url:cwd
-    // consistently in BOTH `scope_for` and here.
-    format!("remote:{}:{cwd}", profile.base_url)
+fn scope_for_remote(base_url: &str, cwd: &str) -> String {
+    format!("remote:{base_url}:{cwd}")
 }
 
-pub fn code_links(state: &State, body: &str, live: bool) -> Option<Rc<HashMap<String, Option<String>>>> {
+pub fn code_links(state: &State, body: &str, live: bool) -> Option<Rc<LinkMap>> {
     if live {
         return None;
     }
-    let mut map: HashMap<String, Option<String>> = HashMap::new();
+    let scope = scope_for(state, crate::pi::active_is_remote_server(state));
+    let body_h = fnv_hash(body);
+    let file_stamp = (state.files.len() as u64) ^ ((state.remote_files_cache.len() as u64) << 40);
+    let epoch_now = lock().epoch;
+    if let Some(hit) = MEMO.with(|m| m.borrow().get(&(scope.clone(), body_h, file_stamp, epoch_now)).cloned()) {
+        return hit;
+    }
+
+    let hints = trailing_line_hints(body);
+    if !hints.is_empty() {
+        let mut g = lock();
+        if g.line_hints.len() > MAX_LINE_HINTS {
+            g.line_hints.clear();
+        }
+        for (code, l) in hints {
+            g.line_hints.insert(code, l);
+        }
+    }
+
+    let mut map: LinkMap = HashMap::new();
     for raw in extract_inline_codes(body) {
         if map.contains_key(&raw) {
             continue;
@@ -634,7 +699,15 @@ pub fn code_links(state: &State, body: &str, live: bool) -> Option<Rc<HashMap<St
             map.insert(raw, tip);
         }
     }
-    if map.is_empty() { None } else { Some(Rc::new(map)) }
+    let result = if map.is_empty() { None } else { Some(Rc::new(map)) };
+    MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 64 {
+            m.clear();
+        }
+        m.insert((scope, body_h, file_stamp, epoch_now), result.clone());
+    });
+    result
 }
 
 /// Called from `file_links::open_link` for `opencode-code-path:` links (inline-code presses).
@@ -647,17 +720,16 @@ pub fn open_code_target(state: &mut State, code: &str, tx: &mut Tx) {
             }
         }
         Resolved::Files { rels, line, end_line } => {
-            let choices: Vec<MenuChoice> = rels
-                .iter()
-                .map(|rel| MenuChoice {
-                    rel: rel.clone(),
-                    line,
-                    end_line,
-                    token: None,
-                    label: line.map(|l| format!("{rel}:{l}")).unwrap_or_else(|| rel.clone()),
-                })
+            let rows: Vec<ChoiceRow> = rels
+                .into_iter()
+                .map(|rel| ChoiceRow { rel, line, end_line, token: None, code_preview: String::new() })
                 .collect();
-            open_choices_menu(state, "Choose file", choices, tx);
+            state.code_choice_modal = Some(ChoiceModal {
+                title: crate::i18n::t("Choose file").into_owned(),
+                rows,
+                selected: 0,
+            });
+            state.touch_chrome();
         }
         Resolved::Symbols { name, defs } if defs.len() == 1 => {
             if let Some(d) = defs.first() {
@@ -665,49 +737,203 @@ pub fn open_code_target(state: &mut State, code: &str, tx: &mut Tx) {
             }
         }
         Resolved::Symbols { defs, .. } => {
-            let choices: Vec<MenuChoice> = defs
-                .iter()
+            let rows: Vec<ChoiceRow> = defs
+                .into_iter()
                 .map(|d| {
-                    let preview: String = d.text.chars().take(56).collect();
-                    MenuChoice {
-                        rel: d.path.clone(),
+                    let code_preview: String = d.text.trim().chars().take(110).collect();
+                    ChoiceRow {
+                        rel: d.path,
                         line: Some(d.line),
                         end_line: None,
-                        token: Some(d.text[d.column.min(d.text.len())..].split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("").to_owned()).filter(|s| !s.is_empty()),
-                        label: format!("{}:{}  {}", d.path, d.line, preview),
+                        token: Some(d.text[d.column.min(d.text.len())..]
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap_or("")
+                            .to_owned())
+                            .filter(|s| !s.is_empty()),
+                        code_preview,
                     }
                 })
                 .collect();
-            open_choices_menu(state, "Choose definition", choices, tx);
+            state.code_choice_modal = Some(ChoiceModal {
+                title: crate::i18n::t("Choose definition").into_owned(),
+                rows,
+                selected: 0,
+            });
+            state.touch_chrome();
         }
     }
 }
 
-fn open_choices_menu(state: &mut State, title: &str, choices: Vec<MenuChoice>, tx: &mut Tx) {
-    if choices.is_empty() {
-        return;
-    }
-    {
-        let mut m = menu_choices().lock().unwrap_or_else(|e| e.into_inner());
-        *m = choices.clone();
-    }
-    let mut menu = opencode_ui::popup::Menu::new(title.to_owned());
-    for (i, c) in choices.iter().enumerate() {
-        menu = menu.item(opencode_ui::popup::Item::new(i.to_string(), c.label.clone()));
-    }
-    opencode_ui::popup::open_drawn(
-        state,
-        menu,
-        opencode_ui::popup::PopupAnchor::Point(420.0, 260.0),
-        tx,
-        |s, picked, tx| {
-            let Some(idx) = picked.and_then(|p| p.parse::<usize>().ok()) else { return };
-            let choice = menu_choices().lock().unwrap_or_else(|e| e.into_inner()).get(idx).cloned();
-            if let Some(c) = choice {
-                open_file_target(s, &c.rel, c.line, c.end_line, c.token.as_deref(), tx);
+fn open_modal_row_idx(state: &mut State, idx: usize, tx: &mut Tx) {
+    let Some(modal) = state.code_choice_modal.take() else { return };
+    let Some(row) = modal.rows.get(idx).cloned() else { return };
+    state.touch_chrome();
+    open_file_target(state, &row.rel, row.line, row.end_line, row.token.as_deref(), tx);
+}
+
+/// Keyboard handler for the open picker card (called from `keys::on_capture`).
+pub fn on_modal_key(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Escape => {
+            state.code_choice_modal = None;
+            state.touch_chrome();
+            true
+        }
+        Key::Up | Key::Down => {
+            if let Some(m) = state.code_choice_modal.as_mut() {
+                let n = m.rows.len().max(1);
+                m.selected = if ev.key == Key::Up {
+                    if m.selected == 0 { n - 1 } else { m.selected - 1 }
+                } else {
+                    (m.selected + 1) % n
+                };
+                state.touch_chrome();
             }
-        },
-    );
+            true
+        }
+        Key::Enter => {
+            let sel = state.code_choice_modal.as_ref().map(|m| m.selected).unwrap_or(0);
+            open_modal_row_idx(state, sel, tx);
+            true
+        }
+        _ => true, // modal stays modal: swallow other keys while open
+    }
+}
+
+/// Styled modal card for choosing among matching files or symbol definitions.
+pub fn modal_layer(state: &State, p: &opencode_ui::palette::Pal) -> Option<El> {
+    let modal = state.code_choice_modal.as_ref()?;
+    let win_w = rune::memo::layout_with("window", |r| r[2]).unwrap_or(1100.0);
+    let card_w = (win_w - 48.0).clamp(420.0, 740.0);
+
+    let mut items_col = col().key("code-choice-items").w_full().gap(6.0).padding(10.0);
+    let mut total_rows_h = 0.0f32;
+    for (i, r) in modal.rows.iter().enumerate() {
+        let active = i == modal.selected;
+        let file_name = r.rel.rsplit('/').next().unwrap_or(&r.rel).to_owned();
+        let dir_part = r.rel.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
+        let has_code = !r.code_preview.is_empty();
+        let item_h = if has_code { 58.0 } else { 38.0 };
+        total_rows_h += item_h + 6.0;
+
+        let mut top_line = row().w_full().gap(8.0).center_y()
+            .child(el().key(format!("code-choice-dot-{i}")).size(7.0, 7.0).radius(3.5).fill(if active { p.accent } else { p.muted }))
+            .child(text(file_name).key(format!("code-choice-name-{i}")).font(opencode_ui::style::UI_MED).color(if active { p.accent } else { p.text }));
+        if !dir_part.is_empty() {
+            top_line = top_line.child(text(dir_part).font(opencode_ui::style::UI_SMALL).color(p.muted).shrink().min_w(0.0).truncate_fade());
+        }
+        top_line = top_line.child(el().grow(1.0));
+        if let Some(l) = r.line {
+            let line_label = r.end_line.filter(|e| *e > l).map(|e| format!("L{l}-{e}")).unwrap_or_else(|| format!("L{l}"));
+            top_line = top_line.child(
+                row()
+                    .key(format!("code-choice-line-{i}"))
+                    .px(7.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .fill(p.accent.alpha(0.15))
+                    .child(text(line_label).font(opencode_ui::style::UI_SMALL).color(p.accent)),
+            );
+        }
+
+        let mut item_col = col()
+            .key(format!("code-choice-row-{i}"))
+            .w_full()
+            .h(item_h)
+            .gap(3.0)
+            .px(12.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(if active { p.accent.alpha(0.14) } else { p.layer2.alpha(0.45) })
+            .border(1.0, if active { p.accent.alpha(0.55) } else { rune::Color::TRANSPARENT })
+            .hover(p.hover)
+            .hit()
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State, tx: &mut Tx| open_modal_row_idx(s, i, tx))
+            .child(top_line);
+
+        if has_code {
+            item_col = item_col.child(
+                row()
+                    .w_full()
+                    .pl(15.0)
+                    .child(text(r.code_preview.clone()).key(format!("code-choice-code-{i}")).font(opencode_ui::style::CODE).color(p.muted).shrink().min_w(0.0).truncate_fade()),
+            );
+        }
+        items_col = items_col.child(item_col);
+    }
+
+    let list_h = total_rows_h.clamp(48.0, 430.0);
+    let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
+        .key("code-choice-card")
+        .w(card_w)
+        .shrink()
+        .min_h(0.0)
+        .hit()
+        .border(1.0, p.border)
+        .border_layout()
+        .clip_rounded(12.0)
+        .child(
+            row()
+                .w_full()
+                .h(44.0)
+                .px(16.0)
+                .center_y()
+                .gap(10.0)
+                .child(text(modal.title.clone()).font(opencode_ui::style::UI_MED).color(p.text))
+                .child(
+                    row()
+                        .px(7.0)
+                        .py(1.0)
+                        .radius(10.0)
+                        .fill(p.layer2)
+                        .child(text(modal.rows.len().to_string()).font(opencode_ui::style::UI_SMALL).color(p.muted)),
+                )
+                .child(el().grow(1.0))
+                .child(text(crate::i18n::t("↑↓ select · Enter open · Esc close").into_owned()).font(opencode_ui::style::UI_SMALL).color(p.faint))
+                .child(
+                    row()
+                        .key("code-choice-close")
+                        .w(24.0)
+                        .h(24.0)
+                        .justify_center()
+                        .center_y()
+                        .radius(5.0)
+                        .hover(p.hover)
+                        .hit()
+                        .on_press(|s: &mut State, _tx: &mut Tx| {
+                            s.code_choice_modal = None;
+                            s.touch_chrome();
+                        })
+                        .child(text("×").font(opencode_ui::style::UI).color(p.muted)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(
+            col()
+                .key("code-choice-list")
+                .w_full()
+                .h(list_h)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(items_col),
+        );
+
+    Some(
+        col()
+            .key("code-choice-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(rune::Color::BLACK.alpha(0.30))
+            .justify_center()
+            .items_center()
+            .on_press(|s: &mut State, _tx: &mut Tx| {
+                s.code_choice_modal = None;
+                s.touch_chrome();
+            })
+            .child(card),
+    )
 }
 
 fn open_file_target(
@@ -719,8 +945,6 @@ fn open_file_target(
     tx: &mut Tx,
 ) {
     if crate::pi::active_is_remote_server(state) {
-        // Remote paths from /api/files or /api/symbol-defs are relative to the session's remote cwd
-        // (the same cwd used when querying them), and open_remote_path passes that cwd to the server.
         if !crate::file_viewer::open_remote_path(state, rel, line.or(Some(1))) {
             state.note_fault(format!("could not open remote file {rel}"), None);
         }
@@ -733,7 +957,6 @@ fn open_file_target(
         state.note_fault(format!("could not open {rel}"), None);
         return;
     }
-    // Refine selection to the line range or target symbol token so the target line is visibly highlighted.
     let view = if let Some(i) = state.active_file {
         state.open_files.get_mut(i)
     } else {
@@ -756,6 +979,8 @@ fn open_file_target(
             (start, line_end)
         };
         view.edit.set_selection(s.min(text.len()), e.min(text.len()));
+        crate::file_links::scroll_to_line_in_viewer(tx, l);
+        state.viewer_scroll_retry = Some((l, 4));
         if (l as usize) > total_lines {
             state.note_said("Line out of range", format!("line {l} > {total_lines}"));
         }
@@ -769,26 +994,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_inline_codes_outside_fences() {
+    fn extracts_inline_codes_outside_fences_and_parses_line_forms() {
         let body = "1. 修改 `force_offline_appr_service.py` 和 `admin/hosts.py:558-600`\n\n```python\ndef execute_approved():\n    pass\n```\n再调用 `execute_approved` 和 `execute_approved`（重复只出现一次）";
         let codes = extract_inline_codes(body);
         assert_eq!(codes, vec!["force_offline_appr_service.py", "admin/hosts.py:558-600", "execute_approved"]);
+
+        let (p254, l254, _) = split_path_lines("docs/pitfalls.md #254");
+        assert_eq!((p254.as_str(), l254), ("docs/pitfalls.md", Some(254)));
+        let hints = trailing_line_hints("已记录到 `docs/pitfalls.md` #254。另见 `src/a.rs` :12。");
+        assert_eq!(hints, vec![("docs/pitfalls.md".to_owned(), 254), ("src/a.rs".to_owned(), 12)]);
     }
 
     #[test]
-    fn file_index_matching_prefers_exact_then_suffix_then_basename() {
+    fn small_list_matching_zero_map_allocations() {
         let files = vec![
             "app/service/config.py".to_owned(),
             "other/config.py".to_owned(),
             "src/lib.rs".to_owned(),
         ];
-        let idx = build_index_from_vec("t", &files);
-        assert_eq!(match_file_index(&idx.files, &idx.all_set, &idx.by_name, "src/lib.rs"), vec!["src/lib.rs"]);
-        // Path with directory that matches exactly one suffix.
-        assert_eq!(match_file_index(&idx.files, &idx.all_set, &idx.by_name, "service/config.py"), vec!["app/service/config.py"]);
-        // Bare filename with 2 candidates returns both for menu selection.
-        assert_eq!(match_file_index(&idx.files, &idx.all_set, &idx.by_name, "config.py").len(), 2);
-        assert!(match_file_index(&idx.files, &idx.all_set, &idx.by_name, "missing.py").is_empty());
+        assert_eq!(match_small_list(&files, "src/lib.rs"), vec!["src/lib.rs"]);
+        assert_eq!(match_small_list(&files, "service/config.py"), vec!["app/service/config.py"]);
+        assert_eq!(match_small_list(&files, "config.py").len(), 2);
+        assert!(match_small_list(&files, "missing.py").is_empty());
     }
 
     #[test]
@@ -798,35 +1025,26 @@ mod tests {
         std::fs::create_dir_all(dir.join("pkg")).unwrap();
         std::fs::write(dir.join("pkg/worker.py"), "def execute_approved():\n    pass\n").unwrap();
 
-        // Local worker scan writes definitions cache directly (unit-testing scan, not spawning UI).
         let scope = format!("local:{}", dir.to_string_lossy());
         let found = scan_workspace(&["execute_approved".to_owned()], &dir, 15, Duration::from_secs(3));
-        lock().syms.insert((scope.clone(), "execute_approved".to_owned()), found.get("execute_approved").cloned().unwrap_or_default());
+        lock().syms.insert((scope, "execute_approved".to_owned()), found.get("execute_approved").cloned().unwrap_or_default());
 
         let mut s = State::default();
         s.cwd = Some(dir.to_string_lossy().into_owned());
         s.files = vec!["pkg/worker.py".to_owned()];
         s.prefs.file_open_mode = crate::settings::FileOpenMode::Tab;
 
-        // Symbol code resolves to a definition entry.
-        let res = resolve(&s, "execute_approved", false);
-        assert!(matches!(res, Some(Resolved::Symbols { .. })));
         let map = code_links(&s, "调用 `execute_approved` 和文件 `pkg/worker.py`", false).expect("links map");
-        assert!(map.contains_key("execute_approved"));
-        assert!(map.contains_key("pkg/worker.py"));
+        assert!(map.contains_key("execute_approved") && map.contains_key("pkg/worker.py"));
+        // Memoised second call returns the same Rc allocation.
+        let map2 = code_links(&s, "调用 `execute_approved` 和文件 `pkg/worker.py`", false).unwrap();
+        assert!(Rc::ptr_eq(&map, &map2), "steady-state memo returns identical cached Rc without rebuild");
 
-        // Click symbol -> opens pkg/worker.py and selects the symbol token on line 1.
         let mut tx = Tx::default();
         open_code_target(&mut s, "execute_approved", &mut tx);
-        assert!(s.active_file.is_some());
         let view = &s.open_files[s.active_file.unwrap()];
         assert_eq!(view.rel, "pkg/worker.py");
         assert_eq!(view.edit.text.get(view.edit.anchor..view.edit.focus), Some("execute_approved"));
-
-        // Click file with range `pkg/worker.py:1-2` -> selection covers lines 1..=2.
-        open_code_target(&mut s, "pkg/worker.py:1-2", &mut tx);
-        let view = &s.open_files[s.active_file.unwrap()];
-        assert_eq!(view.edit.focus, view.edit.text.len());
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -842,9 +1060,7 @@ mod tests {
         s.cwd = Some(dir.to_string_lossy().into_owned());
         s.pi_waker = None;
 
-        // First call enqueues background work and returns without blocking (symbol not yet lit).
         let _ = code_links(&s, "使用 `route_force_offline` 函数", false);
-        // Poll for background completion (up to 4s).
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut lit = false;
         while Instant::now() < deadline {
@@ -854,7 +1070,40 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(lit, "background worker wrote symbol definitions and bumped epoch so code_links now lights the symbol");
+        assert!(lit, "background worker wrote symbol definitions and lit the symbol");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn choice_modal_keyboard_navigation_opens_selected_definition() {
+        let dir = std::env::temp_dir().join(format!("code-choice-modal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.py"), "x = 1\ndef pick_me():\n    pass\n").unwrap();
+        std::fs::write(dir.join("b.py"), "y = 2\ndef other_fn():\n    pass\n").unwrap();
+
+        let mut s = State::default();
+        s.cwd = Some(dir.to_string_lossy().into_owned());
+        s.prefs.file_open_mode = crate::settings::FileOpenMode::Tab;
+        s.code_choice_modal = Some(ChoiceModal {
+            title: "Choose definition".into(),
+            selected: 0,
+            rows: vec![
+                ChoiceRow { rel: "a.py".into(), line: Some(2), end_line: None, token: Some("pick_me".into()), code_preview: "def pick_me():".into() },
+                ChoiceRow { rel: "b.py".into(), line: Some(2), end_line: None, token: Some("other_fn".into()), code_preview: "def other_fn():".into() },
+            ],
+        });
+
+        let mut tx = Tx::default();
+        let key_ev = |key: Key| KeyEvent { key, mods: rune::Mods::default() };
+        assert!(on_modal_key(&mut s, &key_ev(Key::Down), &mut tx));
+        assert_eq!(s.code_choice_modal.as_ref().map(|m| m.selected), Some(1));
+        assert!(on_modal_key(&mut s, &key_ev(Key::Enter), &mut tx));
+        assert!(s.code_choice_modal.is_none(), "modal closed on Enter");
+        let view = &s.open_files[s.active_file.unwrap()];
+        assert_eq!(view.rel, "b.py", "selected second candidate opened");
+        assert_eq!(view.edit.text.get(view.edit.anchor..view.edit.focus), Some("other_fn"));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

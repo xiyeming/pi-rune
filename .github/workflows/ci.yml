@@ -47,7 +47,7 @@ jobs:
             libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99"
+          toolchain: "1.101.0"
           components: clippy
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -92,7 +92,7 @@ jobs:
           sparse-checkout: packages/desktop
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99"
+          toolchain: "1.101.0"
           components: clippy
       - name: Test pi-rune-server
         working-directory: ToolsProjects/pi-rune/pi-client

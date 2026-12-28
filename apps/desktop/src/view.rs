@@ -486,6 +486,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::term::rename_layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::git_history::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::session_tree::layer(state, cx).into_iter().fold(root, El::child);
+    let root = crate::code_ref_links::modal_layer(state, p).into_iter().fold(root, El::child);
     let root = crate::diagnostics::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::usage::layer(state, cx).into_iter().fold(root, El::child);
     // Remote high-speed / access manual modal (above Settings & palette, below confirmations/notices).
@@ -2676,7 +2677,7 @@ fn context_meter_values(state: &State) -> (String, String, String, f64, bool, St
     } else {
         cu.and_then(|c| c.percent)
             .or(state.identity.context_percent)
-            .or_else(|| match (used, window) {
+            .or(match (used, window) {
                 (Some(u), Some(w)) if w > 0 => Some(u as f64 * 100.0 / w as f64),
                 _ => None,
             })
