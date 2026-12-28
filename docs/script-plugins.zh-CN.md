@@ -149,3 +149,42 @@ PsychoScript 插件可以直接在时间线内为工具调用和 pi 自定义扩
   1. 自动计算 `review_update` 并显示审查卡片：版本变化、新增/修改/删除文件计数、`plugin.json` permissions 与 `plugin.toml` capabilities 增减、更新前后签名状态，以及 `requires_reapproval` 提醒；全新安装同样展示完整审查卡片。
   2. 点 **确认安装 / 更新** 时会重新计算规范化内容的 FNV 指纹；若审查期间源文件发生任何变动，自动刷新审查卡片并要求**第二次确认**（TOCTOU 防护）。
   3. 文件先复制到同级 staging 目录（拒绝符号链接、跳过 `.git`/`.psbc`、上限 512 文件 / 64 MiB），再经原子 rename 交换替换（旧目录先改名 `.bak` 备份，失败自动回滚），最后重新扫描并加载 VM。
+
+---
+
+## M4-A：宿主数据 API、模型工具注册与工具安全拦截（进程内插件增强）
+
+在 `plugin.toml` 中通过顶层自定义键声明宿主能力（与用户授权双重门控，**全部默认关闭**）：
+
+```toml
+id = "weather-tools"
+name = "Weather Tools"
+version = "0.2.0"
+contract = "1.0"
+entry = "init.js"
+host_capabilities = ["kv", "fs-read", "fs-write", "net", "state-read", "dialog", "agent-tools", "tool-guard"]
+fs_scope = ["<project>"]           # fs-read 允许读取的路径前缀（支持 <project> 占位；未声明 scope 时一律拒绝）
+fs_write_scope = ["<project>/data"] # fs-write 允许写入的路径前缀（与读分开授权）
+net_hosts = ["api.example.com", "*.example.org"] # net.fetch 域名白名单（禁止 "*" 全网通配）
+```
+
+- **授权方式（双重门控）**：插件在 `host_capabilities` 声明能力后，还需用户在 **Settings › Extensions › Script plugins › 宿主权限** 点击对应能力按钮切换为 `ON`（持久化于 `<config>/script-plugin-capabilities.json`，原子写、`0600` 权限）才真正生效；收回授权立即生效，**无需重载插件 VM**。插件更新若新增能力，同样在 Settings 明示为未授权待开启状态。
+- **两种调用入口（同一套 API，自动标记来源并支持热重载无重复清理）**：
+  - `defineWindow((ctx) => { ... })` 插件：直接使用 `ctx.AddTool`、`ctx.OnToolCall`、`ctx.storage`、`ctx.fs`、`ctx.net`、`ctx.host`、`ctx.ui`；
+  - 普通 CommonJS 插件（`module.exports = { render(view) {...} }`）：在顶层或函数内 `const m4 = require("@pi-rune/m4")`，用 `m4.AddTool` / `m4.storage` 等调用同一套接口。
+- **数据面 Promise API（`async_fn` + `Completer` 后台结算，UI 全程不阻塞）**：
+  - `await m4.storage.get(key)` / `set(key, value)` / `delete(key)`（`kv` 权限）：私有 KV 存于 `<config>/plugins-data/<id>/kv.json`（单键 ≤256 KiB、总文件 ≤4 MiB，串行 worker 防并发覆盖，0600 原子写）。
+  - `await m4.fs.read(path)` → `{ content, truncated }`；`list(path)` → `[{name, kind, size}]`；`exists(path)` → boolean（需 `fs-read` + `fs_scope`）；`await m4.fs.write(path, text)`（需 `fs-write` + `fs_write_scope`，临时文件原子 rename）。路径 canonical 后必须在声明的 scope 内，拒绝 `..` 与指向 scope 外的符号链接，单文件上限 512 KiB。
+  - `await m4.net.fetch({ url, method, headers, body, timeoutMs })` → `{ status, contentType, body, truncated }`（需 `net` + `net_hosts` 白名单；禁止 `*` 通配、禁止 `169.254.169.254` 等链路本地元数据地址、禁带 `user:pass@`、禁伪造 `Host`/`Content-Length`/`Authorization` 头；`max_redirects(0)` 禁止自动跟随重定向绕过白名单；HTTP 4xx/5xx 作为正常 `{status}` 返回不 reject；响应体上限 2 MiB 截断并标 `truncated`）。
+  - `m4.host.getState()` → 同步返回白名单快照 `{ projectPath, sessionId, sessionTitle, model, thinkingLevel, streaming, originLabel }`（不含任何令牌/密钥字段，需 `state-read`）。
+  - `await m4.ui.confirm({ title, message })` / `select({ title, options })` / `input({ title, placeholder })`（需 `dialog` 权限）：弹出原生模态卡片返回结果 Promise（取消返回 `false`/`null`）。
+- **模型工具注册 `AddTool({ name, label, description, parameters, timeoutMs?, execute })`（需 `agent-tools` 权限并已开启）**：
+  - 仅在已授权 `agent-tools` 时工具清单才会发布给本机 `pi` 子进程；模型实际看到的工具名**强制加插件命名空间前缀** `<插件命名空间>__<name>`（如 `weather_tools__weather_query`），杜绝覆盖 `bash`/`edit`/`read` 等内置工具。描述前自动附 `[plugin <id>]` 标识。
+  - `execute(args, meta)` 支持同步返回值或 `async`/Promise（返回字符串、`{content:[...], details}` 或普通 JSON 对象）。通过内置 `pi-rune-bridge.js` 扩展和桌面私有 loopback HTTP 桥（仅 `127.0.0.1` 随机端口 + 每次启动随机 Bearer Token，只通过子进程环境变量传递）桥接执行。pi 扩展在 `session_start`/`before_agent_start` 同步工具清单，插件禁用或热重载移除工具时自动调用 `pi.unregisterTool`。
+  - 仅对**本机 Local `pi` 子进程**生效（不注入远端 SSH / 远端 Server 会话）。工具超时默认 30 秒（范围 5~120 秒），VM 内单次同步 CPU 片受插件 VM 限额保护，超时/异常返回文本错误给模型而不崩溃 pi。
+- **工具安全拦截 `OnToolCall({ tools?, failClosed?, handler })`（需 `tool-guard` 权限 + 独立 `Guard: ON` 开关双重开启）**：
+  - 与旧的只读 `OnEvent`（Hooks 开关）相互独立；未开启 Guard 时 pi 扩展 `tool_call` 零网络开销直接放行。
+  - `handler(call)` **必须是同步函数**，`call = { toolName, toolCallId, input }`；返回 `{ block: true, reason: "原因", terminate: true? }` 否决执行（`terminate: true` 同时终止当前 agent turn），返回 `undefined`/`null` 放行。
+  - pi 当前只消费 `block`/`reason`/`terminate`，**不支持改写工具入参**，因此本接口不提供 `input` 参数改写。
+  - `failClosed`（默认 `false`）：当桥接超时（约 600ms）、队列满或 handler 异常时，`true` 拦截该工具调用，`false` 写审计日志后放行（注意 pi 原生对 `tool_call` handler 抛异常的处理是阻断执行，内置桥扩展已在 shim 层捕获异常按 `failClosed` 策略安全处理）。所有拦截结果逐插件记入现有 100 条审计缓冲。
+

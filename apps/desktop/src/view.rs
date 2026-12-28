@@ -487,6 +487,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let root = crate::git_history::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::session_tree::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::code_ref_links::modal_layer(state, p).into_iter().fold(root, El::child);
+    let root = crate::script_plugin_m4::plugin_dialog_layer(state, p).into_iter().fold(root, El::child);
     let root = crate::diagnostics::layer(state, cx).into_iter().fold(root, El::child);
     let root = crate::usage::layer(state, cx).into_iter().fold(root, El::child);
     // Remote high-speed / access manual modal (above Settings & palette, below confirmations/notices).

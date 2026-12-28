@@ -1279,6 +1279,11 @@ fn markdown_body(view: &FileView, state: &State, p: &Pal, kit: &rune_kit::Kit, s
     let style = rune_kit::MarkdownStyle::from_kit(kit).selection(p.timeline_selection);
     rune_kit::markdown::Markdown::borrowed()
         .style(style)
+        // Virtualise long documents (>32 blocks) inside the `file-md-scroll` viewport so only
+        // visible blocks + overscan mount on open. Default `windowed(false)` mounts every block
+        // (code fences highlighted, tables laid out) on frame 1: a ~375 KB doc mounted ~6,100
+        // elements and blocked the UI ~0.9-1.5s, whereas windowed mounts ~80 elements (~30ms).
+        .windowed(true)
         // Reading mode is real selectable text, not a painted label: without this the Markdown
         // is not a hit target and presses/drags pass through the modal to the panel behind it.
         .selectable(true)
@@ -1558,5 +1563,44 @@ mod blame_and_conflict_tests {
         poll_blame(&mut state);
         assert!(!state.blame_ui.pending && state.blame_ui.commit == cached_commit, "served from BlameCache");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod md_open_bench_tests {
+    #[test]
+    fn large_markdown_preview_uses_windowed_virtual_blocks() {
+        use rune::{Env, Runtime, ScrollSpec};
+        let mut md_text = String::new();
+        for i in 0..400 {
+            md_text.push_str(&format!("## Section {i}\n\nParagraph with `code` and **bold** text for block {i}.\n\n```rust\nlet value_{i} = {i} * 2;\n```\n\n"));
+        }
+        let style = rune_kit::MarkdownStyle::neutral(true);
+        let build = |windowed: bool| {
+            let mut rt = Runtime::new(
+                (md_text.clone(), style.clone(), windowed),
+                |(src, s, w): &(String, rune_kit::MarkdownStyle, bool), _| {
+                    rune::col()
+                        .key("file-md-scroll")
+                        .size(900.0, 700.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(
+                            rune_kit::markdown::Markdown::new(src.as_str())
+                                .style(s.clone())
+                                .selectable(true)
+                                .windowed(*w)
+                                .render(s),
+                        )
+                },
+                (900.0, 700.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.elements().len()
+        };
+        let eager_n = build(false);
+        let win_n = build(true);
+        assert!(win_n < 200, "windowed preview mounts only visible blocks + overscan, got {win_n} (eager was {eager_n})");
+        assert!(eager_n > win_n * 5, "eager control mounts the whole document ({eager_n} vs {win_n})");
     }
 }

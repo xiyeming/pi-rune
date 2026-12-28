@@ -1630,8 +1630,35 @@ pub fn view(state: &State, p: &Pal) -> El {
                     }).help(t("Allow or revoke OnEvent tool/message hooks for this plugin (default off).")),
                 );
             }
+            let has_guard_cap = inst.m4.host_caps.declares(crate::script_plugin_perms::CAP_TOOL_GUARD);
+            if has_guard_cap {
+                has_mini = true;
+                let pid = inst.id.clone();
+                let g_on = state.plugin_host_perms.guards.contains(&inst.id);
+                let label = if g_on { format!("{}: ON", t("Guard")) } else { format!("{}: OFF", t("Guard")) };
+                mini_actions = mini_actions.child(
+                    ghost(p, &format!("script-guard-toggle-{index}"), &label, move |s, _tx| {
+                        crate::script_plugins::toggle_host_guard(s, &pid);
+                    }).help(t("Allow this plugin's OnToolCall guard to block or terminate risky tool calls (default off).")),
+                );
+            }
             if has_mini {
                 sub = sub.child(mini_actions);
+            }
+            if !inst.m4.host_caps.capabilities.is_empty() {
+                let mut perm_row = row().w_full().gap(4.0).py(2.0).child(text(t("Host perms")).font(opencode_ui::style::UI_SMALL).color(p.faint));
+                for cap in &inst.m4.host_caps.capabilities {
+                    let pid = inst.id.clone();
+                    let cap_s = cap.clone();
+                    let on = state.plugin_host_perms.granted.get(&inst.id).is_some_and(|set| set.contains(cap));
+                    let label = format!("{}: {}", cap, if on { "ON" } else { "OFF" });
+                    perm_row = perm_row.child(
+                        ghost(p, &format!("script-perm-{index}-{cap}"), &label, move |s, _tx| {
+                            crate::script_plugins::toggle_host_cap(s, &pid, &cap_s);
+                        }).help(t("Toggle user authorisation for this declared host capability (default off).")),
+                    );
+                }
+                sub = sub.child(perm_row);
             }
             let open_btn = {
                 let kit = opencode_ui::palette::kit(p);

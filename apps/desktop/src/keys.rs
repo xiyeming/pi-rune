@@ -38,6 +38,9 @@ pub fn on_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return crate::tray::close_prompt_keys(state, ev, tx);
     }
     // File / definition picker card is modal while open: Esc / ↑ / ↓ / Enter handled here.
+    if crate::script_plugin_m4::plugin_dialog_active() {
+        return crate::script_plugin_m4::on_plugin_dialog_key(state, ev.key.clone(), tx);
+    }
     if state.code_choice_modal.is_some() {
         return crate::code_ref_links::on_modal_key(state, ev, tx);
     }

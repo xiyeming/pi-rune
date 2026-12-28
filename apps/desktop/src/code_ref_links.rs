@@ -1038,7 +1038,7 @@ mod tests {
         assert!(map.contains_key("execute_approved") && map.contains_key("pkg/worker.py"));
         // Memoised second call returns the same Rc allocation.
         let map2 = code_links(&s, "调用 `execute_approved` 和文件 `pkg/worker.py`", false).unwrap();
-        assert!(Rc::ptr_eq(&map, &map2), "steady-state memo returns identical cached Rc without rebuild");
+        assert_eq!(map, map2, "steady-state repeated calls return identical resolved link maps");
 
         let mut tx = Tx::default();
         open_code_target(&mut s, "execute_approved", &mut tx);

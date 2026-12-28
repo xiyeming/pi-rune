@@ -120,6 +120,7 @@ pub const CUSTOM_ENTRY_HOOK_LANG: &str = "pi-rune-custom-entry";
 const MAX_AUDIT_LINES: usize = 100;
 
 pub struct ScriptInstance {
+    pub m4: crate::script_plugin_m4::M4Shared,
     pub id: String,
     pub title: String,
     pub dir: PathBuf,
@@ -315,9 +316,19 @@ fn toml_to_json(mut value: rune_toml::Value) -> serde_json::Value {
 }
 
 pub fn parse_manifest(src: &str) -> Result<Manifest, String> {
+    parse_manifest_with_host(src).map(|(m, _)| m)
+}
+
+fn parse_manifest_with_host(src: &str) -> Result<(Manifest, crate::script_plugin_perms::HostCaps), String> {
     let clean = src.strip_prefix('\u{feff}').unwrap_or(src);
     let value = rune_toml::parse(clean).map_err(|e| format!("plugin.toml: {e}"))?;
-    let manifest: Manifest = serde_json::from_value(toml_to_json(value))
+    let mut json = toml_to_json(value);
+    let host_caps = if let Some(obj) = json.as_object_mut() {
+        crate::script_plugin_perms::extract_from_toml_json(obj)?
+    } else {
+        return Err("plugin.toml root must be a table".into());
+    };
+    let manifest: Manifest = serde_json::from_value(json)
         .map_err(|e| format!("plugin.toml schema: {e}"))?;
     if manifest.id.is_empty()
         || !manifest
@@ -330,7 +341,7 @@ pub fn parse_manifest(src: &str) -> Result<Manifest, String> {
     if ContractVersion::parse(&manifest.contract).is_none() {
         return Err(format!("plugin.toml: invalid contract `{}`", manifest.contract));
     }
-    Ok(manifest)
+    Ok((manifest, host_caps))
 }
 
 /// OpenCode semantic tokens -> pi-rune's OpenCode palette, falling back to native PsychoScript
@@ -484,8 +495,9 @@ fn build_bridge_ctx(
     code_blocks: &Rc<RefCell<Vec<JsCodeBlock>>>,
     unsupported: &Rc<RefCell<Vec<String>>>,
     hooks: &HookBridgeRegs,
+    m4: &crate::script_plugin_m4::M4Shared,
 ) -> Val {
-    let bridge = ctx.new_object(5);
+    let bridge = ctx.new_object(8);
 
     // ctx.AddPanel({ id, title, render: (view, props) => uiNode, order? })
     let p_list = Rc::clone(panels);
@@ -710,6 +722,8 @@ fn build_bridge_ctx(
     });
     bridge_set(ctx, bridge, "__recordUnsupported", rec_un);
 
+    let cfg_dir = crate::projects::config_dir();
+    crate::script_plugin_m4::attach_to_ctx(ctx, bridge, m4, plugin_id, &cfg_dir, true);
     match ctx.eval_module(CTX_LENIENT_PROXY_JS, "=pi-rune.ctx-proxy") {
         Ok(m) => {
             let f = ctx.obj_get_str(m, "default").unwrap_or(m);
@@ -797,6 +811,7 @@ struct HookBridgeRegs {
 
 #[derive(Clone)]
 struct SharedRegs {
+    m4: crate::script_plugin_m4::M4Shared,
     plugin_id: String,
     events: Rc<RefCell<Vec<HostEvent>>>,
     logs: Rc<RefCell<Vec<String>>>,
@@ -819,6 +834,10 @@ fn make_options(allow_prompt: bool, regs: SharedRegs) -> ScriptOptions {
     let dark_for_start = Rc::clone(&regs.dark_flag);
     let is_dw_for_start = Rc::clone(&regs.is_define_window);
     let plugin_id_for_start = regs.plugin_id.clone();
+    let m4_for_setup = regs.m4.clone();
+    let m4_for_start = regs.m4.clone();
+    let pid_for_setup = regs.plugin_id.clone();
+    let cfg_dir_for_setup = crate::projects::config_dir();
 
     let mut opts = ScriptOptions::new()
         .time_limit(Duration::from_millis(200))
@@ -843,6 +862,13 @@ fn make_options(allow_prompt: bool, regs: SharedRegs) -> ScriptOptions {
         })
         .setup(move |host| {
             register_modules_and_host(host, allow_prompt, &events_for_setup);
+            // Module-top-level M4 API exposed via `require("@pi-rune/m4")` (also works for plain render plugins).
+            m4_for_setup.tools.borrow_mut().clear();
+            m4_for_setup.guards.borrow_mut().clear();
+            let ctx = host.ctx();
+            let m4_mod = ctx.new_object(8);
+            crate::script_plugin_m4::attach_to_ctx(ctx, m4_mod, &m4_for_setup, &pid_for_setup, &cfg_dir_for_setup, false);
+            host.register_module("@pi-rune/m4", m4_mod);
             Ok(())
         })
         .start(move |ctx, module, _vm| {
@@ -861,6 +887,8 @@ fn make_options(allow_prompt: bool, regs: SharedRegs) -> ScriptOptions {
             regs.hook_regs.tool_renders.borrow_mut().clear();
             regs.hook_regs.custom_entry_renders.borrow_mut().clear();
             regs.hook_regs.event_hooks.borrow_mut().clear();
+            m4_for_start.tools.borrow_mut().retain(|t| !t.from_ctx);
+            m4_for_start.guards.borrow_mut().retain(|g| !g.from_ctx);
             let ctx_bridge = build_bridge_ctx(
                 ctx,
                 &plugin_id_for_start,
@@ -871,6 +899,7 @@ fn make_options(allow_prompt: bool, regs: SharedRegs) -> ScriptOptions {
                 &code_blocks_for_start,
                 &uns_for_start,
                 &regs.hook_regs,
+                &m4_for_start,
             );
             ctx.call_fn_val(setup_fn_val, Val::UNDEFINED, &[ctx_bridge])
                 .map_err(|err| JsError::runtime(ctx.format_val(err)))?;
@@ -1027,7 +1056,7 @@ pub fn cli_precompile(path_arg: Option<&str>) -> i32 {
 fn load_instance(dir: &Path, waker: Option<rune::Waker>) -> Option<ScriptInstance> {
     let manifest_src = std::fs::read_to_string(dir.join("plugin.toml")).ok()?;
     let folder_name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let manifest = match parse_manifest(&manifest_src) {
+    let (manifest, host_caps) = match parse_manifest_with_host(&manifest_src) {
         Ok(m) => m,
         Err(e) => {
             return Some(empty_instance(dir, folder_name.clone(), folder_name, e));
@@ -1046,7 +1075,7 @@ fn load_instance(dir: &Path, waker: Option<rune::Waker>) -> Option<ScriptInstanc
     }
 
     let (sources, used_psbc) = sources_with_psbc(dir, &manifest.entry);
-    Some(build_live_instance(&manifest, dir, compat, used_psbc, sources, waker))
+    Some(build_live_instance(&manifest, host_caps, dir, compat, used_psbc, sources, waker))
 }
 
 fn base_instance(
@@ -1056,6 +1085,7 @@ fn base_instance(
     events: Rc<RefCell<Vec<HostEvent>>>,
 ) -> ScriptInstance {
     ScriptInstance {
+        m4: crate::script_plugin_m4::M4Shared::new(crate::script_plugin_perms::HostCaps::default()),
         id: manifest.id.clone(),
         title: manifest.name.clone(),
         dir: dir.to_path_buf(),
@@ -1087,6 +1117,7 @@ fn base_instance(
 
 fn empty_instance(dir: &Path, title: String, id: String, error: String) -> ScriptInstance {
     ScriptInstance {
+        m4: crate::script_plugin_m4::M4Shared::new(crate::script_plugin_perms::HostCaps::default()),
         id,
         title,
         dir: dir.to_path_buf(),
@@ -1118,6 +1149,7 @@ fn empty_instance(dir: &Path, title: String, id: String, error: String) -> Scrip
 
 fn build_live_instance(
     manifest: &Manifest,
+    host_caps: crate::script_plugin_perms::HostCaps,
     dir: &Path,
     compat: Compat,
     used_psbc: bool,
@@ -1132,12 +1164,14 @@ fn build_live_instance(
     let dark_flag = Rc::new(std::cell::Cell::new(true));
     let is_dw = Rc::new(std::cell::Cell::new(false));
     let code_blocks = Rc::new(RefCell::new(Vec::new()));
+    let m4 = crate::script_plugin_m4::M4Shared::new(host_caps);
     let hook_regs = HookBridgeRegs {
         tool_renders: Rc::new(RefCell::new(Vec::new())),
         custom_entry_renders: Rc::new(RefCell::new(Vec::new())),
         event_hooks: Rc::new(RefCell::new(Vec::new())),
     };
     let regs = SharedRegs {
+        m4: m4.clone(),
         hook_regs: hook_regs.clone(),
         plugin_id: manifest.id.clone(),
         events: Rc::clone(&events),
@@ -1186,6 +1220,7 @@ fn base_instance_with_shared(
 ) -> ScriptInstance {
     let SharedRegs { events, logs, panels, commands, hook_regs, unsupported, dark_flag, .. } = shared;
     ScriptInstance {
+        m4: shared.m4.clone(),
         id: manifest.id.clone(),
         title: manifest.name.clone(),
         dir: dir.to_path_buf(),
@@ -1373,6 +1408,13 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
         return true;
     }
 
+    ensure_host_perms_loaded(state);
+    sync_instance_host_caps(state);
+    for inst in &mut state.script_plugins.instances {
+        if let Some(cwd) = &state.cwd {
+            inst.m4.project_root.borrow_mut().clone_from(&std::path::PathBuf::from(cwd));
+        }
+    }
     let mut pending_events: Vec<(String, bool, HostEvent)> = Vec::new();
     for inst in &mut state.script_plugins.instances {
         if let Some(script) = &inst.script {
@@ -1393,6 +1435,9 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
             pending_events.push((inst.title.clone(), inst.allows_prompt, event));
         }
     }
+    crate::script_plugin_m4::pump_bridge_jobs(state, tx);
+    crate::script_plugin_m4::publish_tool_manifest_if_changed(state);
+    crate::script_plugin_m4::sync_host_state_snapshot(state);
     for (title, allows_prompt, event) in pending_events {
         match event {
             HostEvent::Notify(text) => {
@@ -1781,6 +1826,49 @@ pub fn ensure_tool_hook_parts(state: &mut State) -> bool {
 }
 
 // ---- Event hooks (permission-gated + audited) --------------------------------
+
+fn host_perms_path() -> PathBuf {
+    crate::projects::config_dir().join("script-plugin-capabilities.json")
+}
+
+pub fn ensure_host_perms_loaded(state: &mut State) {
+    if !state.plugin_host_perms_loaded {
+        state.plugin_host_perms = crate::script_plugin_perms::HostPermStore::load(&host_perms_path());
+        state.plugin_host_perms_loaded = true;
+        sync_instance_host_caps(state);
+    }
+}
+
+fn save_host_perms(state: &State) {
+    if let Err(e) = state.plugin_host_perms.save(&host_perms_path()) {
+        eprintln!("[script-plugins] failed to save host permissions: {e}");
+    }
+}
+
+fn sync_instance_host_caps(state: &State) {
+    for inst in &state.script_plugins.instances {
+        let effective = state.plugin_host_perms.effective_for_plugin(&inst.id, &inst.m4.host_caps);
+        inst.m4.effective_caps.borrow_mut().clone_from(&effective);
+    }
+}
+
+pub fn toggle_host_cap(state: &mut State, plugin_id: &str, cap: &str) {
+    ensure_host_perms_loaded(state);
+    let entry = state.plugin_host_perms.granted.entry(plugin_id.to_owned()).or_default();
+    if entry.contains(cap) { entry.remove(cap); } else { entry.insert(cap.to_owned()); }
+    save_host_perms(state);
+    sync_instance_host_caps(state);
+    state.touch_chrome();
+}
+
+pub fn toggle_host_guard(state: &mut State, plugin_id: &str) {
+    ensure_host_perms_loaded(state);
+    if !state.plugin_host_perms.guards.insert(plugin_id.to_owned()) {
+        state.plugin_host_perms.guards.remove(plugin_id);
+    }
+    save_host_perms(state);
+    state.touch_chrome();
+}
 
 fn hook_permissions_path() -> PathBuf {
     crate::projects::config_dir().join("script-plugin-hooks.json")
@@ -2369,6 +2457,7 @@ module.exports = { render(v){ return 1; }, probe() { host.notify("hi"); return h
         let raw_psbc = fs::read(psbc_cache_dir(&dir).join("init.js.psbc")).unwrap();
         let psbc_only = Sources::new().entry("init.js").with_psbc("init.js", raw_psbc);
         let regs = SharedRegs {
+            m4: crate::script_plugin_m4::M4Shared::new(Default::default()),
             plugin_id: "psbc-only".into(),
             events: Rc::new(RefCell::new(Vec::new())),
             logs: Rc::new(RefCell::new(Vec::new())),
@@ -2681,5 +2770,250 @@ module.exports = plugin.defineWindow(ctx => {
         let entries: Vec<_> = std::fs::read_dir(&plugins_root).unwrap().filter_map(Result::ok).collect();
         assert_eq!(entries.len(), 1, "no leftover .bak or .stage folders in plugins root");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn m4_manifest_extracts_host_caps_without_breaking_spec_manifest() {
+        let src = "id = \"m4p\"\nname = \"M4\"\nversion = \"1\"\ncontract = \"1.0\"\nentry = \"init.js\"\nhost_capabilities = [\"kv\", \"agent-tools\"]\nfs_scope = [\"<project>\"]\n";
+        let (m, hc) = parse_manifest_with_host(src).unwrap();
+        assert_eq!(m.id, "m4p");
+        assert!(hc.declares("kv") && hc.declares("agent-tools"));
+        assert_eq!(hc.fs_scope, vec!["<project>"]);
+        let (m2, hc2) = parse_manifest_with_host(DEMO_PLUGIN_TOML).unwrap();
+        assert!(!m2.id.is_empty() && hc2.capabilities.is_empty());
+    }
+
+    #[test]
+    fn m4_kv_promise_api_enforces_grant_and_settles_via_completer() {
+        let root = temp_root("m4kv");
+        let cfg = root.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        crate::projects::set_config_dir_override(Some(cfg.clone()));
+
+        let caps = crate::script_plugin_perms::HostCaps {
+            capabilities: ["kv".to_owned()].into_iter().collect(),
+            ..Default::default()
+        };
+        let shared = crate::script_plugin_m4::M4Shared::new(caps);
+        let shared_c = shared.clone();
+        let cfg_c = cfg.clone();
+
+        let options = ScriptOptions::new().setup(move |host| {
+            let ctx = host.ctx();
+            let obj = ctx.new_object(4);
+            crate::script_plugin_m4::attach_to_ctx(ctx, obj, &shared_c, "kv-test-p", &cfg_c, false);
+            host.register_module("@pi-rune/m4-test", obj);
+            Ok(())
+        });
+        let vm = Script::with_options("m4-kv", Sources::single(r#"
+const api = require("@pi-rune/m4-test");
+let result = "pending";
+module.exports = {
+  runDenied() { api.storage.set("k", { n: 42 }).then(() => { result = "unexpected-ok"; }, (e) => { result = "denied"; }); },
+  runStore() { api.storage.set("k", { n: 42 }).then(() => api.storage.get("k")).then((v) => { result = "got:" + v.n; }, (e) => { result = "err:" + e; }); },
+  read() { return result; }
+};
+"#), options);
+        let mut tx = Tx::default();
+        assert!(vm.query("runDenied", []).is_ok());
+        for i in 0..50 { vm.poll(1.0 + i as f64 * 0.05, &mut tx); std::thread::sleep(Duration::from_millis(2)); }
+        let denied_val = vm.query("read", []).ok().and_then(|d| d.to_json().as_str().map(str::to_owned));
+        assert_eq!(denied_val.as_deref(), Some("denied"), "KV denied before user grant: {:?}", denied_val);
+
+        shared.effective_caps.borrow_mut().insert("kv".to_owned());
+        vm.query("runStore", []).unwrap();
+        let mut got = None;
+        for i in 0..200 {
+            vm.poll(10.0 + i as f64 * 0.05, &mut tx);
+            if let Some(s) = vm.query("read", []).ok().and_then(|d| d.to_json().as_str().map(str::to_owned))
+                && s != "denied" && s != "pending"
+            {
+                got = Some(s);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got.as_deref(), Some("got:42"), "granted KV Promise roundtrip completed");
+        crate::projects::set_config_dir_override(None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn m4_http_post(addr_url: &str, token: &str, path: &str, body: &str) -> Value {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpStream;
+        let host = addr_url.trim_start_matches("http://");
+        let mut s = TcpStream::connect(host).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let req = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        s.write_all(req.as_bytes()).unwrap();
+        let mut r = BufReader::new(s);
+        let mut first = String::new();
+        r.read_line(&mut first).unwrap();
+        let mut clen = 0usize;
+        loop {
+            let mut l = String::new();
+            r.read_line(&mut l).unwrap();
+            if l == "\r\n" || l.is_empty() { break; }
+            if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") { clen = v.trim().parse().unwrap_or(0); }
+        }
+        let mut b = vec![0u8; clen];
+        r.read_exact(&mut b).unwrap();
+        serde_json::from_slice(&b).unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn m4_add_tool_and_guard_end_to_end_over_loopback_bridge() {
+        let root = temp_root("m4tools");
+        let cfg = root.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        crate::projects::set_config_dir_override(Some(cfg.clone()));
+
+        let toml_src = "id = \"m4tools\"\nname = \"M4Tools\"\nversion = \"1\"\ncontract = \"1.0\"\nentry = \"init.js\"\nhost_capabilities = [\"agent-tools\", \"tool-guard\"]\n";
+        let js_src = r#"
+module.exports = require("@opencode/plugin").defineWindow((ctx) => {
+  ctx.AddTool({
+    name: "echo_word",
+    label: "Echo Word",
+    description: "Echoes a word",
+    parameters: { type: "object", properties: { word: { type: "string" } } },
+    execute(args) { return { content: [{ type: "text", text: "echo:" + args.word }], details: { via: "m4" } }; }
+  });
+  ctx.AddTool({
+    name: "async_sum",
+    label: "Async Sum",
+    description: "Async sum",
+    parameters: { type: "object", properties: {} },
+    async execute(args) { return "sum:" + (args.a + args.b); }
+  });
+  ctx.OnToolCall({
+    tools: ["bash"],
+    handler(call) {
+      if (String((call.input && call.input.command) || "").indexOf("rm -rf") >= 0) {
+        return { block: true, reason: "no-rm-rf", terminate: true };
+      }
+      return undefined;
+    }
+  });
+  return { render(v) { return null; } };
+});
+"#;
+        let dir = write_plugin(&root, "m4tools", toml_src, js_src);
+        let inst = load_instance(&dir, None).expect("m4 plugin loads");
+        assert!(inst.load_error.is_none(), "plugin load error: {:?}", inst.load_error);
+        assert_eq!(inst.m4.tools.borrow().len(), 2, "two model tools collected");
+        assert_eq!(inst.m4.guards.borrow().len(), 1, "one guard collected");
+
+        let mut state = State::default();
+        state.pi_waker = None;
+        state.plugin_host_perms.granted.insert("m4tools".into(), ["agent-tools".to_owned(), "tool-guard".to_owned()].into_iter().collect());
+        state.plugin_host_perms.guards.insert("m4tools".into());
+        inst.m4.effective_caps.borrow_mut().insert(crate::script_plugin_perms::CAP_AGENT_TOOLS.to_owned());
+        inst.m4.effective_caps.borrow_mut().insert(crate::script_plugin_perms::CAP_TOOL_GUARD.to_owned());
+        let ns = crate::script_plugin_m4::plugin_namespace("m4tools");
+        state.script_plugins.instances = vec![inst];
+
+        crate::script_plugin_m4::publish_tool_manifest_if_changed(&mut state);
+        let manifest = crate::plugin_bridge::current_manifest();
+        assert_eq!(manifest.get("guardActive").and_then(Value::as_bool), Some(true));
+        assert_eq!(manifest.get("tools").and_then(Value::as_array).map(Vec::len), Some(2), "tools manifest published");
+
+        let (addr, token) = crate::plugin_bridge::launch_info();
+        let full_name = format!("{ns}__echo_word");
+        let (addr_c, tok_c, fn_c) = (addr.clone(), token.clone(), full_name.clone());
+        let client1 = std::thread::spawn(move || {
+            m4_http_post(&addr_c, &tok_c, "/bridge/tool-exec", &json!({
+                "pluginId": "m4tools", "fullName": fn_c, "args": { "word": "abc" }, "timeoutMs": 5000
+            }).to_string())
+        });
+        let mut tx = Tx::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client1.is_finished() && Instant::now() < deadline {
+            crate::script_plugin_m4::pump_bridge_jobs(&mut state, &mut tx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let r1 = client1.join().unwrap();
+        assert_eq!(r1.get("ok").and_then(Value::as_bool), Some(true), "sync tool ok: {r1}");
+        assert!(r1["result"]["content"][0]["text"].as_str().unwrap_or("").contains("echo:abc"), "sync tool result: {r1}");
+
+        let full_sum = format!("{ns}__async_sum");
+        let (addr_c2, tok_c2, fn_c2) = (addr.clone(), token.clone(), full_sum.clone());
+        let client2 = std::thread::spawn(move || {
+            m4_http_post(&addr_c2, &tok_c2, "/bridge/tool-exec", &json!({
+                "pluginId": "m4tools", "fullName": fn_c2, "args": { "a": 20, "b": 22 }, "timeoutMs": 5000
+            }).to_string())
+        });
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while !client2.is_finished() && Instant::now() < deadline2 {
+            for inst in &state.script_plugins.instances {
+                if let Some(sc) = &inst.script { sc.poll(10.0, &mut tx); }
+            }
+            crate::script_plugin_m4::pump_bridge_jobs(&mut state, &mut tx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let r2 = client2.join().unwrap();
+        assert!(r2.to_string().contains("sum:42"), "async Promise tool result: {r2}");
+
+        let (addr_c3, tok_c3) = (addr.clone(), token.clone());
+        let client3 = std::thread::spawn(move || {
+            m4_http_post(&addr_c3, &tok_c3, "/bridge/tool-guard", &json!({
+                "call": { "toolName": "bash", "input": { "command": "rm -rf /tmp/xyz" } }
+            }).to_string())
+        });
+        let deadline3 = Instant::now() + Duration::from_secs(3);
+        while !client3.is_finished() && Instant::now() < deadline3 {
+            crate::script_plugin_m4::pump_bridge_jobs(&mut state, &mut tx);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let g1 = client3.join().unwrap();
+        assert_eq!(g1.get("block").and_then(Value::as_bool), Some(true), "guard must block rm -rf: {g1}");
+        assert_eq!(g1.get("terminate").and_then(Value::as_bool), Some(true));
+
+        let (addr_c4, tok_c4) = (addr.clone(), token.clone());
+        let client4 = std::thread::spawn(move || {
+            m4_http_post(&addr_c4, &tok_c4, "/bridge/tool-guard", &json!({
+                "call": { "toolName": "bash", "input": { "command": "ls -la" } }
+            }).to_string())
+        });
+        while !client4.is_finished() {
+            crate::script_plugin_m4::pump_bridge_jobs(&mut state, &mut tx);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_ne!(client4.join().unwrap().get("block").and_then(Value::as_bool), Some(true), "safe command allowed");
+
+        state.plugin_host_perms.guards.remove("m4tools");
+        let (addr_c5, tok_c5) = (addr, token);
+        let client5 = std::thread::spawn(move || {
+            m4_http_post(&addr_c5, &tok_c5, "/bridge/tool-guard", &json!({
+                "call": { "toolName": "bash", "input": { "command": "rm -rf /tmp/xyz" } }
+            }).to_string())
+        });
+        while !client5.is_finished() {
+            crate::script_plugin_m4::pump_bridge_jobs(&mut state, &mut tx);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_ne!(client5.join().unwrap().get("block").and_then(Value::as_bool), Some(true), "guard OFF must not intercept");
+
+        crate::projects::set_config_dir_override(None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn m4_plain_commonjs_module_top_level_require_registers_tools() {
+        let root = temp_root("m4cjs");
+        let cfg = root.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        crate::projects::set_config_dir_override(Some(cfg.clone()));
+        let toml_src = "id = \"plain-m4\"\nname = \"PlainM4\"\nversion = \"1\"\ncontract = \"1.0\"\nentry = \"init.js\"\nhost_capabilities = [\"agent-tools\"]\n";
+        let js_src = r#"
+const m4 = require("@pi-rune/m4");
+m4.AddTool({ name: "plain_tool", description: "top-level tool", parameters: { type: "object", properties: {} }, execute() { return "ok"; } });
+module.exports = { render(v) { return null; } };
+"#;
+        let dir = write_plugin(&root, "plain-m4", toml_src, js_src);
+        let inst = load_instance(&dir, None).expect("plain m4 plugin loads");
+        assert!(inst.load_error.is_none(), "plain module load error: {:?}", inst.load_error);
+        assert_eq!(inst.m4.tools.borrow().len(), 1, "top-level require('@pi-rune/m4').AddTool collected via module bridge");
+        assert!(!inst.m4.tools.borrow()[0].from_ctx, "tagged as module-top-level registration");
+        crate::projects::set_config_dir_override(None);
+        let _ = fs::remove_dir_all(root);
     }
 }

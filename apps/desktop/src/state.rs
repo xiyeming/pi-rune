@@ -243,6 +243,9 @@ pub struct State {
     pub viewer_scroll_retry: Option<(u32, u8)>,
     /// Modal card for picking among multiple matching files or symbol definitions.
     pub code_choice_modal: Option<crate::code_ref_links::ChoiceModal>,
+    pub plugin_host_perms: crate::script_plugin_perms::HostPermStore,
+    pub plugin_host_perms_loaded: bool,
+    pub plugin_dialog_input: rune::TextEdit,
     pub remote_file_rx: Option<RemoteFileContentRx>,
     /// Plugin ids granted permission for PsychoScript `OnEvent` hooks (default deny).
     pub script_plugin_hooks_allowed: std::collections::BTreeSet<String>,
@@ -582,6 +585,9 @@ impl Default for State {
 
             viewer_scroll_retry: None,
             code_choice_modal: None,
+            plugin_host_perms: crate::script_plugin_perms::HostPermStore::default(),
+            plugin_host_perms_loaded: false,
+            plugin_dialog_input: rune::TextEdit::default(),
             script_plugin_hooks_allowed: std::collections::BTreeSet::new(),
             script_plugin_hooks_loaded: false,
             plugin_trust: crate::plugins::signature::TrustStore::default(),

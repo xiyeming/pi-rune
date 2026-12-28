@@ -1965,3 +1965,15 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
   - 跳行滚动重试智能早停（当前 `scroll_y` 距目标 <12pt 或 line≤1 立即清 retry，最多 4 帧），且 retry 不再强制 `changed=true` 触发全树 view 重建（`scroll_to_instant` 自身驱动滚动 present，`wake_after(24ms)` 只调度下一次检查）。
 - **选择弹窗重做**：从纯文本 `opencode_ui::popup` 菜单改为状态驱动卡片弹窗（`State.code_choice_modal` + `modal_layer` 挂入 `view.rs`）：半透明遮罩点击关闭，卡片含标题+数量胶囊+快捷键提示+关闭按钮，列表限高可滚；每条候选两行布局——首行文件名（亮色 `UI_MED` 不压缩）+ 目录路径（弱色可收缩截断）+ 右侧 `L行号` accent 胶囊，次行等宽 `CODE` 代码预览单行截断；选中项 accent 浅底与边框高亮；支持鼠标点行、Esc、↑/↓ 循环选择、Enter 打开（键盘在 `keys::on_capture` 拦截，关闭后释放）。
 - **守卫测试**：`code_choice_modal_keyboard_navigation_opens_selected_definition`（↓+Enter 打开第二候选并选中符号 token）、`code_choice_modal_renders_styled_card_with_paths_code_and_line_pills`（Runtime 断言弹窗卡片/行/代码行/行号胶囊渲染及 `file-code-frame` 外框存在）、`Rc::ptr_eq` memo 复用断言，1.101.0 clippy `-D warnings` 与全工作区 703 测试全过。
+
+### 258. M4-A 进程内插件模型工具与工具拦截的关键契约（PsychoScript 与 pi 侧实测坑）
+- **`host_capabilities` 不能塞进外部 `opencode_plugin_spec::Capability`**：该枚举由外部 spec crate 封闭定义，直接写进 `capabilities` 会导致 `Manifest` serde 解析失败拒载。解法：TOML 解析成 JSON map 后**先用 `extract_from_toml_json` 剥离 `host_capabilities`/`fs_scope`/`fs_write_scope`/`net_hosts` 四个自定义键**，再 `serde_json::from_value` 解析原 `Manifest`，完全兼容且不动外部依赖。
+- **PsychoScript 运行时没有 `globalThis`/`module` 全局**：`HostCtx::eval_module` 在运行期上下文里执行**无 `module` 变量**（即使写 `module.exports` 也报 `Unknown identifier 'module'`，原 `CreateSignal` 代码用 `.ok()` 静默吞掉了错误），模块顶层脚本也没有 `globalThis`。不要依赖 `eval_module` 注入运行时 JS helper——改用引擎原生双向转换 **`Data::from_val(ctx, val).to_json()` 与 `Data::from_json(&v).to_val(ctx)`**，Promise 链直接在 Rust 里通过 `c.call_fn_val` 调 `.then`（回调用 `ctx.new_once_local_fn` 由 VM GC 管理生命周期），模块入口走标准 `require("@pi-rune/m4")` 和 `ctx` 参数传递。
+- **VM 非 Send 与异步 Promise 桥**：`Script`/`JsFn` 为 `Rc`（`!Send`）只能在 UI 主线程调用。跨进程工具桥用「IPC 后台线程入队 + `mpsc` 等待 → UI 线程 `poll` 调 `execute` → Promise 非原生值直接结算、Promise 对象挂 `then` 后回调 sender」；`execute` 同步抛错或超时都会回传错误文本给模型不挂起 agent。
+- **pi 的 `tool_call` 真实返回契约**：只消费 `block`/`reason`/`terminate`（不支持改写 `input`）；**`handler` 抛出未捕获异常会被 pi 视为 `Extension failed, blocking execution`（fail-closed 阻断）**，所以 `pi-rune-bridge.js` shim 必须 `try/catch` 所有 fetch/超时错误并按插件声明的 `failClosed` 策略显式返回 `{block:true}` 或 `undefined`，绝不把异常抛给 pi。
+- **缓存容量导致的脆弱测试断言**：memo 缓存有容量上限清理设计，测试不应断言两次调用返回同一个 `Rc` 指针（`Rc::ptr_eq`）——并行测试穿插触发容量清理属正常行为，应断言返回内容相等。
+
+### 259. Markdown 文件预览首次打开卡顿 1~2s：`Markdown::windowed` 默认是 false
+- **根因**：`rune-kit-core` 的 `Markdown` 默认 `windowed = false`，且 `render` 只构建惰性描述树（0.17 ms 返回），真正的解析、代码块高亮与块构建发生在**首帧 layout**。用 headless `rune::Runtime` 实测 375 KB `pitfalls.md`：`windowed=false` 首帧耗时 **863 ms、挂载 6109 个元素**；开启 `.windowed(true)` 后首帧 **36.6 ms、只挂载 77 个元素**。
+- **修复**：文件 Markdown 预览 `markdown_body` 放在垂直 `scroller("file-md-scroll")` 内，显式加 `.windowed(true)`（>32 块时通过 `El::virtual_rows_erased` 只挂载视口内块 + overscan，且保留跨未挂载块的全文选择/复制与表头固定）。
+- **注意缓存条件**：`Markdown` 的外层 `rune::memo` 要求 `base_can_cache`（自定义 `.images(...)` 闭包、`selectable` 与 `copy_html` 组合等会关闭外层 memo）；即便有缓存未命中，`windowed(true)` 也能把单次冷打开的布局量控制在可见窗口内。

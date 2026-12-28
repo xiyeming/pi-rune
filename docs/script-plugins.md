@@ -75,3 +75,23 @@ Plugins can render native `ui.*` cards for tool calls and custom extension entri
   1. Computes `review_update(existing_dir_for_id_or_target, source_dir)` against your TrustStore: version change, added/modified/removed file counts, added/removed `plugin.json` permissions and `plugin.toml` capabilities, before/after signature status, and `requires_reapproval` caution. New folders also get a full review card.
   2. On **Confirm**, the client re-hashes `canonical_package_bytes` (FNV-1a source fingerprint). If any source file changed during review, the review refreshes and you must confirm a **second** time.
   3. Files copy to a staging sibling (symlinks rejected, `.git`/`.psbc` skipped, ≤512 files / ≤64 MiB), then swap atomically by rename (old folder moved to `.bak` and restored on failure), then rescan/reload the VM.
+
+---
+
+## M4-A: Host data APIs, model tools & tool guards (in-process plugin capabilities)
+
+Declared in `plugin.toml` via custom top-level keys (default-deny AND user-granted in Settings › Extensions › Script plugins › **Host perms**):
+
+```toml
+host_capabilities = ["kv", "fs-read", "fs-write", "net", "state-read", "dialog", "agent-tools", "tool-guard"]
+fs_scope = ["<project>"]            # required allowlist prefixes for fs-read (<project> supported)
+fs_write_scope = ["<project>/data"] # separate prefixes for fs-write
+net_hosts = ["api.example.com", "*.example.org"] # domain allowlist for net.fetch (bare "*" rejected)
+```
+
+- **API access**: `ctx.*` inside `defineWindow(ctx => ...)` AND `require("@pi-rune/m4")` at top level or inside plain CommonJS render plugins (`module.exports = { render }`). Both share the same implementation with hot-reload cleanup by registration origin.
+- **Data Promise APIs** (native `async_fn` Promises settled on background workers via thread-safe `Completer`s — never block the UI thread): `storage.get/set/delete` (per-plugin `kv.json` under `plugins-data/<id>/`), `fs.read/list/exists/write` (canonical path confined to declared scopes, `..` and symlink escapes rejected, ≤512 KiB atomic write), `net.fetch` (allowlisted hosts only, no link-local metadata IPs, `max_redirects(0)` to prevent allowlist bypass via redirects, 4xx/5xx returned as normal `{status}` responses, ≤2 MiB body), `host.getState()` (sync whitelist snapshot, never tokens/secrets), and `ui.confirm/select/input` (native modal cards resolving Promises).
+- **Model tools `AddTool({ name, label, description, parameters, timeoutMs?, execute })`** (`agent-tools` capability + user grant): published to **local `pi` subprocesses only** through a bundled bridge extension (`pi-rune-bridge.js`) over a private loopback HTTP bridge (random `127.0.0.1` port + per-run random Bearer token passed via subprocess env only). Model-facing names are always namespaced `<plugin_ns>__<name>` (cannot shadow `bash`/`edit`/`read`). `execute(args, meta)` may return a value or a Promise; removing/disabling a plugin syncs `pi.unregisterTool` on the next sync.
+- **Tool guards `OnToolCall({ tools?, failClosed?, handler })`** (`tool-guard` capability AND the independent `Guard` switch, both default OFF): synchronous `handler({ toolName, toolCallId, input })` returning `{ block: true, reason, terminate? }` or `undefined`. pi only consumes `block`/`reason`/`terminate` (no input rewriting). `failClosed` (default false) controls timeout/error behavior; exceptions are caught in the JS shim so pi never treats a bridge failure as an unexpected extension throw. Decisions are recorded in the bounded 100-entry per-plugin audit buffer.
+- Offline checks: `node scripts/check-bridge-extension.mjs` runs the bundled bridge extension under real Node ESM against a throwaway HTTP server to verify register/unregister/execute/guard behaviour.
+

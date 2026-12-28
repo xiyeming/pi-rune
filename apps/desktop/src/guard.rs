@@ -16,6 +16,7 @@ const TODOS_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-todos.js");
 const RELOAD_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-reload.js");
 const TERM_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-term.js");
 const HISTORY_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-history.js");
+const BRIDGE_EXTENSION: &str = include_str!("../pi-extensions/pi-rune-bridge.js");
 const TASKS_SKILL: &str = include_str!("../pi-skills/pi-rune-tasks/SKILL.md");
 const PLUGINS_SKILL: &str = include_str!("../pi-skills/pi-rune-plugins/SKILL.md");
 
@@ -34,6 +35,13 @@ pub fn todos_extension_path() -> PathBuf {
     crate::projects::config_dir()
         .join("extensions")
         .join("pi-rune-todos")
+        .join("index.js")
+}
+
+pub fn bridge_extension_path() -> PathBuf {
+    crate::projects::config_dir()
+        .join("extensions")
+        .join("pi-rune-bridge")
         .join("index.js")
 }
 
@@ -110,6 +118,10 @@ pub fn ensure_installed() -> Result<(), String> {
     if std::fs::read_to_string(&hist_path).ok().as_deref() != Some(HISTORY_EXTENSION) {
         write_atomic(&hist_path, HISTORY_EXTENSION)?;
     }
+    let bridge_path = bridge_extension_path();
+    if std::fs::read_to_string(&bridge_path).ok().as_deref() != Some(BRIDGE_EXTENSION) {
+        write_atomic(&bridge_path, BRIDGE_EXTENSION)?;
+    }
     for (dir, text) in [(tasks_skill_dir(), TASKS_SKILL), (plugins_skill_dir(), PLUGINS_SKILL)] {
         let path = dir.join("SKILL.md");
         let current = std::fs::read_to_string(&path).ok();
@@ -152,29 +164,19 @@ pub fn sync_mode(mode: ApprovalMode, language: Language) -> Result<(), String> {
 
 /// Ensures the extension and policy exist, then returns the flags/env that load them.
 pub fn launch(prefs: &Prefs) -> GuardLaunch {
-    match sync_mode(prefs.approval_mode, prefs.language) {
+    let mut base = match sync_mode(prefs.approval_mode, prefs.language) {
         Ok(()) => GuardLaunch {
             args: vec![
-                "-e".to_owned(),
-                extension_path().to_string_lossy().into_owned(),
-                "-e".to_owned(),
-                todos_extension_path().to_string_lossy().into_owned(),
-                "-e".to_owned(),
-                reload_extension_path().to_string_lossy().into_owned(),
-                "-e".to_owned(),
-                term_extension_path().to_string_lossy().into_owned(),
-                "-e".to_owned(),
-                history_extension_path().to_string_lossy().into_owned(),
-                "--skill".to_owned(),
-                tasks_skill_dir().to_string_lossy().into_owned(),
-                "--skill".to_owned(),
-                plugins_skill_dir().to_string_lossy().into_owned(),
+                "-e".to_owned(), extension_path().to_string_lossy().into_owned(),
+                "-e".to_owned(), todos_extension_path().to_string_lossy().into_owned(),
+                "-e".to_owned(), reload_extension_path().to_string_lossy().into_owned(),
+                "-e".to_owned(), term_extension_path().to_string_lossy().into_owned(),
+                "-e".to_owned(), history_extension_path().to_string_lossy().into_owned(),
+                "--skill".to_owned(), tasks_skill_dir().to_string_lossy().into_owned(),
+                "--skill".to_owned(), plugins_skill_dir().to_string_lossy().into_owned(),
             ],
             env: vec![
-                (
-                    "PI_RUNE_GUARD_CONFIG".to_owned(),
-                    permissions_path().to_string_lossy().into_owned(),
-                ),
+                ("PI_RUNE_GUARD_CONFIG".to_owned(), permissions_path().to_string_lossy().into_owned()),
                 ("PI_RUNE_LANG".to_owned(), prefs.language.id().to_owned()),
             ],
             warning: None,
@@ -183,7 +185,30 @@ pub fn launch(prefs: &Prefs) -> GuardLaunch {
             warning: Some(format!("Approval guard unavailable: {error}")),
             ..GuardLaunch::default()
         },
+    };
+    // Append M4-A plugin bridge extension and private loopback bridge credentials via env.
+    let bridge_file = bridge_extension_path();
+    let already = base.args.windows(2).any(|w| w[0] == "-e" && w[1] == bridge_file.to_string_lossy());
+    if !already {
+        let (addr, token) = crate::plugin_bridge::launch_info();
+        if !addr.is_empty() && !token.is_empty() {
+            let _ = ensure_bridge_written();
+            base.args.push("-e".to_owned());
+            base.args.push(bridge_file.to_string_lossy().into_owned());
+            base.env.push(("PI_RUNE_BRIDGE_ADDR".to_owned(), addr));
+            base.env.push(("PI_RUNE_BRIDGE_TOKEN".to_owned(), token));
+        }
     }
+    base
+}
+
+fn ensure_bridge_written() -> std::io::Result<()> {
+    let p = bridge_extension_path();
+    if let Some(parent) = p.parent() { std::fs::create_dir_all(parent)?; }
+    if std::fs::read_to_string(&p).ok().as_deref() != Some(BRIDGE_EXTENSION) {
+        std::fs::write(&p, BRIDGE_EXTENSION)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
