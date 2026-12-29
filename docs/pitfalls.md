@@ -2019,3 +2019,8 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
   2. `delete_project_completely` 改为「先判 `deleting_current` → 空闲时先卸载当前会话（清 `active_session`/`identity.session_file` 并停 supervisor，避免 `is_active_path` 保护旧文件删不掉）→ 删文件 → `projects.forget` → 统一一致回落（有剩余项目走 `new_session_in_project(rem)` 标准路径完整设置 `projects.active`/`cwd`/干净 Draft，无剩余则 `reset_for_project` 并清 `cwd`/`projects.active`/`active_session` 到一致的 `None`）」；删除非当前项目绝不动当前视图状态。正在 streaming 的当前会话不强杀保护。
   3. `forget_project`（仅从列表移除）若移除的是当前项目，保留 `projects.active` 继续显示当前正在看的会话，不再把视图强行切到「打开项目」空态盖住会话。
 - **测试坑**：给不带 `mod tests` 包裹的顶层测试文件追加测试时，禁止用 `s[:-1]` 切掉最后一个 `}` 再拼（会删掉上一个函数的闭合括号导致新测试变成函数内部 item，报 `unnameable_test_items`）。按行定位上一个函数末尾 `drop(guard);` 后补齐 `}` 再追加顶层函数。
+
+### 266. Vendored 代码与 Rune 的跟踪 commit 记录防漂移
+- **单一事实源**：`vendor/UPSTREAM.json` 记录 `opencode.commit`（vendored 上游 `packages/desktop` commit、15 个 crate 列表、extra_files）与 `rune.commit`（当前 Rune rev）。手维护静态文件最容易出现的坑是改了 `Cargo.toml` 的 Rune rev 却忘了更新 JSON。
+- **自动强制一致**：CI 已在跑的 `scripts/check-pins.py` 现在同时校验：全仓 Rune `rev` 唯一、等于 `UPSTREAM.json` 的 `rune.commit`、`vendor/opencode/README.md` 的 `Upstream commit` 等于 `opencode.commit`、`vendor/opencode/crates/` 目录集合等于 `crates` 列表、`extra_files` 实际存在——任一不符 CI 报错并提示运行 `--set-rune` 同步。
+- **升级与合并工具**：升 Rune 一律用 `python3 scripts/check-pins.py --set-rune <sha>`（支持短 sha/分支/tag 自动解析，一次更新全部 Cargo.toml rev 和 JSON 再自校验）；查看上游新增提交用 `python3 scripts/upstream-changes.py`（按路径分页拉 commits 避免 compare API 的 250 提交/300 文件截断漏提交）。合并上游 OpenCode 源码时直接覆盖 `.rs` 源码（vendored 时未改源码只改了 manifest），手动合 Cargo.toml 依赖变动时切勿把 `workspace = true` 带回来（vendored crate 在 `workspace.exclude` 中）。详见 `vendor/README.md`。

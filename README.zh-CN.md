@@ -6,7 +6,7 @@
 
 pi 作为子进程运行在其文档化的 RPC 协议上（`pi --mode rpc`，stdio 上的 JSONL）；窗口是一块 Rune 的 GPU 表面。这样 UI 帧时间与代理解耦，扩展或工具崩溃也不会把窗口带下去。
 
-界面复用 OpenCode 官方 Rune 桌面组件：`session-view`（会话时间线与输入框）、`opencode-pickers`（模型与思考档选择器）、`opencode-ui`（调色板、对话框、弹层、通知、控件）、`opencode-kit`（模型类型）与 `rune-theme-opencode`（图标）。这 15 个传递闭包 crate 已 **vendor 内置在本仓 `vendor/opencode/` 目录**（来自 `anomalyco/opencode` 提交 `a8fe7684`，对应 Rune `1b03928e`），通过本地 **path 依赖**复用——日常开发、CI、Release 和 Docker 构建都不再需要拉取外部 `anomalyco/opencode` 仓库。
+界面复用 OpenCode 官方 Rune 桌面组件：`session-view`（会话时间线与输入框）、`opencode-pickers`（模型与思考档选择器）、`opencode-ui`（调色板、对话框、弹层、通知、控件）、`opencode-kit`（模型类型）与 `rune-theme-opencode`（图标）。这 15 个传递闭包 crate 已 **vendor 内置在本仓 `vendor/opencode/` 目录**（来自 `anomalyco/opencode` 提交 `a8fe7684`，对应 Rune `1b03928e`），通过本地 **path 依赖**复用——日常开发、CI、Release 和 Docker 构建都不再需要拉取外部 `anomalyco/opencode` 仓库。当前跟踪的 OpenCode 和 Rune commit 统一记录在 `vendor/UPSTREAM.json`（由 `scripts/check-pins.py` 在 CI 强制校验一致）；用 `python3 scripts/upstream-changes.py` 查看上游新增提交方便跟踪合并，用 `python3 scripts/check-pins.py --set-rune <sha>` 一键同步升级全仓 Rune 版本（合并流程见 `vendor/README.md`）。
 
 ![pi-rune 主界面](docs/screenshots/main.png)
 

@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "opencode": {
+    "repo": "https://github.com/anomalyco/opencode",
+    "commit": "a8fe768419b218adf18861efc1f11dd5c4de6dad",
+    "subtree": "packages/desktop",
+    "vendored_root": "vendor/opencode",
+    "crates": [
+      "browser-policy",
+      "harness-log",
+      "net-trust",
+      "opencode-code-view",
+      "opencode-i18n",
+      "opencode-kit",
+      "opencode-pickers",
+      "opencode-plugin-spec",
+      "opencode-runtime",
+      "opencode-search",
+      "opencode-ui",
+      "rune-parts",
+      "session-view",
+      "terminal",
+      "ureq-web"
+    ],
+    "extra_files": [
+      "apps/desktop/assets/theme.json",
+      "apps/desktop/assets/themes.json",
+      "plugins/tsconfig.json",
+      "plugins/opencode.d.ts",
+      "plugins/plugin.schema.json",
+      "plugins/types/ui.d.ts",
+      "plugins/types/plugin.d.ts"
+    ]
+  },
+  "rune": {
+    "repo": "https://github.com/anomalyco/rune",
+    "commit": "ad92e9e2bace0ca360e2dbce0d112f35efc8668a",
+    "baseline_from_opencode": "1b03928e806150bd57155a6361e612a6f43629d9",
+    "note": "Current Rune rev tracked across all repo Cargo.toml files. Keep in sync via: python3 scripts/check-pins.py --set-rune <sha>"
+  }
+}
