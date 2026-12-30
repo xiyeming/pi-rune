@@ -251,6 +251,11 @@ fn spawn_child_target(
     state.session_origin = crate::servers::SessionOrigin::Local;
     state.session_target = crate::servers::SessionTarget::Local;
     state.supervisor = Some(agent_sup);
+    state.models_auto_sync = ModelsAutoSync {
+        cfg_sig: local_agent_config_sig(),
+        empty_since: Some(Instant::now()),
+        ..Default::default()
+    };
     state.touch_chrome();
 }
 
@@ -1237,6 +1242,9 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
         sync_active_session_key(state);
     }
+    if poll_models_auto_sync(state, Instant::now(), tx) {
+        changed = true;
+    }
     // Active session finished while the window was unfocused/hidden: notify. If this tick also
     // recorded a fault (process exit, retry failure), `note_fault` already handled the alert.
     if state.supervisor.is_some()
@@ -1321,6 +1329,12 @@ fn poll_agent(state: &mut State) -> bool {
         supervisor.send("commands", &Command::GetCommands);
         supervisor.send("levels", &Command::GetAvailableThinkingLevels);
         state.history_pending = true;
+        state.models_auto_sync.poll_next = None;
+        state.models_auto_sync.poll_until = None;
+        state.models_auto_sync.empty_attempts = 0;
+        state.models_auto_sync.last_attempted_sig = None;
+        state.models_auto_sync.empty_since = Some(Instant::now());
+        state.models_auto_sync.cfg_sig = local_agent_config_sig();
         state.touch_rows();
         state.touch_chrome();
     }
@@ -1847,11 +1861,240 @@ pub(crate) fn apply_catalog_for_scope(state: &mut State, scope_key: &str) {
 }
 
 pub(crate) fn remember_active_model(state: &mut State, m: &opencode_kit::model::ModelRef) {
-    if m.id.is_empty() {
+    if m.id.is_empty() || (m.id == "unknown" && m.provider == "unknown") {
         return;
     }
     let scope = catalog_scope_for_active(state);
     state.last_model_by_scope.insert(scope, m.clone());
+}
+
+fn is_stub_model(m: &opencode_kit::model::ModelRef) -> bool {
+    m.id.is_empty() || (m.id == "unknown" && m.provider == "unknown")
+}
+
+/// Tracks automatic model-catalog recovery for a local `pi` child that started before models
+/// were configured on disk (e.g. magpie writes `~/.pi/agent/models.json` after pi-rune launches).
+///
+/// pi loads `models.json` only into memory at process start: a later write on disk is invisible to
+/// `get_available_models` until `ctx.reload()` runs (bundled as `/pi-rune-reload`), and after
+/// reload pi's session model stays on its `"unknown"` stub until `set_model` is sent.
+#[derive(Clone, Debug, Default)]
+pub struct ModelsAutoSync {
+    /// Config signature observed at child spawn or after a completed reload.
+    pub cfg_sig: Option<u64>,
+    /// Most recent signature read from disk (throttled to once per 1.5s).
+    pub last_observed_sig: Option<u64>,
+    pub last_sig_check: Option<Instant>,
+    /// When a config signature different from `cfg_sig` was first noticed (debounce writes).
+    pub cfg_changed_since: Option<Instant>,
+    /// Signature for which an automatic config-change reload was already attempted.
+    pub last_attempted_sig: Option<u64>,
+    /// When the active child first had an empty catalog (drives bounded backoff retries).
+    pub empty_since: Option<Instant>,
+    pub empty_attempts: u8,
+    /// Last `get_state` reported no real model (null or pi's `"unknown"` placeholder).
+    pub pi_model_unknown: bool,
+    /// Active post-reload poll window: next `get_available_models` send and give-up deadline.
+    pub poll_next: Option<Instant>,
+    pub poll_until: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AutoReloadTrigger {
+    EmptyBackoff,
+    ConfigChanged,
+}
+
+pub(crate) fn auto_reload_decision(
+    empty: bool,
+    empty_since: Option<Instant>,
+    empty_attempts: u8,
+    cfg_changed_since: Option<Instant>,
+    current_sig: Option<u64>,
+    last_attempted_sig: Option<u64>,
+    now: Instant,
+) -> Option<AutoReloadTrigger> {
+    if let Some(since) = cfg_changed_since
+        && now.saturating_duration_since(since) >= std::time::Duration::from_millis(1200)
+        && current_sig.is_some()
+        && current_sig != last_attempted_sig
+    {
+        return Some(AutoReloadTrigger::ConfigChanged);
+    }
+    if empty
+        && empty_attempts < 3
+        && let Some(since) = empty_since
+    {
+        let delay_ms: u64 = match empty_attempts {
+            0 => 3_000,
+            1 => 15_000,
+            _ => 60_000,
+        };
+        if now.saturating_duration_since(since) >= std::time::Duration::from_millis(delay_ms) {
+            return Some(AutoReloadTrigger::EmptyBackoff);
+        }
+    }
+    None
+}
+
+fn agent_config_dir() -> Option<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var("PI_CLIENT_PI_ARGS") {
+        let extra = split_launch_args(&raw);
+        for w in extra.windows(2) {
+            if w[0] == "--agent-dir" && !w[1].is_empty() {
+                return Some(PathBuf::from(&w[1]));
+            }
+        }
+    }
+    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dir);
+    }
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    home.map(|h| PathBuf::from(h).join(".pi/agent"))
+}
+
+pub(crate) fn agent_config_sig_in(dir: &std::path::Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for name in ["models.json", "auth.json", "settings.json"] {
+        std::fs::read(dir.join(name)).ok().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn local_agent_config_sig() -> Option<u64> {
+    agent_config_dir().map(|d| agent_config_sig_in(&d))
+}
+
+/// `defaultProvider` + `defaultModel` from pi's `settings.json`, matched against the catalog.
+pub(crate) fn preferred_default_model(models: &[opencode_kit::model::Model]) -> Option<opencode_kit::model::ModelRef> {
+    let dir = agent_config_dir()?;
+    let text = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let dp = v.get("defaultProvider").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let dm = v.get("defaultModel").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    let matched = models.iter().find(|m| {
+        let id_ok = m.id() == dm || dp.is_some_and(|p| dm.strip_prefix(&format!("{p}/")) == Some(m.id()));
+        id_ok && dp.is_none_or(|p| m.provider() == p)
+    })?;
+    Some(opencode_kit::model::ModelRef {
+        id: matched.id().to_owned(),
+        provider: matched.provider().to_owned(),
+        variant: String::new(),
+    })
+}
+
+fn poll_models_auto_sync(state: &mut State, now: Instant, tx: &mut Tx) -> bool {
+    if !matches!(state.session_origin, crate::servers::SessionOrigin::Local) {
+        return false;
+    }
+    let idle_ok = state.supervisor.is_some()
+        && !state.streaming
+        && !state.pi_is_compacting
+        && state.dialog.is_none()
+        && state.reload_refresh_at.is_none();
+    if !idle_ok {
+        return false;
+    }
+
+    if state.models_auto_sync.last_sig_check.map(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(1500)).unwrap_or(true) {
+        state.models_auto_sync.last_sig_check = Some(now);
+        let sig = local_agent_config_sig();
+        state.models_auto_sync.last_observed_sig = sig;
+        match (state.models_auto_sync.cfg_sig, sig) {
+            (None, _) => state.models_auto_sync.cfg_sig = sig,
+            (Some(old), Some(cur)) if old != cur => {
+                state.models_auto_sync.cfg_changed_since.get_or_insert(now);
+            }
+            _ => state.models_auto_sync.cfg_changed_since = None,
+        }
+    }
+
+    // After `/pi-rune-reload` is sent, `ctx.reload()` finishes asynchronously (the prompt
+    // response returns `handled` immediately), so poll `get_available_models` until non-empty.
+    if let Some(until) = state.models_auto_sync.poll_until {
+        if !state.pickers.catalog.models.is_empty() {
+            state.models_auto_sync.poll_until = None;
+            state.models_auto_sync.poll_next = None;
+            state.models_auto_sync.empty_since = None;
+            state.models_auto_sync.empty_attempts = 0;
+            state.models_auto_sync.cfg_sig = local_agent_config_sig();
+            state.models_auto_sync.cfg_changed_since = None;
+            state.touch_chrome();
+            return true;
+        }
+        if now >= until {
+            state.models_auto_sync.poll_until = None;
+            state.models_auto_sync.poll_next = None;
+            return true;
+        }
+        if state.models_auto_sync.poll_next.is_none_or(|next| now >= next)
+            && let Some(sup) = state.supervisor.as_mut()
+        {
+            sup.send("models", &Command::GetAvailableModels);
+            state.models_auto_sync.poll_next = Some(now + std::time::Duration::from_millis(500));
+        }
+        tx.wake_after(std::time::Duration::from_millis(200));
+        return false;
+    }
+
+    if state.pickers.catalog.models.is_empty() {
+        state.models_auto_sync.empty_since.get_or_insert(now);
+    } else {
+        state.models_auto_sync.empty_since = None;
+    }
+
+    if !crate::guard::reload_extension_path().is_file() {
+        return false;
+    }
+    let Some(trigger) = auto_reload_decision(
+        state.pickers.catalog.models.is_empty(),
+        state.models_auto_sync.empty_since,
+        state.models_auto_sync.empty_attempts,
+        state.models_auto_sync.cfg_changed_since,
+        state.models_auto_sync.last_observed_sig,
+        state.models_auto_sync.last_attempted_sig,
+        now,
+    ) else {
+        // Wake again for pending empty backoff or config debounce without busy-looping.
+        let wake_ms = if state.models_auto_sync.cfg_changed_since.is_some()
+            || (state.pickers.catalog.models.is_empty() && state.models_auto_sync.empty_attempts < 3)
+        {
+            500
+        } else {
+            1_500
+        };
+        tx.wake_after(std::time::Duration::from_millis(wake_ms));
+        return false;
+    };
+
+    match trigger {
+        AutoReloadTrigger::ConfigChanged => {
+            state.models_auto_sync.last_attempted_sig = state.models_auto_sync.last_observed_sig;
+            state.models_auto_sync.empty_attempts = 0;
+        }
+        AutoReloadTrigger::EmptyBackoff => {
+            state.models_auto_sync.empty_attempts += 1;
+        }
+    }
+    state.models_auto_sync.cfg_changed_since = None;
+    let sent = state.supervisor.as_mut().and_then(|sup| {
+        sup.send("autoreload", &Command::Prompt {
+            message: "/pi-rune-reload".to_owned(),
+            images: None,
+            streaming_behavior: None,
+        })
+    }).is_some();
+    if sent {
+        state.models_auto_sync.poll_next = Some(now + std::time::Duration::from_millis(400));
+        state.models_auto_sync.poll_until = Some(now + std::time::Duration::from_millis(8_000));
+        tx.wake_after(std::time::Duration::from_millis(250));
+        return true;
+    }
+    false
 }
 
 /// Picks and installs a `current_model` + catalog for `scope_key` on a draft or cold session so
@@ -1861,7 +2104,7 @@ pub(crate) fn seed_model_and_catalog_for_scope(state: &mut State, scope_key: &st
     let mut chosen: Option<opencode_kit::model::ModelRef> = state
         .last_model_by_scope
         .get(scope_key)
-        .filter(|m| !m.id.is_empty())
+        .filter(|m| !is_stub_model(m))
         .cloned();
     if chosen.is_none() {
         let candidate = state.pickers.catalog.models.iter().find(|m| !m.hidden()).or_else(|| state.pickers.catalog.models.first());

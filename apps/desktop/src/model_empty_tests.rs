@@ -301,6 +301,107 @@ fn get_state_does_not_blank_or_revert_model_against_pending_or_loaded_catalog() 
 }
 
 #[test]
+fn unknown_stub_model_is_not_remembered_and_binds_real_model_when_models_arrive() {
+    let dir = tmp_workspace("unknown-stub");
+    let log = dir.join("stdin.log");
+    let _ = std::fs::remove_file(&log);
+    let sh_script = format!("while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; done", log.display());
+    let local_sup = pi_supervisor::Supervisor::spawn(
+        pi_supervisor::Config {
+            program: PathBuf::from("sh"),
+            args: vec!["-c".into(), sh_script],
+            cwd: Some(dir.clone()),
+            env: Vec::new(),
+        },
+        || {},
+    );
+    let mut s = State::default();
+    s.session_origin = crate::servers::SessionOrigin::Local;
+    s.supervisor = Some(crate::pi::AgentSupervisor::Local(local_sup));
+
+    // 1) pi started before models.json existed: reports `unknown` stub model and 0 models.
+    let st = Record::Response(serde_json::from_value::<pi_protocol::record::Response>(json!({
+        "type":"response", "id":"state-1", "command":"get_state", "success":true,
+        "data":{"model":{"id":"unknown","provider":"unknown","name":"unknown"},"isStreaming":false}
+    })).unwrap());
+    crate::apply::apply(&mut s, st);
+    assert!(s.current_model.as_ref().is_none_or(|m| m.id != "unknown"), "stub model must not become current_model");
+    assert!(s.models_auto_sync.pi_model_unknown, "unknown pi model flagged for binding");
+    assert!(s.last_model_by_scope.values().all(|m| m.id != "unknown"), "stub model never remembered");
+
+    let m_empty = Record::Response(serde_json::from_value::<pi_protocol::record::Response>(json!({
+        "type":"response", "id":"models-1", "command":"get_available_models", "success":true,
+        "data":{"models":[]}
+    })).unwrap());
+    crate::apply::apply(&mut s, m_empty);
+    assert!(s.pickers.catalog.models.is_empty());
+
+    // 2) Later reload discovers models -> catalog filled AND `set_model` sent to real child stdin.
+    let m_full = Record::Response(serde_json::from_value::<pi_protocol::record::Response>(json!({
+        "type":"response", "id":"models-2", "command":"get_available_models", "success":true,
+        "data":{"models":[{"id":"kimi/k3.2-flash","provider":"magpie","name":"Kimi K3.2 Flash"}]}
+    })).unwrap());
+    crate::apply::apply(&mut s, m_full);
+    assert_eq!(s.pickers.catalog.models.len(), 1);
+    assert_eq!(s.current_model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str())), Some(("magpie", "kimi/k3.2-flash")));
+    assert_eq!(s.identity.model.as_deref(), Some("Kimi K3.2 Flash"));
+    assert!(!s.models_auto_sync.pi_model_unknown);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found_set = None;
+    while Instant::now() < deadline && found_set.is_none() {
+        if let Ok(text) = std::fs::read_to_string(&log) {
+            found_set = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| {
+                v.get("type").and_then(Value::as_str) == Some("set_model")
+            });
+        }
+        if found_set.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let set = found_set.expect("auto set_model command written to pi stdin after models appear");
+    assert_eq!(set.get("provider").and_then(Value::as_str), Some("magpie"));
+    assert_eq!(set.get("modelId").and_then(Value::as_str), Some("kimi/k3.2-flash"));
+
+    if let Some(mut sup) = s.supervisor.take() { sup.shutdown(); }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_reload_decision_debounces_config_and_bounds_empty_retries() {
+    let t0 = Instant::now();
+    // Not yet: config changed 300ms ago (still debouncing, and non-empty catalog).
+    assert_eq!(
+        pi::auto_reload_decision(false, None, 0, Some(t0), Some(2), Some(1), t0 + Duration::from_millis(300)),
+        None
+    );
+    // After 1.2s of a stable new config signature, trigger ConfigChanged once per signature.
+    assert_eq!(
+        pi::auto_reload_decision(false, None, 0, Some(t0), Some(2), Some(1), t0 + Duration::from_millis(1300)),
+        Some(pi::AutoReloadTrigger::ConfigChanged)
+    );
+    assert_eq!(
+        pi::auto_reload_decision(false, None, 0, Some(t0), Some(2), Some(2), t0 + Duration::from_secs(10)),
+        None,
+        "same config signature must not loop reloads"
+    );
+    // Empty catalog backoff: 3s, 15s, 60s, then stops after 3 attempts.
+    assert_eq!(pi::auto_reload_decision(true, Some(t0), 0, None, None, None, t0 + Duration::from_millis(2900)), None);
+    assert_eq!(pi::auto_reload_decision(true, Some(t0), 0, None, None, None, t0 + Duration::from_millis(3100)), Some(pi::AutoReloadTrigger::EmptyBackoff));
+    assert_eq!(pi::auto_reload_decision(true, Some(t0), 2, None, None, None, t0 + Duration::from_secs(30)), None);
+    assert_eq!(pi::auto_reload_decision(true, Some(t0), 2, None, None, None, t0 + Duration::from_secs(61)), Some(pi::AutoReloadTrigger::EmptyBackoff));
+    assert_eq!(pi::auto_reload_decision(true, Some(t0), 3, None, None, None, t0 + Duration::from_secs(300)), None);
+
+    // Config signature on disk changes when models.json is written later.
+    let dir = tmp_workspace("cfg-sig");
+    let s1 = pi::agent_config_sig_in(&dir);
+    std::fs::write(dir.join("models.json"), b"{\"providers\":{}}").unwrap();
+    let s2 = pi::agent_config_sig_in(&dir);
+    assert_ne!(s1, s2, "writing models.json changes config signature");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cold_open_existing_file_inherits_last_local_model_before_get_state() {
     let proj = tmp_workspace("cold");
     let file = proj.join("existing.jsonl");

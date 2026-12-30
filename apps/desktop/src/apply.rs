@@ -38,6 +38,10 @@ fn apply_response(state: &mut State, response: Response) -> bool {
         .map(|(tag, _)| tag.to_owned());
 
     if !response.success {
+        if tag.as_deref() == Some("autoreload") {
+            state.models_auto_sync.poll_until = None;
+            state.models_auto_sync.poll_next = None;
+        }
         if response.id.as_deref().and_then(|id| id.split_once('-')).map(|(t, _)| t) == Some("handoff") {
             state.pending_handoff_kickoff = None;
         }
@@ -227,13 +231,17 @@ fn apply_response(state: &mut State, response: Response) -> bool {
                 .follow_up_mode
                 .clone()
                 .unwrap_or_else(|| "one-at-a-time".into());
-            let model_label_before_move = parsed.model.as_ref().map(|m| m.label().to_owned());
+            // pi reports a stub `{id:"unknown", provider:"unknown"}` model when no model is
+            // configured at session start; treat it as "no model yet" rather than a real model.
+            let real_model = parsed.model.filter(|m| !(m.id == "unknown" && m.provider == "unknown"));
+            let model_label_before_move = real_model.as_ref().map(|m| m.label().to_owned());
             let variant_effort = parsed.thinking_level.unwrap_or_default();
-            let candidate_model = parsed.model.map(|m| opencode_kit::model::ModelRef {
+            let candidate_model = real_model.map(|m| opencode_kit::model::ModelRef {
                 id: m.id,
                 provider: m.provider,
                 variant: if variant_effort.is_empty() { state.identity.thinking.clone().unwrap_or_default() } else { variant_effort },
             });
+            state.models_auto_sync.pi_model_unknown = candidate_model.is_none();
             let apply_model = if let Some((pp, pid)) = state.pending_model_pick.clone() {
                 if let Some(cm) = &candidate_model
                     && cm.provider == pp
@@ -378,6 +386,39 @@ fn apply_response(state: &mut State, response: Response) -> bool {
                     }
                     state.current_model = Some(fb);
                 }
+            // A pi session started with 0 models keeps running on its `unknown` placeholder until
+            // `set_model` is called (even after `/pi-rune-reload` reloads models.json from disk).
+            // Once models appear, bind pi's session model to the chip's model (or the configured
+            // default / first available one) so the first prompt doesn't fail or use a stub.
+            if state.models_auto_sync.pi_model_unknown
+                && state.pending_model_pick.is_none()
+                && !state.pickers.catalog.models.is_empty()
+            {
+                let in_catalog = |m: &opencode_kit::model::ModelRef| {
+                    state.pickers.catalog.models.iter().any(|cm| cm.provider() == m.provider && cm.id() == m.id)
+                };
+                let current_ok = state.current_model.as_ref().filter(|m| in_catalog(m)).cloned();
+                let chosen_ref = current_ok
+                    .or_else(|| crate::pi::preferred_default_model(&state.pickers.catalog.models))
+                    .or_else(|| <State as opencode_pickers::PickerHost>::picker_fallback_model(state).filter(in_catalog))
+                    .or_else(|| {
+                        state.pickers.catalog.models.iter().find(|m| !m.hidden()).or_else(|| state.pickers.catalog.models.first()).map(|m| {
+                            opencode_kit::model::ModelRef { id: m.id().to_owned(), provider: m.provider().to_owned(), variant: state.identity.thinking.clone().unwrap_or_default() }
+                        })
+                    });
+                if let Some(mref) = chosen_ref {
+                    if let Some(cat_m) = state.pickers.catalog.models.iter().find(|cm| cm.provider() == mref.provider && cm.id() == mref.id) {
+                        state.identity.model = Some(cat_m.name.to_string());
+                    }
+                    state.current_model = Some(mref.clone());
+                    state.models_auto_sync.pi_model_unknown = false;
+                    state.models_auto_sync.poll_until = None;
+                    state.models_auto_sync.poll_next = None;
+                    if let Some(supervisor) = state.supervisor.as_mut() {
+                        supervisor.send("set_model", &pi_protocol::Command::set_model(&mref.provider, &mref.id));
+                    }
+                }
+            }
             state.touch_chrome();
             true
         }
@@ -389,6 +430,7 @@ fn apply_response(state: &mut State, response: Response) -> bool {
             };
             let level = state.identity.thinking.clone().unwrap_or_default();
             state.pending_model_pick = None;
+            state.models_auto_sync.pi_model_unknown = false;
             state.identity.model = Some(parsed.label().to_owned());
             state.current_model = Some(opencode_kit::model::ModelRef {
                 id: parsed.id,

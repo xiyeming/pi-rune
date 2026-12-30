@@ -2024,3 +2024,16 @@ cargo run -p pi-client-desktop -- --snap /tmp/out.png --scene demo
 - **单一事实源**：`vendor/UPSTREAM.json` 记录 `opencode.commit`（vendored 上游 `packages/desktop` commit、15 个 crate 列表、extra_files）与 `rune.commit`（当前 Rune rev）。手维护静态文件最容易出现的坑是改了 `Cargo.toml` 的 Rune rev 却忘了更新 JSON。
 - **自动强制一致**：CI 已在跑的 `scripts/check-pins.py` 现在同时校验：全仓 Rune `rev` 唯一、等于 `UPSTREAM.json` 的 `rune.commit`、`vendor/opencode/README.md` 的 `Upstream commit` 等于 `opencode.commit`、`vendor/opencode/crates/` 目录集合等于 `crates` 列表、`extra_files` 实际存在——任一不符 CI 报错并提示运行 `--set-rune` 同步。
 - **升级与合并工具**：升 Rune 一律用 `python3 scripts/check-pins.py --set-rune <sha>`（支持短 sha/分支/tag 自动解析，一次更新全部 Cargo.toml rev 和 JSON 再自校验）；查看上游新增提交用 `python3 scripts/upstream-changes.py`（按路径分页拉 commits 避免 compare API 的 250 提交/300 文件截断漏提交）。合并上游 OpenCode 源码时直接覆盖 `.rs` 源码（vendored 时未改源码只改了 manifest），手动合 Cargo.toml 依赖变动时切勿把 `workspace = true` 带回来（vendored crate 在 `workspace.exclude` 中）。详见 `vendor/README.md`。
+
+### 267. 客户端启动早于模型配置落盘导致模型列表为空（pi 只启动时读 `models.json` + `unknown` 占位模型）
+- **现象**：新装系统/pi-rune 首次启动（10:23）时 `~/.pi/agent/auth.json` 还是 `{}`、`models.json` 尚未由 magpie 写入（实际 10:43 才落盘），客户端模型下拉 0 项；之后即便磁盘上 `models.json` 已写好、pi CLI 能看到模型，客户端里原会话依然空，直到重启客户端/另起新 pi 子进程才恢复。
+- **根因（实测 Pi 1.12 RPC 复现）**：
+  1. pi 只在进程启动时把 `models.json` 读进内存模型注册表，**之后外部写入/修改 `models.json` 不会触发文件监听**——同一进程再发 `get_available_models` 仍返回 `[]`；必须 `ctx.reload()`（客户端内置 `/pi-rune-reload`）后才重新读到（0 → 2）。
+  2. `/pi-rune-reload` 的 `prompt` 响应立即返回 `disposition:"handled"`（~0.01s），但 `ctx.reload()` 异步在后台继续跑——实测响应到达瞬间 `get_available_models` 还是 0，约 0.4s 后才有模型。原来 `reload_refresh_at` 固定 600ms 只拉一次列表可能拉空。
+  3. pi 无模型时 `get_state.model` 不是 `null` 而是桩对象 `{id:"unknown", provider:"unknown"}`，`ctx.reload()` 后仍保持 `"unknown"`（必须在 reload 完成后显式发 `set_model` 才切到真实模型）。原来客户端会把 `"unknown"` 当真实 `current_model` 并写进 `last_model_by_scope`，污染后续草稿的模型预选。
+- **修法**：
+  - 本地会话新增 `ModelsAutoSync`（`pi.rs`）：子进程 spawn 时记录 `models.json`/`auth.json`/`settings.json` 内容签名，每 1.5s 节流复查；签名变化经 1.2s 写盘防抖后自动发 `/pi-rune-reload`（按签名去重防循环），空模型列表额外按 3s/15s/60s 有限退避重试 3 次。
+  - reload 后进入最长 8s 的轮询窗口（每 500ms 发 `GetAvailableModels`）直到拿到非空目录，不再依赖固定 600ms 单拉。
+  - `apply.rs` 把 `"unknown"/"unknown"` 桩模型当作无模型处理（不覆盖已有 `current_model`、不进 `last_model_by_scope`），并在 `pi_model_unknown` 为真且目录非空时自动给 pi 会话补发 `set_model`（优先保留已在目录里的 chip 模型，其次 `settings.json` 的 `defaultProvider/defaultModel`，再兜底 picker fallback/首个可见模型），同时清理自动重载轮询状态。
+- **守卫测试**（`model_empty_tests.rs`）：`unknown_stub_model_is_not_remembered_and_binds_real_model_when_models_arrive`（真实 `sh` 子进程 stdin 断言收到正确的 `set_model`）、`auto_reload_decision_debounces_config_and_bounds_empty_retries`。
+- **构建环境坑（本机代理）**：cargo 走 libgit2 直连/拉未通告 SHA 在国内网络下会无限卡住（且中断后留下浅拉+过滤混合裸库导致后续 checkout 缺 blob `object not found`）。对策：`CARGO_NET_GIT_FETCH_WITH_CLI=true`、`https_proxy=http://127.0.0.1:7897`、`CARGO_HTTP_MULTIPLEXING=false`；若裸库已被浅拉/过滤污染，最干净的做法是用 `curl -x 代理` 下载对应 commit 的 codeload tarball（注意补齐 `.gitattributes` 里 `export-ignore` 的两个 demo 媒体文件并 `git add -f`），用临时 `GIT_INDEX_FILE` `git add -f -A` + `git write-tree` 写进 `~/.cargo/git/db/<rune-db>` 并核对根 tree 哈希与 `commit^{tree}` 一致后，cargo 即可 `--offline` 检出。

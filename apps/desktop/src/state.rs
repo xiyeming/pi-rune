@@ -316,6 +316,8 @@ pub struct State {
     /// Model switch chosen on an unstarted draft or in flight (`provider`, `id`); sent before prompt.
     pub pending_model_pick: Option<(String, String)>,
     pub pending_thinking_pick: Option<String>,
+    /// Automatic model-catalog recovery when pi starts before models are configured on disk.
+    pub models_auto_sync: crate::pi::ModelsAutoSync,
     /// Cross-session model catalog cache per backend scope (`local`, `server:<id>`, `ssh:<host>`).
     /// Deliberately NOT in `SessionState` so parking one session never wipes another's catalog.
     pub model_catalog_cache: std::collections::BTreeMap<String, (Vec<opencode_kit::model::Model>, Vec<String>)>,
@@ -636,6 +638,7 @@ impl Default for State {
             current_model: None,
             pending_model_pick: None,
             pending_thinking_pick: None,
+            models_auto_sync: crate::pi::ModelsAutoSync::default(),
             model_catalog_cache: std::collections::BTreeMap::new(),
             last_model_by_scope: std::collections::BTreeMap::new(),
             rows_version: 1,
